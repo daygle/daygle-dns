@@ -728,21 +728,26 @@ impl AuthorityCatalog {
             .collect())
     }
 
-    /// The stored records at `name` that no zone serves because they cannot
-    /// be encoded into one DNS message; `rtype` matches one type, and `ANY`
+    /// The records at `name` that nothing serves because they cannot be
+    /// encoded into one DNS message: oversized rows of the record table, and
+    /// oversized records of the split-horizon entries matching the name
+    /// (including through a wildcard). `rtype` matches one type, and `ANY`
     /// matches all of them. Empty unless such a row was written before
-    /// records were size-checked.
+    /// records were size-checked, or straight into the database.
     pub fn oversized_records(&self, name: &str, rtype: &str) -> Vec<OversizedRecord> {
         let name = ascii_name(name);
         let any = rtype.eq_ignore_ascii_case("ANY");
-        self.oversized
+        let mut found: Vec<OversizedRecord> = self
+            .oversized
             .load()
             .iter()
             .filter(|record| {
                 record.name == name && (any || record.rtype.eq_ignore_ascii_case(rtype))
             })
             .cloned()
-            .collect()
+            .collect();
+        found.extend(self.split_horizon.load().oversized_records(&name, rtype));
+        found
     }
 
     /// Clone out the current split-horizon index (cheap `Arc` bump).

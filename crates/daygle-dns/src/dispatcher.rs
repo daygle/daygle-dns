@@ -1663,6 +1663,9 @@ impl DnsDispatcher {
         // query falls through to normal resolution.
         if rtype.as_str() == "ANY" || SPLIT_HORIZON_RECORD_TYPES.contains(&rtype.as_str()) {
             let index = self.catalog.split_horizon();
+            // An entry record too large for one DNS message is never served
+            // (the index leaves it out); say so, as for a zone record.
+            self.report_oversized_records(&qname, &rtype);
             if let Some(m) = index.lookup(client, &qname, info.query.query_type()) {
                 debug!(query = %qname, %client, "split-horizon answer");
                 self.metrics.inc(&self.metrics.split_horizon);

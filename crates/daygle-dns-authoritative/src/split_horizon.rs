@@ -23,8 +23,10 @@ use std::net::IpAddr;
 use daygle_dns_core::config::{parse_network, NamedNetwork};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
+use tracing::warn;
 
-use crate::model::SplitHorizonEntry;
+use crate::catalog::OversizedRecord;
+use crate::model::{record_fits_a_message, SplitHorizonEntry};
 
 /// The result of a split-horizon lookup: the records to synthesize for the
 /// queried name. An empty `records` list would mean the entry matched but has
@@ -42,6 +44,10 @@ pub struct SplitHorizonIndex {
     /// All entries, ordered by `position` (ascending). `Vec::sort_by_key` is
     /// stable, so entries with equal positions keep their insertion order.
     entries: Vec<ResolvedEntry>,
+    /// Records left out of the entries because they cannot be encoded into one
+    /// DNS message, each named by the entry's domain. They are reported by
+    /// [`SplitHorizonIndex::oversized_records`] when a lookup would reach them.
+    oversized: Vec<OversizedRecord>,
 }
 
 /// One rule with network names resolved to CIDRs and records pre-parsed.
@@ -81,48 +87,78 @@ impl SplitHorizonIndex {
             }
         }
 
-        let mut resolved: Vec<ResolvedEntry> = entries
+        let mut resolved: Vec<ResolvedEntry> = Vec::new();
+        let mut oversized: Vec<OversizedRecord> = Vec::new();
+        for e in entries
             .iter()
             .filter(|e| !e.disabled && (!e.ips.is_empty() || !e.records.is_empty()))
-            .map(|e| {
-                let networks = if e.networks.is_empty() {
-                    Vec::new()
-                } else {
-                    e.networks
-                        .iter()
-                        .flat_map(|n| {
-                            // A literal CIDR or address, or a network's name.
-                            if let Some(ipnet) = parse_network(n) {
-                                vec![ipnet]
-                            } else {
-                                by_name
-                                    .get(&n.trim().to_ascii_lowercase())
-                                    .cloned()
-                                    .unwrap_or_default()
-                            }
-                        })
-                        .collect()
-                };
-                ResolvedEntry {
-                    id: e.id.clone(),
-                    domain: e.domain.trim().trim_end_matches('.').to_ascii_lowercase(),
-                    networks,
-                    match_all: e.networks.is_empty(),
-                    records: parse_records(e),
-                    ttl: e.ttl,
-                    position: e.position,
-                }
-            })
-            .collect();
+        {
+            let networks = if e.networks.is_empty() {
+                Vec::new()
+            } else {
+                e.networks
+                    .iter()
+                    .flat_map(|n| {
+                        // A literal CIDR or address, or a network's name.
+                        if let Some(ipnet) = parse_network(n) {
+                            vec![ipnet]
+                        } else {
+                            by_name
+                                .get(&n.trim().to_ascii_lowercase())
+                                .cloned()
+                                .unwrap_or_default()
+                        }
+                    })
+                    .collect()
+            };
+            let domain = e.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            resolved.push(ResolvedEntry {
+                id: e.id.clone(),
+                records: servable_records(&domain, e.ttl, parse_records(e), &mut oversized),
+                domain,
+                networks,
+                match_all: e.networks.is_empty(),
+                ttl: e.ttl,
+                position: e.position,
+            });
+        }
 
         // Stable sort: earlier positions take precedence over later ones.
         resolved.sort_by_key(|e| e.position);
-        Self { entries: resolved }
+        Self {
+            entries: resolved,
+            oversized,
+        }
     }
 
     /// Whether the index contains any usable rule.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The records an entry matching `qname` (the name itself, or a wildcard
+    /// covering it) holds but that were left out of the index because they
+    /// cannot be encoded into one DNS message. `rtype` matches one type, and
+    /// `ANY` matches all of them. Empty unless such an entry was written
+    /// before the limit, or straight into the database.
+    pub fn oversized_records(&self, qname: &str, rtype: &str) -> Vec<OversizedRecord> {
+        let qname = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let any = rtype.eq_ignore_ascii_case("ANY");
+        // The same domains `lookup` tries, in the same order.
+        let domains: Vec<String> = std::iter::once(qname.clone())
+            .chain(
+                qname
+                    .match_indices('.')
+                    .map(|(i, _)| format!("*{}", &qname[i..])),
+            )
+            .collect();
+        self.oversized
+            .iter()
+            .filter(|record| {
+                domains.contains(&record.name) && (any || record.rtype.eq_ignore_ascii_case(rtype))
+            })
+            .cloned()
+            .collect()
     }
 
     /// The records to synthesize for `client` querying `qname` with `rtype`,
@@ -194,6 +230,44 @@ impl ResolvedEntry {
             records,
         })
     }
+}
+
+/// The records an entry can serve: those that encode into one DNS message.
+///
+/// A record that cannot (a TXT of 65,000 bytes, say) would make every answer
+/// containing it unencodable, so it is left out and reported instead - the
+/// same skip stored zone records get. Entries can be written by an older
+/// build, or straight into the database, so this is checked when the index is
+/// built rather than only on the write path.
+fn servable_records(
+    domain: &str,
+    ttl: u32,
+    records: Vec<(RecordType, RData)>,
+    oversized: &mut Vec<OversizedRecord>,
+) -> Vec<(RecordType, RData)> {
+    // The owner name the record is served with; a wildcard's `*` label is part
+    // of it, as it is on the wire.
+    let owner = Name::from_utf8(format!("{domain}.")).ok();
+    records
+        .into_iter()
+        .filter(|(rtype, rdata)| {
+            // An entry whose domain does not parse can never be served (see
+            // `lookup`), so it is kept rather than reported as oversized.
+            let fits = owner.as_ref().is_none_or(|owner| {
+                record_fits_a_message(&Record::from_rdata(owner.clone(), ttl, rdata.clone()))
+            });
+            if !fits {
+                warn!(
+                    "skipping split-horizon record {domain} ({rtype}): it cannot fit in one DNS message"
+                );
+                oversized.push(OversizedRecord {
+                    name: domain.to_string(),
+                    rtype: rtype.to_string(),
+                });
+            }
+            fits
+        })
+        .collect()
 }
 
 /// Parse an entry's records into `(RecordType, RData)` pairs, skipping
