@@ -704,7 +704,7 @@ mod tests {
         for i in 0..confirmed + contradicted {
             verdict(store, &format!("o{i}.example"), "model, malware", 0.99);
         }
-        store.open_finding_outcomes().unwrap();
+        store.open_finding_outcomes(&|_| false).unwrap();
         for i in 0..confirmed + contradicted {
             let outcome = if i < confirmed {
                 crate::store::Outcome::Confirmed

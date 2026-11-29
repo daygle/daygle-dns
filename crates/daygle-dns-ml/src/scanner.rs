@@ -878,9 +878,15 @@ impl Scanner {
     /// popular list only establishment can contradict. Returns
     /// `(confirmed, contradicted)`.
     pub(crate) fn outcome_stage(&self, now: i64) -> Result<(usize, usize)> {
-        self.store.open_finding_outcomes()?;
-        self.store.prune_finding_outcomes(now)?;
         let intel = self.intel.get().map(|intel| intel.index());
+        // Asked of the feeds themselves: the verdict's listing note is not
+        // written with network evidence off.
+        self.store.open_finding_outcomes(&|domain| {
+            intel
+                .as_ref()
+                .is_some_and(|index| index.attribution(domain).is_some())
+        })?;
+        self.store.prune_finding_outcomes(now)?;
         let (mut confirmed, mut contradicted) = (0, 0);
         for (domain, _category) in self.store.open_finding_outcomes_list(OUTCOME_BATCH)? {
             let decided = if let Some(found) = intel.as_ref().and_then(|i| i.attribution(&domain)) {

@@ -37,11 +37,16 @@ CREATE TABLE IF NOT EXISTS ai_finding_outcomes (
     flagged_at INTEGER NOT NULL,
     outcome    TEXT NOT NULL DEFAULT '',
     decided_at INTEGER NOT NULL DEFAULT 0,
-    detail     TEXT NOT NULL DEFAULT ''
+    detail     TEXT NOT NULL DEFAULT '',
+    checked_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
-    ON ai_finding_outcomes (outcome, flagged_at);
+    ON ai_finding_outcomes (outcome, checked_at, flagged_at);
 ";
+
+/// The outcome of a finding a threat feed already listed when it was opened:
+/// not a prediction, and never counted.
+const EXCLUDED: &str = "excluded";
 
 pub(super) fn upgrade(_conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
@@ -82,33 +87,91 @@ impl AiStore {
     /// Open an outcome for every model-only threat finding not yet tracked.
     /// Only the first flag counts: a later re-scan that a feed listing turned
     /// into a feed finding must not reopen it as one. Returns how many opened.
-    pub(crate) fn open_finding_outcomes(&self) -> Result<usize> {
-        let conn = self.lock()?;
-        let opened = conn.execute(
-            "INSERT OR IGNORE INTO ai_finding_outcomes (domain, category, flagged_at)
-             SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
-             WHERE v.channel = 'threat' AND v.status = 'classified'
-               AND v.severity = 'threat' AND v.classified_at > 0
-               AND instr(v.evidence, ', listed by ') = 0",
-            [],
-        )?;
+    ///
+    /// `already_listed` says whether a threat feed lists the name now. It is
+    /// asked, rather than the verdict's evidence trusted, because the listing
+    /// note is only written when network evidence is on and the feed's label
+    /// is an enabled threat family: without it a name the feeds already had
+    /// would open as a prediction and confirm at once. Such a finding is kept
+    /// as excluded, so a feed that later drops and relists the name cannot
+    /// reopen it either.
+    pub(crate) fn open_finding_outcomes(
+        &self,
+        already_listed: &dyn Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let candidates: Vec<(String, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
+                 WHERE v.channel = 'threat' AND v.status = 'classified'
+                   AND v.severity = 'threat' AND v.classified_at > 0
+                   AND instr(v.evidence, ', listed by ') = 0
+                   AND NOT EXISTS (SELECT 1 FROM ai_finding_outcomes f
+                                   WHERE f.domain = v.domain)",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let now = now_epoch();
+        let tx = conn.transaction()?;
+        let mut opened = 0;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO ai_finding_outcomes
+                     (domain, category, flagged_at, outcome, decided_at, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (domain, category, flagged_at) in candidates {
+                if already_listed(&domain) {
+                    insert.execute(params![
+                        domain,
+                        category,
+                        flagged_at,
+                        EXCLUDED,
+                        now,
+                        "a threat feed already listed it"
+                    ])?;
+                } else {
+                    opened += insert.execute(params![domain, category, flagged_at, "", 0, ""])?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(opened)
     }
 
-    /// Findings still open, with their category, oldest first. Findings an
-    /// operator reviewed are left out: the review settles them.
+    /// The next batch of open findings to check, with their category: the
+    /// ones checked longest ago (never checked first), so findings nothing
+    /// settles cannot hold the batch while newer ones wait. Each one returned
+    /// is marked checked now. Findings an operator reviewed are left out: the
+    /// review settles them.
     pub(crate) fn open_finding_outcomes_list(&self, limit: u32) -> Result<Vec<(String, String)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT f.domain, f.category FROM ai_finding_outcomes f
-             WHERE f.outcome = ''
-               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
-               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)
-             ORDER BY f.flagged_at LIMIT ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut conn = self.lock()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT f.domain, f.category FROM ai_finding_outcomes f
+                 WHERE f.outcome = ''
+                   AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+                   AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)
+                 ORDER BY f.checked_at, f.flagged_at, f.domain LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let now = now_epoch();
+        let tx = conn.transaction()?;
+        {
+            let mut mark =
+                tx.prepare("UPDATE ai_finding_outcomes SET checked_at = ?2 WHERE domain = ?1")?;
+            for (domain, _) in &rows {
+                mark.execute(params![domain, now])?;
+            }
+        }
+        tx.commit()?;
         Ok(rows)
     }
 
@@ -186,6 +249,49 @@ mod tests {
             .unwrap();
     }
 
+    /// A feed may already list a name whose verdict carries no listing note
+    /// (network evidence off, or the feed's label not an enabled family). It
+    /// is not a prediction: it is kept as excluded and never confirms.
+    #[test]
+    fn a_name_a_feed_already_lists_never_opens_as_a_prediction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        finding(&store, "known.example", "model, phishing");
+        finding(&store, "new.example", "model, phishing");
+        let listed = |domain: &str| domain == "known.example";
+        assert_eq!(store.open_finding_outcomes(&listed).unwrap(), 1);
+        let open = store.open_finding_outcomes_list(10).unwrap();
+        assert_eq!(
+            open,
+            vec![("new.example".to_string(), "phishing".to_string())]
+        );
+        assert!(!store
+            .decide_finding_outcome("known.example", Outcome::Confirmed, "feed")
+            .unwrap());
+        // Excluded stays excluded once the feed changes its mind.
+        assert_eq!(store.open_finding_outcomes(&|_| false).unwrap(), 0);
+        assert_eq!(store.finding_outcomes(now_epoch()).unwrap().decided(), 0);
+    }
+
+    /// Findings nothing settles do not hold the batch: each check moves the
+    /// checked ones behind the rest.
+    #[test]
+    fn unsettled_findings_rotate_through_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        for i in 0..5 {
+            finding(&store, &format!("f{i}.example"), "model, phishing");
+        }
+        store.open_finding_outcomes(&|_| false).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            for (domain, _) in store.open_finding_outcomes_list(2).unwrap() {
+                seen.insert(domain);
+            }
+        }
+        assert_eq!(seen.len(), 5, "{seen:?}");
+    }
+
     #[test]
     fn only_model_findings_open_and_each_is_settled_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -197,9 +303,9 @@ mod tests {
             "model, listed by urlhaus as malware",
         );
         finding(&store, "reviewed.example", "model, phishing");
-        assert_eq!(store.open_finding_outcomes().unwrap(), 2);
+        assert_eq!(store.open_finding_outcomes(&|_| false).unwrap(), 2);
         // Re-opening never duplicates a finding.
-        assert_eq!(store.open_finding_outcomes().unwrap(), 0);
+        assert_eq!(store.open_finding_outcomes(&|_| false).unwrap(), 0);
         store
             .set_override("reviewed.example", "not_threat", "checked")
             .unwrap();
