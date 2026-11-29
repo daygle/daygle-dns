@@ -517,6 +517,18 @@ impl Scanner {
             }
         }
 
+        // 3c. Outcomes: open the model's new predictions and settle the ones
+        //     independent evidence now decides, before the snapshot, so the
+        //     authority it computes is current. A failure never fails the
+        //     cycle.
+        match self.outcome_stage(Utc::now().timestamp()) {
+            Ok((0, 0)) => {}
+            Ok((confirmed, contradicted)) => self.log_info(format!(
+                "AI checked its earlier findings against independent evidence: {confirmed} confirmed, {contradicted} contradicted"
+            )),
+            Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
+        }
+
         // 4. Refresh the block snapshot.
         self.refresh_snapshot(&cfg, Utc::now().timestamp());
 
@@ -856,6 +868,56 @@ impl Scanner {
             self.refresh_snapshot(cfg, now);
         }
         Ok((read, changed))
+    }
+
+    /// Open an outcome for each new model-only finding and settle the open ones
+    /// that independent evidence now decides (see [`crate::store::Outcome`]):
+    /// a threat feed listing the name confirms it, and a popular or
+    /// established name contradicts it. Nothing the model said is evidence
+    /// here. With no feeds loaded nothing can be confirmed, and with no
+    /// popular list only establishment can contradict. Returns
+    /// `(confirmed, contradicted)`.
+    pub(crate) fn outcome_stage(&self, now: i64) -> Result<(usize, usize)> {
+        self.store.open_finding_outcomes()?;
+        self.store.prune_finding_outcomes(now)?;
+        let intel = self.intel.get().map(|intel| intel.index());
+        let (mut confirmed, mut contradicted) = (0, 0);
+        for (domain, _category) in self.store.open_finding_outcomes_list(OUTCOME_BATCH)? {
+            let decided = if let Some(found) = intel.as_ref().and_then(|i| i.attribution(&domain)) {
+                Some((
+                    crate::store::Outcome::Confirmed,
+                    format!("{} lists {}", found.feed.source, found.listed_name),
+                ))
+            } else if intel.as_ref().is_some_and(|i| i.is_popular(&domain)) {
+                Some((
+                    crate::store::Outcome::Contradicted,
+                    "a popular site".to_string(),
+                ))
+            } else if self
+                .store
+                .sighting(&domain)?
+                .is_some_and(|seen| seen.established())
+            {
+                Some((
+                    crate::store::Outcome::Contradicted,
+                    "established on this network".to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some((outcome, detail)) = decided {
+                if self
+                    .store
+                    .decide_finding_outcome(&domain, outcome, &detail)?
+                {
+                    match outcome {
+                        crate::store::Outcome::Confirmed => confirmed += 1,
+                        crate::store::Outcome::Contradicted => contradicted += 1,
+                    }
+                }
+            }
+        }
+        Ok((confirmed, contradicted))
     }
 
     /// Read the pages of domains the categorizer is unsure of (below
@@ -1740,6 +1802,9 @@ impl Scanner {
 /// Most distinct domains recorded from the query log per cycle.
 const HARVEST_LIMIT: u32 = 100_000;
 
+/// Most open findings checked for an outcome per cycle, oldest first.
+const OUTCOME_BATCH: u32 = 2_000;
+
 /// How long scoring may stay staged before it counts as held (see
 /// [`Scanner::scoring_held`]): far longer than re-scoring stored verdicts takes.
 const SCORING_HELD_SECS: i64 = 600;
@@ -1837,6 +1902,96 @@ pub fn looks_like_domain(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The outcome stage settles the model's own findings only on evidence
+    /// independent of the model: a feed listing it later confirms one, and
+    /// becoming established contradicts one. A finding a feed already listed
+    /// when it was flagged is not a prediction and is never opened.
+    #[test]
+    fn the_outcome_stage_settles_findings_on_independent_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        let flag = |domain: &str, evidence: &str| {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    evidence,
+                    3_600,
+                )
+                .unwrap();
+        };
+        flag("predicted.example", "model, phishing");
+        flag("ordinary.example", "model, phishing");
+        flag("pending.example", "model, phishing");
+        flag(
+            "already-listed.example",
+            &format!(
+                "model, phishing{}phishing_army",
+                crate::evidence::LISTED_NOTE
+            ),
+        );
+        let now = Utc::now().timestamp();
+        // Nothing independent is known yet: everything stays open.
+        assert_eq!(scanner.outcome_stage(now).unwrap(), (0, 0));
+        assert_eq!(store.finding_outcomes(now).unwrap().open, 3);
+
+        // A feed lists the predicted name after the model flagged it, and the
+        // ordinary one has been used for weeks by several clients.
+        store
+            .replace_intel(
+                "phishing_army",
+                &["predicted.example".to_string()].into_iter().collect(),
+            )
+            .unwrap();
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
+        let clients: Vec<String> = (0..crate::store::ESTABLISHED_CLIENTS)
+            .map(|i| format!("10.0.0.{i}"))
+            .collect();
+        // Oldest first: a day counts when it is later than the last one seen.
+        for day in (0..crate::store::ESTABLISHED_DAYS).rev() {
+            store
+                .record_sightings_at(
+                    &[("ordinary.example".to_string(), clients.clone())],
+                    now - day * 86_400,
+                )
+                .unwrap();
+        }
+        assert!(store
+            .sighting("ordinary.example")
+            .unwrap()
+            .unwrap()
+            .established());
+
+        assert_eq!(scanner.outcome_stage(now).unwrap(), (1, 1));
+        let counts = store.finding_outcomes(now).unwrap();
+        assert_eq!(
+            (counts.confirmed, counts.contradicted, counts.open),
+            (1, 1, 1)
+        );
+        // Settled findings stay settled.
+        assert_eq!(scanner.outcome_stage(now).unwrap(), (0, 0));
+    }
 
     /// Staged scoring is normal for the moment a change takes, and a fault
     /// once it outlasts that: only then is it reported as held.

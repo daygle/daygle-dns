@@ -1,0 +1,232 @@
+//! What later happened to the model's own findings.
+//!
+//! A model-only threat finding (no threat feed listed the name when it was
+//! flagged) is a prediction. The AI cannot grade its predictions with its own
+//! verdicts, so each one is held open here until something independent of the
+//! model settles it:
+//!
+//! * **confirmed** - a threat feed lists the name (or covers it with a
+//!   wildcard) after the model flagged it. The feed did not list it at flag
+//!   time, so the model found it first.
+//! * **contradicted** - the name turned out to be a popular site, or became
+//!   established on this network (used on many days by several clients).
+//!
+//! A finding an operator reviewed is left to the review (see
+//! `authority_review_rows`), so one finding is never counted twice. Decided
+//! outcomes inside [`OUTCOME_WINDOW_SECS`] earn and lose the model channel's
+//! blocking authority in [`crate::authority`]. The window is measured across
+//! model versions: a promoted model has passed its shadow trial and is watched
+//! for days, and tying authority to one version would send every daily
+//! retrain back to monitor.
+
+use daygle_dns_core::error::Result;
+use rusqlite::{params, Connection};
+
+use super::{now_epoch, AiStore};
+
+/// How far back decided outcomes count toward authority.
+pub const OUTCOME_WINDOW_SECS: i64 = 90 * 86_400;
+
+/// How long a finding nothing has settled is kept open before it is dropped.
+const OPEN_FOR_SECS: i64 = 180 * 86_400;
+
+pub(super) const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS ai_finding_outcomes (
+    domain     TEXT PRIMARY KEY,
+    category   TEXT NOT NULL,
+    flagged_at INTEGER NOT NULL,
+    outcome    TEXT NOT NULL DEFAULT '',
+    decided_at INTEGER NOT NULL DEFAULT 0,
+    detail     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
+    ON ai_finding_outcomes (outcome, flagged_at);
+";
+
+pub(super) fn upgrade(_conn: &Connection) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+/// What settled one finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Confirmed,
+    Contradicted,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Contradicted => "contradicted",
+        }
+    }
+}
+
+/// Decided outcomes inside the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutcomeCounts {
+    pub confirmed: i64,
+    pub contradicted: i64,
+    /// Findings still waiting for independent evidence.
+    pub open: i64,
+}
+
+impl OutcomeCounts {
+    pub fn decided(&self) -> i64 {
+        self.confirmed + self.contradicted
+    }
+}
+
+impl AiStore {
+    /// Open an outcome for every model-only threat finding not yet tracked.
+    /// Only the first flag counts: a later re-scan that a feed listing turned
+    /// into a feed finding must not reopen it as one. Returns how many opened.
+    pub(crate) fn open_finding_outcomes(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        let opened = conn.execute(
+            "INSERT OR IGNORE INTO ai_finding_outcomes (domain, category, flagged_at)
+             SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
+             WHERE v.channel = 'threat' AND v.status = 'classified'
+               AND v.severity = 'threat' AND v.classified_at > 0
+               AND instr(v.evidence, ', listed by ') = 0",
+            [],
+        )?;
+        Ok(opened)
+    }
+
+    /// Findings still open, with their category, oldest first. Findings an
+    /// operator reviewed are left out: the review settles them.
+    pub(crate) fn open_finding_outcomes_list(&self, limit: u32) -> Result<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.domain, f.category FROM ai_finding_outcomes f
+             WHERE f.outcome = ''
+               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)
+             ORDER BY f.flagged_at LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Settle one open finding. A finding already decided keeps its outcome.
+    pub(crate) fn decide_finding_outcome(
+        &self,
+        domain: &str,
+        outcome: Outcome,
+        detail: &str,
+    ) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE ai_finding_outcomes SET outcome = ?2, decided_at = ?3, detail = ?4
+             WHERE domain = ?1 AND outcome = ''",
+            params![domain, outcome.as_str(), now_epoch(), detail],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Drop open findings nothing settled in time, and decided ones past the
+    /// window, so the table stays bounded.
+    pub(crate) fn prune_finding_outcomes(&self, now: i64) -> Result<usize> {
+        let conn = self.lock()?;
+        let pruned = conn.execute(
+            "DELETE FROM ai_finding_outcomes
+             WHERE (outcome = '' AND flagged_at < ?1)
+                OR (outcome <> '' AND decided_at < ?2)",
+            params![now - OPEN_FOR_SECS, now - OUTCOME_WINDOW_SECS],
+        )?;
+        Ok(pruned)
+    }
+
+    /// Decided outcomes in the window, and how many are still open. Findings
+    /// an operator has since reviewed are left out, as when deciding them.
+    pub fn finding_outcomes(&self, now: i64) -> Result<OutcomeCounts> {
+        let conn = self.lock()?;
+        let (confirmed, contradicted, open) = conn.query_row(
+            "SELECT
+                 count(CASE WHEN f.outcome = 'confirmed' AND f.decided_at >= ?1 THEN 1 END),
+                 count(CASE WHEN f.outcome = 'contradicted' AND f.decided_at >= ?1 THEN 1 END),
+                 count(CASE WHEN f.outcome = '' THEN 1 END)
+             FROM ai_finding_outcomes f
+             WHERE NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)",
+            params![now - OUTCOME_WINDOW_SECS],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(OutcomeCounts {
+            confirmed,
+            contradicted,
+            open,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Channel;
+
+    fn finding(store: &AiStore, domain: &str, evidence: &str) {
+        store.observe(domain).unwrap();
+        store
+            .save_verdict(
+                Channel::Threat,
+                domain,
+                "phishing",
+                "threat",
+                "classified",
+                0.99,
+                "fasttext",
+                evidence,
+                3_600,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn only_model_findings_open_and_each_is_settled_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        finding(&store, "predicted.example", "model, phishing");
+        finding(
+            &store,
+            "listed.example",
+            "model, listed by urlhaus as malware",
+        );
+        finding(&store, "reviewed.example", "model, phishing");
+        assert_eq!(store.open_finding_outcomes().unwrap(), 2);
+        // Re-opening never duplicates a finding.
+        assert_eq!(store.open_finding_outcomes().unwrap(), 0);
+        store
+            .set_override("reviewed.example", "not_threat", "checked")
+            .unwrap();
+        let open = store.open_finding_outcomes_list(10).unwrap();
+        assert_eq!(
+            open,
+            vec![("predicted.example".to_string(), "phishing".to_string())]
+        );
+
+        assert!(store
+            .decide_finding_outcome("predicted.example", Outcome::Confirmed, "urlhaus")
+            .unwrap());
+        assert!(!store
+            .decide_finding_outcome("predicted.example", Outcome::Contradicted, "late")
+            .unwrap());
+        let now = now_epoch();
+        assert_eq!(
+            store.finding_outcomes(now).unwrap(),
+            OutcomeCounts {
+                confirmed: 1,
+                contradicted: 0,
+                open: 0
+            }
+        );
+        // Past the window the outcome no longer counts, and is pruned.
+        let later = now + OUTCOME_WINDOW_SECS + 1;
+        assert_eq!(store.finding_outcomes(later).unwrap().decided(), 0);
+        assert_eq!(store.prune_finding_outcomes(later).unwrap(), 1);
+    }
+}

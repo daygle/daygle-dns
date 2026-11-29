@@ -37,6 +37,7 @@ use crate::backend::Channel;
 
 mod assessment;
 mod evidence;
+mod outcome;
 mod threshold;
 use crate::page::TextVerdict;
 pub use assessment::{AuthorityRow, CalibrationRecord, CandidateVersion, NewCandidate};
@@ -44,6 +45,7 @@ pub use evidence::{
     client_tag, FeedState, Sighting, AGE_RETRY_SECS, ESTABLISHED_CLIENTS, ESTABLISHED_DAYS,
     PAGE_TEXT_CHARS,
 };
+pub use outcome::{Outcome, OutcomeCounts, OUTCOME_WINDOW_SECS};
 pub use threshold::{NewThresholdTrial, ThresholdTrial, ThresholdVerifiedDomain};
 
 /// Filters shared by the paginated verdict and threat lists.
@@ -401,12 +403,14 @@ impl AiStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(&format!(
             "{VERDICTS_TABLE};\n{OVERRIDES_TABLE};\n{CATEGORY_OVERRIDES_TABLE};\n\
-             {PAGE_ADJUSTMENTS_TABLE};\n{PAGE_READINGS_TABLE};\n{}\n{}\n{}",
+             {PAGE_ADJUSTMENTS_TABLE};\n{PAGE_READINGS_TABLE};\n{}\n{}\n{}\n{}",
             evidence::TABLES,
             threshold::TABLES,
-            assessment::TABLES
+            assessment::TABLES,
+            outcome::TABLES
         ))?;
         evidence::upgrade(&conn)?;
+        outcome::upgrade(&conn)?;
         threshold::upgrade(&conn)?;
         let has_column = |name: &str| -> Result<bool> {
             Ok(conn.query_row(

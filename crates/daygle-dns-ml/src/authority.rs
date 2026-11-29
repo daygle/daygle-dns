@@ -76,6 +76,12 @@ pub struct AuthorityDecision {
     pub confirmed_reviews: i64,
     pub corrected_reviews: i64,
     pub next_review_target: Option<i64>,
+    /// Model-only findings a threat feed later listed (see
+    /// [`crate::store::Outcome`]), inside the outcome window. Zero for other
+    /// sources.
+    pub confirmed_outcomes: i64,
+    /// Model-only findings that later proved popular or established.
+    pub contradicted_outcomes: i64,
     pub reason: String,
 }
 
@@ -92,6 +98,8 @@ impl AuthorityDecision {
             "confirmed_reviews": self.confirmed_reviews,
             "corrected_reviews": self.corrected_reviews,
             "next_review_target": self.next_review_target,
+            "confirmed_outcomes": self.confirmed_outcomes,
+            "contradicted_outcomes": self.contradicted_outcomes,
         })
     }
     /// Whether findings from this source may reach the block snapshot.
@@ -189,6 +197,10 @@ pub(crate) fn evaluate_for_identity(
         assessment_mode,
         identity,
     )?;
+    // What independent evidence later said about the model's own findings:
+    // the evidence that lets the model channel earn authority without a
+    // person reviewing it.
+    let outcomes = store.finding_outcomes(now)?;
     let mut sources = vec![Source::Feed, Source::Model];
     if let Some(page_identity) = page_identity {
         let (findings, corrected, confirmed) =
@@ -222,21 +234,42 @@ pub(crate) fn evaluate_for_identity(
         } else {
             0.0
         };
-        let start = if settings.advancement && configured != AuthorityStage::Monitor {
+        // A feed-corroborated finding already has an independent source, so
+        // it runs at its configured stage; advancement is how the AI's own
+        // findings earn authority.
+        let advances =
+            settings.advancement && configured != AuthorityStage::Monitor && source != Source::Feed;
+        let start = if advances {
             AuthorityStage::Monitor
         } else {
             configured
         };
         let minimum = i64::from(settings.advance_min_reviews.max(1));
-        let steps = if settings.advancement
-            && configured != AuthorityStage::Monitor
-            && confirmed_reviews > 0
-            && reviewed_rate <= settings.advance_fp_rate
+        let review_steps =
+            if advances && confirmed_reviews > 0 && reviewed_rate <= settings.advance_fp_rate {
+                reviewed / minimum
+            } else {
+                0
+            };
+        let (confirmed_outcomes, contradicted_outcomes) = match source {
+            Source::Model => (outcomes.confirmed, outcomes.contradicted),
+            _ => (0, 0),
+        };
+        let decided = confirmed_outcomes + contradicted_outcomes;
+        // Outcomes earn steps the way reviews do, but only while the upper end
+        // of the 95% interval on their contradiction rate is within the
+        // limit: no contradiction in 20 outcomes still allows a rate of 14%.
+        let outcome_bound =
+            crate::threshold::fpr_upper_bound(contradicted_outcomes as usize, decided as usize);
+        let outcome_steps = if advances
+            && confirmed_outcomes > 0
+            && outcome_bound.is_some_and(|upper| upper <= settings.advance_fp_rate)
         {
-            reviewed / minimum
+            decided / minimum
         } else {
             0
         };
+        let steps = review_steps.max(outcome_steps);
         let may_advance = steps > 0;
         let ceiling = rung(configured);
         let advanced = advance(start, steps);
@@ -245,23 +278,42 @@ pub(crate) fn evaluate_for_identity(
         } else {
             advanced
         };
-        let demote = total >= i64::from(settings.demote_min_samples.max(1))
-            && rate > settings.demote_fp_rate;
+        let min_samples = i64::from(settings.demote_min_samples.max(1));
+        let outcome_rate = if decided > 0 {
+            contradicted_outcomes as f32 / decided as f32
+        } else {
+            0.0
+        };
+        // Demotion needs no review either: contradicted outcomes past the
+        // limit take the model's authority away on their own.
+        let outcome_demote = decided >= min_samples && outcome_rate > settings.demote_fp_rate;
+        let demote = (total >= min_samples && rate > settings.demote_fp_rate) || outcome_demote;
         let effective = if demote {
             AuthorityStage::Monitor
         } else {
             advanced
         };
-        let reason = if demote {
+        let reason = if outcome_demote {
+            format!(
+                "demoted to monitor: {contradicted_outcomes} of {decided} findings checked against independent evidence were contradicted ({:.1}% > {:.1}%)",
+                outcome_rate * 100.0,
+                settings.demote_fp_rate * 100.0
+            )
+        } else if demote {
             format!(
                 "demoted to monitor: {false_positives} of {total} measured findings were corrected as false positives ({:.1}% > {:.1}%)",
                 rate * 100.0,
                 settings.demote_fp_rate * 100.0
             )
-        } else if settings.advancement && configured != AuthorityStage::Monitor {
-            let reviewed_note = format!(
+        } else if advances {
+            let mut reviewed_note = format!(
                 "{confirmed_reviews} confirmed and {corrected_reviews} corrected of {reviewed_findings} findings reviewed under this scoring version"
             );
+            if source == Source::Model {
+                reviewed_note.push_str(&format!(
+                    "; {confirmed_outcomes} confirmed and {contradicted_outcomes} contradicted by independent evidence"
+                ));
+            }
             if may_advance && advanced == configured {
                 format!(
                     "advanced to the configured ceiling {}: {reviewed_note}",
@@ -280,8 +332,10 @@ pub(crate) fn evaluate_for_identity(
                 )
             } else {
                 format!(
-                    "staying at {}: each step needs {} independently reviewed findings with at most {:.0}% corrected: {reviewed_note}",
+                    "staying at {}: each step needs {} reviewed findings with at most {:.0}% corrected, or {} independently checked findings whose contradiction rate is within {:.0}% at 95% confidence: {reviewed_note}",
                     advanced.as_str(),
+                    settings.advance_min_reviews.max(1),
+                    settings.advance_fp_rate * 100.0,
                     settings.advance_min_reviews.max(1),
                     settings.advance_fp_rate * 100.0
                 )
@@ -306,8 +360,10 @@ pub(crate) fn evaluate_for_identity(
             demoted: demote,
             confirmed_reviews,
             corrected_reviews,
-            next_review_target: (settings.advancement && !demote && rung(effective) < ceiling)
+            next_review_target: (advances && !demote && rung(effective) < ceiling)
                 .then(|| (i64::from(rung(effective)) + 1) * minimum),
+            confirmed_outcomes,
+            contradicted_outcomes,
             reason,
         });
     }
@@ -640,5 +696,96 @@ mod tests {
         let model = decision_for(&decisions, Source::Model).unwrap();
         assert_eq!(model.effective, AuthorityStage::Propose);
         assert!(!model.may_block());
+    }
+
+    /// `confirmed` model findings a feed later listed and `contradicted` ones
+    /// that proved established, none of them reviewed by an operator.
+    fn outcomes(store: &AiStore, confirmed: usize, contradicted: usize) {
+        for i in 0..confirmed + contradicted {
+            verdict(store, &format!("o{i}.example"), "model, malware", 0.99);
+        }
+        store.open_finding_outcomes().unwrap();
+        for i in 0..confirmed + contradicted {
+            let outcome = if i < confirmed {
+                crate::store::Outcome::Confirmed
+            } else {
+                crate::store::Outcome::Contradicted
+            };
+            assert!(store
+                .decide_finding_outcome(&format!("o{i}.example"), outcome, "test")
+                .unwrap());
+        }
+    }
+
+    fn earned() -> AuthoritySettings {
+        AuthoritySettings {
+            enabled: true,
+            model_stage: AuthorityStage::Enforce,
+            advancement: true,
+            ..AuthoritySettings::default()
+        }
+    }
+
+    /// The model earns enforce from findings independent evidence later
+    /// confirmed, with no operator review, once the 95% bound on their
+    /// contradiction rate is within the limit.
+    #[test]
+    fn independently_confirmed_findings_earn_enforce_without_review() {
+        let (_dir, store) = store();
+        outcomes(&store, 60, 0);
+        let decisions = evaluate(&store, &earned()).unwrap();
+        let model = decision_for(&decisions, Source::Model).unwrap();
+        assert_eq!(model.confirmed_reviews, 0);
+        assert_eq!(model.confirmed_outcomes, 60);
+        assert_eq!(model.effective, AuthorityStage::Enforce, "{}", model.reason);
+        assert!(model.may_block());
+    }
+
+    /// Forty confirmations and no contradiction is enough steps, but its
+    /// bound (6.3%) is over the 5% limit, so the model stays in monitor.
+    #[test]
+    fn thin_outcome_evidence_earns_nothing() {
+        let (_dir, store) = store();
+        outcomes(&store, 40, 0);
+        let decisions = evaluate(&store, &earned()).unwrap();
+        let model = decision_for(&decisions, Source::Model).unwrap();
+        assert_eq!(model.effective, AuthorityStage::Monitor, "{}", model.reason);
+        assert!(model.reason.contains("95% confidence"), "{}", model.reason);
+    }
+
+    /// Contradicted outcomes past the demotion limit take authority away on
+    /// their own, even when the configured stage is enforce and advancement
+    /// is off.
+    #[test]
+    fn contradicted_outcomes_demote_the_model_without_review() {
+        let (_dir, store) = store();
+        outcomes(&store, 15, 5);
+        let settings = AuthoritySettings {
+            enabled: true,
+            model_stage: AuthorityStage::Enforce,
+            ..AuthoritySettings::default()
+        };
+        let decisions = evaluate(&store, &settings).unwrap();
+        let model = decision_for(&decisions, Source::Model).unwrap();
+        assert!(model.demoted);
+        assert_eq!(model.effective, AuthorityStage::Monitor);
+        assert!(
+            model.reason.contains("independent evidence"),
+            "{}",
+            model.reason
+        );
+    }
+
+    /// A feed-corroborated finding has an independent source already, so
+    /// advancement does not hold it back to monitor.
+    #[test]
+    fn feed_findings_run_at_their_configured_stage_under_advancement() {
+        let (_dir, store) = store();
+        let decisions = evaluate(&store, &earned()).unwrap();
+        let feed = decision_for(&decisions, Source::Feed).unwrap();
+        assert_eq!(feed.effective, AuthorityStage::Enforce);
+        assert!(feed.next_review_target.is_none());
+        let model = decision_for(&decisions, Source::Model).unwrap();
+        assert_eq!(model.effective, AuthorityStage::Monitor);
     }
 }
