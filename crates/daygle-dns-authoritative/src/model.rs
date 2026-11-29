@@ -162,6 +162,18 @@ pub fn record_fits_a_message(record: &hickory_proto::rr::Record) -> bool {
         .is_ok_and(|bytes| bytes.len() <= MAX_RECORD_WIRE_BYTES)
 }
 
+/// Whether a record's stored content alone is larger than one DNS message, so
+/// no record parsed from it could be served.
+///
+/// hickory-proto refuses to parse rdata larger than a whole message (TXT data
+/// over 65,535 octets), before its encoded size can be measured. Stored
+/// presentation-format text is at least as long as the rdata it encodes to, so
+/// this finds the rows that fail to parse for being too large, and the content
+/// that would not be accepted even if it did.
+pub fn content_cannot_fit(content: &str) -> bool {
+    content.len() > MAX_RECORD_WIRE_BYTES
+}
+
 /// Refuse a record that does not fit in one DNS message.
 ///
 /// Zone transfers answer with what they are given, so a record that cannot be

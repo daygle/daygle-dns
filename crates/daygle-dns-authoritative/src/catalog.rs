@@ -1600,14 +1600,11 @@ fn served_records(records: Vec<DbRecord>) -> (Vec<DbRecord>, Vec<OversizedRecord
             let fits = match record_to_hickory(&record) {
                 Ok(decoded) => crate::model::record_fits_a_message(&decoded),
                 // hickory-proto refuses to parse RDATA larger than a whole DNS
-                // message (TXT data over 65,535 octets), so such a row never
-                // reaches the size check above. Its stored text is at least as
-                // long as the RDATA it would encode to, so content past the
-                // message size cannot be served either: report it like any
-                // other record too large to encode. A row that does not parse
-                // for any other reason is skipped, with a warning, by the zone
-                // builder already.
-                Err(_) => record.content.len() <= crate::model::MAX_RECORD_WIRE_BYTES,
+                // message, so such a row never reaches the size check above: it
+                // is reported like any other record too large to encode. A row
+                // that does not parse for any other reason is skipped, with a
+                // warning, by the zone builder already.
+                Err(_) => !crate::model::content_cannot_fit(&record.content),
             };
             if !fits {
                 warn!(

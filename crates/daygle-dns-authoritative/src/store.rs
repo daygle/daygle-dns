@@ -4593,6 +4593,15 @@ fn insert_record_in_tx(
             .parse::<RecordType>()
             .map_err(|e| DaygleError::InvalidRecord(format!("record type '{rtype}': {e}")))?;
         let rdata = RData::try_from_str(rr_type, &content).map_err(|e| {
+            // hickory refuses rdata larger than a whole DNS message before its
+            // encoded size can be measured, so the size check below never runs
+            // on it: name the real problem here.
+            if crate::model::content_cannot_fit(&content) {
+                return DaygleError::InvalidRecord(format!(
+                    "the record is larger than the {} bytes that fit in one DNS message: {e}",
+                    crate::model::MAX_RECORD_WIRE_BYTES
+                ));
+            }
             DaygleError::InvalidRecord(format!("invalid {rtype} record '{content}': {e}"))
         })?;
         // A record too large for one DNS message would be stored and then fail
