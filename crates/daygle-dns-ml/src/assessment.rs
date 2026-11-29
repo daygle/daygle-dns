@@ -406,7 +406,10 @@ fn verifier(input: &AssessmentInput, now: i64) -> SignalObservation {
             ObservationScope::host(input.domain),
         );
     }
-    if evidence.contains("verifier corroborated") || evidence.contains("verifier agreed") {
+    // The phrase the verify stage writes. This read "verifier corroborated",
+    // which nothing writes, so an agreeing verifier was reported as not
+    // consulted and never reached fusion.
+    if evidence.contains(crate::verify::CORROBORATED_NOTE) {
         return SignalObservation::new(
             SignalSource::Verifier,
             Direction::Threat,
@@ -784,6 +787,62 @@ mod tests {
             assert_eq!(row.family, row.source.family());
             assert_eq!(row.observed_at, 1_700_000_000);
         }
+    }
+
+    /// Read the evidence the verify stage really writes, not a phrase made up
+    /// for the test: an agreeing verifier is a threat-side verifier row, and a
+    /// disagreeing one is a benign-side row.
+    #[test]
+    fn the_verifier_row_reads_what_the_verify_stage_writes() {
+        use crate::backend::{ClassificationInput, DomainClassifier, Severity, Verdict};
+
+        struct Fixed(&'static str);
+        impl DomainClassifier for Fixed {
+            fn name(&self) -> String {
+                "fixed".to_string()
+            }
+            fn categories(&self) -> Vec<String> {
+                vec![self.0.to_string()]
+            }
+            fn classify(&self, _: &ClassificationInput) -> Option<Verdict> {
+                Some(Verdict {
+                    category: self.0.to_string(),
+                    confidence: 0.9,
+                    severity: Severity::Threat,
+                    evidence: format!("model, {}", self.0),
+                    threat_score: Some(0.9),
+                })
+            }
+        }
+        let (_dir, store) = store();
+        let intel = IntelIndex::default();
+        let ctx = Context {
+            store: &store,
+            intel: &intel,
+        };
+        let row = |verifier: &'static str| {
+            let verdict =
+                crate::verify::VerifyingBackend::new(Fixed("phishing"), Fixed(verifier), 0.35)
+                    .classify(&ClassificationInput::domain_only("bad.example".to_string()))
+                    .unwrap();
+            let severity = match verdict.severity {
+                Severity::Disputed => "disputed",
+                _ => "threat",
+            };
+            observe(
+                &ctx,
+                &AssessmentInput {
+                    severity,
+                    evidence: &verdict.evidence,
+                    ..input("bad.example", "")
+                },
+            )
+            .into_iter()
+            .find(|r| r.source == SignalSource::Verifier)
+            .unwrap()
+        };
+        assert_eq!(row("phishing").direction, Direction::Threat);
+        assert_eq!(row("news").direction, Direction::Benign);
     }
 
     #[test]
