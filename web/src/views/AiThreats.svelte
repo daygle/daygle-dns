@@ -623,7 +623,7 @@
       {#if threshold.readiness}
         <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px" aria-live="polite">
           <span class="pill" class:ok={threshold.readiness.ready}>
-            {threshold.readiness.ready ? 'Ready to run' : 'Insufficient Evidence'}
+            {threshold.readiness.ready ? 'Ready to Run' : 'Insufficient Evidence'}
           </span>
           <span class="muted small">
             Benign domains • Tuning {fmt(threshold.readiness.tuning_benign)} of {fmt(threshold.readiness.required_benign)} minimum
