@@ -640,11 +640,11 @@
       <tbody>
         {#each rows as r (r.domain)}
           <tr>
-            <td class="threat-domain" data-label="Domain">
+            <td class="threat-domain" data-label="Domain"><span class="stack-label">Domain</span>
               <code>{r.domain}</code>
             </td>
             {#if show('category')}
-            <td data-label="Category">
+            <td data-label="Category"><span class="stack-label">Category</span>
               {#if r.category_override}
                 <span title={r.category ? `Your label; the AI detected ${titleCase(r.category)}` : 'Your label'}>{titleCase(r.category_override)}</span>
                 <span class="pill ok tag" title="You labelled this domain a threat: it counts as one whatever the AI scored">Set By You</span>
@@ -658,7 +658,7 @@
             </td>
             {/if}
             {#if show('state')}
-            <td data-label="State">
+            <td data-label="State"><span class="stack-label">State</span>
               {#if r.not_threat}
                 <span class="pill ok tag" title="You marked this domain as not a threat: the detection is kept for audit but never blocks">Mislabelled</span>
               {:else if r.severity === 'disputed'}
@@ -675,7 +675,7 @@
             </td>
             {/if}
             {#if show('decision')}
-            <td data-label="Decision">
+            <td data-label="Decision"><span class="stack-label">Decision</span>
               {#if r.decision === 'block'}
                 <span class="pill err" title="Blocked in the current AI block snapshot">Block</span>
               {:else if r.decision === 'override'}
@@ -688,15 +688,15 @@
             </td>
             {/if}
             {#if show('confidence')}
-              <td class="num" data-label="Confidence">{percent(r.confidence)}</td>
+              <td class="num" data-label="Confidence"><span class="stack-label">Confidence</span>{percent(r.confidence)}</td>
             {/if}
             {#if show('score')}
-              <td class="num" data-label="Threat Score" title={r.threat_score == null ? 'Not scored: this backend reports no per-label probability' : 'The model\'s own threat score'}>
+              <td class="num" data-label="Threat Score" title={r.threat_score == null ? 'Not scored: this backend reports no per-label probability' : 'The model\'s own threat score'}><span class="stack-label">Threat Score</span>
                 {r.threat_score == null ? 'N/A' : percent(r.threat_score)}
               </td>
             {/if}
             {#if show('signals')}
-              <td class="signals-cell" data-label="Signals">
+              <td class="signals-cell" data-label="Signals"><span class="stack-label">Signals</span>
                 {#each r.signals || [] as s (s.signal)}
                   <span class="pill tag" class:ok={s.direction === 'benign'} class:err={s.direction === 'threat'} title={`${signalLabel(s.signal)} (${s.direction}): ${s.detail}`}>
                     {signalLabel(s.signal)}
@@ -707,13 +707,13 @@
               </td>
             {/if}
             {#if show('reason')}
-              <td class="muted evidence" data-label="Why" title={r.reason}>{r.reason || '-'}</td>
+              <td class="muted evidence" data-label="Why" title={r.reason}><span class="stack-label">Why</span>{r.reason || '-'}</td>
             {/if}
-            {#if show('seen')}<td class="num" data-label="Seen">{fmt(r.observations)}</td>{/if}
+            {#if show('seen')}<td class="num" data-label="Seen"><span class="stack-label">Seen</span>{fmt(r.observations)}</td>{/if}
             {#if show('evidence')}
-              <td class="muted evidence" data-label="Evidence" title={r.evidence}>{r.evidence || '-'}</td>
+              <td class="muted evidence" data-label="Evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>
             {/if}
-            {#if show('re-check')}<td class="muted nowrap" data-label="Re-Check">{stampTime(r.expires_at, formatDate)}</td>{/if}
+            {#if show('re-check')}<td class="muted nowrap" data-label="Re-Check"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
               <td class="num">
                 {#if r.not_threat}
@@ -816,8 +816,8 @@
   @media (max-width: 640px) {
     .detected-threats-table td.threat-domain,
     .detected-threats-table td.evidence { display: block; }
-    .detected-threats-table td.threat-domain::before,
-    .detected-threats-table td.evidence::before { display: block; margin-bottom: 2px; }
+    .detected-threats-table td.threat-domain > .stack-label,
+    .detected-threats-table td.evidence > .stack-label { display: block; margin-bottom: 2px; }
     /* The floors and caps that kept the scrolled columns readable are moot. */
     .detected-threats-table td.threat-domain { min-inline-size: 0; max-inline-size: none; }
     .detected-threats-table td.evidence { min-inline-size: 0; max-inline-size: none; }
@@ -825,7 +825,7 @@
     /* The chips need the whole line: sharing it with the label squeezed their
        text into two letters a line. */
     .detected-threats-table td.signals-cell { display: block; }
-    .detected-threats-table td.signals-cell::before { display: block; margin-bottom: 2px; }
+    .detected-threats-table td.signals-cell > .stack-label { display: block; margin-bottom: 2px; }
     .detected-threats-table .signals-cell .tag { white-space: nowrap; }
   }
   /* Between the two, the table still scrolls sideways; keep the domain in view
