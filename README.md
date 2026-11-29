@@ -61,7 +61,9 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   categories, and security and privacy protections (newly registered
   domains, Google Safe Browsing, DNS rebinding, native trackers, and more).
 - An **AI scanner** that categorizes visited domains and can block threats.
-  It ships in safe train mode; see [`docs/AI.md`](docs/AI.md).
+  Feed-corroborated threats block from the start, and its own findings block
+  once independent evidence has confirmed enough of them; see
+  [`docs/AI.md`](docs/AI.md).
 - **Why was it blocked?**: every blocked query names what blocked it, and
   Filtering → Domain Check walks a domain through every check.
 - A **block page** that explains what was blocked and why.
@@ -126,8 +128,10 @@ What the installer does:
   the first-run page can create the admin account. On upgrades it is rebound
   from `127.0.0.1`; existing accounts and passwords are never replaced.
 - **AI scanner**: installs the bundled starter model into
-  `/etc/daygle-dns/models/` and turns the scanner on in train mode (nothing
-  is blocked).
+  `/etc/daygle-dns/models/` and turns the scanner on in enforce mode under
+  earned authority: feed-corroborated threats block, and the model's own
+  findings block only once they have earned it. Set `ai.mode = "train"` to
+  record verdicts only.
 - **Port 53**: turns off systemd-resolved's stub listener
   (`/etc/systemd/resolved.conf.d/daygle-dns.conf`) and points
   `/etc/resolv.conf` at `/run/systemd/resolve/resolv.conf`, so the host keeps

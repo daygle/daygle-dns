@@ -7433,6 +7433,12 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
         // and placeholders the operator is expected to edit.
         const INTENDED: &[&str] = &[
             "ai.enabled",
+            // Fresh installs enforce under earned authority (see the
+            // example's [ai] section); the built-in defaults stay off.
+            "ai.mode",
+            "ai.authority.enabled",
+            "ai.authority.model_stage",
+            "ai.authority.advancement",
             "ai.model_path",
             "ai.verifier_model_path",
             "authoritative.database",

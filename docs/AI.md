@@ -8,11 +8,14 @@ out of the box. For how it is built internally, see
 
 ## Modes and defaults
 
-The scanner is off in the built-in defaults (`ai.enabled = false`), but the
-installer turns it on in **train mode**: verdicts are recorded and nothing
-is blocked. Set `ai.mode = "enforce"` in the config or the console once you
-are happy with the verdict log. Set `DAYGLE_DNS_AI=0` when installing to
-leave the scanner off.
+The scanner is off in the built-in defaults (`ai.enabled = false`). A fresh
+install turns it on in **enforce mode under earned authority** (see
+[Signals, calibration and versioned scoring](#signals-calibration-and-versioned-scoring)): findings a threat
+feed corroborates block from the start, and the model's own findings are only
+recorded until independent evidence has confirmed enough of them. Set
+`ai.mode = "train"` to record verdicts and block nothing. An upgrade keeps its
+configuration; one from before the AI section gets it in train mode. Set
+`DAYGLE_DNS_AI=0` when installing to leave the scanner off.
 
 - The operator allowlist always wins.
 - Expired verdicts go back into the scan queue. Threats are re-checked
@@ -401,7 +404,7 @@ Learned-model rotation journals the current and previous classifier files
 and their records before changing them. If the process stops before the
 rotation commits, startup restores those files before selecting a model.
 
-**Graduated authority** (`ai.authority`, off by default) decides which
+**Graduated authority** (`ai.authority`, off in the built-in defaults and on for fresh installs) decides which
 evidence may block: feed-confirmed findings can be enforced while model-only
 findings are only proposed, or the reverse. Findings at `monitor`/`propose`
 are recorded and listed but never reach the block snapshot, and a source whose
@@ -412,14 +415,36 @@ it. The per-refresh limit on new blocks can be tightened here, never raised
 above its 500-domain ceiling. Turn it on under AI -> Settings (Scoring) ->
 Enforcement Authority, or with `ai.authority` in the config file.
 
-Enable advancement to start automated sources at Monitor and let them earn
-Propose and Enforce from current, independently reviewed findings. Page
-discovery earns its own reviews and shares the configured model ceiling.
-Unreviewed findings and exemptions supply no advancement credit. Cached
-findings from older scoring versions cannot use authority earned by the
-active version. Changing scoring can temporarily return a source to Monitor
-while it collects current reviews. Operator decisions still take effect
-through the existing override rules.
+Enable advancement to start the model and page sources at Monitor and let
+them earn Propose and then Enforce, up to the configured ceiling.
+Feed-corroborated findings already have an independent source and run at
+`feed_stage`. Fresh installs turn advancement on with an Enforce ceiling.
+
+The model earns its steps in either of two ways, and the faster one counts:
+
+- **Reviews.** Each step needs `advance_min_reviews` findings you reviewed
+  under the current scoring version, with at most `advance_fp_rate` corrected.
+- **Independent outcomes, with no review.** Every model-only finding (no
+  feed listed the name when it was flagged) is kept open until something the
+  model did not produce settles it. A threat feed listing the name later
+  *confirms* it. The name proving popular, or becoming established on this
+  network (14 days, 3 clients), *contradicts* it. Each step needs
+  `advance_min_reviews` outcomes from the last 90 days, and the upper end of
+  the 95% interval on the contradiction rate must be within
+  `advance_fp_rate`. At the defaults (20, 5%), Enforce needs at least 52
+  outcomes with none contradicted, and more for each contradiction. Outcomes
+  span model versions: each promoted model has passed its shadow trial and is
+  watched for three days, and per-version credit would send every daily
+  retrain back to Monitor.
+
+Contradicted outcomes past `demote_fp_rate` (over at least
+`demote_min_samples` of them) demote the model to Monitor with no review, as
+your corrections do. A finding you reviewed counts as a review, never also as
+an outcome. Unreviewed findings and exemptions supply no review credit, and
+cached findings from older scoring versions are re-scanned before they block.
+Operator decisions still take effect through the existing override rules.
+`GET /api/ai/authority` reports each source's `confirmed_outcomes` and
+`contradicted_outcomes`.
 
 AI Status shows why training is waiting, validating or paused, and shows
 each source's current authority, configured ceiling and review progress.
@@ -436,9 +461,12 @@ validation and earning production enforcement authority are separate steps.
   last re-score. Fusion-mode changes, map changes, model changes and candidate
   promotion or rollback all re-score the stored verdicts.
 - Candidate model versions keep their artifacts; nothing prunes them.
-- Authority demotion reads your corrections for its false-positive signal, so
-  an install nobody corrects can neither demote nor promote a source from its
-  own outcomes. There is no separate proposals queue: `propose` means listed as
+- Outcomes are only as independent as their sources. A feed confirms a
+  finding only once it lists the name, so a threat the feeds never list never
+  confirms; a malicious name many clients keep using for weeks reads as a
+  contradiction, which errs toward taking authority away. With no threat
+  feeds loaded nothing can be confirmed, and the model earns authority from
+  reviews alone. There is no separate proposals queue: `propose` means listed as
   a verdict, not blocking. A feed listing is attributed from the verdict's
   evidence note rather than a stored reference.
 - The console's Signals column reads an older six-signal view computed

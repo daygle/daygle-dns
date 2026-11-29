@@ -275,6 +275,12 @@
                     of {fmt(decision.next_review_target)} reviews toward the next stage.
                   </div>
                 {/if}
+                {#if decision.source === 'model' && (decision.confirmed_outcomes || decision.contradicted_outcomes)}
+                  <div class="muted">
+                    Checked against independent evidence (last 90 days): {fmt(decision.confirmed_outcomes)} confirmed
+                    by a threat feed, {fmt(decision.contradicted_outcomes)} contradicted.
+                  </div>
+                {/if}
               </li>
             {/each}
           </ul>

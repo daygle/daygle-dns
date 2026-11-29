@@ -612,7 +612,11 @@ query_db_retention_days = 0
 # table. See docs/ARCHITECTURE.md.
 [ai]
 enabled = true
-mode = "train"
+# Fresh installs enforce, under the graduated authority below: findings a
+# threat feed corroborates block from the start, and the model's own findings
+# block only once they have earned it. "train" records verdicts and blocks
+# nothing.
+mode = "enforce"
 database = ""
 model_path = "/etc/daygle-dns/models/daygle-starter.bin"
 workers = 2
@@ -715,7 +719,13 @@ auto_block_categories = ["malware", "phishing", "scam"]
 # false-positive share passes demote_fp_rate is demoted to "monitor"
 # automatically. The 500-new-blocks-per-refresh rail is a ceiling: a
 # configured limit can only tighten it.
-# authority = { enabled = false, feed_stage = "enforce", model_stage = "propose", operator_stage = "enforce", max_new_blocks_per_refresh = 500, demote_fp_rate = 0.05, demote_min_samples = 20 }
+# With advancement, the model's own findings start at "monitor" and earn
+# "propose" and then "enforce" (the ceiling, model_stage) without an operator:
+# from findings a threat feed later lists, as long as the 95% bound on how
+# many were contradicted (proved popular or established) stays within
+# advance_fp_rate, or from your reviews. Contradictions past demote_fp_rate
+# take the authority away again. Feed-corroborated findings run at feed_stage.
+authority = { enabled = true, feed_stage = "enforce", model_stage = "enforce", operator_stage = "enforce", advancement = true }
 block_threshold = 0.99
 confidence_floor = 0.2
 category_confidence_floor = 0.2
