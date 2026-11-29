@@ -810,4 +810,15 @@
   dl.signals dt, dl.signals dd { margin: 0; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detected-threats-table .evidence { min-inline-size: 5rem; max-inline-size: 11rem; white-space: normal; }
+  /* Below the desktop breakpoint this table scrolls sideways; keep the domain
+     in view so the rest of a row can be read against it. */
+  @media (max-width: 900px) {
+    .detected-threats-table th:first-child,
+    .detected-threats-table td:first-child {
+      position: sticky;
+      left: 0;
+      background: var(--panel);
+      box-shadow: inset -1px 0 0 var(--border);
+    }
+  }
 </style>

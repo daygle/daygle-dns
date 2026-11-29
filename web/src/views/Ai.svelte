@@ -59,7 +59,11 @@
 
   function selectTab(id) {
     tab = id;
-    document.getElementById(`ai-tab-${id}`)?.focus();
+    const el = document.getElementById(`ai-tab-${id}`);
+    el?.focus();
+    // The strip scrolls sideways on a narrow screen, so a tab reached from
+    // another tab's link has to be brought into view.
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function tabKey(event) {
@@ -77,7 +81,7 @@
 
 <PageHeader icon={icons.ai} title="AI" tagline={current.tagline} />
 
-<div class="tabs" role="tablist" aria-label="AI">
+<div class="tabs ai-tabs" role="tablist" aria-label="AI">
   {#each tabs as t (t.id)}
     <button
       class="tab"
@@ -88,7 +92,7 @@
       aria-controls="ai-tabpanel"
       tabindex={current.id === t.id ? 0 : -1}
       onkeydown={tabKey}
-      onclick={() => (tab = t.id)}
+      onclick={() => selectTab(t.id)}
     >{t.label}</button>
   {/each}
 </div>
@@ -108,3 +112,19 @@
     <AiVerdicts />
   {/if}
 </div>
+
+<style>
+  /* The six AI tabs fit on one row on a desktop. Below the sidebar breakpoint
+     they wrapped to two or three rows, pushing the page down, so the strip
+     scrolls sideways instead. */
+  @media (max-width: 900px) {
+    .ai-tabs {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+    .ai-tabs .tab {
+      flex: 0 0 auto;
+    }
+  }
+</style>

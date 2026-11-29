@@ -197,10 +197,10 @@
         <table>
           <thead>
             <tr>
-              <th>When</th>
-              <th>Model</th>
+              <th class="col-when">When</th>
+              <th class="col-model">Model</th>
               <th class="num">Threshold</th>
-              <th class="num" title="The false-positive target the threshold was chosen against">Target</th>
+              <th class="num col-target" title="The false-positive target the threshold was chosen against">Target</th>
               <th title="Passed: the validation set stayed within the target">Result</th>
               {#if isAdmin}<th class="num">Actions</th>{/if}
             </tr>
@@ -208,12 +208,12 @@
           <tbody>
             {#each visibleTrials as t (t.id)}
               <tr>
-                <td class="muted nowrap">{stampTime(t.created_at, formatDate)}</td>
-                <td class="muted evidence" title={t.model || 'built in'}>{t.model || 'built in'}</td>
+                <td class="muted nowrap col-when">{stampTime(t.created_at, formatDate)}</td>
+                <td class="muted evidence col-model" title={t.model || 'built in'}>{t.model || 'built in'}</td>
                 <td class="num" title={t.passed ? '' : t.report?.summary || ''}>
                   {percent(t.base_threshold)} → {percent(t.candidate)}
                 </td>
-                <td class="num">{percent(t.fpr_target)}</td>
+                <td class="num col-target">{percent(t.fpr_target)}</td>
                 <td class="result">
                   {#if t.in_force}
                     <span class="pill ok tag">In Force</span>
@@ -265,4 +265,19 @@
   .result .pill { white-space: nowrap; }
   .tag { margin-left: 6px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A phone cannot hold six columns. The model and the target are already
+     stated in the card's summary line above the table, so they give way and
+     the verdict stays a short scroll away; the date stays pinned instead. */
+  @media (max-width: 640px) {
+    .col-model, .col-target { display: none; }
+    .col-when {
+      position: sticky;
+      left: 0;
+      background: var(--panel);
+      box-shadow: inset -1px 0 0 var(--border);
+    }
+    /* Four columns still need the room: tighter cells keep a small tablet
+       from scrolling the table sideways. */
+    table th, table td { padding-inline: 6px; }
+  }
 </style>
