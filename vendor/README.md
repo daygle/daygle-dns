@@ -114,6 +114,22 @@ All are worth offering upstream.
    `global.cainiao.com`. Covered by
    `alias_rrsets_are_validated_concurrently_with_separate_proofs`.
 
+10. **An unparseable UDP reply ends the query after a short grace period**
+    (`hickory-net` `udp/udp_client_stream.rs`). 0.26.4 ignores a reply that
+    cannot be parsed and keeps waiting for a valid one, so a forged datagram
+    cannot end the query. A server that only ever sends broken replies (the
+    load balancer for `wip.accv.es` cuts short every reply to an NS
+    question) then turned into a timeout instead of a decode error, and a
+    timed-out NS probe ends the recursor's walk down to the name: the lookup
+    was SERVFAIL, and `BrokenNsReplies` in
+    `crates/daygle-dns-recursive/src/recursor.rs` never saw an error to
+    remember. A valid reply is now waited for 500 ms after the first broken
+    one, and the parse error is returned when none comes, as 0.26.3 did at
+    once. Covered by
+    `an_ns_question_only_answered_with_broken_replies_is_not_asked_again` and
+    `a_valid_ns_reply_after_a_malformed_one_is_cached` in
+    `crates/daygle-dns/tests/recursive_lame_servers.rs`.
+
 ## Upgrading hickory
 
 Bump the version in the workspace `Cargo.toml`, replace each directory here

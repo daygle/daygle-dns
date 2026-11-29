@@ -13,6 +13,7 @@ use core::time::Duration;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures_util::future::Either;
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream::FuturesUnordered};
 use tracing::{debug, trace, warn};
 
@@ -218,8 +219,35 @@ impl<P: RuntimeProvider> Request for UdpRequest<P> {
 
         // Wait until we receive a response to our query. Note that outer layers are responsible for
         // retries and timeouts.
+        //
+        // Daygle: a reply from the server, with the right ID, that cannot be parsed is ignored so
+        // that a forged datagram cannot end the query, but only for UNPARSED_REPLY_GRACE: if no
+        // valid reply follows by then, its parse error is returned, as 0.26.3 did. Otherwise a
+        // server that only sends broken replies (a load balancer cutting short every NS reply)
+        // turns into a timeout, which ends the recursor's walk down to the name instead of letting
+        // it move on. See vendor/README.md.
+        let mut unparsed: Option<(NetError, std::time::Instant)> = None;
         loop {
-            let (len, src) = socket.recv_from(&mut recv_buf).await?;
+            let deadline = unparsed.as_ref().map(|(_, deadline)| *deadline);
+            let (len, src) = match deadline {
+                None => socket.recv_from(&mut recv_buf).await?,
+                Some(deadline) => {
+                    let recv = socket.recv_from(&mut recv_buf);
+                    let grace = P::Timer::delay_for(
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    );
+                    pin_mut!(recv, grace);
+                    match futures_util::future::select(recv, grace).await {
+                        Either::Left((received, _)) => received?,
+                        Either::Right(((), _)) => {
+                            if let Some((error, _)) = unparsed.take() {
+                                return Err(error);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
 
             // Copy the slice of read bytes.
             let response_bytes = &recv_buf[0..len];
@@ -274,6 +302,12 @@ impl<P: RuntimeProvider> Request for UdpRequest<P> {
                 Ok(response) => response,
                 Err(error) => {
                     warn!(%error, "ignoring response we can't parse");
+                    if unparsed.is_none() {
+                        unparsed = Some((
+                            NetError::from(error),
+                            std::time::Instant::now() + UNPARSED_REPLY_GRACE,
+                        ));
+                    }
                     continue;
                 }
             };
@@ -356,6 +390,9 @@ impl<P: RuntimeProvider> Request for UdpRequest<P> {
         }
     }
 }
+
+/// How long a valid reply is waited for after one that could not be parsed (Daygle).
+const UNPARSED_REPLY_GRACE: Duration = Duration::from_millis(500);
 
 /// A builder to create a UDP client stream.
 ///
