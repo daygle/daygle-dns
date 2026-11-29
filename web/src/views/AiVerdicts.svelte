@@ -407,6 +407,14 @@
   .category-cell .tag { margin-left: 0; white-space: nowrap; flex: none; }
   .category-select { min-width: 132px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* Dotted domain segments offer no break opportunity, so one long name could
+     force the whole table to scroll. This cell alone may break inside a
+     segment, and the floor stops that permission from collapsing the column
+     to a sliver at narrower widths. */
+  .verdicts td[data-label="Domain"] {
+    min-inline-size: 9rem;
+    overflow-wrap: anywhere;
+  }
   /* The block layout itself is .stacked-rows (app.css), shared with the trial
      table. Only what this table needs on top of it lives here: prose and domain
      names get their own line instead of being right-aligned in a row. */
@@ -415,7 +423,6 @@
     .verdicts td[data-label="Evidence"] { display: block; }
     .verdicts td[data-label="Domain"]::before,
     .verdicts td[data-label="Evidence"]::before { display: block; margin-bottom: 2px; }
-    .verdicts td[data-label="Domain"] code { overflow-wrap: anywhere; }
     .verdicts .category-cell { justify-content: flex-end; }
     .verdicts .category-select { min-width: 0; max-width: 100%; }
   }
