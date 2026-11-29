@@ -428,7 +428,7 @@
   /* The block layout itself is .stacked-rows (app.css), shared with the trial
      table. Only what this table needs on top of it lives here: prose and domain
      names get their own line instead of being right-aligned in a row. */
-  @media (max-width: 1000px) {
+  @media (max-width: 1200px) {
     .verdicts td.domain-cell,
     .verdicts td.evidence { display: block; }
     .verdicts td.domain-cell > .stack-label,

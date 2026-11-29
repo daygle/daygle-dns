@@ -813,7 +813,7 @@
   /* A narrow window gets one labelled block per threat (.stacked-rows in
      app.css) instead of twelve columns to scroll through. The domain and the
      two prose columns take a full line, so nothing has to break mid-word. */
-  @media (max-width: 1000px) {
+  @media (max-width: 1200px) {
     .detected-threats-table td.threat-domain,
     .detected-threats-table td.evidence { display: block; }
     .detected-threats-table td.threat-domain > .stack-label,

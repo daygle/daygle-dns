@@ -136,17 +136,19 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
 /* Scrolls a wide table inside its card instead of the page. */
 .table-wrap { overflow-x: auto; }
 
-/* While the console is narrower than a desk-sized window - a phone, or a tablet
-   where the nav is a drawer - a wide table becomes one labelled block per row
-   instead of a table that has to be scrolled sideways. The breakpoint matches
-   where the content area is under about 900px, so no table is ever handed a
-   card too narrow for its columns. Each cell carries its column name as real
-   text in .stack-label: generated content (::before) is not reliably announced,
-   so the name is in the DOM and only shown at this width. The trailing actions
-   cell is marked .actions-cell instead: it has no name and sits on its own
-   line. Shared by the AI tables so their layouts cannot drift apart. */
+/* While the console is narrower than a desk-sized window - a phone, a tablet
+   where the nav is a drawer, or a docked-nav window that leaves the card under
+   about 880px - a wide table becomes one labelled block per row instead of a
+   table that has to be scrolled sideways. The widest of them, the zones list,
+   needs about 840px of card, which is what 1200px of window leaves once the
+   docked nav and card padding are taken out. Each cell carries its column name
+   as real text in .stack-label: generated content (::before) is not reliably
+   announced, so the name is in the DOM and only shown at this width. The
+   trailing actions cell is marked .actions-cell instead: it has no name and
+   sits on its own line. Shared by the AI tables so their layouts cannot drift
+   apart. */
 .stack-label { display: none; }
-@media (max-width: 1000px) {
+@media (max-width: 1200px) {
   table.stacked-rows thead { display: none; }
   table.stacked-rows tr {
     display: block;
