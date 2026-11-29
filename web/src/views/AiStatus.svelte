@@ -470,7 +470,7 @@
         </tbody>
       </table>
       {#if calibration.candidates?.length}
-        <table style="margin-top: 10px">
+        <table class="stacked-rows" style="margin-top: 10px">
           <thead>
             <tr>
               <th>Recorded Map</th>
@@ -484,14 +484,14 @@
           <tbody>
             {#each calibration.candidates as candidate (candidate.version)}
               <tr>
-                <td>
+                <td><span class="stack-label">Recorded Map</span><span class="stack-value">
                   <code>{candidate.version}</code>{#if candidate.active} <span class="pill ok">Active</span>{/if}
-                </td>
-                <td class="muted"><code class="muted">{candidate.source_model}</code></td>
-                <td class="num">{candidate.metrics?.samples ?? 0}</td>
-                <td class="num">{candidate.metrics ? candidate.metrics.brier.toFixed(4) : '-'}</td>
-                <td class="num">{candidate.metrics ? candidate.metrics.ece.toFixed(4) : '-'}</td>
-                <td>
+                </span></td>
+                <td class="muted"><span class="stack-label">Fitted For</span><code class="muted">{candidate.source_model}</code></td>
+                <td class="num"><span class="stack-label">Held-Out</span>{candidate.metrics?.samples ?? 0}</td>
+                <td class="num"><span class="stack-label">Brier</span>{candidate.metrics ? candidate.metrics.brier.toFixed(4) : '-'}</td>
+                <td class="num"><span class="stack-label">ECE</span>{candidate.metrics ? candidate.metrics.ece.toFixed(4) : '-'}</td>
+                <td class="actions-cell">
                   {#if isAdmin && !candidate.active && candidate.metrics}
                     <button class="secondary" style="padding: 2px 8px" onclick={() => applyCalibration(candidate.version)} disabled={calibrationBusy}>Apply</button>
                   {/if}

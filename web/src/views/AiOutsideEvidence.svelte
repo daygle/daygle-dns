@@ -163,21 +163,21 @@
       </ul>
     </details>
     {#if status.threat_feed_status?.length}
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>List</th><th>Label</th><th class="num">Names</th><th>Updated</th></tr>
         </thead>
         <tbody>
           {#each status.threat_feed_status as feed (feed.id)}
             <tr>
-              <td>{feed.source}</td>
-              <td>{titleCase(feed.label)}</td>
-              <td class="num">{feed.entries ? fmt(feed.entries) : '-'}</td>
-              <td>
+              <td><span class="stack-label">List</span>{feed.source}</td>
+              <td><span class="stack-label">Label</span>{titleCase(feed.label)}</td>
+              <td class="num"><span class="stack-label">Names</span>{feed.entries ? fmt(feed.entries) : '-'}</td>
+              <td><span class="stack-label">Updated</span><span class="stack-value">
                 {#if feed.updated_at}{formatDateTime(feed.updated_at * 1000)}{:else}<span class="muted">Not yet</span>{/if}
                 {#if feed.stale}<span style="color: var(--danger)"> (not updating - check internet access)</span>{:else if feed.error}<span class="muted"> (last attempt failed, retrying)</span>{/if}
-                {#if feed.error}<div class="muted" style="font-size: 12px; overflow-wrap: anywhere">{feed.error}</div>{/if}
-              </td>
+                {#if feed.error}<span class="muted" style="font-size: 12px; overflow-wrap: anywhere">{feed.error}</span>{/if}
+              </span></td>
             </tr>
           {/each}
         </tbody>
