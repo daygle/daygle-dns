@@ -6,6 +6,18 @@
 // between width all reach the right answer, and none of them can leave a table
 // scrolling sideways in a card too small for its columns.
 //
+// Why not CSS container queries (@container (max-width: ...))? They compare a
+// container to a fixed length, never to the width this table's own content
+// needs, so a single threshold has to serve every table at once. Measured with
+// stub data at 1254px, the query log needs 1352px and the accounts list 1102px
+// in cards of 1097 and 929, while the zones list, the detected threats and the
+// certificate list fit those same cards. A threshold wide enough to keep the
+// log from scrolling therefore stacks all 16 tables that otherwise fit at
+// 1254px, plus 10 that fit at 900px and 6 that fit at 700px. A narrower one
+// leaves the log, the accounts and the blocklists scrolling again at 1254px -
+// exactly the regression this module exists to prevent. Per-table thresholds
+// would mean one constant per table: the magic number this replaced, 23 times.
+//
 // Every pass runs synchronously in the task that caused it: the first one while
 // the app is still being mounted, later ones from MutationObserver and
 // ResizeObserver callbacks, which the browser runs before it paints. A table
