@@ -3075,6 +3075,7 @@ pub async fn ai_calibration_apply(
     .await;
     match outcome {
         Ok(report) => {
+            retire_trials_after_calibration_change(&state, &ai).await;
             state.logs.push(
                 daygle_dns_core::LogLevel::Info,
                 "api",
@@ -3104,8 +3105,43 @@ pub async fn ai_calibration_disable(State(state): State<AppState>) -> Response {
     })
     .await;
     match outcome {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => {
+            retire_trials_after_calibration_change(&state, &ai).await;
+            Json(report).into_response()
+        }
         Err(e) => map_err(e),
+    }
+}
+
+/// A calibration change moves every gate score onto a new scale while
+/// `ai.block_threshold` stays where it is, so the threshold trial in force was
+/// measured on scores that no longer exist. Retire it, as a fusion-mode or
+/// version change does, so undoing it cannot put its base threshold back over
+/// a scale it never saw. Bookkeeping after the change is in force: a failure
+/// is named rather than undoing it.
+async fn retire_trials_after_calibration_change(
+    state: &AppState,
+    ai: &Arc<daygle_dns_ml::AiEngine>,
+) {
+    let retired = run_blocking({
+        let ai = ai.clone();
+        move || ai.store.retire_threshold_trials()
+    })
+    .await;
+    match retired {
+        Ok(0) => {}
+        Ok(_) => state.logs.push(
+            daygle_dns_core::LogLevel::Info,
+            "api",
+            "the threshold trial in force was retired because the calibration changed; run a new trial to re-tune the block threshold on the new scores"
+                .to_string(),
+        ),
+        Err(e) => state.logs.warn(
+            "api",
+            format!(
+                "the threshold trial in force could not be retired after the calibration changed ({e}); it still names the scoring that was replaced"
+            ),
+        ),
     }
 }
 

@@ -2005,6 +2005,39 @@ async fn a_promotion_whose_undo_fails_reports_what_could_not_be_put_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Disabling (or applying) a calibration map moves every gate score onto a new
+/// scale under the same block threshold: the trial in force measured the old
+/// scale, so it is retired the way a version or fusion change retires it.
+#[tokio::test]
+async fn a_calibration_change_retires_the_threshold_trial_in_force() {
+    let dir = scratch_dir("trial-retired-calibration");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let trial = ai
+        .store
+        .save_threshold_trial(&daygle_dns_ml::store::NewThresholdTrial {
+            model: "builtin".to_string(),
+            base_threshold: 0.99,
+            candidate: 0.96,
+            fpr_target: 0.01,
+            passed: true,
+            report: "{}".to_string(),
+        })
+        .unwrap();
+    assert!(ai
+        .store
+        .mark_threshold_applied(trial.id, 0.99, "builtin")
+        .unwrap());
+    assert!(ai.store.applied_threshold_trial().unwrap().is_some());
+
+    let (code, _, body) = call(state.clone(), "POST", "/api/ai/calibration/disable", None).await;
+    assert!(code.is_success(), "{body}");
+    assert!(ai.store.applied_threshold_trial().unwrap().is_none());
+    let status = json(state, "/api/ai/threshold").await;
+    assert!(status["in_force"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_version_change_retires_the_threshold_trial_in_force() {
     let dir = scratch_dir("trial-retired");
