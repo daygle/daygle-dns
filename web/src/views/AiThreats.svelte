@@ -810,6 +810,13 @@
   dl.signals dt, dl.signals dd { margin: 0; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detected-threats-table .evidence { min-inline-size: 5rem; max-inline-size: 11rem; white-space: normal; }
+  /* A phone cannot fit twelve columns, so this table scrolls sideways. The
+     domain and the two prose columns keep a floor, or the table squeezes them
+     to a few characters each and every word breaks mid-word. */
+  @media (max-width: 640px) {
+    .detected-threats-table .threat-domain { min-inline-size: 9rem; }
+    .detected-threats-table .evidence { min-inline-size: 8rem; }
+  }
   /* Below the desktop breakpoint this table scrolls sideways; keep the domain
      in view so the rest of a row can be read against it. */
   @media (max-width: 900px) {
