@@ -100,11 +100,15 @@ All are worth offering upstream.
    `dnssec/mod.rs`). An unsigned SOA in a DS denial can cause the validator to
    ask for the same DS while checking that SOA. 0.26.4 asks the same cut a
    second time when it verifies the denial's own response, so each lookup now
-   records the cuts it has asked about and the answer given, and answers a
-   repeat from that record. The zone-cut search still skips a cut whose
-   lookup is in progress and looks for independent proof at a higher cut. A
+   records the answer each settled cut gave (by the cut and by the name asked
+   about) and answers a repeat from that record. The zone-cut search skips
+   only a cut whose DS lookup is still in progress, and looks for independent
+   proof at a higher cut. It once skipped every cut the lookup had already
+   asked about, so the second RRset in an unsigned zone (a CNAME's target in
+   the same zone) found the signed parent's DS instead and came out bogus. A
    positive DS or an unproven denial still cannot establish an insecure
-   delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`.
+   delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`
+   and `two_rrsets_in_one_unsigned_zone_with_a_readable_cut_are_both_insecure`.
 
 9. **Validate independent record sets in a top-level response concurrently**
    (`hickory-net` `dnssec/mod.rs`). A long CNAME chain can cross several
