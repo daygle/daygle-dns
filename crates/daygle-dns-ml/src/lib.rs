@@ -889,10 +889,8 @@ impl AiEngine {
     /// Returns the build, if one ran.
     pub fn run_due_maintenance(&self) -> Option<Result<learn::TrainingStats>> {
         // With autonomy off the AI does not build, trial or promote models on
-        // its own; the operator's explicit retrain still runs.
-        if !self.settings.load().autonomy {
-            return None;
-        }
+        // its own (see `Maintenance::run`, which the scan loop calls too); the
+        // operator's explicit retrain still runs.
         self.maintenance.run()
     }
 

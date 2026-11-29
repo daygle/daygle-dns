@@ -211,6 +211,16 @@ impl Maintenance {
         // Leave due work queued while the API is publishing or restoring a
         // scoring change. DNS queries do not acquire this lock.
         let _scoring_change = self.scoring_change.try_lock().ok()?;
+        let settings = self.retrainer.settings.load_full();
+        if !settings.autonomy {
+            // With autonomy off the AI builds, trials, promotes and refreshes
+            // nothing on its own. The watch on a model it promoted earlier is
+            // a safety rail, not autonomous work, so it still runs and can
+            // still undo that model.
+            self.retrainer
+                .check_watch(&settings, chrono::Utc::now().timestamp());
+            return None;
+        }
         let built = self.retrainer.maybe_retrain();
         (self.after)();
         built
@@ -2196,6 +2206,74 @@ mod tests {
             outcome.starts_with("rejected") && outcome.contains("could not be recorded"),
             "{outcome}"
         );
+    }
+
+    /// The scan loop runs maintenance after every cycle, including with
+    /// autonomy off. A candidate whose trial has ended must then stay a
+    /// candidate: concluding the trial would promote a model on the AI's own
+    /// initiative.
+    #[test]
+    fn autonomy_off_leaves_an_ended_trial_unjudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("ai.db");
+        let learned = crate::learn::learned_model_path(&database);
+        let live = dir.path().join("live.bin");
+        let starter = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/daygle-starter.bin"
+        );
+        std::fs::copy(starter, &live).unwrap();
+        std::fs::copy(starter, candidate_path(&learned)).unwrap();
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings {
+            enabled: true,
+            autonomy: false,
+            ..AiSettings::default()
+        }));
+        let retrainer = Arc::new(Retrainer::new(
+            Arc::new(AiStore::open(&database).unwrap()),
+            settings.clone(),
+            Arc::new(LogStore::new(64)),
+            learned.clone(),
+            Arc::new(ArcSwap::from_pointee(live.to_string_lossy().into_owned())),
+        ));
+        let now = chrono::Utc::now().timestamp();
+        let trial = Trial {
+            started_at: Some(now - 600),
+            ends_at: Some(now - 1),
+            ..Default::default()
+        };
+        std::fs::write(
+            trial_path(&learned),
+            serde_json::to_vec(&trial.to_json()).unwrap(),
+        )
+        .unwrap();
+        let refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = refreshed.clone();
+        let maintenance = Maintenance::new(
+            retrainer.clone(),
+            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+        );
+
+        assert!(maintenance.run().is_none());
+        assert!(
+            retrainer.trial().in_progress(),
+            "the trial was not concluded"
+        );
+        assert!(retrainer.has_candidate());
+        assert!(
+            !refreshed.load(std::sync::atomic::Ordering::SeqCst),
+            "the verifier reference is not refreshed either"
+        );
+
+        // Turned back on, the same step judges the trial.
+        settings.store(Arc::new(AiSettings {
+            enabled: true,
+            autonomy: true,
+            ..AiSettings::default()
+        }));
+        maintenance.run();
+        assert!(!retrainer.trial().in_progress(), "the trial was concluded");
+        assert!(refreshed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
