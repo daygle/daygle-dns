@@ -192,7 +192,7 @@
       </p>
     {:else}
       <div class="table-wrap">
-        <table>
+        <table class="stacked-rows">
           <thead>
             <tr>
               <th>Domain</th>
@@ -208,8 +208,8 @@
           <tbody>
             {#each entries as entry (entry.id)}
               <tr class:disabled={entry.disabled}>
-                <td><code>{entry.domain}</code></td>
-                <td>
+                <td><span class="stack-label">Domain</span><code>{entry.domain}</code></td>
+                <td><span class="stack-label">Networks</span><span class="stack-value">
                   {#if entry.networks.length === 0}
                     <span class="muted">All Clients</span>
                   {:else}
@@ -219,27 +219,27 @@
                       {/each}
                     </div>
                   {/if}
-                </td>
-                <td>
+                </span></td>
+                <td><span class="stack-label">Answers</span><span class="stack-value">
                   <div class="answers">
                     {#each entry.records as r (r.rtype + r.content)}
                       <div><span class="pill">{r.rtype}</span> <code>{r.content}</code></div>
                     {/each}
                   </div>
-                </td>
-                <td class="num" title={duration(entry.ttl)}>{entry.ttl}</td>
-                <td>
+                </span></td>
+                <td class="num" title={duration(entry.ttl)}><span class="stack-label">TTL</span>{entry.ttl}</td>
+                <td><span class="stack-label">Status</span>
                   <span class="pill" class:ok={!entry.disabled}>
                     {entry.disabled ? 'Disabled' : 'Active'}
                   </span>
                 </td>
-                <td class="muted" title={entry.last_used_at || ''}>
+                <td class="muted" title={entry.last_used_at || ''}><span class="stack-label">Last Used</span>
                   {entry.last_used_at ? formatDateTime(entry.last_used_at) : 'Never'}
                 </td>
-                <td class="muted" title={entry.last_modified_at || ''}>
+                <td class="muted" title={entry.last_modified_at || ''}><span class="stack-label">Last Modified</span>
                   {entry.last_modified_at ? formatDateTime(entry.last_modified_at) : '-'}
                 </td>
-                <td class="num">
+                <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end; flex-wrap: nowrap">
                     <IconButton icon="up" label="Move up (checked earlier)" onclick={() => moveEntry(entry, 'up')} disabled={!canMoveUp(entry)} />
                     <IconButton icon="down" label="Move down (checked later)" onclick={() => moveEntry(entry, 'down')} disabled={!canMoveDown(entry)} />

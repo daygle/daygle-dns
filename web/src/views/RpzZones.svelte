@@ -228,7 +228,7 @@
       </p>
     {:else}
       <div class="table-wrap">
-        <table>
+        <table class="stacked-rows">
           <thead>
             <tr><th>Zone</th><th>Source</th><th>Policy</th><th class="num">Rules</th><th>Loaded</th><th class="num">Matches</th>{#if isAdmin}<th class="num">Actions</th>{/if}</tr>
           </thead>
@@ -236,22 +236,22 @@
             {#each zones as z, i (z.name)}
               {@const s = statusOf(z.name)}
               <tr class:disabled={z.enabled === false}>
-                <td>
+                <td><span class="stack-label">Zone</span><span class="stack-value">
                   <strong>{z.name}</strong>
                   {#if z.enabled === false}<span class="pill">Disabled</span>{/if}
                   {#if s?.last_error}<div class="err small" title={s.last_error}>{s.last_error}</div>{/if}
-                </td>
-                <td class="muted">{sourceLabel(z)}</td>
-                <td class="muted">{policyLabel(z.policy || 'given')}</td>
+                </span></td>
+                <td class="muted"><span class="stack-label">Source</span>{sourceLabel(z)}</td>
+                <td class="muted"><span class="stack-label">Policy</span>{policyLabel(z.policy || 'given')}</td>
                 <td class="num" title={s?.rules ? `${s.rules.qname} names, ${s.rules.wildcard} wildcards, ${s.rules.client_ip} client IPs, ${s.rules.response_ip} answer IPs, ${s.rules.nsdname || 0} name server names, ${s.rules.nsip || 0} name server IPs${s.rules.unsupported ? `, ${s.rules.unsupported} unsupported (skipped)` : ''}` : ''}>
-                  {s?.loaded ? ruleCount(s).toLocaleString() : '-'}
+                  <span class="stack-label">Rules</span>{s?.loaded ? ruleCount(s).toLocaleString() : '-'}
                 </td>
-                <td class="muted nowrap">
+                <td class="muted nowrap"><span class="stack-label">Loaded</span>
                   {#if s?.last_loaded}{formatDateTime(s.last_loaded)}{#if s.serial != null}<div class="small">Serial {s.serial}</div>{/if}{:else}{z.enabled === false ? '-' : 'Not yet'}{/if}
                 </td>
-                <td class="num">{(s?.hits || 0).toLocaleString()}</td>
+                <td class="num"><span class="stack-label">Matches</span>{(s?.hits || 0).toLocaleString()}</td>
                 {#if isAdmin}
-                  <td class="num">
+                  <td class="num actions-cell">
                     <div class="row" style="gap: 6px; justify-content: flex-end">
                       <IconButton icon="up" label="Move {z.name} up" onclick={() => move(i, -1)} disabled={i === 0 || saving} />
                       <IconButton icon="down" label="Move {z.name} down" onclick={() => move(i, 1)} disabled={i === zones.length - 1 || saving} />

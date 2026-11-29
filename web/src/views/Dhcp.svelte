@@ -337,7 +337,7 @@
         <p class="muted">No leases yet.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr>
                 <th>Address</th>
@@ -352,24 +352,24 @@
             <tbody>
               {#each leases as l (l.address)}
                 <tr class:disabled={l.state !== 'bound'}>
-                  <td><code>{l.address}</code></td>
+                  <td><span class="stack-label">Address</span><code>{l.address}</code></td>
                   {#if showL('name')}
-                    <td>
+                    <td><span class="stack-label">Name</span><span class="stack-value">
                       {l.hostname || '-'}
                       {#if l.dns_name}<div class="muted small"><code>{l.dns_name}</code></div>{/if}
-                    </td>
+                    </span></td>
                   {/if}
-                  {#if showL('device')}<td><code class="small" title={isV6(l) ? 'DUID' : 'MAC address'}>{l.hw_address || '-'}</code></td>{/if}
-                  {#if showL('scope')}<td class="muted">{l.scope}</td>{/if}
+                  {#if showL('device')}<td><span class="stack-label">Device</span><code class="small" title={isV6(l) ? 'DUID' : 'MAC address'}>{l.hw_address || '-'}</code></td>{/if}
+                  {#if showL('scope')}<td class="muted"><span class="stack-label">Scope</span>{l.scope}</td>{/if}
                   {#if showL('state')}
-                    <td>
+                    <td><span class="stack-label">State</span><span class="stack-value">
                       <span class="pill" class:ok={l.state === 'bound'}>{STATES[l.state] || l.state}</span>
                       {#if reserved(l)}<span class="pill">Reserved</span>{/if}
-                    </td>
+                    </span></td>
                   {/if}
-                  {#if showL('expires')}<td class="muted nowrap">{expires(l)}</td>{/if}
+                  {#if showL('expires')}<td class="muted nowrap"><span class="stack-label">Expires</span>{expires(l)}</td>{/if}
                   {#if isAdmin}
-                    <td class="num">
+                    <td class="num actions-cell">
                       <div class="row" style="gap: 6px; justify-content: flex-end">
                         {#if l.state === 'bound' && l.hw_address && scopeOf(l) >= 0 && !reserved(l)}
                           <IconButton icon="pin" label="Reserve: always give this device this address" onclick={() => reserve(l)} disabled={saving} />
@@ -401,7 +401,7 @@
         <p class="muted">No scopes yet.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr>
                 <th>Scope</th><th>Network</th><th>Addresses</th><th>Interface</th><th class="num">Reservations</th><th class="num">Active</th>
@@ -411,14 +411,14 @@
             <tbody>
               {#each settings[key] as s, i (s.name)}
                 <tr class:disabled={s.enabled === false}>
-                  <td><strong>{s.name}</strong>{#if s.enabled === false}<span class="pill">Disabled</span>{/if}</td>
-                  <td><code>{tab === 'v4' ? s.subnet : s.prefix}</code></td>
-                  <td class="muted">{s.range_start ? `${s.range_start} - ${s.range_end}` : 'DNS settings only'}</td>
-                  <td class="muted">{s.interface || 'Any with an address in it'}</td>
-                  <td class="num">{(s.reservations || []).length}</td>
-                  <td class="num">{leases.filter((l) => l.scope === s.name && l.state === 'bound').length}</td>
+                  <td><span class="stack-label">Scope</span><span class="stack-value"><strong>{s.name}</strong>{#if s.enabled === false}<span class="pill">Disabled</span>{/if}</span></td>
+                  <td><span class="stack-label">Network</span><code>{tab === 'v4' ? s.subnet : s.prefix}</code></td>
+                  <td class="muted"><span class="stack-label">Addresses</span>{s.range_start ? `${s.range_start} - ${s.range_end}` : 'DNS settings only'}</td>
+                  <td class="muted"><span class="stack-label">Interface</span>{s.interface || 'Any with an address in it'}</td>
+                  <td class="num"><span class="stack-label">Reservations</span>{(s.reservations || []).length}</td>
+                  <td class="num"><span class="stack-label">Active</span>{leases.filter((l) => l.scope === s.name && l.state === 'bound').length}</td>
                   {#if isAdmin}
-                    <td class="num">
+                    <td class="num actions-cell">
                       <div class="row" style="gap: 6px; justify-content: flex-end">
                         <IconButton icon="edit" label="Edit" onclick={() => startEdit(tab, i)} />
                         <IconButton icon="delete" variant="danger" label="Delete {s.name}" onclick={() => removeScope(tab, i)} />

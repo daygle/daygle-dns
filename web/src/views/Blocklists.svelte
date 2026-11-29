@@ -341,7 +341,7 @@
       </div>
     </div>
     <div class="table-wrap">
-    <table>
+    <table class="stacked-rows">
       <thead>
         <tr>
           <th>Source</th>
@@ -357,15 +357,15 @@
       <tbody>
         {#each sources as s (s.url)}
           <tr class:disabled={!s.enabled}>
-            <td>
+            <td><span class="stack-label">Source</span><span class="stack-value">
               <strong>{s.name}</strong>
               <div class="muted url" title={s.url}>{s.url}</div>
               {#if s.last_error}
                 <div class="fetch-error">{s.last_error}</div>
               {/if}
-            </td>
+            </span></td>
             {#if show('format')}
-            <td>
+            <td><span class="stack-label">Format</span><span class="stack-value">
               {#if s.format === 'wildcard'}
                 <div class="pill-row">
                   <span class="pill">Domains</span>
@@ -374,18 +374,18 @@
               {:else}
                 <span class="pill">{FORMAT_NAMES[s.format] || s.format}</span>
               {/if}
-            </td>
+            </span></td>
             {/if}
-            {#if show('applies-to')}<td>{s.scope === 'groups' ? 'Filtering Groups' : s.scope === 'dot' ? 'DoT Only (legacy)' : 'Everyone'}</td>{/if}
-            {#if show('refresh')}<td class="muted">{interval(s.refresh_secs)}</td>{/if}
-            {#if show('domains')}<td class="num">{fmt(s.domains)}</td>{/if}
+            {#if show('applies-to')}<td><span class="stack-label">Applies To</span>{s.scope === 'groups' ? 'Filtering Groups' : s.scope === 'dot' ? 'DoT Only (legacy)' : 'Everyone'}</td>{/if}
+            {#if show('refresh')}<td class="muted"><span class="stack-label">Refreshes Every</span>{interval(s.refresh_secs)}</td>{/if}
+            {#if show('domains')}<td class="num"><span class="stack-label">Domains</span>{fmt(s.domains)}</td>{/if}
             {#if show('last-updated')}
-              <td class="muted" style="white-space: nowrap" title={ago(s.last_fetch)}>
+              <td class="muted" style="white-space: nowrap" title={ago(s.last_fetch)}><span class="stack-label">Last Updated</span>
                 {s.last_fetch_at ? formatDateTime(s.last_fetch_at) : 'Never'}
               </td>
             {/if}
             {#if show('status')}
-            <td>
+            <td><span class="stack-label">Status</span>
               {#if s.last_error}
                 <span class="pill err">Fetch Failed</span>
               {:else if !s.enabled}
@@ -395,7 +395,7 @@
               {/if}
             </td>
             {/if}
-            <td class="num">
+            <td class="num actions-cell">
               <div class="row" style="gap: 6px; justify-content: flex-end">
                 <IconButton icon="edit" label="Edit" onclick={() => openEdit(s)} />
                 <IconButton icon="delete" variant="danger" label="Delete {s.name}" onclick={() => removeSource(s)} />
@@ -531,5 +531,8 @@
   }
   @media (max-width: 640px) {
     .form-grid { grid-template-columns: 1fr; }
+    /* In a stacked row the URL gets the line to itself, so it wraps instead of
+       being cut off or widening the block. */
+    table.stacked-rows .url { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   }
 </style>

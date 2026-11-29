@@ -97,7 +97,7 @@
     <p class="muted" style="margin-bottom: 0">No exempt domains match these filters.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr>
             <th>Domain</th>
@@ -109,11 +109,11 @@
         <tbody>
           {#each filtered as row (row.domain)}
             <tr>
-              <td><code>{row.domain}</code></td>
-              <td>{#if row.reason}{row.reason}{:else}<span class="muted">Not provided</span>{/if}</td>
-              <td class="muted nowrap">{stampTime(row.created_at, formatDateTime)}</td>
+              <td><span class="stack-label">Domain</span><code>{row.domain}</code></td>
+              <td><span class="stack-label">Reason</span>{#if row.reason}{row.reason}{:else}<span class="muted">Not provided</span>{/if}</td>
+              <td class="muted nowrap"><span class="stack-label">Added</span>{stampTime(row.created_at, formatDateTime)}</td>
               {#if isAdmin}
-                <td class="num">
+                <td class="num actions-cell">
                   <IconButton icon="disallow" label={`Remove AI exemption for ${row.domain}`} disabled={removing} onclick={() => removeExemption(row.domain)} />
                 </td>
               {/if}
