@@ -2692,6 +2692,15 @@ async fn publish_block_threshold(
     threshold: f32,
 ) -> daygle_dns_core::error::Result<()> {
     let mut config = (*state.config.load_full()).clone();
+    // The settings save refuses a threshold at or below the confidence floor,
+    // and so does every reload of a configuration that holds one: never store
+    // one by this route either.
+    if threshold <= config.ai.confidence_floor {
+        return Err(daygle_dns_core::error::DaygleError::Config(format!(
+            "a block threshold of {threshold:.3} is not above the confidence floor of {:.3}; run a new trial",
+            config.ai.confidence_floor
+        )));
+    }
     config.ai.block_threshold = threshold;
     state
         .catalog

@@ -98,10 +98,11 @@ pub(crate) fn tune_replayed_scores_for_model(
             sample.score = map.apply(sample.score);
         }
     }
-    let report = run(
+    let report = run_above(
         &samples,
         settings.threshold_fpr_target,
         settings.block_threshold,
+        settings.confidence_floor,
     );
     serde_json::json!({
         "passed": report.passed && report.holdout.caught > 0,
@@ -418,11 +419,26 @@ pub struct Report {
 
 /// Choose and validate a threshold over `samples`.
 pub fn run(samples: &[Sample], fpr_target: f32, base_threshold: f32) -> Report {
+    run_above(samples, fpr_target, base_threshold, 0.0)
+}
+
+/// [`run`], choosing only thresholds above `confidence_floor`.
+///
+/// A threshold at or below the scanner's floor changes nothing (no verdict
+/// under the floor is stored as classified), and `ai.block_threshold` must stay
+/// above `ai.confidence_floor`: a trial that chose 0.5 under a 0.6 floor wrote a
+/// configuration every later reload refused.
+pub fn run_above(
+    samples: &[Sample],
+    fpr_target: f32,
+    base_threshold: f32,
+    confidence_floor: f32,
+) -> Report {
     let fpr_target = fpr_target.clamp(0.0, 0.5);
     let tuning: Vec<&Sample> = samples.iter().filter(|s| !held_out(&s.domain)).collect();
     let holdout: Vec<&Sample> = samples.iter().filter(|s| held_out(&s.domain)).collect();
 
-    let candidate = choose(&tuning, fpr_target);
+    let candidate = choose(&tuning, fpr_target, confidence_floor);
 
     let groups = Group::ALL
         .into_iter()
@@ -592,7 +608,7 @@ fn temporal_report(samples: &[Sample], candidate: Option<f32>) -> Option<Tempora
 /// target at 95% confidence (the upper end of the interval, not the observed
 /// rate): it catches the most threats the budget allows on evidence that
 /// supports it.
-fn choose(tuning: &[&Sample], fpr_target: f32) -> Option<f32> {
+fn choose(tuning: &[&Sample], fpr_target: f32, confidence_floor: f32) -> Option<f32> {
     let benign = tuning.iter().filter(|s| s.benign() == Some(true)).count();
     if benign < MIN_BENIGN {
         return None;
@@ -600,6 +616,11 @@ fn choose(tuning: &[&Sample], fpr_target: f32) -> Option<f32> {
     let steps = ((MAX_THRESHOLD - MIN_THRESHOLD) / GRID_STEP).round() as u32;
     for step in 0..=steps {
         let threshold = MIN_THRESHOLD + step as f32 * GRID_STEP;
+        // Rounded as the candidate is reported, so the check is on the value
+        // that would be stored.
+        if (threshold * 1000.0).round() / 1000.0 <= confidence_floor {
+            continue;
+        }
         let false_positives = tuning
             .iter()
             .filter(|s| s.benign() == Some(true) && s.blocks_at(threshold))
@@ -954,6 +975,34 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    /// Under a 0.6 confidence floor, thresholds from 0.5 to 0.6 would meet the
+    /// target but change nothing, and `ai.block_threshold` must stay above the
+    /// floor: the trial chooses the lowest grid value above it.
+    #[test]
+    fn a_trial_never_chooses_a_threshold_at_or_below_the_confidence_floor() {
+        let mut samples = Vec::new();
+        for i in 0..400 {
+            samples.push(sample(
+                &format!("site{i}.example"),
+                0.30,
+                Group::Established,
+                Some(false),
+            ));
+        }
+        for i in 0..40 {
+            samples.push(sample(
+                &format!("bad{i}.example"),
+                0.95,
+                Group::Confirmed,
+                Some(true),
+            ));
+        }
+        assert_eq!(run(&samples, 0.02, 0.99).candidate, Some(MIN_THRESHOLD));
+        let report = run_above(&samples, 0.02, 0.99, 0.6);
+        assert_eq!(report.candidate, Some(0.605), "{}", report.summary);
+        assert!(report.passed, "{}", report.summary);
     }
 
     #[test]

@@ -1012,10 +1012,11 @@ impl AiEngine {
         let scoring = self.threshold_scoring_context(&settings);
         let verified = self.store.threshold_verified_domains()?;
         let samples = self.threshold_samples(&settings, &verified, true)?;
-        let report = threshold::run(
+        let report = threshold::run_above(
             &samples,
             settings.threshold_fpr_target,
             settings.block_threshold,
+            settings.confidence_floor,
         );
         if model != threshold::model_version(&self.live_model_path())
             || scoring != self.threshold_scoring_context(&self.settings.load_full())
