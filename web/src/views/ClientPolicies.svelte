@@ -188,21 +188,21 @@
   {/if}
   {#if policies.length}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>Name</th><th>Clients</th><th>Resolution</th><th>Last Modified</th><th class="num">Actions</th></tr>
         </thead>
         <tbody>
           {#each policies as p, i (p.name)}
             <tr class:disabled={!p.enabled}>
-              <td>
+              <td><span class="stack-label">Name</span><span class="stack-value">
                 {p.name}
                 {#if !p.enabled}<span class="pill">Disabled</span>{/if}
-              </td>
-              <td class="muted">{p.clients.join(', ')}</td>
-              <td class="muted">{describe(p)}</td>
-              <td class="muted" style="white-space: nowrap">{p.modified_at ? formatDateTime(p.modified_at) : '-'}</td>
-              <td class="num">
+              </span></td>
+              <td class="muted"><span class="stack-label">Clients</span>{p.clients.join(', ')}</td>
+              <td class="muted"><span class="stack-label">Resolution</span>{describe(p)}</td>
+              <td class="muted" style="white-space: nowrap"><span class="stack-label">Last Modified</span>{p.modified_at ? formatDateTime(p.modified_at) : '-'}</td>
+              <td class="num actions-cell">
                 <div class="row" style="gap: 6px; justify-content: flex-end">
                   <IconButton icon="up" label="Move up" onclick={() => move(i, -1)} disabled={i === 0} />
                   <IconButton icon="down" label="Move down" onclick={() => move(i, 1)} disabled={i === policies.length - 1} />

@@ -402,7 +402,7 @@
       </div>
       {#if report.clients.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr>
                 <th>Device</th>
@@ -416,12 +416,12 @@
             <tbody>
               {#each report.clients as c (c.client)}
                 <tr class:selected={device === c.client}>
-                  <td><ClientLabel address={c.client} /></td>
-                  {#if show('queries')}<td class="num">{fmt(c.queries)}</td>{/if}
-                  {#if show('blocked')}<td class="num">{fmt(c.blocked)}</td>{/if}
-                  {#if show('blocked-percent')}<td class="num">{percent(c.blocked, c.queries)}</td>{/if}
-                  {#if show('last-seen')}<td class="muted nowrap">{formatDateTime(c.last_seen)}</td>{/if}
-                  <td class="num">
+                  <td><span class="stack-label">Device</span><span class="stack-value"><ClientLabel address={c.client} /></span></td>
+                  {#if show('queries')}<td class="num"><span class="stack-label">Queries</span>{fmt(c.queries)}</td>{/if}
+                  {#if show('blocked')}<td class="num"><span class="stack-label">Blocked</span>{fmt(c.blocked)}</td>{/if}
+                  {#if show('blocked-percent')}<td class="num"><span class="stack-label">Blocked %</span>{percent(c.blocked, c.queries)}</td>{/if}
+                  {#if show('last-seen')}<td class="muted nowrap"><span class="stack-label">Last Seen</span>{formatDateTime(c.last_seen)}</td>{/if}
+                  <td class="num actions-cell">
                     <div class="row" style="gap: 6px; justify-content: flex-end">
                       <IconButton icon="info" label="Details" onclick={() => showDevice(c.client)} />
                       {#if onShowQueries}<IconButton icon="list" label="Show this client's queries" onclick={() => onShowQueries(c.client)} />{/if}
@@ -514,18 +514,18 @@
         <h3 style="margin: 0 0 10px">Top Blocking Rules</h3>
         {#if blocksReport.block_rules.length}
           <div class="table-wrap">
-            <table>
+            <table class="stacked-rows">
               <thead>
                 <tr><th>Blocked By</th><th>Matched</th><th>Filtering Group</th><th class="num">Blocked</th><th class="num">Share</th></tr>
               </thead>
               <tbody>
                 {#each blocksReport.block_rules as r, i (i)}
                   <tr>
-                    <td>{sourceLabel(r.source)}</td>
-                    <td>{#if r.matched}<code>{r.matched}</code>{:else}<span class="muted">-</span>{/if}</td>
-                    <td>{r.group || '-'}</td>
-                    <td class="num">{fmt(r.count)}</td>
-                    <td class="num">{percent(r.count, blocksReport.blocked)}</td>
+                    <td><span class="stack-label">Blocked By</span>{sourceLabel(r.source)}</td>
+                    <td><span class="stack-label">Matched</span>{#if r.matched}<code>{r.matched}</code>{:else}<span class="muted">-</span>{/if}</td>
+                    <td><span class="stack-label">Filtering Group</span>{r.group || '-'}</td>
+                    <td class="num"><span class="stack-label">Blocked</span>{fmt(r.count)}</td>
+                    <td class="num"><span class="stack-label">Share</span>{percent(r.count, blocksReport.blocked)}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -557,17 +557,17 @@
       </div>
       {#if report.new_names.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr><th>Domain</th><th>First Asked</th><th class="num">Queries</th><th class="num">Blocked</th></tr>
             </thead>
             <tbody>
               {#each report.new_names as n (n.name)}
                 <tr>
-                  <td><code>{n.name}</code></td>
-                  <td class="muted nowrap">{formatDateTime(n.first_seen)}</td>
-                  <td class="num">{fmt(n.queries)}</td>
-                  <td class="num">{n.blocked ? fmt(n.blocked) : '-'}</td>
+                  <td><span class="stack-label">Domain</span><code>{n.name}</code></td>
+                  <td class="muted nowrap"><span class="stack-label">First Asked</span>{formatDateTime(n.first_seen)}</td>
+                  <td class="num"><span class="stack-label">Queries</span>{fmt(n.queries)}</td>
+                  <td class="num"><span class="stack-label">Blocked</span>{n.blocked ? fmt(n.blocked) : '-'}</td>
                 </tr>
               {/each}
             </tbody>
@@ -591,18 +591,18 @@
       <h3 style="margin: 0 0 10px">Top Blocking Rules</h3>
       {#if report.block_rules.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr><th>Blocked By</th><th>Matched</th><th>Filtering Group</th><th class="num">Blocked</th><th class="num">Share</th></tr>
             </thead>
             <tbody>
               {#each report.block_rules as r, i (i)}
                 <tr>
-                  <td>{sourceLabel(r.source)}</td>
-                  <td>{#if r.matched}<code>{r.matched}</code>{:else}<span class="muted">-</span>{/if}</td>
-                  <td>{r.group || '-'}</td>
-                  <td class="num">{fmt(r.count)}</td>
-                  <td class="num">{percent(r.count, report.blocked)}</td>
+                  <td><span class="stack-label">Blocked By</span>{sourceLabel(r.source)}</td>
+                  <td><span class="stack-label">Matched</span>{#if r.matched}<code>{r.matched}</code>{:else}<span class="muted">-</span>{/if}</td>
+                  <td><span class="stack-label">Filtering Group</span>{r.group || '-'}</td>
+                  <td class="num"><span class="stack-label">Blocked</span>{fmt(r.count)}</td>
+                  <td class="num"><span class="stack-label">Share</span>{percent(r.count, report.blocked)}</td>
                 </tr>
               {/each}
             </tbody>
@@ -630,14 +630,14 @@
     <div class="card">
       <h3 style="margin: 0 0 10px">Most Failing Domains</h3>
       {#if report.failing.length}
-        <table>
+        <table class="stacked-rows">
           <tbody>
             {#each report.failing as f, i (f.name + f.rcode)}
               <tr>
-                <td class="muted rank">{i + 1}</td>
-                <td><code>{f.name}</code></td>
-                <td><span class="pill">{f.rcode}</span></td>
-                <td class="num">{fmt(f.count)}</td>
+                <td class="muted rank step">{i + 1}</td>
+                <td><span class="stack-label">Domain</span><code>{f.name}</code></td>
+                <td><span class="stack-label">Response Code</span><span class="pill">{f.rcode}</span></td>
+                <td class="num"><span class="stack-label">Queries</span>{fmt(f.count)}</td>
               </tr>
             {/each}
           </tbody>
@@ -678,16 +678,16 @@
       <h3 style="margin: 0 0 10px">Slowest Domains</h3>
       {#if report.slowest.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr><th>Domain</th><th class="num">Queries</th><th class="num">Average</th><th class="num">Slowest</th></tr>
             </thead>
             <tbody>
               {#each report.slowest as s (s.name)}
                 <tr>
-                  <td><code>{s.name}</code></td>
-                  <td class="num">{fmt(s.queries)}</td>
-                  <td class="num">{ms(s.average_ms)}</td>
+                  <td><span class="stack-label">Domain</span><code>{s.name}</code></td>
+                  <td class="num"><span class="stack-label">Queries</span>{fmt(s.queries)}</td>
+                  <td class="num"><span class="stack-label">Average</span>{ms(s.average_ms)}</td>
                   <td class="num">{ms(s.max_ms)}</td>
                 </tr>
               {/each}
@@ -720,17 +720,17 @@
       <h3 style="margin: 0 0 10px">Your Zones</h3>
       {#if report.zones.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr><th>Zone</th><th class="num">Queries</th><th class="num">NXDOMAIN</th><th class="num">Share</th></tr>
             </thead>
             <tbody>
               {#each report.zones as z (z.zone)}
                 <tr>
-                  <td><code>{z.zone}</code></td>
-                  <td class="num">{fmt(z.queries)}</td>
-                  <td class="num">{fmt(z.nxdomain)}</td>
-                  <td class="num">{percent(z.queries, report.queries)}</td>
+                  <td><span class="stack-label">Zone</span><code>{z.zone}</code></td>
+                  <td class="num"><span class="stack-label">Queries</span>{fmt(z.queries)}</td>
+                  <td class="num"><span class="stack-label">NXDOMAIN</span>{fmt(z.nxdomain)}</td>
+                  <td class="num"><span class="stack-label">Share</span>{percent(z.queries, report.queries)}</td>
                 </tr>
               {/each}
             </tbody>

@@ -113,7 +113,7 @@
     <p class="muted">No devices seen in this period.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr>
             <th>Address</th>
@@ -128,10 +128,10 @@
         <tbody>
           {#each shown as d (d.address)}
             <tr>
-              <td><code>{d.address}</code></td>
-              {#if show('mac')}<td><code class="muted">{d.mac || '-'}</code></td>{/if}
+              <td><span class="stack-label">Address</span><code>{d.address}</code></td>
+              {#if show('mac')}<td><code class="muted"><span class="stack-label">MAC Address</span>{d.mac || '-'}</code></td>{/if}
               {#if show('name') || editing}
-              <td>
+              <td><span class="stack-label">Name</span><span class="stack-value">
                 {#if editing?.address === d.address}
                   <form class="row" style="gap: 6px" onsubmit={(e) => { e.preventDefault(); saveName(editing.value); }}>
                     <input bind:value={editing.value} maxlength="63" placeholder="Kids-iPad" aria-label="Device name" />
@@ -144,13 +144,13 @@
                 {:else}
                   <span class="muted">-</span>
                 {/if}
-              </td>
+                </span></td>
               {/if}
-              {#if show('queries')}<td class="num">{fmt(d.queries)}</td>{/if}
-              {#if show('blocked')}<td class="num">{fmt(d.blocked)}</td>{/if}
-              {#if show('last-seen')}<td class="muted nowrap">{d.last_seen ? formatDateTime(d.last_seen) : '-'}</td>{/if}
+              {#if show('queries')}<td class="num"><span class="stack-label">Queries</span>{fmt(d.queries)}</td>{/if}
+              {#if show('blocked')}<td class="num"><span class="stack-label">Blocked</span>{fmt(d.blocked)}</td>{/if}
+              {#if show('last-seen')}<td class="muted nowrap"><span class="stack-label">Last Seen</span>{d.last_seen ? formatDateTime(d.last_seen) : '-'}</td>{/if}
               {#if isAdmin}
-                <td class="num">
+                <td class="num actions-cell">
                   {#if editing?.address !== d.address}
                     <div class="row" style="gap: 6px; justify-content: flex-end">
                       <IconButton icon="edit" label={d.manual_name ? 'Rename' : 'Name this device'} onclick={() => startEdit(d)} />

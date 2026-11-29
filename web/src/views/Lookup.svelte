@@ -184,19 +184,21 @@
       </p>
     {:else}
       <div class="table-wrap">
-        <table>
+        <table class="stacked-rows">
           <thead><tr><th>#</th><th>Server</th><th>Question</th><th>Result</th><th>Time</th></tr></thead>
           <tbody>
             {#each result.trace as s, i (i)}
               <tr class:failed={!s.rcode || !['NOERROR', 'NXDOMAIN'].includes(s.rcode)}>
-                <td class="muted">{i + 1}</td>
-                <td class="mono">{s.server}</td>
-                <td class="mono wrap">{s.name} {s.type}</td>
-                <td class="wrap">
-                  {#if s.rcode}<span class="pill {rcodeClass(s.rcode)}">{s.rcode}</span>{:else}<span class="pill bad">No Answer</span>{/if}
-                  {#if s.outcome !== s.rcode}<span class="outcome">{s.outcome}</span>{/if}
+                <td class="muted step">{i + 1}</td>
+                <td class="mono"><span class="stack-label">Server</span>{s.server}</td>
+                <td class="mono wrap"><span class="stack-label">Question</span>{s.name} {s.type}</td>
+                <td class="wrap"><span class="stack-label">Result</span>
+                  <span class="stack-value">
+                    {#if s.rcode}<span class="pill {rcodeClass(s.rcode)}">{s.rcode}</span>{:else}<span class="pill bad">No Answer</span>{/if}
+                    {#if s.outcome !== s.rcode}<span class="outcome">{s.outcome}</span>{/if}
+                  </span>
                 </td>
-                <td class="num">{s.elapsed_ms.toLocaleString()} ms</td>
+                <td class="num"><span class="stack-label">Time</span>{s.elapsed_ms.toLocaleString()} ms</td>
               </tr>
             {/each}
           </tbody>

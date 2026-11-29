@@ -585,7 +585,7 @@
     </div>
   </div>
   <div class="table-wrap">
-    <table>
+    <table class="stacked-rows">
       <thead>
         <tr>
           <th>Name</th>
@@ -600,17 +600,17 @@
       <tbody>
         {#each zones as zone (zone.id)}
           <tr class:disabled={!zone.enabled}>
-            <td><code>{zone.name}</code></td>
-            {#if show('type')}<td><span class="pill">{zone.zone_type === 'secondary' ? 'Secondary' : 'Primary'}</span></td>{/if}
+            <td><span class="stack-label">Name</span><code>{zone.name}</code></td>
+            {#if show('type')}<td><span class="stack-label">Type</span><span class="pill">{zone.zone_type === 'secondary' ? 'Secondary' : 'Primary'}</span></td>{/if}
             {#if show('details')}
-              <td class="muted">
+              <td class="muted"><span class="stack-label">Details</span><span class="stack-value">
                 Serial {zone.serial}{#if zone.zone_type === 'secondary' && zone.masters?.length}{` · from ${zone.masters.join(', ')}`}{/if}{#if zone.catalog}{` · catalog ${zone.catalog}`}{/if}{#if aliases[zone.id]?.length}{` · also ${aliases[zone.id].join(', ')}`}{/if}
-              </td>
+              </span></td>
             {/if}
-            {#if show('dnssec')}<td><span class:pill={true} class:ok={zone.dnssec}>{zone.dnssec ? (zone.nsec3 ? 'Signed · NSEC3' : 'Signed · NSEC') : 'Unsigned'}</span></td>{/if}
-            {#if show('status')}<td><span class:pill={true} class:ok={zone.enabled} title={zone.enabled ? 'Serving this zone' : 'Not served until enabled'}>{zone.enabled ? 'Enabled' : 'Disabled'}</span></td>{/if}
-            {#if show('last-modified')}<td class="muted nowrap" title={zone.last_modified_at || zone.created_at}>{formatTime(zone.last_modified_at || zone.created_at)}</td>{/if}
-            <td class="num">
+            {#if show('dnssec')}<td><span class="stack-label">DNSSEC</span><span class:pill={true} class:ok={zone.dnssec}>{zone.dnssec ? (zone.nsec3 ? 'Signed · NSEC3' : 'Signed · NSEC') : 'Unsigned'}</span></td>{/if}
+            {#if show('status')}<td><span class="stack-label">Status</span><span class:pill={true} class:ok={zone.enabled} title={zone.enabled ? 'Serving this zone' : 'Not served until enabled'}>{zone.enabled ? 'Enabled' : 'Disabled'}</span></td>{/if}
+            {#if show('last-modified')}<td class="muted nowrap" title={zone.last_modified_at || zone.created_at}><span class="stack-label">Last Modified</span>{formatTime(zone.last_modified_at || zone.created_at)}</td>{/if}
+            <td class="num actions-cell">
               <div class="row" style="gap: 6px; justify-content: flex-end">
                 <IconButton icon="edit" label="Edit the zone's settings: serving state, and its SOA (nameserver, contact, timers)" onclick={() => openSoa(zone)} />
                 <IconButton icon="records" label="Records" onclick={() => onOpenRecords(zone.id)} />
@@ -633,13 +633,13 @@
         {/each}
         {#each stubs as stub (stub.name)}
           <tr class:disabled={!stub.enabled}>
-            <td><code>{stub.name}</code></td>
-            {#if show('type')}<td><span class="pill">Stub</span></td>{/if}
-            {#if show('details')}<td class="muted">NS {stub.nss.join(', ') || '-'}</td>{/if}
-            {#if show('dnssec')}<td class="muted">-</td>{/if}
-            {#if show('status')}<td><span class:pill={true} class:ok={stub.enabled}>{stub.enabled ? 'Enabled' : 'Disabled'}</span></td>{/if}
-            {#if show('last-modified')}<td class="muted">-</td>{/if}
-            <td class="num">
+            <td><span class="stack-label">Name</span><code>{stub.name}</code></td>
+            {#if show('type')}<td><span class="stack-label">Type</span><span class="pill">Stub</span></td>{/if}
+            {#if show('details')}<td class="muted"><span class="stack-label">Details</span>NS {stub.nss.join(', ') || '-'}</td>{/if}
+            {#if show('dnssec')}<td class="muted"><span class="stack-label">DNSSEC</span>-</td>{/if}
+            {#if show('status')}<td><span class="stack-label">Status</span><span class:pill={true} class:ok={stub.enabled}>{stub.enabled ? 'Enabled' : 'Disabled'}</span></td>{/if}
+            {#if show('last-modified')}<td class="muted"><span class="stack-label">Last Modified</span>-</td>{/if}
+            <td class="num actions-cell">
               <div class="row" style="gap: 6px; justify-content: flex-end">
                 <IconButton icon="edit" label="Edit" onclick={() => openEditStub(stub)} />
                 <IconButton icon="delete" variant="danger" label="Delete {stub.name}" onclick={() => removeSettingsZone('stub', stub.name)} />
@@ -649,10 +649,10 @@
         {/each}
         {#if rootEnabled}
           <tr>
-            <td><code>.</code></td>
+            <td><span class="stack-label">Name</span><code>.</code></td>
             {#if show('type')}<td><span class="pill" style="white-space: nowrap">Secondary ROOT</span></td>{/if}
             {#if show('details')}
-            <td class="muted">
+            <td class="muted"><span class="stack-label">Details</span><span class="stack-value">
               {#if rootStatus?.serving}
                 <span title={`Last checked ${formatTime(rootStatus.last_checked)} · from ${rootStatus.source}`}>
                   Serial {rootStatus.serial} · {rootStatus.tlds} TLDs
@@ -662,10 +662,10 @@
               {:else}
                 Transferring and Verifying the Root Zone...
               {/if}
-            </td>
+            </span></td>
             {/if}
             {#if show('dnssec')}
-              <td>
+              <td><span class="stack-label">DNSSEC</span>
                 {#if rootStatus?.serving}
                   <span class="pill ok" title="ZONEMD digest and DNSSEC signatures verified">Verified</span>
                 {:else}
@@ -673,9 +673,9 @@
                 {/if}
               </td>
             {/if}
-            {#if show('status')}<td><span class="pill ok" title="Configured and in use">Enabled</span></td>{/if}
-            {#if show('last-modified')}<td class="muted">-</td>{/if}
-            <td class="num">
+            {#if show('status')}<td><span class="stack-label">Status</span><span class="pill ok" title="Configured and in use">Enabled</span></td>{/if}
+            {#if show('last-modified')}<td class="muted"><span class="stack-label">Last Modified</span>-</td>{/if}
+            <td class="num actions-cell">
               <div class="row" style="gap: 6px; justify-content: flex-end">
                 <IconButton icon="refresh" label="Refresh: transfer and verify the root zone now" onclick={refreshRoot} />
                 <IconButton icon="edit" label="Edit" onclick={openEditRoot} />
@@ -686,13 +686,13 @@
         {/if}
         {#each forwarders as fwd (fwd.name)}
           <tr>
-            <td><code>{fwd.name}</code></td>
-            {#if show('type')}<td><span class="pill">Forwarder</span></td>{/if}
-            {#if show('details')}<td class="muted">→ {fwd.upstreams.join(', ')}</td>{/if}
-            {#if show('dnssec')}<td class="muted">-</td>{/if}
-            {#if show('status')}<td><span class="pill ok" title="Configured and in use">Enabled</span></td>{/if}
-            {#if show('last-modified')}<td class="muted">-</td>{/if}
-            <td class="num">
+            <td><span class="stack-label">Name</span><code>{fwd.name}</code></td>
+            {#if show('type')}<td><span class="stack-label">Type</span><span class="pill">Forwarder</span></td>{/if}
+            {#if show('details')}<td class="muted"><span class="stack-label">Details</span>→ {fwd.upstreams.join(', ')}</td>{/if}
+            {#if show('dnssec')}<td class="muted"><span class="stack-label">DNSSEC</span>-</td>{/if}
+            {#if show('status')}<td><span class="stack-label">Status</span><span class="pill ok" title="Configured and in use">Enabled</span></td>{/if}
+            {#if show('last-modified')}<td class="muted"><span class="stack-label">Last Modified</span>-</td>{/if}
+            <td class="num actions-cell">
               <div class="row" style="gap: 6px; justify-content: flex-end">
                 <IconButton icon="edit" label="Edit" onclick={() => openEditForwarder(fwd)} />
                 <IconButton icon="delete" variant="danger" label="Delete {fwd.name}" onclick={() => removeSettingsZone('forwarder', fwd.name)} />

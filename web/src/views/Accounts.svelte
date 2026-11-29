@@ -192,7 +192,7 @@
     <p class="muted">No DNS accounts yet.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr>
             <th>Name</th>
@@ -205,7 +205,7 @@
         <tbody>
           {#each accounts as a (a.id)}
             <tr class:disabled={!a.enabled}>
-              <td>
+              <td><span class="stack-label">Name</span><span class="stack-value">
                 {#if editing?.id === a.id}
                   <form class="row" style="gap: 6px" onsubmit={(e) => { e.preventDefault(); rename(a); }}>
                     <input bind:value={editing.value} maxlength="64" aria-label="Account name" />
@@ -216,24 +216,24 @@
                   <strong>{a.name}</strong>
                   {#if !a.enabled}<span class="pill">Disabled</span>{/if}
                 {/if}
-              </td>
-              <td>
+                </span></td>
+              <td><span class="stack-label">DoT / DoQ Host Name</span><span class="stack-value">
                 {#if a.hostname}
                   <button type="button" class="link" title="Copy" onclick={() => copy(a.hostname)}><code>{a.hostname}</code></button>
                 {:else}
                   <span class="muted">Set the account domain</span> <code class="muted">({a.client_id})</code>
                 {/if}
-              </td>
-              <td>
+                </span></td>
+              <td><span class="stack-label">DoH URL</span><span class="stack-value">
                 {#if dohUrl(a)}
                   <button type="button" class="link" title="Copy" onclick={() => copy(dohUrl(a))}><code>{dohUrl(a)}</code></button>
                 {:else}
                   <code class="muted">{a.doh_path}</code>
                 {/if}
-              </td>
-              <td class="muted nowrap">{a.last_seen_at ? formatDateTime(a.last_seen_at) : 'Never'}</td>
+                </span></td>
+              <td class="muted nowrap"><span class="stack-label">Last Seen</span>{a.last_seen_at ? formatDateTime(a.last_seen_at) : 'Never'}</td>
               {#if isAdmin}
-                <td class="num">
+                <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end">
                     <IconButton icon="edit" label="Rename {a.name}" disabled={busy} onclick={() => (editing = { id: a.id, value: a.name })} />
                     {#if a.enabled}

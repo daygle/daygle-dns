@@ -369,14 +369,14 @@
     </p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>Name</th><th>Clients</th><th>Rules</th><th>Blocked Response</th><th>Last Modified</th><th class="num">Actions</th></tr>
         </thead>
         <tbody>
           {#each groups as g, i (g.id)}
             <tr class:disabled={!g.enabled}>
-              <td>
+              <td><span class="stack-label">Name</span><span class="stack-value">
                 <strong>{g.name}</strong>
                 {#if !g.enabled}<span class="pill">Disabled</span>{/if}
                 {#if g.ai_mode === 'train'}<span class="pill" title="AI threats are recorded for these clients but never auto-blocked">AI Record Only</span>{/if}
@@ -386,9 +386,9 @@
                 {#if g.block_local_addresses}<span class="pill" title="Answers with local network addresses for public names are blocked">Rebinding Protection</span>{/if}
                 {#if g.limit_payloads}<span class="pill" title="Answers with oversized DNS payloads are blocked">Payload Limit</span>{/if}
                 {#if g.schedule?.length}<span class="pill" title={'Applies only: ' + g.schedule.map(describeWindow).join('; ')}>Scheduled</span>{/if}
-              </td>
-              <td class="muted">{g.clients.length ? g.clients.map((c) => (deviceName(c) ? `${deviceName(c)} (${c})` : c.replace(/^account:\s*/i, 'Account: '))).join(', ') : 'All Clients'}</td>
-              <td class="muted">
+              </span></td>
+              <td class="muted"><span class="stack-label">Clients</span>{g.clients.length ? g.clients.map((c) => (deviceName(c) ? `${deviceName(c)} (${c})` : c.replace(/^account:\s*/i, 'Account: '))).join(', ') : 'All Clients'}</td>
+              <td class="muted"><span class="stack-label">Rules</span><span class="stack-value">
                 {count(g.allow.length + g.allow_regex.length, 'Allow Rule')} ·
                 {count(g.block.length + g.block_regex.length, 'Block Rule')}
                 {#if g.blocklists?.length}
@@ -408,12 +408,12 @@
                     {g.blocked_categories.length} Blocked Categor{g.blocked_categories.length === 1 ? 'y' : 'ies'}
                   </div>
                 {/if}
-              </td>
-              <td class="muted">{responseLabel(g.response)}</td>
-              <td class="muted nowrap" title={g.last_modified_at || ''}>
+              </span></td>
+              <td class="muted"><span class="stack-label">Blocked Response</span>{responseLabel(g.response)}</td>
+              <td class="muted nowrap" title={g.last_modified_at || ''}><span class="stack-label">Last Modified</span>
                 {g.last_modified_at ? formatDateTime(g.last_modified_at) : '-'}
               </td>
-              <td class="num">
+              <td class="num actions-cell">
                 <div class="row" style="gap: 6px; justify-content: flex-end">
                   <IconButton icon="up" label="Move {g.name} up" onclick={() => move(g, 'up')} disabled={i === 0} />
                   <IconButton icon="down" label="Move {g.name} down" onclick={() => move(g, 'down')} disabled={i === groups.length - 1} />

@@ -396,7 +396,7 @@
       </div>
     </form>
     <div class="table-wrap" style="max-height: 70vh; overflow-y: auto">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr>
             {#if showA('time')}<th title={`Shown in ${displayZoneName()}`}>Time</th>{/if}
@@ -409,26 +409,32 @@
         <tbody>
           {#each audit as entry (entry.id)}
             <tr>
-              {#if showA('time')}<td style="white-space: nowrap">{formatDateTime(new Date(entry.ts * 1000))}</td>{/if}
+              {#if showA('time')}<td style="white-space: nowrap"><span class="stack-label">Time</span>{formatDateTime(new Date(entry.ts * 1000))}</td>{/if}
               {#if showA('user')}
-                <td>
-                  {entry.username || '-'}
-                  <div class="muted small">{VIA[entry.via] || entry.via}</div>
+                <td><span class="stack-label">User</span>
+                  <span class="stack-value">
+                    {entry.username || '-'}
+                    <div class="muted small">{VIA[entry.via] || entry.via}</div>
+                  </span>
                 </td>
               {/if}
-              <td>
-                {entry.action}
-                <div class="muted small"><code>{entry.method} {entry.path}</code></div>
+              <td><span class="stack-label">Action</span>
+                <span class="stack-value">
+                  {entry.action}
+                  <div class="muted small"><code>{entry.method} {entry.path}</code></div>
+                </span>
               </td>
               {#if showA('result')}
-                <td>
-                  <span class="pill" class:ok={entry.status < 400} class:err={entry.status >= 400}>
-                    {entry.status < 400 ? 'Done' : entry.status === 401 ? 'Refused' : entry.status === 403 ? 'Not Allowed' : 'Failed'}
+                <td><span class="stack-label">Result</span>
+                  <span class="stack-value">
+                    <span class="pill" class:ok={entry.status < 400} class:err={entry.status >= 400}>
+                      {entry.status < 400 ? 'Done' : entry.status === 401 ? 'Refused' : entry.status === 403 ? 'Not Allowed' : 'Failed'}
+                    </span>
+                    <div class="muted small">HTTP {entry.status}</div>
                   </span>
-                  <div class="muted small">HTTP {entry.status}</div>
                 </td>
               {/if}
-              {#if showA('from')}<td><ClientLabel address={entry.client} /></td>{/if}
+              {#if showA('from')}<td><span class="stack-label">From</span><ClientLabel address={entry.client} /></td>{/if}
             </tr>
           {/each}
         </tbody>
@@ -464,19 +470,19 @@
       </div>
     </div>
     <div class="table-wrap" style="max-height: 70vh; overflow-y: auto">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th title={`Shown in ${displayZoneName()}`}>Time</th><th>Level</th><th>Component</th><th>Message</th></tr>
         </thead>
         <tbody>
           {#each shownLogs as entry, i (i)}
             <tr>
-              <td style="white-space: nowrap">{formatDateTime(entry.timestamp)}</td>
-              <td><span class:pill={true} class:ok={entry.level === 'info'} class:err={entry.level === 'error'} class:warn={entry.level === 'warn'}>
+              <td style="white-space: nowrap"><span class="stack-label">Time</span>{formatDateTime(entry.timestamp)}</td>
+              <td><span class="stack-label">Level</span><span class:pill={true} class:ok={entry.level === 'info'} class:err={entry.level === 'error'} class:warn={entry.level === 'warn'}>
                 {levelLabel(entry.level)}
               </span></td>
-              <td><button type="button" class="link" onclick={() => (logComponent = entry.component)} title="Show only this component">{componentLabel(entry.component)}</button></td>
-              <td class="message">{entry.message}</td>
+              <td><span class="stack-label">Component</span><button type="button" class="link" onclick={() => (logComponent = entry.component)} title="Show only this component">{componentLabel(entry.component)}</button></td>
+              <td class="message"><span class="stack-label">Message</span>{entry.message}</td>
             </tr>
           {/each}
         </tbody>
@@ -579,7 +585,7 @@
       </div>
     </div>
     <div class="table-wrap">
-    <table>
+    <table class="stacked-rows">
       <thead>
         <tr>
           {#if showQ('time')}<th title={`Shown in ${displayZoneName()}`}>Time</th>{/if}
@@ -597,40 +603,44 @@
       <tbody>
         {#each qEntries as entry (entry.id)}
           <tr>
-            {#if showQ('time')}<td style="white-space: nowrap">{formatDateTime(entry.ts)}</td>{/if}
+            {#if showQ('time')}<td style="white-space: nowrap"><span class="stack-label">Time</span>{formatDateTime(entry.ts)}</td>{/if}
             {#if showQ('device')}
-              <td>
-                {#if deviceName(entry.client)}
-                  <button type="button" class="link" onclick={() => filterBy('client', entry.client)} title="Show only this device">{deviceName(entry.client)}</button>
-                {:else if !entry.account}<span class="muted">-</span>{/if}
-                {#if entry.account}
-                  <button type="button" class="pill account" title="DNS account: show only its queries" onclick={() => { fAccount = entry.account; apply(); }}>{entry.account}</button>
-                {/if}
+              <td><span class="stack-label">Device</span>
+                <span class="stack-value">
+                  {#if deviceName(entry.client)}
+                    <button type="button" class="link" onclick={() => filterBy('client', entry.client)} title="Show only this device">{deviceName(entry.client)}</button>
+                  {:else if !entry.account}<span class="muted">-</span>{/if}
+                  {#if entry.account}
+                    <button type="button" class="pill account" title="DNS account: show only its queries" onclick={() => { fAccount = entry.account; apply(); }}>{entry.account}</button>
+                  {/if}
+                </span>
               </td>
             {/if}
-            {#if showQ('ip')}<td><button type="button" class="link" onclick={() => filterBy('client', entry.client)} title="Show only this client"><code>{entry.client}</code></button></td>{/if}
-            <td><button type="button" class="link" onclick={() => filterBy('qname', entry.qname)} title="Show only this domain"><code>{entry.qname}</code></button></td>
-            {#if showQ('type')}<td>{entry.qtype}</td>{/if}
-            {#if showQ('protocol')}<td title={PROTOCOLS.find(([v]) => v === entry.protocol)?.[1] || ''}>{PROTOCOL_SHORT[entry.protocol] || entry.protocol.toUpperCase()}</td>{/if}
+            {#if showQ('ip')}<td><span class="stack-label">IP Address</span><button type="button" class="link" onclick={() => filterBy('client', entry.client)} title="Show only this client"><code>{entry.client}</code></button></td>{/if}
+            <td><span class="stack-label">Domain</span><button type="button" class="link" onclick={() => filterBy('qname', entry.qname)} title="Show only this domain"><code>{entry.qname}</code></button></td>
+            {#if showQ('type')}<td><span class="stack-label">Type</span>{entry.qtype}</td>{/if}
+            {#if showQ('protocol')}<td title={PROTOCOLS.find(([v]) => v === entry.protocol)?.[1] || ''}><span class="stack-label">Protocol</span>{PROTOCOL_SHORT[entry.protocol] || entry.protocol.toUpperCase()}</td>{/if}
             {#if showQ('result')}
-              <td><span class:pill={true} class:ok={outcomeClass(entry.outcome) === 'ok'} class:err={outcomeClass(entry.outcome) === 'err'} class:warn={outcomeClass(entry.outcome) === 'warn'}>
+              <td><span class="stack-label">Result</span><span class:pill={true} class:ok={outcomeClass(entry.outcome) === 'ok'} class:err={outcomeClass(entry.outcome) === 'err'} class:warn={outcomeClass(entry.outcome) === 'warn'}>
                 {outcomeLabel(entry.outcome)}
               </span></td>
             {/if}
-            {#if showQ('rcode')}<td>{entry.rcode || '-'}</td>{/if}
+            {#if showQ('rcode')}<td><span class="stack-label">Response Code</span>{entry.rcode || '-'}</td>{/if}
             {#if showQ('reason')}
-              <td class="reason">
-                {#if entry.outcome === 'blocked'}
-                  <span title={entry.block?.reason || 'Logged before reasons were kept'}>
-                    {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{entry.block.matched}</code>{/if}{#if entry.block?.group} <span class="muted">({entry.block.group})</span>{/if}
-                  </span>
-                  <button type="button" class="link why" onclick={() => (why = entry)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={actionIcons.info} /></svg>
-                  </button>
-                {:else}<span class="muted">-</span>{/if}
+              <td class="reason"><span class="stack-label">Blocked By</span>
+                <span class="stack-value">
+                  {#if entry.outcome === 'blocked'}
+                    <span title={entry.block?.reason || 'Logged before reasons were kept'}>
+                      {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{entry.block.matched}</code>{/if}{#if entry.block?.group} <span class="muted">({entry.block.group})</span>{/if}
+                    </span>
+                    <button type="button" class="link why" onclick={() => (why = entry)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
+                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={actionIcons.info} /></svg>
+                    </button>
+                  {:else}<span class="muted">-</span>{/if}
+                </span>
               </td>
             {/if}
-            {#if showQ('took')}<td class="num">{entry.elapsed_ms} ms</td>{/if}
+            {#if showQ('took')}<td class="num"><span class="stack-label">Took</span>{entry.elapsed_ms} ms</td>{/if}
           </tr>
         {/each}
       </tbody>

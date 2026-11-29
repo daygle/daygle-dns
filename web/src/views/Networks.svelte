@@ -103,31 +103,31 @@
     <p class="muted">Loading...</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>Name</th><th>Addresses</th><th>Used By</th><th class="num">Actions</th></tr>
         </thead>
         <tbody>
           {#each networks as n (n.name)}
             <tr>
-              <td>
+              <td><span class="stack-label">Name</span><span class="stack-value">
                 <strong>{n.name}</strong>
                 {#if n.builtin}<span class="pill">Built-In</span>{/if}
                 {#if n.description}<div class="muted small">{n.description}</div>{/if}
-              </td>
-              <td>
+              </span></td>
+              <td><span class="stack-label">Addresses</span><span class="stack-value">
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
                   {#each n.cidrs as c (c)}<span class="pill">{c}</span>{/each}
                 </div>
-              </td>
-              <td class="muted small">
+              </span></td>
+              <td class="muted small"><span class="stack-label">Used By</span><span class="stack-value">
                 {#if n.used_by.length}
                   {#each n.used_by as u (u)}<div>{u}</div>{/each}
                 {:else}
                   Not Used
                 {/if}
-              </td>
-              <td class="num">
+              </span></td>
+              <td class="num actions-cell">
                 {#if !n.builtin}
                   <div class="row" style="gap: 6px; justify-content: flex-end">
                     <IconButton icon="edit" label="Edit" onclick={() => startEdit(n)} />

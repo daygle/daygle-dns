@@ -159,7 +159,11 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
     align-items: baseline;
     border: none;
     padding: 3px 0;
+    overflow-wrap: anywhere;
   }
+  /* A cell made of several pieces (a name and its pills): keep them together
+     as one value instead of spreading each beside the label. */
+  table.stacked-rows td > .stack-value { min-inline-size: 0; }
   table.stacked-rows td > .stack-label {
     display: inline;
     color: var(--muted);
@@ -171,6 +175,9 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
     justify-content: flex-end;
     padding-top: 6px;
   }
+  /* A cell with no column name of its own that leads the block, such as a
+     row number. */
+  table.stacked-rows td.step { justify-content: flex-start; }
   /* Widths meant for a table cell, not for a row of a block. */
   table.stacked-rows td.nowrap { white-space: normal; }
   table.stacked-rows td.evidence { max-width: none; white-space: normal; overflow: visible; }
