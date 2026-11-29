@@ -315,8 +315,8 @@ same path for per-source status.
 ## AI scanner (`daygle-dns-ml`)
 
 A CPU-only background classifier over domains observed in the query log.
-Off by default (`[ai] enabled = true` turns it on; the installer does so in
-train mode); the DNS hot path never runs a model. For the operator's view,
+Off by default (`[ai] enabled = true` turns it on; a fresh install does so
+in enforce mode under earned authority); the DNS hot path never runs a model. For the operator's view,
 see [AI.md](AI.md).
 
 - **Two channels.** The subsystem does two different jobs, and they are

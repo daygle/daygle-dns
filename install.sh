@@ -751,10 +751,14 @@ if [ ! -f "$CONFIG_DIR/blocklist.txt" ]; then
 fi
 
 # ---- bundled AI starter model --------------------------------------------
-# The AI scanner (daygle-dns-ml) is enabled in safe "train" mode out of the
-# box: a small fastText classifier ships in the source tree and is recorded
-# verdicts only until mode = "enforce". DAYGLE_DNS_AI=0 keeps the scanner
-# disabled without touching the rest of the install.
+# The AI scanner (daygle-dns-ml) is enabled out of the box: a small fastText
+# classifier ships in the source tree. A fresh install's config (copied from
+# daygle-dns.toml.example) enforces under earned authority: feed-corroborated
+# findings block at once, and the model's own findings block once independent
+# evidence has confirmed enough of them. An upgrade keeps its configuration;
+# one that predates the AI section gets it in train mode below.
+# DAYGLE_DNS_AI=0 keeps the scanner disabled without touching the rest of the
+# install.
 if [ "${DAYGLE_DNS_AI:-}" != "0" ]; then
     if [ -f "$SRC_DIR/models/daygle-starter.bin" ]; then
         install -d "$CONFIG_DIR/models"
