@@ -1847,7 +1847,10 @@ mod tests {
         let now = Utc::now().timestamp();
         assert!(!scanner.scoring_held(now));
         scanner.stage_scoring(true);
-        assert!(!scanner.scoring_held(now), "a change in progress is not held");
+        assert!(
+            !scanner.scoring_held(now),
+            "a change in progress is not held"
+        );
         assert!(scanner.scoring_held(now + SCORING_HELD_SECS));
         // Staging again while staged keeps the original start.
         scanner.stage_scoring(true);
