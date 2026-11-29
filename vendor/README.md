@@ -134,6 +134,13 @@ All are worth offering upstream.
     `a_valid_ns_reply_after_a_malformed_one_is_cached` in
     `crates/daygle-dns/tests/recursive_lame_servers.rs`.
 
+11. **The HTTP/3 connection state is built only with `__h3`**
+    (`hickory-resolver` `name_server.rs`). 0.26.4 creates the `h3`
+    connection metadata under `__tls` while every use of it is under `__h3`,
+    so a build with TLS but not HTTP/3 has an unused variable, which the
+    workspace's `-D warnings` gate rejects. Drop this once upstream matches the
+    two.
+
 ## Upgrading hickory
 
 Bump the version in the workspace `Cargo.toml`, replace each directory here
