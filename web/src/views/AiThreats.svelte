@@ -810,22 +810,21 @@
   dl.signals dt, dl.signals dd { margin: 0; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detected-threats-table .evidence { min-inline-size: 5rem; max-inline-size: 11rem; white-space: normal; }
-  /* A narrow window gets one labelled block per threat (.stacked-rows in
-     app.css) instead of twelve columns to scroll through. The domain and the
-     two prose columns take a full line, so nothing has to break mid-word. */
-  @media (max-width: 1200px) {
-    .detected-threats-table td.threat-domain,
-    .detected-threats-table td.evidence { display: block; }
-    .detected-threats-table td.threat-domain > .stack-label,
-    .detected-threats-table td.evidence > .stack-label { display: block; margin-bottom: 2px; }
-    /* The floors and caps that kept the scrolled columns readable are moot. */
-    .detected-threats-table td.threat-domain { min-inline-size: 0; max-inline-size: none; }
-    .detected-threats-table td.evidence { min-inline-size: 0; max-inline-size: none; }
-    .detected-threats-table .signals-cell { min-width: 0; max-width: none; }
-    /* The chips need the whole line: sharing it with the label squeezed their
-       text into two letters a line. */
-    .detected-threats-table td.signals-cell { display: block; }
-    .detected-threats-table td.signals-cell > .stack-label { display: block; margin-bottom: 2px; }
-    .detected-threats-table .signals-cell .tag { white-space: nowrap; }
-  }
+  /* A card too narrow for the table gets one labelled block per threat
+     (.stacked-rows in app.css) instead of twelve columns to scroll through. The
+     domain and the two prose columns take a full line, so nothing has to break
+     mid-word. */
+  :global(.detected-threats-table.is-stacked) td.threat-domain,
+  :global(.detected-threats-table.is-stacked) td.evidence { display: block; }
+  :global(.detected-threats-table.is-stacked) td.threat-domain > .stack-label,
+  :global(.detected-threats-table.is-stacked) td.evidence > .stack-label { display: block; margin-bottom: 2px; }
+  /* The floors and caps that kept the scrolled columns readable are moot. */
+  :global(.detected-threats-table.is-stacked) td.threat-domain { min-inline-size: 0; max-inline-size: none; }
+  :global(.detected-threats-table.is-stacked) td.evidence { min-inline-size: 0; max-inline-size: none; }
+  :global(.detected-threats-table.is-stacked) .signals-cell { min-width: 0; max-width: none; }
+  /* The chips need the whole line: sharing it with the label squeezed their
+     text into two letters a line. */
+  :global(.detected-threats-table.is-stacked) td.signals-cell { display: block; }
+  :global(.detected-threats-table.is-stacked) td.signals-cell > .stack-label { display: block; margin-bottom: 2px; }
+  :global(.detected-threats-table.is-stacked) .signals-cell .tag { white-space: nowrap; }
 </style>
