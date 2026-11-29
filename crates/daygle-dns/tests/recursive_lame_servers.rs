@@ -11,11 +11,9 @@
 //! - A chain of CNAMEs between deeply nested names (`global.cainiao.com`,
 //!   through Alibaba's GDS): the recursor counts each label of each name in
 //!   the chain against one depth limit, and the chain ran past 24.
-//! - A load balancer answering for a zone (`wip.accv.es`) that sends a
-//!   reply cut short to every NS question: the recursor asks the NS records
-//!   of the name each time it walks down to it, and caches nothing when the
-//!   reply cannot be read, so it asked the same broken question again on
-//!   every pass, each one a round trip.
+//! - A malformed UDP reply to an NS question followed by a valid NODATA
+//!   reply: the resolver waits for the valid reply and caches it for later
+//!   walks.
 
 mod common;
 
@@ -41,7 +39,7 @@ const LAME: [Ipv4Addr; 4] = [
 const IP6: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 20);
 /// Serves `8.1.0.0.2.ip6.arpa.`.
 const REVERSE: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 21);
-/// Serves `broken.test.`, cutting short every reply to an NS question.
+/// Serves `broken.test.`, sending a malformed copy before each valid NS reply.
 const BROKEN: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 30);
 /// Delegated first for `silent.test.` and never answers: it reads the query
 /// and drops it, as a decommissioned address does (no reply, no refusal).
@@ -60,8 +58,8 @@ enum Reply {
     Answer(Vec<Record>),
     /// An answer without the authoritative flag, as a load balancer sends.
     NonAuthAnswer(Vec<Record>),
-    /// A reply cut off before its end.
-    CutShort,
+    /// A truncated datagram followed by the full NODATA reply.
+    MalformedThenNoData(Record),
     /// No reply at all, as a server that has stopped answering sends none.
     Silent,
     Referral(Vec<Record>, Vec<Record>),
@@ -281,7 +279,7 @@ fn handle(server: Ipv4Addr, qname: &str, qtype: RecordType) -> Reply {
             _ => Reply::NoData(soa("silent.test.")),
         },
         s if s == BROKEN => match (qname, qtype) {
-            (_, RecordType::NS) => Reply::CutShort,
+            (_, RecordType::NS) => Reply::MalformedThenNoData(soa("broken.test.")),
             ("www.broken.test.", RecordType::A) => {
                 Reply::NonAuthAnswer(vec![a(qname, Ipv4Addr::new(198, 51, 100, 30))])
             }
@@ -317,7 +315,11 @@ fn spawn_fake(socket: tokio::net::UdpSocket, server: Ipv4Addr) {
                         response.answers.extend(records);
                     }
                     Reply::NonAuthAnswer(records) => response.answers.extend(records),
-                    Reply::CutShort => cut_short = true,
+                    Reply::MalformedThenNoData(soa) => {
+                        cut_short = true;
+                        response.metadata.authoritative = true;
+                        response.authorities.push(soa);
+                    }
                     Reply::Silent => silent = true,
                     Reply::Referral(authority, glue) => {
                         response.authorities.extend(authority);
@@ -339,9 +341,16 @@ fn spawn_fake(socket: tokio::net::UdpSocket, server: Ipv4Addr) {
                 // Read and dropped: no reply, and so no ICMP either.
                 continue;
             }
-            let mut bytes = response.to_vec().unwrap();
-            if cut_short {
-                bytes.truncate(bytes.len() - 2);
+            let bytes = response.to_vec().unwrap();
+            // Hickory discards malformed UDP datagrams and keeps waiting
+            // for a valid response to the same request.
+            if cut_short
+                && socket
+                    .send_to(&bytes[..bytes.len() - 2], peer)
+                    .await
+                    .is_err()
+            {
+                return;
             }
             if socket.send_to(&bytes, peer).await.is_err() {
                 return;
@@ -548,7 +557,7 @@ async fn the_lookup_page_reports_the_answer_and_every_query_sent() {
 }
 
 #[tokio::test]
-async fn a_broken_reply_to_an_ns_question_is_not_asked_for_again() {
+async fn a_valid_ns_reply_after_a_malformed_one_is_cached() {
     let (server, _dir) = spawn_recursive().await;
     let base = format!("http://{}/api", server.api_addr);
     let client = reqwest::Client::new();
@@ -571,9 +580,14 @@ async fn a_broken_reply_to_an_ns_question_is_not_asked_for_again() {
     assert_eq!(body["rcode"], "NOERROR", "{body}");
     assert_eq!(body["answers"][0]["data"], "198.51.100.30", "{body}");
     assert_eq!(asked_ns(&body), 1, "{body}");
-    // The answer is not authoritative, so the recursor walks down to the
-    // name again on the next lookup; the broken server is not asked the
-    // same NS question again while its failure is remembered.
+    assert!(
+        body["trace"].as_array().unwrap().iter().any(|step| {
+            step["name"] == "www.broken.test." && step["type"] == "NS" && step["rcode"] == "NOERROR"
+        }),
+        "{body}"
+    );
+    // The A answer is not authoritative, so the recursor walks down to the
+    // name again. The cached NS NODATA reply avoids another NS query.
     for _ in 0..3 {
         let body: serde_json::Value = lookup().await.unwrap().json().await.unwrap();
         assert_eq!(body["rcode"], "NOERROR", "{body}");
