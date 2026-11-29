@@ -406,10 +406,17 @@
   .category-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .category-cell .tag { margin-left: 0; white-space: nowrap; flex: none; }
   .category-select { min-width: 132px; }
-  /* Narrower than the 200px it was: this column is prose that is truncated
-     anyway (the full text is the cell's title), while the Domain column holds
-     an identifier that has to be read, so the width is better spent there. */
-  .evidence { max-width: 160px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* This column is prose that is truncated anyway (the full text is the cell's
+     title), while the Domain column holds an identifier that has to be read,
+     so its share of the width follows the window: 160px when the table is
+     tight around 1254px, widening to the old 200px once there is room. */
+  .evidence {
+    max-width: clamp(160px, calc(15vw - 28px), 200px);
+    font-size: 0.78rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   /* Dotted domain segments offer no break opportunity, so one long name could
      force the whole table to scroll. This cell alone may break inside a
      segment, and the floor stops that permission from collapsing the column
