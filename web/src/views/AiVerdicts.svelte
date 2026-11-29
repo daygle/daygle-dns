@@ -306,11 +306,11 @@
       <tbody>
         {#each rows as r (r.domain)}
           <tr>
-            <td data-label="Domain"><span class="stack-label">Domain</span>
+            <td class="domain-cell"><span class="stack-label">Domain</span>
               <code>{r.domain}</code>{#if r.overridden}<span class="pill ok tag" title="Never auto-blocked by the AI">Exempt</span>{/if}
             </td>
             {#if show('category')}
-            <td data-label="Category"><span class="stack-label">Category</span>
+            <td><span class="stack-label">Category</span>
               {#if isAdmin && categories.length}
                 <div class="category-cell">
                   <select
@@ -339,7 +339,7 @@
             </td>
             {/if}
             {#if show('status')}
-            <td data-label="Status"><span class="stack-label">Status</span>
+            <td><span class="stack-label">Status</span>
               <span
                 class="pill"
                 class:ok={r.status === 'classified'}
@@ -348,15 +348,15 @@
             </td>
             {/if}
             {#if show('confidence')}
-              <td class="num" data-label="Confidence"><span class="stack-label">Confidence</span>
+              <td class="num"><span class="stack-label">Confidence</span>
                 {r.status === 'pending' || !r.category ? '-' : percent(r.confidence)}
               </td>
             {/if}
-            {#if show('seen')}<td class="num" data-label="Seen"><span class="stack-label">Seen</span>{fmt(r.observations)}</td>{/if}
-            {#if show('evidence')}<td class="muted evidence" data-label="Evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>{/if}
-            {#if show('re-check')}<td class="muted nowrap" data-label="Re-Check"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
+            {#if show('seen')}<td class="num"><span class="stack-label">Seen</span>{fmt(r.observations)}</td>{/if}
+            {#if show('evidence')}<td class="muted evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>{/if}
+            {#if show('re-check')}<td class="muted nowrap"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
-              <td class="num">
+              <td class="num actions-cell">
                 {#if r.overridden}
                   <IconButton icon="disallow" label="Unexempt: let the AI block this domain again" onclick={() => setExempt(r.domain, false)} />
                 {:else}
@@ -421,7 +421,7 @@
      force the whole table to scroll. This cell alone may break inside a
      segment, and the floor stops that permission from collapsing the column
      to a sliver at narrower widths. */
-  .verdicts td[data-label="Domain"] {
+  .verdicts td.domain-cell {
     min-inline-size: 9rem;
     overflow-wrap: anywhere;
   }
@@ -429,10 +429,10 @@
      table. Only what this table needs on top of it lives here: prose and domain
      names get their own line instead of being right-aligned in a row. */
   @media (max-width: 640px) {
-    .verdicts td[data-label="Domain"],
-    .verdicts td[data-label="Evidence"] { display: block; }
-    .verdicts td[data-label="Domain"] > .stack-label,
-    .verdicts td[data-label="Evidence"] > .stack-label { display: block; margin-bottom: 2px; }
+    .verdicts td.domain-cell,
+    .verdicts td.evidence { display: block; }
+    .verdicts td.domain-cell > .stack-label,
+    .verdicts td.evidence > .stack-label { display: block; margin-bottom: 2px; }
     .verdicts .category-cell { justify-content: flex-end; }
     .verdicts .category-select { min-width: 0; max-width: 100%; }
   }

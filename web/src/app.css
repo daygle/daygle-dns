@@ -140,8 +140,9 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
    table that has to be scrolled sideways. Each cell carries its column name as
    real text in .stack-label: generated content (::before) is not reliably
    announced, so the name is in the DOM and only shown at this width. The
-   trailing actions cell has no label. Shared by the AI tables so their phone
-   layouts cannot drift apart. */
+   trailing actions cell is marked .actions-cell instead: it has no name and
+   sits on its own line. Shared by the AI tables so their phone layouts cannot
+   drift apart. */
 .stack-label { display: none; }
 @media (max-width: 640px) {
   table.stacked-rows thead { display: none; }
@@ -166,7 +167,7 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
     font-weight: 600;
     flex: 0 0 auto;
   }
-  table.stacked-rows td:not([data-label]) {
+  table.stacked-rows td.actions-cell {
     justify-content: flex-end;
     padding-top: 6px;
   }

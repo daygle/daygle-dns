@@ -211,13 +211,13 @@
           <tbody>
             {#each visibleTrials as t (t.id)}
               <tr>
-                <td class="muted nowrap" data-label="When"><span class="stack-label">When</span>{stampTime(t.created_at, formatDate)}</td>
-                <td class="muted evidence" data-label="Model" title={t.model || 'built in'}><span class="stack-label">Model</span>{t.model || 'built in'}</td>
-                <td class="num" data-label="Threshold" title={t.passed ? '' : t.report?.summary || ''}><span class="stack-label">Threshold</span>
+                <td class="muted nowrap"><span class="stack-label">When</span>{stampTime(t.created_at, formatDate)}</td>
+                <td class="muted evidence" title={t.model || 'built in'}><span class="stack-label">Model</span>{t.model || 'built in'}</td>
+                <td class="num" title={t.passed ? '' : t.report?.summary || ''}><span class="stack-label">Threshold</span>
                   {percent(t.base_threshold)} → {percent(t.candidate)}
                 </td>
-                <td class="num" data-label="Target"><span class="stack-label">Target</span>{percent(t.fpr_target)}</td>
-                <td class="result" data-label="Result"><span class="stack-label">Result</span>
+                <td class="num"><span class="stack-label">Target</span>{percent(t.fpr_target)}</td>
+                <td class="result"><span class="stack-label">Result</span>
                   {#if t.in_force}
                     <span class="pill ok tag">In Force</span>
                   {:else if t.passed}
@@ -232,7 +232,7 @@
                   {/if}
                 </td>
                 {#if isAdmin}
-                  <td class="num">
+                  <td class="num actions-cell">
                     {#if t.in_force}
                       <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Put back the threshold this trial replaced; the model is left alone" onclick={() => rollbackTrial(t)} disabled={!!trialBusy}>
                         {trialBusy === `rollback-${t.id}` ? 'Undoing...' : 'Undo Threshold'}
