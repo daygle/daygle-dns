@@ -666,6 +666,38 @@ impl DnsDispatcher {
         }
     }
 
+    /// Report, once a minute per record, the stored records a zone transfer
+    /// for `zone` leaves out because they cannot be encoded into one DNS
+    /// message, the way [`Self::report_oversized_records`] does for a lookup.
+    fn report_oversized_transfer(&self, zone: &str) {
+        let oversized = match self.catalog.oversized_records_in_zone(zone) {
+            Ok(oversized) => oversized,
+            Err(e) => {
+                warn!(query = %zone, error = %e, "could not list the oversized records of a transfer");
+                return;
+            }
+        };
+        for record in oversized {
+            let key = format!("{} {}", record.name, record.rtype);
+            if !self.first_use_this_minute(OVERSIZED_TRANSFER_USE_NAME, &key) {
+                continue;
+            }
+            warn!(
+                transfer = %zone,
+                name = %record.name,
+                rtype = %record.rtype,
+                "skipping a record that cannot be encoded into one DNS message"
+            );
+            self.log_error(
+                "transfer",
+                format!(
+                    "transfer for {zone} skipped {} {}: it cannot fit in one DNS message",
+                    record.name, record.rtype
+                ),
+            );
+        }
+    }
+
     /// Whether `name`/`rtype` is used for the first time this clock minute
     /// (and so needs a "last used" database write). Past
     /// [`RECORD_USE_CACHE_CAP`] pairs seen within the last two minutes - a
@@ -845,6 +877,11 @@ impl DnsDispatcher {
 
         match self.catalog.transfer_records(qname) {
             Ok(Some((soa, records))) => {
+                // A stored record too large for one DNS message is left out of
+                // the transferred zone (see `served_records`), so the answer
+                // cannot fail on it; report it here, where the transfer would
+                // have carried it.
+                self.report_oversized_transfer(qname);
                 // RFC 5936: the answer must begin and end with the zone SOA.
                 // Over UDP (IXFR only, see above) it is the SOA alone.
                 let answers = if datagram {
@@ -2407,6 +2444,11 @@ const SPLIT_HORIZON_USE_NAME: &str = "@split-horizon";
 /// type half of each key is the record's name and type. "@" cannot start a
 /// host name, so it never collides with a queried name.
 const OVERSIZED_RECORD_USE_NAME: &str = "@oversized-record";
+
+/// The same, for oversized records reported by a zone transfer: its own
+/// namespace, so a lookup that reported a record first does not silence the
+/// transfer report.
+const OVERSIZED_TRANSFER_USE_NAME: &str = "@oversized-transfer";
 
 /// When each (name, type) - or split-horizon entry - was last recorded as
 /// used, by clock minute, and when the map was last swept.

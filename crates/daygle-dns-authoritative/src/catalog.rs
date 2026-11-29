@@ -750,6 +750,20 @@ impl AuthorityCatalog {
         found
     }
 
+    /// The oversized rows of one zone's record table: the records
+    /// [`Self::transfer_records`] leaves out of a transfer for the same reason
+    /// a lookup leaves them out of an answer (see [`served_records`]), so the
+    /// caller can report them. Empty for an unknown or disabled zone.
+    pub fn oversized_records_in_zone(&self, zone_name: &str) -> Result<Vec<OversizedRecord>> {
+        let Some(zone) = self.store.find_zone_by_name(zone_name)? else {
+            return Ok(Vec::new());
+        };
+        if !zone.enabled {
+            return Ok(Vec::new());
+        }
+        Ok(served_records(self.store.list_records(&zone.id)?).1)
+    }
+
     /// Clone out the current split-horizon index (cheap `Arc` bump).
     /// Replace the named networks (built-in and configured) and rebuild the
     /// split-horizon index that refers to them.
@@ -1583,20 +1597,28 @@ fn served_records(records: Vec<DbRecord>) -> (Vec<DbRecord>, Vec<OversizedRecord
     let mut oversized = Vec::new();
     for record in records {
         if served_as_record(&record) {
-            // A row that does not parse is skipped, with a warning, by the
-            // zone builder already.
-            if let Ok(decoded) = record_to_hickory(&record) {
-                if !crate::model::record_fits_a_message(&decoded) {
-                    warn!(
-                        "skipping record {} ({}): it cannot fit in one DNS message",
-                        record.name, record.rtype
-                    );
-                    oversized.push(OversizedRecord {
-                        name: ascii_name(&record.name),
-                        rtype: record.rtype.clone(),
-                    });
-                    continue;
-                }
+            let fits = match record_to_hickory(&record) {
+                Ok(decoded) => crate::model::record_fits_a_message(&decoded),
+                // hickory-proto refuses to parse RDATA larger than a whole DNS
+                // message (TXT data over 65,535 octets), so such a row never
+                // reaches the size check above. Its stored text is at least as
+                // long as the RDATA it would encode to, so content past the
+                // message size cannot be served either: report it like any
+                // other record too large to encode. A row that does not parse
+                // for any other reason is skipped, with a warning, by the zone
+                // builder already.
+                Err(_) => record.content.len() <= crate::model::MAX_RECORD_WIRE_BYTES,
+            };
+            if !fits {
+                warn!(
+                    "skipping record {} ({}): it cannot fit in one DNS message",
+                    record.name, record.rtype
+                );
+                oversized.push(OversizedRecord {
+                    name: ascii_name(&record.name),
+                    rtype: record.rtype.clone(),
+                });
+                continue;
             }
         }
         kept.push(record);
