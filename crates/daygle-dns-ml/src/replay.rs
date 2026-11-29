@@ -304,7 +304,9 @@ impl<'a> ReplayContext<'a> {
             category,
             observations,
             fusion: fused,
-            calibrated: score.calibrated,
+            // Zeroed with the score: `gate_score` prefers the calibrated value,
+            // which otherwise gave a non-threat a non-zero gate score.
+            calibrated: score.calibrated.filter(|_| threat),
             calibration_version: score.calibration_version,
         }
     }
@@ -383,6 +385,33 @@ mod tests {
             auto_block_categories: vec!["phishing".to_string()],
             ..AiSettings::default()
         }
+    }
+
+    /// A reading the gate never treats as a finding scores zero, calibrated or
+    /// not: a map in force must not give it a gate score of its own.
+    #[test]
+    fn a_non_threat_has_no_gate_score_under_a_calibration_map() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        let settings = settings();
+        let map = crate::calibration::CalibrationMap {
+            method: crate::calibration::Method::Isotonic,
+            points: vec![(0.0, 0.6), (1.0, 0.99)],
+            ..crate::calibration::CalibrationMap::identity("model", 0)
+        };
+        assert!(!map.is_identity());
+        let context =
+            ReplayContext::new(&store, &settings, Some(&map), SignalWeights::default()).unwrap();
+        let intel = crate::intel::IntelIndex::default();
+        let now = chrono::Utc::now().timestamp();
+        let info = Verdict {
+            severity: Severity::Info,
+            ..reading(0.8)
+        };
+        let outcome = context.replay("news.example", Some(&info), &intel, now);
+        assert_eq!(outcome.gate_score(), 0.0, "{outcome:?}");
+        let threat = context.replay("phish.example", Some(&reading(0.8)), &intel, now);
+        assert!(threat.gate_score() > 0.8, "{threat:?}");
     }
 
     #[test]
