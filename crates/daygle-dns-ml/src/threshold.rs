@@ -119,16 +119,60 @@ pub const MAX_THRESHOLD: f32 = 1.0;
 pub const GRID_STEP: f32 = 0.005;
 /// Benign names needed on each half before a rate means anything.
 pub const MIN_BENIGN: usize = 20;
+/// The one-sided normal quantile for the confidence a threshold is chosen at:
+/// 1.645 is 95%. A threshold is chosen only when the upper end of that interval
+/// on its false-positive rate, not the observed rate alone, meets the target.
+pub const FPR_CONFIDENCE_Z: f32 = 1.645;
+
+/// The upper end of the one-sided 95% Wilson score interval for a false-positive
+/// rate of `false_positives` in `benign`, or `None` with no benign names.
+///
+/// Zero false positives in 20 benign names is an observed 0%, but only bounds the
+/// true rate at 11.9%: the point estimate alone let a trial lower the block
+/// threshold on evidence far too thin for a 1% target.
+pub fn fpr_upper_bound(false_positives: usize, benign: usize) -> Option<f32> {
+    if benign == 0 {
+        return None;
+    }
+    let n = benign as f64;
+    let p = false_positives as f64 / n;
+    let z = f64::from(FPR_CONFIDENCE_Z);
+    let z2 = z * z;
+    let centre = p + z2 / (2.0 * n);
+    let spread = z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    Some(((centre + spread) / (1.0 + z2 / n)).min(1.0) as f32)
+}
+
+/// The fewest benign tuning names that can choose a threshold for `fpr_target`:
+/// with none of them blocked, the bound is `z² / (n + z²)`. `None` when the
+/// target is zero, which no finite sample can prove.
+pub fn required_tuning_benign(fpr_target: f32) -> Option<usize> {
+    let target = f64::from(fpr_target.clamp(0.0, 0.5));
+    if target <= 0.0 {
+        return None;
+    }
+    let z2 = f64::from(FPR_CONFIDENCE_Z).powi(2);
+    // A hair of slack so a target such as 0.05 (not exact in f32) does not
+    // round the count up past the one the bound accepts.
+    let needed = (z2 * (1.0 - target) / target - 1e-6).ceil().max(0.0) as usize;
+    Some(needed.max(MIN_BENIGN))
+}
 
 #[derive(Debug, Serialize)]
 pub struct Readiness {
     pub tuning_benign: usize,
     pub holdout_benign: usize,
+    /// The floor on either half, whatever the target.
     pub required_benign: usize,
+    /// Benign tuning names the target needs before a threshold can be chosen
+    /// at 95% confidence (see [`required_tuning_benign`]); `None` for a zero
+    /// target.
+    pub required_tuning_benign: Option<usize>,
+    pub required_holdout_benign: usize,
     pub ready: bool,
 }
 
-pub fn readiness(samples: &[Sample]) -> Readiness {
+pub fn readiness(samples: &[Sample], fpr_target: f32) -> Readiness {
     let (holdout, tuning) = samples
         .iter()
         .filter(|sample| sample.threat == Some(false))
@@ -139,11 +183,14 @@ pub fn readiness(samples: &[Sample]) -> Readiness {
                 (holdout, tuning + 1)
             }
         });
+    let required_tuning = required_tuning_benign(fpr_target);
     Readiness {
         tuning_benign: tuning,
         holdout_benign: holdout,
         required_benign: MIN_BENIGN,
-        ready: tuning >= MIN_BENIGN && holdout >= MIN_BENIGN,
+        required_tuning_benign: required_tuning,
+        required_holdout_benign: MIN_BENIGN,
+        ready: required_tuning.is_some_and(|required| tuning >= required) && holdout >= MIN_BENIGN,
     }
 }
 /// One name in this many is held out, by registrable-domain hash: a whole
@@ -329,6 +376,10 @@ pub struct Side {
     pub false_positives: usize,
     /// False positives over benign names; `None` when there are none.
     pub fpr: Option<f32>,
+    /// The upper end of the one-sided 95% interval on `fpr` (see
+    /// [`fpr_upper_bound`]). Absent from reports stored before it existed.
+    #[serde(default)]
+    pub fpr_upper: Option<f32>,
     pub threats: usize,
     pub caught: usize,
     /// Threats at or above the threshold over threats; `None` when there are
@@ -394,11 +445,24 @@ pub fn run(samples: &[Sample], fpr_target: f32, base_threshold: f32) -> Report {
         ),
         None => (
             false,
-            format!(
-                "No threshold from {MIN_THRESHOLD:.2} to {MAX_THRESHOLD:.2} kept the false-positive \
-                 rate at or under {:.1}% on the tuning half.",
-                fpr_target * 100.0
-            ),
+            match required_tuning_benign(fpr_target) {
+                Some(required) if tuning_side.benign < required => format!(
+                    "No threshold from {MIN_THRESHOLD:.2} to {MAX_THRESHOLD:.2} could be shown to keep \
+                     the false-positive rate at or under {:.1}% with 95% confidence: the tuning half \
+                     has {} benign name(s), and that target needs at least {required} with none \
+                     blocked. Nothing was chosen.",
+                    fpr_target * 100.0,
+                    tuning_side.benign
+                ),
+                Some(_) => format!(
+                    "No threshold from {MIN_THRESHOLD:.2} to {MAX_THRESHOLD:.2} kept the false-positive \
+                     rate at or under {:.1}% on the tuning half with 95% confidence.",
+                    fpr_target * 100.0
+                ),
+                None => "A 0% false-positive target cannot be shown with any finite sample. \
+                         Nothing was chosen."
+                    .to_string(),
+            },
         ),
         Some(candidate) if !holdout_side.enough_benign => (
             false,
@@ -525,7 +589,9 @@ fn temporal_report(samples: &[Sample], candidate: Option<f32>) -> Option<Tempora
 }
 
 /// The lowest threshold whose tuning-half false-positive rate meets the
-/// target: it catches the most threats the budget allows.
+/// target at 95% confidence (the upper end of the interval, not the observed
+/// rate): it catches the most threats the budget allows on evidence that
+/// supports it.
 fn choose(tuning: &[&Sample], fpr_target: f32) -> Option<f32> {
     let benign = tuning.iter().filter(|s| s.benign() == Some(true)).count();
     if benign < MIN_BENIGN {
@@ -538,7 +604,7 @@ fn choose(tuning: &[&Sample], fpr_target: f32) -> Option<f32> {
             .iter()
             .filter(|s| s.benign() == Some(true) && s.blocks_at(threshold))
             .count();
-        if false_positives as f32 / benign as f32 <= fpr_target {
+        if fpr_upper_bound(false_positives, benign).is_some_and(|upper| upper <= fpr_target) {
             return Some((threshold * 1000.0).round() / 1000.0);
         }
     }
@@ -566,6 +632,7 @@ fn side(samples: &[&Sample], candidate: Option<f32>) -> Side {
         benign,
         false_positives,
         fpr: (benign > 0).then(|| false_positives as f32 / benign as f32),
+        fpr_upper: fpr_upper_bound(false_positives, benign),
         threats,
         caught,
         recall: (threats > 0).then(|| caught as f32 / threats as f32),
@@ -756,7 +823,9 @@ mod tests {
 
     #[test]
     fn replay_tunes_calibration_and_threshold_on_separate_splits() {
-        let samples = (0..400)
+        // 400 benign names: enough tuning names for the default 1% target at
+        // 95% confidence (268).
+        let samples = (0..800)
             .map(|i| {
                 let threat = i % 2 == 0;
                 sample(
@@ -846,7 +915,7 @@ mod tests {
         let mut samples = Vec::new();
         let mut benign = 0;
         let mut i = 0;
-        while benign < 120 {
+        while benign < 400 {
             let domain = format!("site{i}.example");
             i += 1;
             samples.push(sample(&domain, 0.30, Group::Established, Some(false)));
@@ -866,15 +935,14 @@ mod tests {
         assert_eq!(report.holdout.fpr, Some(0.0));
         assert_eq!(report.tuning.recall, Some(1.0));
 
-        // One held-out benign name just above 0.5 breaks the held-out rate,
-        // and with it the pass - even though the tuning half is unchanged.
+        // Held-out benign names just above 0.5 break the held-out rate, and
+        // with it the pass - even though the tuning half is unchanged.
         let mut leaky = samples.clone();
-        let victim = leaky
-            .iter()
-            .find(|s| s.benign() == Some(true) && held_out(&s.domain))
-            .map(|s| s.domain.clone())
-            .expect("a held-out benign name");
-        for s in leaky.iter_mut().filter(|s| s.domain == victim) {
+        for s in leaky
+            .iter_mut()
+            .filter(|s| s.benign() == Some(true) && held_out(&s.domain))
+            .take(5)
+        {
             s.score = 0.7;
         }
         let report = run(&leaky, 0.02, 0.99);
@@ -886,6 +954,91 @@ mod tests {
             "{}",
             report.summary
         );
+    }
+
+    #[test]
+    fn the_bound_matches_the_wilson_interval() {
+        // No false positives in 20 benign names rules out only rates above ~11.9%.
+        let thin = fpr_upper_bound(0, 20).unwrap();
+        assert!((thin - 0.1192).abs() < 0.001, "{thin}");
+        assert!(fpr_upper_bound(0, 268).unwrap() <= 0.01);
+        assert!(fpr_upper_bound(0, 267).unwrap() > 0.01);
+        // One blocked name in 268 is an observed 0.37%, but its bound is about
+        // 1.66%: well past a 1% target.
+        let one = fpr_upper_bound(1, 268).unwrap();
+        assert!((one - 0.0166).abs() < 0.0005, "{one}");
+        assert_eq!(fpr_upper_bound(0, 0), None);
+        assert_eq!(fpr_upper_bound(5, 5), Some(1.0));
+    }
+
+    #[test]
+    fn the_target_sets_how_many_benign_names_a_trial_needs() {
+        assert_eq!(required_tuning_benign(0.01), Some(268));
+        assert_eq!(required_tuning_benign(0.05), Some(52));
+        assert_eq!(required_tuning_benign(0.5), Some(MIN_BENIGN));
+        assert_eq!(required_tuning_benign(0.0), None);
+        // Each count is exactly the smallest the bound accepts.
+        for target in [0.01_f32, 0.02, 0.05, 0.1] {
+            let n = required_tuning_benign(target).unwrap();
+            assert!(fpr_upper_bound(0, n).unwrap() <= target, "{target} {n}");
+            if n > MIN_BENIGN {
+                assert!(fpr_upper_bound(0, n - 1).unwrap() > target, "{target} {n}");
+            }
+        }
+    }
+
+    /// Forty benign tuning names and no false positives is an observed 0%, which
+    /// the point estimate accepted for a 1% target. At 95% confidence it is not
+    /// enough, so nothing is chosen and the threshold stays where it is.
+    #[test]
+    fn thin_evidence_cannot_lower_the_threshold() {
+        let mut samples = Vec::new();
+        let mut i = 0;
+        let mut benign = 0;
+        while benign < 40 {
+            let domain = format!("quiet{i}.example");
+            i += 1;
+            if held_out(&domain) {
+                continue;
+            }
+            samples.push(sample(&domain, 0.30, Group::Established, Some(false)));
+            benign += 1;
+        }
+        let mut held = 0;
+        while held < 30 {
+            let domain = format!("held{i}.example");
+            i += 1;
+            if !held_out(&domain) {
+                continue;
+            }
+            samples.push(sample(&domain, 0.30, Group::Established, Some(false)));
+            held += 1;
+        }
+        for n in 0..10 {
+            samples.push(sample(
+                &format!("bad{n}.example"),
+                0.95,
+                Group::Confirmed,
+                Some(true),
+            ));
+        }
+        let report = run(&samples, 0.01, 0.99);
+        assert_eq!(report.candidate, None);
+        assert!(!report.passed);
+        assert_eq!(report.tuning.fpr, Some(0.0));
+        assert!(report.tuning.fpr_upper.unwrap() > 0.01);
+        assert!(
+            report.summary.contains("95% confidence"),
+            "{}",
+            report.summary
+        );
+        assert!(report.summary.contains("268"), "{}", report.summary);
+
+        let strict = readiness(&samples, 0.01);
+        assert_eq!(strict.required_tuning_benign, Some(268));
+        assert!(!strict.ready);
+        // A looser target that 40 names can support is ready.
+        assert!(readiness(&samples, 0.1).ready);
     }
 
     #[test]

@@ -125,8 +125,8 @@
     </div>
     <p class="muted help" style="margin: 0 0 10px">
       A trial proposes the lowest threshold that meets the {percent(threshold.fpr_target)}
-      false-positive target on the tuning set, then checks it on a separate
-      validation set. Only Apply Threshold changes the active cutoff.
+      false-positive target on the tuning set with 95% confidence, then checks it
+      on a separate validation set. Only Apply Threshold changes the active cutoff.
     </p>
     <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
       <span class="muted small">
@@ -145,8 +145,8 @@
           {threshold.readiness.ready ? 'Ready to Run' : 'Insufficient Evidence'}
         </span>
         <span class="muted small">
-          Benign domains • Tuning {fmt(threshold.readiness.tuning_benign)} of {fmt(threshold.readiness.required_benign)} minimum
-          • Validation {fmt(threshold.readiness.holdout_benign)} of {fmt(threshold.readiness.required_benign)} minimum
+          Benign domains • Tuning {fmt(threshold.readiness.tuning_benign)} of {threshold.readiness.required_tuning_benign === null ? 'unreachable (0% target)' : `${fmt(threshold.readiness.required_tuning_benign ?? threshold.readiness.required_benign)} minimum`}
+          • Validation {fmt(threshold.readiness.holdout_benign)} of {fmt(threshold.readiness.required_holdout_benign ?? threshold.readiness.required_benign)} minimum
         </span>
       </div>
     {/if}

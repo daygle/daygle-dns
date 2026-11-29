@@ -908,7 +908,10 @@ impl AiEngine {
         let settings = self.settings.load_full();
         let verified = self.store.threshold_verified_domains()?;
         let samples = self.threshold_samples(&settings, &verified, false)?;
-        Ok((threshold::readiness(&samples), verified))
+        Ok((
+            threshold::readiness(&samples, settings.threshold_fpr_target),
+            verified,
+        ))
     }
 
     pub fn add_threshold_verified_domains(&self, domains: &[String], threat: bool) -> Result<()> {

@@ -494,7 +494,9 @@ mod tests {
         let settings = settings();
         let intel = crate::intel::IntelIndex::default();
         let now = chrono::Utc::now().timestamp();
-        let domains: Vec<_> = (0..400)
+        // 400 benign names: enough tuning names for the default 1% target at
+        // 95% confidence (268).
+        let domains: Vec<_> = (0..800)
             .map(|i| (format!("review-{i}.example"), i % 2 == 0))
             .collect();
         for (domain, threat) in &domains {

@@ -291,8 +291,19 @@ with available stored evidence, without fetching or visiting the imported names.
 (`POST /api/ai/threshold/trial`, or **Run Trial** on the AI → Tuning tab)
 replays the scanner's scored verdicts and any verified domains. It picks the
 lowest threshold whose false-positive rate on labelled benign names meets
-`ai.threshold_fpr_target` (1% by default), then checks that threshold on the
-held-out set, about one fifth of the evidence. Hashing the registrable domain
+`ai.threshold_fpr_target` (1% by default) with 95% confidence, then checks
+that threshold on the held-out set, about one fifth of the evidence.
+
+The confidence is a one-sided Wilson score bound: the upper end of the
+interval on the tuning set's false-positive rate has to meet the target, not
+the observed rate alone. Without it, no false positives among 20 benign names
+counted as 0% and could lower the threshold, although that evidence only rules
+out rates above about 12%. With none blocked, the 1% default needs at least
+268 benign names in the tuning set and a 5% target needs 52; each one blocked
+needs more. The held-out set still needs 20 benign names and an observed rate
+within the target. A 0% target cannot be shown with any finite sample, so it
+never chooses a threshold. Scheduled retraining uses the same rule before a
+candidate's threshold can go live. Hashing the registrable domain
 keeps related hostnames on the same side of the split across runs.
 
 The threshold is chosen by false positives, never by overall accuracy: a

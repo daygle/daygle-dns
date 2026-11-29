@@ -1063,15 +1063,24 @@ async fn verified_threshold_evidence_updates_readiness_without_writing_live_verd
     let before = json(state.clone(), status_path).await;
     assert_eq!(before["readiness"]["ready"], false);
     assert_eq!(before["readiness"]["required_benign"], 20);
+    // The 1% default target needs 268 benign tuning names at 95% confidence.
+    assert_eq!(before["readiness"]["required_tuning_benign"], 268);
+    assert_eq!(before["readiness"]["required_holdout_benign"], 20);
 
-    let domains: Vec<_> = [false, true]
+    let domains: Vec<_> = [(false, 268), (true, 20)]
         .into_iter()
-        .flat_map(|held| {
-            (0..250)
+        .flat_map(|(held, count)| {
+            (0..2_000)
                 .map(|i| format!("reviewed-{i}.example"))
                 .filter(move |name| daygle_dns_ml::threshold::held_out(name) == held)
-                .take(20)
+                .take(count)
         })
+        .collect();
+    // Twenty on each side was enough before the bound, and is not now.
+    let thin: Vec<_> = domains[..20]
+        .iter()
+        .chain(&domains[268..])
+        .cloned()
         .collect();
     let (code, _, body) = call(
         state.clone(),
@@ -1087,13 +1096,26 @@ async fn verified_threshold_evidence_updates_readiness_without_writing_live_verd
         state.clone(),
         "POST",
         path,
+        Some(serde_json::json!({"domains": thin, "threat": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    let not_yet = json(state.clone(), status_path).await;
+    assert_eq!(not_yet["readiness"]["tuning_benign"], 20);
+    assert_eq!(not_yet["readiness"]["holdout_benign"], 20);
+    assert_eq!(not_yet["readiness"]["ready"], false);
+
+    let (code, _, body) = call(
+        state.clone(),
+        "POST",
+        path,
         Some(serde_json::json!({"domains": domains, "threat": false})),
     )
     .await;
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     let ready = json(state.clone(), status_path).await;
     assert_eq!(ready["readiness"]["ready"], true);
-    assert_eq!(ready["readiness"]["tuning_benign"], 20);
+    assert_eq!(ready["readiness"]["tuning_benign"], 268);
     assert_eq!(ready["readiness"]["holdout_benign"], 20);
 
     let (code, _, body) = call(state.clone(), "POST", "/api/ai/threshold/trial", None).await;
@@ -1114,7 +1136,7 @@ async fn verified_threshold_evidence_updates_readiness_without_writing_live_verd
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     let after = json(state, status_path).await;
     assert_eq!(after["readiness"]["ready"], false);
-    assert_eq!(after["verified_domains"].as_array().unwrap().len(), 39);
+    assert_eq!(after["verified_domains"].as_array().unwrap().len(), 287);
     assert_eq!(after["block_threshold"], before["block_threshold"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
