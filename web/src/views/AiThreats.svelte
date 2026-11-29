@@ -623,7 +623,7 @@
       {#if threshold.readiness}
         <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px" aria-live="polite">
           <span class="pill" class:ok={threshold.readiness.ready}>
-            {threshold.readiness.ready ? 'Ready to run' : 'Insufficient evidence'}
+            {threshold.readiness.ready ? 'Ready to run' : 'Insufficient Evidence'}
           </span>
           <span class="muted small">
             Benign domains • Tuning {fmt(threshold.readiness.tuning_benign)} of {fmt(threshold.readiness.required_benign)} minimum
@@ -701,7 +701,7 @@
                     {:else if t.passed}
                       <span class="pill" title="Passed on the validation set; not applied">Passed</span>
                     {:else if insufficientEvidence(t)}
-                      <span class="pill" title={t.report?.summary}>Insufficient evidence</span>
+                      <span class="pill" title={t.report?.summary}>Insufficient Evidence</span>
                     {:else}
                       <span class="pill err" title={t.report?.summary || 'Did not meet the target on the validation set'}>Failed</span>
                     {/if}
