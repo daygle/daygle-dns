@@ -695,7 +695,7 @@
                     {percent(t.base_threshold)} → {percent(t.candidate)}
                   </td>
                   <td class="num">{percent(t.fpr_target)}</td>
-                  <td>
+                  <td class="result">
                     {#if t.in_force}
                       <span class="pill ok tag">In Force</span>
                     {:else if t.passed}
@@ -1031,6 +1031,10 @@
   .check { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; }
   .check input { width: auto; }
   .nowrap { white-space: nowrap; }
+  /* A verdict pill is one token, never two lines: the Result column narrows
+     when the sidebar is open, and "Insufficient Evidence" wrapped inside
+     the pill's own border. The table scrolls instead (see .table-wrap). */
+  .result .pill { white-space: nowrap; }
   .tag { margin-left: 6px; }
   /* Wide enough for two or three chips a line: left to the table's own
      layout the column collapsed and every chip took a row of its own. */
