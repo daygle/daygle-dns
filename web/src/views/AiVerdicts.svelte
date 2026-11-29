@@ -290,7 +290,7 @@
       threat, any other label stops the AI blocking it as one.
     </p>
     <div class="table-wrap">
-    <table>
+    <table class="verdicts">
       <thead>
         <tr>
           <th>Domain</th>
@@ -306,11 +306,11 @@
       <tbody>
         {#each rows as r (r.domain)}
           <tr>
-            <td>
+            <td data-label="Domain">
               <code>{r.domain}</code>{#if r.overridden}<span class="pill ok tag" title="Never auto-blocked by the AI">Exempt</span>{/if}
             </td>
             {#if show('category')}
-            <td>
+            <td data-label="Category">
               {#if isAdmin && categories.length}
                 <div class="category-cell">
                   <select
@@ -339,7 +339,7 @@
             </td>
             {/if}
             {#if show('status')}
-            <td>
+            <td data-label="Status">
               <span
                 class="pill"
                 class:ok={r.status === 'classified'}
@@ -348,13 +348,13 @@
             </td>
             {/if}
             {#if show('confidence')}
-              <td class="num">
+              <td class="num" data-label="Confidence">
                 {r.status === 'pending' || !r.category ? '-' : percent(r.confidence)}
               </td>
             {/if}
-            {#if show('seen')}<td class="num">{fmt(r.observations)}</td>{/if}
-            {#if show('evidence')}<td class="muted evidence" title={r.evidence}>{r.evidence || '-'}</td>{/if}
-            {#if show('re-check')}<td class="muted nowrap">{stampTime(r.expires_at, formatDate)}</td>{/if}
+            {#if show('seen')}<td class="num" data-label="Seen">{fmt(r.observations)}</td>{/if}
+            {#if show('evidence')}<td class="muted evidence" data-label="Evidence" title={r.evidence}>{r.evidence || '-'}</td>{/if}
+            {#if show('re-check')}<td class="muted nowrap" data-label="Re-Check">{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
               <td class="num">
                 {#if r.overridden}
@@ -406,4 +406,48 @@
   .category-cell .tag { margin-left: 0; white-space: nowrap; flex: none; }
   .category-select { min-width: 132px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A phone gets one labelled block per classification instead of a table that
+     has to be scrolled sideways; every column stays visible. Prose and domain
+     names get their own line rather than being right-aligned in a row. */
+  @media (max-width: 640px) {
+    .verdicts thead { display: none; }
+    .verdicts tr {
+      display: block;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .verdicts tr:last-child { border-bottom: none; }
+    .verdicts td {
+      display: flex;
+      gap: 12px;
+      justify-content: space-between;
+      /* Top-aligned: the category cell wraps to two lines when it also holds
+         the relabel pills, and the label should stay on the first. */
+      align-items: flex-start;
+      border: none;
+      padding: 3px 0;
+    }
+    .verdicts td::before {
+      content: attr(data-label);
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      flex: 0 0 auto;
+    }
+    .verdicts td[data-label="Domain"],
+    .verdicts td[data-label="Evidence"] { display: block; }
+    .verdicts td[data-label="Domain"]::before,
+    .verdicts td[data-label="Evidence"]::before { display: block; margin-bottom: 2px; }
+    .verdicts td[data-label="Domain"] code { overflow-wrap: anywhere; }
+    /* The actions cell has no label: its button sits on its own line. */
+    .verdicts td:not([data-label]) {
+      justify-content: flex-end;
+      padding-top: 6px;
+    }
+    .verdicts td:not([data-label])::before { content: none; }
+    .verdicts .nowrap { white-space: normal; }
+    .verdicts .evidence { max-width: none; white-space: normal; overflow: visible; }
+    .verdicts .category-cell { flex-wrap: wrap; justify-content: flex-end; }
+    .verdicts .category-select { min-width: 0; max-width: 100%; }
+  }
 </style>
