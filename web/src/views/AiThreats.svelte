@@ -810,10 +810,10 @@
   dl.signals dt, dl.signals dd { margin: 0; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .detected-threats-table .evidence { min-inline-size: 5rem; max-inline-size: 11rem; white-space: normal; }
-  /* A phone gets one labelled block per threat (.stacked-rows in app.css)
-     instead of twelve columns to scroll through. The domain and the two prose
-     columns take a full line, so nothing has to break mid-word. */
-  @media (max-width: 640px) {
+  /* A narrow window gets one labelled block per threat (.stacked-rows in
+     app.css) instead of twelve columns to scroll through. The domain and the
+     two prose columns take a full line, so nothing has to break mid-word. */
+  @media (max-width: 1000px) {
     .detected-threats-table td.threat-domain,
     .detected-threats-table td.evidence { display: block; }
     .detected-threats-table td.threat-domain > .stack-label,
@@ -827,16 +827,5 @@
     .detected-threats-table td.signals-cell { display: block; }
     .detected-threats-table td.signals-cell > .stack-label { display: block; margin-bottom: 2px; }
     .detected-threats-table .signals-cell .tag { white-space: nowrap; }
-  }
-  /* Between the two, the table still scrolls sideways; keep the domain in view
-     so the rest of a row can be read against it. */
-  @media (min-width: 641px) and (max-width: 900px) {
-    .detected-threats-table th:first-child,
-    .detected-threats-table td:first-child {
-      position: sticky;
-      left: 0;
-      background: var(--panel);
-      box-shadow: inset -1px 0 0 var(--border);
-    }
   }
 </style>

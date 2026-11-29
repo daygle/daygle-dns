@@ -529,7 +529,7 @@
     border-radius: 8px;
     padding: 8px 10px;
   }
-  @media (max-width: 640px) {
+  @media (max-width: 1000px) {
     .form-grid { grid-template-columns: 1fr; }
     /* In a stacked row the URL gets the line to itself, so it wraps instead of
        being cut off or widening the block. */
