@@ -357,7 +357,9 @@ mod tests {
         let mut records = vec![
             record(
                 "version.catalog.example.",
-                RData::TXT(TXT::new(vec!["2".into()])),
+                RData::TXT(
+                    TXT::try_new(vec![b"2".to_vec()].into_iter()).expect("a TXT chunk fits"),
+                ),
             ),
             record("a1.zones.catalog.example.", ptr("One.Example.")),
             record("b2.zones.catalog.example.", ptr("two.example.")),
@@ -374,7 +376,7 @@ mod tests {
         );
         records[0] = record(
             "version.catalog.example.",
-            RData::TXT(TXT::new(vec!["1".into()])),
+            RData::TXT(TXT::try_new(vec![b"1".to_vec()].into_iter()).expect("a TXT chunk fits")),
         );
         assert!(catalog_members(&apex, &records).is_err());
         records.remove(0);

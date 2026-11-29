@@ -2,8 +2,8 @@
 
 Patched copies of two [hickory-dns](https://github.com/hickory-dns/hickory-dns)
 crates, wired in through `[patch.crates-io]` in the workspace `Cargo.toml`.
-Each started as the unmodified crates.io release (`hickory-resolver` 0.26.3,
-`hickory-net` 0.26.3, MIT OR Apache-2.0); the commit that added this directory
+Each started as the unmodified crates.io release (`hickory-resolver` 0.26.4,
+`hickory-net` 0.26.4, MIT OR Apache-2.0); the commit that added this directory
 holds them exactly as published, so `git diff` against it shows every change.
 
 The changes are in hickory's recursor and DNSSEC validator, which Daygle DNS
@@ -89,19 +89,22 @@ All are worth offering upstream.
    `an_ns_nodata_with_a_short_soa_minimum_is_not_asked_again` and the
    `recursive_lame_servers` tests.
 
-7. **No deprecation warnings on newer toolchains** (`hickory-resolver`
-   `name_server.rs`, `recursor/handle.rs`). Newer Rust renamed
-   `fetch_update` to `try_update`; the two calls keep the old name, which
-   still builds on the minimum supported Rust (1.95), under
-   `#[allow(deprecated)]`. Drop this once upstream switches.
+7. **No deprecation warnings on newer toolchains** - *adopted upstream,
+   nothing to re-apply.* Newer Rust renamed `fetch_update` to `try_update`;
+   the local change kept the old name (it still builds on the minimum
+   supported Rust, 1.95) under `#[allow(deprecated)]`. 0.26.4 wraps both
+   calls in `#[expect(deprecated)]` itself, so the 0.26.4 re-vendor dropped
+   the local copy.
 
-8. **DS validation skips cuts already being checked in the same chain**
-   (`hickory-net` `dnssec/mod.rs`). An unsigned SOA in a DS denial can cause
-   the validator to ask for the same DS while checking that SOA. The zone-cut
-   search now skips active DS lookups in its validation chain and looks for
-   independent proof at a higher cut. A positive DS or an unproven denial
-   still cannot establish an insecure delegation. Covered by
-   `a_ds_denial_does_not_reenter_its_own_validation`.
+8. **DS validation asks each cut once per lookup** (`hickory-net`
+   `dnssec/mod.rs`). An unsigned SOA in a DS denial can cause the validator to
+   ask for the same DS while checking that SOA. 0.26.4 asks the same cut a
+   second time when it verifies the denial's own response, so each lookup now
+   records the cuts it has asked about and the answer given, and answers a
+   repeat from that record. The zone-cut search still skips a cut whose
+   lookup is in progress and looks for independent proof at a higher cut. A
+   positive DS or an unproven denial still cannot establish an insecure
+   delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`.
 
 9. **Validate independent record sets in a top-level response concurrently**
    (`hickory-net` `dnssec/mod.rs`). A long CNAME chain can cross several

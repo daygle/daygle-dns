@@ -102,7 +102,9 @@ async fn a_secondary_lookup_skips_a_record_it_cannot_encode() {
     let big = Record::from_rdata(
         Name::from_utf8("big.sec.test.").unwrap(),
         300,
-        RData::TXT(TXT::new(strings)),
+        RData::TXT(
+            TXT::try_new(strings.into_iter().map(String::into_bytes)).expect("a TXT chunk fits"),
+        ),
     );
     store
         .set_transfer_data(&zone.id, &stored_transfer(&[soa, www, big]))

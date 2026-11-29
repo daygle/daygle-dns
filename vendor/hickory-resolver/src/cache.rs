@@ -69,6 +69,7 @@ impl ResponseCache {
         let (ttl, result) = match result {
             Ok(mut message) => {
                 let ttl = self.clamp_positive_ttls(query.query_type(), &mut message);
+                message.edns = None;
                 (ttl, Ok(message))
             }
             Err(NetError::Dns(DnsError::NoRecordsFound(no_records))) => {
@@ -1105,7 +1106,7 @@ mod tests {
         message_a.add_answer(Record::from_rdata(name.clone(), 1, rdata_a.clone()));
 
         let query_txt = Query::query(name.clone(), RecordType::TXT);
-        let rdata_txt = RData::TXT(TXT::new(vec!["data".to_string()]));
+        let rdata_txt = RData::TXT(TXT::try_from("data".to_owned()).unwrap());
         let mut message_txt = Message::response(0, OpCode::Query);
         message_txt.add_answer(Record::from_rdata(name.clone(), 1, rdata_txt.clone()));
 

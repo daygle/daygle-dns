@@ -144,7 +144,12 @@ mod tests {
 
     #[test]
     fn limits_payloads() {
-        let txt = |len: usize| record(RData::TXT(TXT::new(vec!["a".repeat(len)])));
+        let txt = |len: usize| {
+            record(RData::TXT(
+                TXT::try_new(vec!["a".repeat(len).into_bytes()].into_iter())
+                    .expect("a TXT chunk fits"),
+            ))
+        };
         assert_eq!(oversized_payload(&[txt(200), txt(200)]), None);
         assert_eq!(
             oversized_payload(&[txt(250), txt(250), txt(250), txt(250), txt(250)]).as_deref(),

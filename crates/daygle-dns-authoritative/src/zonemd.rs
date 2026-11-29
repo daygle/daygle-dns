@@ -433,7 +433,9 @@ mod tests {
         Record::from_rdata(
             name(owner),
             ttl,
-            RData::TXT(TXT::new(vec![text.to_string()])),
+            RData::TXT(
+                TXT::try_new(vec![text.as_bytes().to_vec()].into_iter()).expect("a TXT chunk fits"),
+            ),
         )
     }
 

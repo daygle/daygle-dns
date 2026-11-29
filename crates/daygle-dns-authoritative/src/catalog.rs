@@ -1559,7 +1559,7 @@ fn catalog_zone_rrsets(
         Record::from_rdata(
             at("version")?,
             0,
-            RData::TXT(TXT::new(vec!["2".to_string()])),
+            RData::TXT(TXT::try_new(vec![b"2".to_vec()].into_iter()).expect("a TXT chunk fits")),
         ),
     ];
     for record in records {
