@@ -6,18 +6,21 @@
 // between width all reach the right answer, and none of them can leave a table
 // scrolling sideways in a card too small for its columns.
 //
-// Measuring means briefly laying the table out as a table: the stacked rules
-// are removed for the read and put straight back, in the same frame, so the
-// browser never paints the intermediate layout.
+// Every pass runs synchronously in the task that caused it: the first one while
+// the app is still being mounted, later ones from MutationObserver and
+// ResizeObserver callbacks, which the browser runs before it paints. A table
+// therefore never appears as a wide table and then becomes blocks.
+//
+// Measuring means laying the tables out as tables for the read, then putting
+// the classes back before anything is painted, and doing all the reads together
+// so the pass costs one layout rather than one per table.
 
 const CLASS = 'is-stacked';
 
 const tracked = new Set();
-// Wraps whose width decides the answer, so a card that changes size (the nav
-// docking, a window drag, a column being hidden) is noticed even when the
-// window itself does not resize.
-const resize = new ResizeObserver(() => schedule());
-const queued = { collect: false, update: false };
+// The width each card had at the last look, so a card whose height alone
+// changed (because a table just became blocks) does not start another pass.
+const cardWidths = new WeakMap();
 
 // The card the table is expected to fit into: its scroll container when it has
 // one, otherwise whatever it sits in.
@@ -25,65 +28,65 @@ function box(table) {
   return table.closest('.table-wrap') ?? table.parentElement;
 }
 
-// The width the table needs with its own layout in force.
-function needed(table) {
-  const stacked = table.classList.contains(CLASS);
-  if (stacked) table.classList.remove(CLASS);
-  const width = table.scrollWidth;
-  if (stacked) table.classList.add(CLASS);
-  return width;
-}
-
-function update(table) {
-  const card = box(table);
-  const available = card?.clientWidth ?? 0;
-  // A table in a closed dialog or a hidden tab has no width to measure
-  // against; the next pass after it is shown decides.
-  if (!available) return;
-  // One pixel of slack: sub-pixel rounding should not flip a table that fits.
-  const wants = needed(table) > available + 1;
-  if (wants !== table.classList.contains(CLASS)) table.classList.toggle(CLASS, wants);
-}
-
-function run() {
-  queued.update = false;
+function refresh() {
+  const list = [];
   for (const table of tracked) {
-    if (!table.isConnected) {
-      tracked.delete(table);
-      continue;
-    }
-    update(table);
+    if (table.isConnected) list.push(table);
+    else tracked.delete(table);
   }
-}
+  if (!list.length) return;
 
-function schedule() {
-  if (queued.update) return;
-  queued.update = true;
-  requestAnimationFrame(run);
+  const stacked = list.map((table) => table.classList.contains(CLASS));
+  list.forEach((table, i) => {
+    if (stacked[i]) table.classList.remove(CLASS);
+  });
+  const needed = list.map((table) => table.scrollWidth);
+  const available = list.map((table) => box(table)?.clientWidth ?? 0);
+  list.forEach((table, i) => {
+    if (stacked[i]) table.classList.add(CLASS);
+    // A table in a closed dialog or a hidden tab has no width to measure
+    // against; the pass after it is shown decides.
+    if (!available[i]) return;
+    // One pixel of slack: sub-pixel rounding should not flip a table that fits.
+    const wants = needed[i] > available[i] + 1;
+    if (wants !== table.classList.contains(CLASS)) table.classList.toggle(CLASS, wants);
+  });
 }
 
 function collect() {
-  queued.collect = false;
   for (const table of document.querySelectorAll('table.stacked-rows')) {
     if (tracked.has(table)) continue;
     tracked.add(table);
     const card = box(table);
     if (card) resize.observe(card);
   }
-  schedule();
+  refresh();
 }
 
-function scheduleCollect() {
-  if (queued.collect) return;
-  queued.collect = true;
-  requestAnimationFrame(collect);
-}
+// Cards change width when the nav docks, the window is dragged or a column is
+// hidden - not only when the window resizes.
+const resize = new ResizeObserver((entries) => {
+  let changed = false;
+  for (const entry of entries) {
+    const width = entry.contentRect.width;
+    if (cardWidths.get(entry.target) !== width) {
+      cardWidths.set(entry.target, width);
+      changed = true;
+    }
+  }
+  if (changed) refresh();
+});
 
 // Tables come and go with the page being viewed and with filters, columns and
-// rows changing, so the set is kept current rather than gathered once.
+// rows changing; the callback runs before the paint that would show them.
+const mutations = new MutationObserver(collect);
+
 export function autoStackTables() {
   const root = document.getElementById('app') ?? document.body;
-  new MutationObserver(scheduleCollect).observe(root, { childList: true, subtree: true });
-  window.addEventListener('resize', schedule);
   collect();
+  mutations.observe(root, { childList: true, subtree: true });
+  window.addEventListener('resize', refresh);
+  // A web font finishing late changes column widths without any DOM change to
+  // notice.
+  document.fonts?.ready.then(refresh);
 }
