@@ -475,7 +475,7 @@
       <span class="muted">{testResult.reason}</span>
       {#if testResult.ai_mode}
         <span class="muted ai-note">
-          AI threat blocking: {testResult.ai_mode === 'enforce' ? 'Enforce' : 'Record only'}
+          AI threat blocking: {testResult.ai_mode === 'enforce' ? 'Enforce' : 'Record Only'}
           {testResult.ai_group ? `(group "${testResult.ai_group}")` : '(global mode)'}
         </span>
       {/if}

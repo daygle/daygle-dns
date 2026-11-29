@@ -415,7 +415,7 @@
       <tbody>
         <tr>
           <td>Installed Version</td>
-          <td>{llm.version || (llm.service.installed ? 'Installed, not answering' : 'Not installed')}</td>
+          <td>{llm.version || (llm.service.installed ? 'Installed, Not Answering' : 'Not Installed')}</td>
         </tr>
         <tr>
           <td>Newest Version</td>

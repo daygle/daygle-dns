@@ -270,7 +270,7 @@
   <div class="card update-available">
     <div class="spread">
       <div>
-        <strong>Update available</strong>
+        <strong>Update Available</strong>
         <p class="muted small" style="margin: 2px 0 0">
           Release v{status.latest_release} is available; this server runs
           v{status.version}. Open the Update page to install it.
