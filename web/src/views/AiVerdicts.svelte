@@ -400,9 +400,10 @@
 <style>
   .nowrap { white-space: nowrap; }
   .tag { margin-left: 6px; }
-  /* The relabel marker sits beside the dropdown, not under it: one line per
-     row, and the pill never invents a second row in a narrow column. */
-  .category-cell { display: flex; align-items: center; gap: 6px; }
+  /* The dropdown, the relabel pill and the reset icon wrap instead of sharing
+     one line: the Category column then needs only the width of the dropdown,
+     which is what kept the whole table scrolling sideways on a desktop. */
+  .category-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .category-cell .tag { margin-left: 0; white-space: nowrap; flex: none; }
   .category-select { min-width: 132px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -415,7 +416,7 @@
     .verdicts td[data-label="Domain"]::before,
     .verdicts td[data-label="Evidence"]::before { display: block; margin-bottom: 2px; }
     .verdicts td[data-label="Domain"] code { overflow-wrap: anywhere; }
-    .verdicts .category-cell { flex-wrap: wrap; justify-content: flex-end; }
+    .verdicts .category-cell { justify-content: flex-end; }
     .verdicts .category-select { min-width: 0; max-width: 100%; }
   }
 </style>
