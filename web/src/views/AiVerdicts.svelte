@@ -290,7 +290,7 @@
       threat, any other label stops the AI blocking it as one.
     </p>
     <div class="table-wrap">
-    <table class="verdicts">
+    <table class="verdicts stacked-rows">
       <thead>
         <tr>
           <th>Domain</th>
@@ -406,47 +406,15 @@
   .category-cell .tag { margin-left: 0; white-space: nowrap; flex: none; }
   .category-select { min-width: 132px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* A phone gets one labelled block per classification instead of a table that
-     has to be scrolled sideways; every column stays visible. Prose and domain
-     names get their own line rather than being right-aligned in a row. */
+  /* The block layout itself is .stacked-rows (app.css), shared with the trial
+     table. Only what this table needs on top of it lives here: prose and domain
+     names get their own line instead of being right-aligned in a row. */
   @media (max-width: 640px) {
-    .verdicts thead { display: none; }
-    .verdicts tr {
-      display: block;
-      padding: 10px 0;
-      border-bottom: 1px solid var(--border);
-    }
-    .verdicts tr:last-child { border-bottom: none; }
-    .verdicts td {
-      display: flex;
-      gap: 12px;
-      justify-content: space-between;
-      /* Top-aligned: the category cell wraps to two lines when it also holds
-         the relabel pills, and the label should stay on the first. */
-      align-items: flex-start;
-      border: none;
-      padding: 3px 0;
-    }
-    .verdicts td::before {
-      content: attr(data-label);
-      color: var(--muted);
-      font-size: 0.78rem;
-      font-weight: 600;
-      flex: 0 0 auto;
-    }
     .verdicts td[data-label="Domain"],
     .verdicts td[data-label="Evidence"] { display: block; }
     .verdicts td[data-label="Domain"]::before,
     .verdicts td[data-label="Evidence"]::before { display: block; margin-bottom: 2px; }
     .verdicts td[data-label="Domain"] code { overflow-wrap: anywhere; }
-    /* The actions cell has no label: its button sits on its own line. */
-    .verdicts td:not([data-label]) {
-      justify-content: flex-end;
-      padding-top: 6px;
-    }
-    .verdicts td:not([data-label])::before { content: none; }
-    .verdicts .nowrap { white-space: normal; }
-    .verdicts .evidence { max-width: none; white-space: normal; overflow: visible; }
     .verdicts .category-cell { flex-wrap: wrap; justify-content: flex-end; }
     .verdicts .category-select { min-width: 0; max-width: 100%; }
   }

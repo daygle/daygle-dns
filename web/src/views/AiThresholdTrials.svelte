@@ -193,8 +193,11 @@
       </label>
     {/if}
     {#if visibleTrials.length}
+      <!-- A phone cannot hold six columns side by side, and a sideways scroll
+           hid the verdict: below 640px .stacked-rows (app.css) turns each trial
+           into a labelled block with every field still shown. -->
       <div class="table-wrap" style="margin-top: 10px">
-        <table class="trials">
+        <table class="trials stacked-rows">
           <thead>
             <tr>
               <th>When</th>
@@ -265,38 +268,4 @@
   .result .pill { white-space: nowrap; }
   .tag { margin-left: 6px; }
   .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* A phone cannot hold six columns side by side, and a sideways scroll hid
-     the verdict, so each trial becomes a labelled block with every field
-     still shown. */
-  @media (max-width: 640px) {
-    .trials thead { display: none; }
-    .trials tr {
-      display: block;
-      padding: 10px 0;
-      border-bottom: 1px solid var(--border);
-    }
-    .trials tr:last-child { border-bottom: none; }
-    .trials td {
-      display: flex;
-      gap: 12px;
-      justify-content: space-between;
-      align-items: baseline;
-      border: none;
-      padding: 2px 0;
-    }
-    .trials td::before {
-      content: attr(data-label);
-      color: var(--muted);
-      font-size: 0.78rem;
-      font-weight: 600;
-      flex: 0 0 auto;
-    }
-    /* The actions cell has no label: its buttons sit on their own line. */
-    .trials td:not([data-label]) {
-      justify-content: flex-end;
-      padding-top: 8px;
-    }
-    .trials td:not([data-label])::before { content: none; }
-    .trials .evidence { max-width: none; white-space: normal; overflow: visible; }
-  }
 </style>

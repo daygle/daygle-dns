@@ -136,6 +136,43 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
 /* Scrolls a wide table inside its card instead of the page. */
 .table-wrap { overflow-x: auto; }
 
+/* On a phone a wide table becomes one labelled block per row instead of a
+   table that has to be scrolled sideways: every cell names its column in
+   data-label, and the trailing actions cell has no label. Shared by the AI
+   tables so their phone layouts cannot drift apart. */
+@media (max-width: 640px) {
+  table.stacked-rows thead { display: none; }
+  table.stacked-rows tr {
+    display: block;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  table.stacked-rows tr:last-child { border-bottom: none; }
+  table.stacked-rows td {
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    align-items: baseline;
+    border: none;
+    padding: 3px 0;
+  }
+  table.stacked-rows td::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+    flex: 0 0 auto;
+  }
+  table.stacked-rows td:not([data-label]) {
+    justify-content: flex-end;
+    padding-top: 6px;
+  }
+  table.stacked-rows td:not([data-label])::before { content: none; }
+  /* Widths meant for a table cell, not for a row of a block. */
+  table.stacked-rows td.nowrap { white-space: normal; }
+  table.stacked-rows td.evidence { max-width: none; white-space: normal; overflow: visible; }
+}
+
 .card {
   background: var(--panel);
   border: 1px solid var(--border);
