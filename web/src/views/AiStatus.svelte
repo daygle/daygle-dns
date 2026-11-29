@@ -17,7 +17,7 @@
   let aiRecordGroups = $state([]);
   const aiOverrides = $derived([
     ...aiEnforceGroups.map((name) => ({ name, label: 'Always enforce' })),
-    ...aiRecordGroups.map((name) => ({ name, label: 'Record only' })),
+    ...aiRecordGroups.map((name) => ({ name, label: 'Record Only' })),
   ]);
   let loading = $state(true);
   let error = $state(null);
