@@ -1054,6 +1054,72 @@ async fn language_model_requests_are_validated() {
 }
 
 #[tokio::test]
+async fn verified_threshold_evidence_updates_readiness_without_writing_live_verdicts() {
+    let dir = scratch_dir("threshold-verified-domains");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let path = "/api/ai/threshold/evidence";
+    let status_path = "/api/ai/threshold";
+    let before = json(state.clone(), status_path).await;
+    assert_eq!(before["readiness"]["ready"], false);
+    assert_eq!(before["readiness"]["required_benign"], 20);
+
+    let domains: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|held| {
+            (0..250)
+                .map(|i| format!("reviewed-{i}.example"))
+                .filter(move |name| daygle_dns_ml::threshold::held_out(name) == held)
+                .take(20)
+        })
+        .collect();
+    let (code, _, body) = call(
+        state.clone(),
+        "POST",
+        path,
+        Some(serde_json::json!({"domains": ["new.example", "https://invalid.example"], "threat": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(ai.store.threshold_verified_domains().unwrap().is_empty());
+
+    let (code, _, body) = call(
+        state.clone(),
+        "POST",
+        path,
+        Some(serde_json::json!({"domains": domains, "threat": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    let ready = json(state.clone(), status_path).await;
+    assert_eq!(ready["readiness"]["ready"], true);
+    assert_eq!(ready["readiness"]["tuning_benign"], 20);
+    assert_eq!(ready["readiness"]["holdout_benign"], 20);
+
+    let (code, _, body) = call(state.clone(), "POST", "/api/ai/threshold/trial", None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let trial: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(trial["trial"]["report"]["holdout"]["benign"], 20);
+    assert!(ai.store.verdicts_for(&domains[0]).unwrap().is_empty());
+    assert!(ai.store.list_overrides().unwrap().is_empty());
+    assert!(ai.snapshot().load().is_empty());
+
+    let (code, _, body) = call(
+        state.clone(),
+        "DELETE",
+        &format!("{path}/{}", domains[0]),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    let after = json(state, status_path).await;
+    assert_eq!(after["readiness"]["ready"], false);
+    assert_eq!(after["verified_domains"].as_array().unwrap().len(), 39);
+    assert_eq!(after["block_threshold"], before["block_threshold"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn threshold_trials_are_recorded_and_never_apply_themselves() {
     let dir = scratch_dir("threshold-http");
     let ai = engine(&dir);

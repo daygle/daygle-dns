@@ -277,13 +277,23 @@ scenario where 15 of 30 unseen threats are swallowed.
 
 ## Threshold trials
 
+The Threshold Trials panel shows how many labelled benign hostnames are
+available to tune and validate a candidate. Each set needs at least 20.
+Older unsuccessful runs are hidden by default and can be shown in the panel.
+
+Use **Verified domains** to add independently checked hostnames, one per line,
+as benign or threat examples. Saving the same hostname again updates its label.
+These labels are used only in manual threshold trials and do not change DNS
+enforcement or model training. The trial replays the current threat pipeline
+with available stored evidence, without fetching or visiting the imported names.
+
 `ai.block_threshold` can be tuned instead of guessed. A trial
 (`POST /api/ai/threshold/trial`, or **Run Trial** on the AI → Threats tab)
-replays the scanner's own scored verdicts and picks the lowest threshold whose
-false-positive rate on established and unseen domains meets
-`ai.threshold_fpr_target` (1% by default). It then checks that threshold on a
-held-out fifth of the evidence, chosen by hashing the domain name so the split
-is stable between runs.
+replays the scanner's scored verdicts and any verified domains. It picks the
+lowest threshold whose false-positive rate on labelled benign names meets
+`ai.threshold_fpr_target` (1% by default), then checks that threshold on the
+held-out set, about one fifth of the evidence. Hashing the registrable domain
+keeps related hostnames on the same side of the split across runs.
 
 The threshold is chosen by false positives, never by overall accuracy: a
 threshold that catches more threats by calling more harmless domains threats
@@ -302,7 +312,7 @@ the candidate, the false-positive target, the outcome, the per-group rows and
 the model version it measured (`sha256:<artifact digest>`, or `builtin`) in one row,
 because a threshold means nothing apart from the model that produced the
 scores. `POST /api/ai/threshold/apply` puts a trial's candidate in force, and
-refuses a trial that missed the target on the held-out half or was measured
+refuses a trial that missed the target on the held-out set or was measured
 against a different model. Applying records the model beside the threshold it
 replaced. Run a fresh trial to apply a threshold from a file-backed trial
 recorded before artifact digests were introduced. `POST /api/ai/threshold/rollback` puts back the threshold

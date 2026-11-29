@@ -69,6 +69,8 @@ pub fn action_for(method: &Method, path: &str) -> String {
         ("DELETE", ["split-horizon", "entries", _]) => "Deleted split-horizon entry",
         ("POST", ["split-horizon", "entries", _, "move"]) => "Reordered split-horizon entries",
         ("POST", ["ai", "override"]) => "Changed an AI override",
+        ("POST", ["ai", "threshold", "evidence"]) => "Saved verified threshold domains",
+        ("DELETE", ["ai", "threshold", "evidence", _]) => "Removed a verified threshold domain",
         ("POST", ["ai", "rescan"]) => "Started an AI rescan",
         ("POST", ["ai", "threat-feeds", "update"]) => "Updated the AI threat feeds",
         ("POST", ["ai", "update-models"]) => "Updated the AI models",

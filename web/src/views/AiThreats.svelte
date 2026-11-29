@@ -385,6 +385,40 @@
   let trialNotice = $state(null);
   let trialError = $state(null);
   const inForce = $derived(threshold?.in_force || null);
+  let showUnsuccessfulTrials = $state(false);
+  let verifiedInput = $state('');
+  let verifiedLabel = $state('benign');
+  let evidenceBusy = $state(false);
+  let evidenceError = $state(null);
+  const recentTrials = $derived(threshold?.trials || []);
+  const hiddenTrialCount = $derived(recentTrials.slice(1).filter((trial) => !trial.passed && !trial.in_force).length);
+  const visibleTrials = $derived(showUnsuccessfulTrials
+    ? recentTrials
+    : recentTrials.filter((trial, index) => index === 0 || trial.passed || trial.in_force));
+
+  function insufficientEvidence(trial) {
+    return trial.report?.tuning?.enough_benign === false || trial.report?.holdout?.enough_benign === false;
+  }
+
+  async function saveEvidence(domain) {
+    if (evidenceBusy) return;
+    evidenceBusy = true;
+    evidenceError = null;
+    try {
+      if (domain) {
+        await api.aiThresholdRemoveEvidence(domain);
+      } else {
+        const domains = verifiedInput.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        await api.aiThresholdAddEvidence(domains, verifiedLabel === 'threat');
+        verifiedInput = '';
+      }
+      await loadThreshold();
+    } catch (e) {
+      evidenceError = formatApiError(e);
+    } finally {
+      evidenceBusy = false;
+    }
+  }
 
   async function loadThreshold() {
     try {
@@ -565,18 +599,15 @@
       <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
         <h3 style="margin: 0">Threshold Trials</h3>
         {#if isAdmin && threshold.model}
-          <button onclick={runTrial} disabled={!!trialBusy}>
+          <button onclick={runTrial} disabled={!!trialBusy || evidenceBusy || threshold.readiness?.ready === false}>
             {trialBusy === 'run' ? 'Tuning...' : 'Run Trial'}
           </button>
         {/if}
       </div>
       <p class="muted help" style="margin: 0 0 10px">
-        A trial keeps the lowest block threshold whose false-positive rate on
-        established and unseen domains meets the target
-        ({percent(threshold.fpr_target)}), then checks that threshold on a
-        held-out half of the evidence. The threshold is chosen by false
-        positives, never by overall accuracy. A trial is recorded with the
-        model it measured and changes nothing by itself.
+        A trial proposes the lowest threshold that meets the {percent(threshold.fpr_target)}
+        false-positive target on the tuning set, then checks it on a separate
+        validation set. Only Apply Threshold changes the active cutoff.
       </p>
       <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
         <span class="muted small">
@@ -589,9 +620,60 @@
           </span>
         {/if}
       </div>
-      {#if trialNotice}<p class="muted" style="color: var(--ok); margin: 8px 0 0">{trialNotice}</p>{/if}
+      {#if threshold.readiness}
+        <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px" aria-live="polite">
+          <span class="pill" class:ok={threshold.readiness.ready}>
+            {threshold.readiness.ready ? 'Ready to run' : 'Insufficient evidence'}
+          </span>
+          <span class="muted small">
+            Benign domains • Tuning {fmt(threshold.readiness.tuning_benign)} of {fmt(threshold.readiness.required_benign)} minimum
+            • Validation {fmt(threshold.readiness.holdout_benign)} of {fmt(threshold.readiness.required_benign)} minimum
+          </span>
+        </div>
+      {/if}
+      {#if isAdmin && threshold.verified_domains}
+        <details style="margin-top: 10px">
+          <summary>Verified domains ({fmt(threshold.verified_domains.length)})</summary>
+          <p class="muted small">Add independently verified hostnames as trial evidence. These labels do not block, allow, or relabel DNS traffic.</p>
+          <form onsubmit={(event) => { event.preventDefault(); saveEvidence(); }}>
+            <label for="ai-threshold-domains">Hostnames, one per line</label>
+            <textarea id="ai-threshold-domains" rows="3" bind:value={verifiedInput} disabled={evidenceBusy} style="display: block; width: min(100%, 440px); margin: 4px 0 8px"></textarea>
+            <div class="row" style="gap: 8px; flex-wrap: wrap">
+              <select aria-label="Verified label" bind:value={verifiedLabel} disabled={evidenceBusy}>
+                <option value="benign">Benign</option>
+                <option value="threat">Threat</option>
+              </select>
+              <button type="submit" class="secondary" disabled={evidenceBusy || !verifiedInput.trim()}>Save Verified Domains</button>
+            </div>
+          </form>
+          {#if evidenceError}<p class="dialog-error" role="alert">{evidenceError}</p>{/if}
+          {#if threshold.verified_domains.length}
+            <div class="table-wrap" style="max-height: 240px; overflow: auto; margin-top: 8px">
+              <table>
+                <thead><tr><th>Hostname</th><th>Label</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {#each threshold.verified_domains as entry (entry.domain)}
+                    <tr>
+                      <td><code>{entry.domain}</code></td>
+                      <td>{entry.threat ? 'Threat' : 'Benign'}</td>
+                      <td><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </details>
+      {/if}
+      {#if trialNotice}<p class="muted" role="status" style="margin: 8px 0 0">{trialNotice}</p>{/if}
       {#if trialError}<p class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
-      {#if threshold.trials.length}
+      {#if hiddenTrialCount}
+        <label class="check" style="margin-top: 8px">
+          <input type="checkbox" bind:checked={showUnsuccessfulTrials} />
+          <span>Show older unsuccessful trials ({fmt(hiddenTrialCount)})</span>
+        </label>
+      {/if}
+      {#if visibleTrials.length}
         <div class="table-wrap" style="margin-top: 10px">
           <table>
             <thead>
@@ -600,12 +682,12 @@
                 <th>Model</th>
                 <th class="num">Threshold</th>
                 <th class="num" title="The false-positive target the threshold was chosen against">Target</th>
-                <th title="Passed: the held-out half stayed within the target">Result</th>
+                <th title="Passed: the validation set stayed within the target">Result</th>
                 {#if isAdmin}<th class="num">Actions</th>{/if}
               </tr>
             </thead>
             <tbody>
-              {#each threshold.trials as t (t.id)}
+              {#each visibleTrials as t (t.id)}
                 <tr>
                   <td class="muted nowrap">{stampTime(t.created_at, formatDate)}</td>
                   <td class="muted evidence" title={t.model || 'built in'}>{t.model || 'built in'}</td>
@@ -617,9 +699,11 @@
                     {#if t.in_force}
                       <span class="pill ok tag">In Force</span>
                     {:else if t.passed}
-                      <span class="pill" title="Passed on the held-out half; not applied">Passed</span>
+                      <span class="pill" title="Passed on the validation set; not applied">Passed</span>
+                    {:else if insufficientEvidence(t)}
+                      <span class="pill" title={t.report?.summary}>Insufficient evidence</span>
                     {:else}
-                      <span class="pill err" title={t.report?.summary || 'Did not keep the target on the held-out half'}>Failed</span>
+                      <span class="pill err" title={t.report?.summary || 'Did not meet the target on the validation set'}>Failed</span>
                     {/if}
                     {#if t.restored_threshold != null}
                       <div class="muted" style="font-size: 0.75rem">Undone: back to {percent(t.restored_threshold)}</div>

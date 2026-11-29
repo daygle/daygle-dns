@@ -2567,10 +2567,14 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
     let settings = ai.settings.load_full();
     let status = run_blocking({
         let ai = ai.clone();
-        move || ai.threshold_status(20)
+        move || {
+            let (in_force, trials) = ai.threshold_status(20)?;
+            let (readiness, verified_domains) = ai.threshold_evidence()?;
+            Ok((in_force, trials, readiness, verified_domains))
+        }
     })
     .await;
-    let (in_force, trials) = match status {
+    let (in_force, trials, readiness, verified_domains) = match status {
         Ok(status) => status,
         Err(e) => return map_err(e),
     };
@@ -2582,8 +2586,49 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
         "model": daygle_dns_ml::threshold::model_version(&ai.live_model_path()),
         "in_force": in_force.as_ref().map(threshold_trial_json),
         "trials": trials.iter().map(threshold_trial_json).collect::<Vec<_>>(),
+        "readiness": readiness,
+        "verified_domains": verified_domains,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThresholdEvidenceInput {
+    pub domains: Vec<String>,
+    pub threat: bool,
+}
+
+pub async fn ai_threshold_add_evidence(
+    State(state): State<AppState>,
+    Json(body): Json<ThresholdEvidenceInput>,
+) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let engine = ai.clone();
+    match run_blocking(move || engine.add_threshold_verified_domains(&body.domains, body.threat))
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+pub async fn ai_threshold_remove_evidence(
+    State(state): State<AppState>,
+    Path(domain): Path<String>,
+) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let engine = ai.clone();
+    match run_blocking(move || engine.store.remove_threshold_verified_domain(&domain)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => map_err(e),
+    }
 }
 
 /// `POST /api/ai/threshold/trial` - run a threshold trial now: choose the

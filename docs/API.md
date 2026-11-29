@@ -1669,6 +1669,8 @@ GET  /api/ai/corrections?format=csv
 POST /api/ai/retrain
 POST /api/ai/rollback
 GET  /api/ai/threshold
+POST /api/ai/threshold/evidence {"domains":["example.net"],"threat":false}
+DELETE /api/ai/threshold/evidence/{domain}
 POST /api/ai/threshold/trial
 POST /api/ai/threshold/apply    {"id": 3}
 POST /api/ai/threshold/rollback {"id": 3}
@@ -1740,7 +1742,13 @@ off the cycle still runs the expiry check and refreshes the block snapshot;
 `GET /api/ai/threshold` reports `block_threshold`, `fpr_target`
 (`ai.threshold_fpr_target`), `model` (the live model's `sha256:<artifact digest>`,
 `builtin` when there is none), `in_force` (the applied trial, or `null`) and
-the last 20 `trials`. `POST /api/ai/threshold/trial` runs one: it scores the
+the last 20 `trials`. `readiness` includes the benign counts in the tuning
+and holdout sets, the minimum per set and whether both sets meet it.
+`verified_domains` lists evaluation-only labels. Administrators can add or
+replace labels in one batch with `POST /api/ai/threshold/evidence` and remove
+an exact saved hostname with `DELETE /api/ai/threshold/evidence/{domain}`.
+Both mutations return `204` on success and leave the live threshold alone.
+`POST /api/ai/threshold/trial` runs one: it scores the
 store's threat verdicts by the score `ai.block_threshold` compares,
 chooses the lowest threshold whose false-positive rate on labelled benign
 domains meets the target, and validates it on a held-out fifth of the
@@ -1750,8 +1758,8 @@ can be trusted: operator corrections strong, feed listings moderate,
 established/popular weak, unseen none) and `temporal` (the candidate measured
 on verdicts classified before and after the 70th-percentile time), so a
 threshold is checked against newer domains and threats, not only a random
-split. The hold-out is keyed on the registrable domain, so subdomains of one
-site cannot land on both sides.
+split. The hold-out hashes the registrable domain, keeping related hostnames
+on the same side of the split across runs.
 
 `GET /api/ai/signals?domain=` returns the structured observations behind one
 threat verdict - source, direction, value, explanation, timestamp and

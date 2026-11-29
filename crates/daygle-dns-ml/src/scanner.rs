@@ -434,7 +434,7 @@ impl Scanner {
                 };
                 let (verdict, status) = match verdict {
                     None => (None, "skipped"),
-                    Some(v) if v.confidence < floor => (Some(v), "skipped"),
+                    Some(v) if v.is_below_confidence_floor(floor) => (Some(v), "skipped"),
                     Some(v) => (Some(v), "classified"),
                 };
                 if status == "classified" {
@@ -1167,7 +1167,11 @@ impl Scanner {
     /// threads, keeping their order: result `i` is always pair `i`'s, so a
     /// chunked worker can never shift one domain's verdict onto another. Each
     /// pair goes to its own channel's backend.
-    fn classify_all(&self, pending: &[(String, Channel)], workers: u32) -> Vec<Option<Verdict>> {
+    pub(crate) fn classify_all(
+        &self,
+        pending: &[(String, Channel)],
+        workers: u32,
+    ) -> Vec<Option<Verdict>> {
         let classify_part = |part: &[(String, Channel)]| -> Vec<Option<Verdict>> {
             part.iter()
                 .map(|(domain, channel)| {

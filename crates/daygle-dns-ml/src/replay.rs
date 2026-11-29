@@ -142,6 +142,20 @@ impl<'a> ReplayContext<'a> {
         self.replay_inner(domain, verdict, intel, now, true)
     }
 
+    pub(crate) fn replay_threshold_review(
+        &self,
+        domain: &str,
+        verdict: Option<&Verdict>,
+        intel: &crate::intel::IntelIndex,
+        now: i64,
+    ) -> ReplayOutcome {
+        // The scanner skips raw readings below the floor before assessment.
+        // Keep the reviewed label in the trial as a non-blocking outcome.
+        let eligible =
+            verdict.filter(|v| !v.is_below_confidence_floor(self.settings.confidence_floor));
+        self.replay_review(domain, eligible, intel, now)
+    }
+
     fn replay_inner(
         &self,
         domain: &str,
@@ -387,6 +401,27 @@ mod tests {
         assert!(!outcome.threat);
         assert_eq!(outcome.score, 0.0, "a miss is not the incumbent's score");
         assert!(outcome.policy_blocked.is_some());
+    }
+
+    #[test]
+    fn threshold_review_skips_readings_below_the_scanner_floor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        let settings = AiSettings {
+            confidence_floor: 0.9,
+            fusion: daygle_dns_core::config::FusionMode::Off,
+            ..settings()
+        };
+        let context = context(&store, &settings, SignalWeights::default());
+        let intel = crate::intel::IntelIndex::default();
+        let now = chrono::Utc::now().timestamp();
+        let below =
+            context.replay_threshold_review("benign.example", Some(&reading(0.8)), &intel, now);
+        assert_eq!(below.gate_score(), 0.0);
+        assert!(!below.would_block(0.8));
+        let at_floor =
+            context.replay_threshold_review("benign.example", Some(&reading(0.9)), &intel, now);
+        assert!(at_floor.would_block(0.8));
     }
 
     #[test]

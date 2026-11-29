@@ -101,6 +101,12 @@ pub struct Verdict {
     pub threat_score: Option<f32>,
 }
 
+impl Verdict {
+    pub(crate) fn is_below_confidence_floor(&self, floor: f32) -> bool {
+        self.confidence < floor
+    }
+}
+
 /// Reserved output of a classifier trained on explicit binary outcomes.
 pub const BINARY_THREAT_LABEL: &str = "binary-threat";
 pub(crate) const BINARY_BACKEND_NAME: &str = "fasttext-binary";

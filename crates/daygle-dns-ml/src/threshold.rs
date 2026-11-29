@@ -119,6 +119,33 @@ pub const MAX_THRESHOLD: f32 = 1.0;
 pub const GRID_STEP: f32 = 0.005;
 /// Benign names needed on each half before a rate means anything.
 pub const MIN_BENIGN: usize = 20;
+
+#[derive(Debug, Serialize)]
+pub struct Readiness {
+    pub tuning_benign: usize,
+    pub holdout_benign: usize,
+    pub required_benign: usize,
+    pub ready: bool,
+}
+
+pub fn readiness(samples: &[Sample]) -> Readiness {
+    let (holdout, tuning) = samples
+        .iter()
+        .filter(|sample| sample.threat == Some(false))
+        .fold((0, 0), |(holdout, tuning), sample| {
+            if held_out(&sample.domain) {
+                (holdout + 1, tuning)
+            } else {
+                (holdout, tuning + 1)
+            }
+        });
+    Readiness {
+        tuning_benign: tuning,
+        holdout_benign: holdout,
+        required_benign: MIN_BENIGN,
+        ready: tuning >= MIN_BENIGN && holdout >= MIN_BENIGN,
+    }
+}
 /// One name in this many is held out, by registrable-domain hash: a whole
 /// family of hostnames lands on the same side, so `login.bad.example` cannot
 /// train the threshold that `pay.bad.example` is then tested on.
@@ -130,6 +157,7 @@ pub const HOLD_OUT_EVERY: u64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LabelSource {
+    VerifiedDomain,
     /// The operator said what the name is: the strongest label there is.
     OperatorCorrection,
     /// A maintained threat feed lists it.
@@ -148,6 +176,7 @@ pub enum LabelSource {
 impl LabelSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::VerifiedDomain => "verified_domain",
             Self::OperatorCorrection => "operator_correction",
             Self::FeedListing => "feed_listing",
             Self::DirectPage => "direct_page",
@@ -160,7 +189,7 @@ impl LabelSource {
     /// How much the label may be trusted as ground truth.
     pub fn trust(self) -> &'static str {
         match self {
-            Self::OperatorCorrection => "strong",
+            Self::VerifiedDomain | Self::OperatorCorrection => "strong",
             Self::FeedListing | Self::DirectPage => "moderate",
             Self::Established | Self::Popular => "weak",
             Self::Unseen => "none",
@@ -170,6 +199,7 @@ impl LabelSource {
     /// The caveat the report repeats beside the count.
     pub fn note(self) -> &'static str {
         match self {
+            Self::VerifiedDomain => "operator-verified evaluation evidence",
             Self::OperatorCorrection => "the operator's own decision",
             Self::FeedListing => {
                 "a curated list, but feeds miss and over-list; not ground truth on its own"
@@ -426,6 +456,7 @@ pub fn run(samples: &[Sample], fpr_target: f32, base_threshold: f32) -> Report {
 fn provenance_report(samples: &[Sample]) -> Vec<ProvenanceRow> {
     let mut rows = Vec::new();
     for label in [
+        LabelSource::VerifiedDomain,
         LabelSource::OperatorCorrection,
         LabelSource::FeedListing,
         LabelSource::Popular,
