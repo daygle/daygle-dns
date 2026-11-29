@@ -565,9 +565,9 @@ impl RecursiveResolver {
         record_type: RecordType,
     ) -> Result<Lookup> {
         let policy = self.inner.policy_for(client);
-        Arc::clone(&self.inner)
-            .lookup_owned(name, record_type, policy)
-            .await
+        // Keep Hickory's large lookup state out of the future the dispatcher
+        // passes to tokio::spawn, where building the task can exhaust the stack.
+        Box::pin(Arc::clone(&self.inner).lookup_owned(name, record_type, policy)).await
     }
 
     /// Whether `name` is answered by a conditional forwarder or stub zone
