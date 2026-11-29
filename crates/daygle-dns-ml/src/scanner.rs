@@ -434,7 +434,7 @@ impl Scanner {
                 };
                 let (verdict, status) = match verdict {
                     None => (None, "skipped"),
-                    Some(v) if v.confidence < floor => (Some(v), "skipped"),
+                    Some(v) if v.is_below_confidence_floor(floor) => (Some(v), "skipped"),
                     Some(v) => (Some(v), "classified"),
                 };
                 if status == "classified" {

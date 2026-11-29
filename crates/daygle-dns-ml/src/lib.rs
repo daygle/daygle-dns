@@ -974,8 +974,12 @@ impl AiEngine {
                 .iter()
                 .zip(verified)
                 .map(|(verdict, entry)| {
-                    let replay =
-                        context.replay_review(&entry.domain, verdict.as_ref(), &index, now);
+                    let replay = context.replay_threshold_review(
+                        &entry.domain,
+                        verdict.as_ref(),
+                        &index,
+                        now,
+                    );
                     (replay.gate_score(), replay.policy_blocked)
                 })
                 .collect()
@@ -1039,6 +1043,7 @@ impl AiEngine {
     pub fn threshold_scoring_context(&self, settings: &AiSettings) -> serde_json::Value {
         serde_json::json!({
             "fusion": settings.fusion,
+            "confidence_floor": settings.confidence_floor,
             "calibration": self.scanner.calibration_map().map(|map| map.version),
             "weights": self.scanner.signal_weights(),
             "threat_labels": settings.threat_labels(),
