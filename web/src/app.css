@@ -136,52 +136,58 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
 /* Scrolls a wide table inside its card instead of the page. */
 .table-wrap { overflow-x: auto; }
 
-/* On a phone a wide table becomes one labelled block per row instead of a
-   table that has to be scrolled sideways. Each cell carries its column name as
-   real text in .stack-label: generated content (::before) is not reliably
-   announced, so the name is in the DOM and only shown at this width. The
-   trailing actions cell is marked .actions-cell instead: it has no name and
-   sits on its own line. Shared by the AI tables so their phone layouts cannot
-   drift apart. */
+/* A table marked .stacked-rows becomes one labelled block per row when the card
+   it sits in is narrower than the table needs, and is a table again when it
+   fits. stacked.js decides that by measuring the table itself, so no viewport
+   width is involved: a docked nav, a phone, or a table with unusually long
+   content all reach the same answer.
+
+   Each cell carries its column name as real text in .stack-label: generated
+   content (::before) is not reliably announced, so the name is in the DOM and
+   only shown in the stacked layout. The trailing actions cell is marked
+   .actions-cell instead: it has no name and sits on its own line. Shared by the
+   AI tables so their layouts cannot drift apart. */
 .stack-label { display: none; }
-@media (max-width: 640px) {
-  table.stacked-rows thead { display: none; }
-  table.stacked-rows tr {
-    display: block;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--border);
-  }
-  table.stacked-rows tr:last-child { border-bottom: none; }
-  table.stacked-rows td {
-    display: flex;
-    gap: 12px;
-    justify-content: space-between;
-    align-items: baseline;
-    border: none;
-    padding: 3px 0;
-    overflow-wrap: anywhere;
-  }
-  /* A cell made of several pieces (a name and its pills): keep them together
-     as one value instead of spreading each beside the label. */
-  table.stacked-rows td > .stack-value { min-inline-size: 0; }
-  table.stacked-rows td > .stack-label {
-    display: inline;
-    color: var(--muted);
-    font-size: 0.78rem;
-    font-weight: 600;
-    flex: 0 0 auto;
-  }
-  table.stacked-rows td.actions-cell {
-    justify-content: flex-end;
-    padding-top: 6px;
-  }
-  /* A cell with no column name of its own that leads the block, such as a
-     row number. */
-  table.stacked-rows td.step { justify-content: flex-start; }
-  /* Widths meant for a table cell, not for a row of a block. */
-  table.stacked-rows td.nowrap { white-space: normal; }
-  table.stacked-rows td.evidence { max-width: none; white-space: normal; overflow: visible; }
+table.stacked-rows.is-stacked thead { display: none; }
+table.stacked-rows.is-stacked tr {
+  display: block;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
 }
+table.stacked-rows.is-stacked tr:last-child { border-bottom: none; }
+table.stacked-rows.is-stacked td {
+  display: flex;
+  /* A label and a long value (a date, an address) share a line when they fit
+     and take one each when they do not, so a narrow card never pushes the
+     table wider than itself. */
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: baseline;
+  border: none;
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+/* A cell made of several pieces (a name and its pills): keep them together as
+   one value instead of spreading each beside the label. */
+table.stacked-rows.is-stacked td > .stack-value { min-inline-size: 0; }
+table.stacked-rows.is-stacked td > .stack-label {
+  display: inline;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+table.stacked-rows.is-stacked td.actions-cell {
+  justify-content: flex-end;
+  padding-top: 6px;
+}
+/* A cell with no column name of its own that leads the block, such as a row
+   number. */
+table.stacked-rows.is-stacked td.step { justify-content: flex-start; }
+/* Widths meant for a table cell, not for a row of a block. */
+table.stacked-rows.is-stacked td.nowrap { white-space: normal; }
+table.stacked-rows.is-stacked td.evidence { max-width: none; white-space: normal; overflow: visible; }
 
 .card {
   background: var(--panel);

@@ -265,28 +265,28 @@
     <p class="muted">No accounts yet.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>Username</th><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Two-Factor</th><th>Created</th><th>Last Login</th><th class="num">Actions</th></tr>
         </thead>
         <tbody>
           {#each users as user (user.username)}
             <tr class="clickable" class:disabled={!user.enabled} onclick={() => openEdit(user)}>
-              <td>
+              <td><span class="stack-label">Username</span><span class="stack-value">
                 <strong>{user.username}</strong>
                 {#if isMe(user)}<span class="pill you">You</span>{/if}
                 {#if fromConfig(user)}<span class="pill" title="Also listed in daygle-dns.toml">Config File</span>{/if}
-              </td>
-              <td>{displayName(user)}</td>
-              <td class="muted">{user.email || '-'}</td>
-              <td><span class="pill" class:admin={user.role === 'admin'}>{roleLabel(user.role)}</span></td>
-              <td>
+              </span></td>
+              <td><span class="stack-label">Name</span>{displayName(user)}</td>
+              <td class="muted"><span class="stack-label">Email</span>{user.email || '-'}</td>
+              <td><span class="stack-label">Role</span><span class="pill" class:admin={user.role === 'admin'}>{roleLabel(user.role)}</span></td>
+              <td><span class="stack-label">Status</span>
                 <span class="pill" class:ok={user.enabled}>{user.enabled ? 'Enabled' : 'Disabled'}</span>
               </td>
-              <td><span class="pill" class:ok={user.two_factor}>{user.two_factor ? 'On' : 'Off'}</span></td>
-              <td class="muted nowrap" title={user.created_at || ''}>{formatDateTime(user.created_at)}</td>
-              <td class="muted nowrap" title={user.last_login_at || ''}>{user.last_login_at ? formatDateTime(user.last_login_at) : 'Never'}</td>
-              <td class="num">
+              <td><span class="stack-label">Two-Factor</span><span class="pill" class:ok={user.two_factor}>{user.two_factor ? 'On' : 'Off'}</span></td>
+              <td class="muted nowrap" title={user.created_at || ''}><span class="stack-label">Created</span>{formatDateTime(user.created_at)}</td>
+              <td class="muted nowrap" title={user.last_login_at || ''}><span class="stack-label">Last Login</span>{user.last_login_at ? formatDateTime(user.last_login_at) : 'Never'}</td>
+              <td class="num actions-cell">
                 <IconButton icon="edit" label="Edit" onclick={(e) => { e.stopPropagation(); openEdit(user); }} />
               </td>
             </tr>

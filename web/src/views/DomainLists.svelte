@@ -168,7 +168,7 @@
     <p class="muted">No domains match the search.</p>
   {:else}
     <div class="table-wrap" style="max-height: 70vh; overflow-y: auto">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr>
             <th>Domain</th>
@@ -179,13 +179,13 @@
         <tbody>
           {#each shown as domain (domain)}
             <tr>
-              <td>
+              <td><span class="stack-label">Domain</span><span class="stack-value">
                 <code>{domain}</code>
                 {#if otherSet.has(norm(domain))}
                   <span class="pill" title="Custom Allow takes precedence, so this domain is allowed">Also on {k.otherTitle}</span>
                 {/if}
-              </td>
-              <td class="muted">
+              </span></td>
+              <td class="muted"><span class="stack-label">Matches</span>
                 {#if domain.startsWith('*.')}
                   Every subdomain of {domain.slice(2)}
                 {:else}
@@ -193,7 +193,7 @@
                 {/if}
               </td>
               {#if isAdmin}
-                <td class="num">
+                <td class="num actions-cell">
                   <IconButton icon="delete" variant="danger" label="Remove {domain}" onclick={() => remove(domain)} disabled={busy} />
                 </td>
               {/if}

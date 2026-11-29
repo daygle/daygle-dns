@@ -335,7 +335,7 @@
     </p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead>
           <tr><th>Name</th><th>For</th><th>Issued By</th><th>Last Modified</th><th>Expires</th><th>Used By</th>{#if !isViewer}<th class="num">Actions</th>{/if}</tr>
         </thead>
@@ -343,11 +343,11 @@
           {#each certs as cert (cert.name)}
             {@const st = status(cert)}
             <tr>
-              <td><strong>{cert.name}</strong></td>
-              <td>
+              <td><span class="stack-label">Name</span><strong>{cert.name}</strong></td>
+              <td><span class="stack-label">For</span><span class="stack-value">
                 {#each covers(cert) as n (n)}<div><code>{n}</code></div>{:else}<span class="muted">-</span>{/each}
-              </td>
-              <td>
+              </span></td>
+              <td><span class="stack-label">Issued By</span><span class="stack-value">
                 {#if cert.self_signed}
                   <span class="pill" title="Clients must be told to trust this certificate">Self-Signed</span>
                 {:else if cert.issuer}
@@ -366,13 +366,13 @@
                     {/if}
                   </div>
                 {/if}
-              </td>
+              </span></td>
               <!-- created_at is rewritten on every replace/renewal, so it is
                    the last-modified time. Pending ACME requests have none. -->
-              <td class="muted nowrap" title={cert.created_at || ''}>
+              <td class="muted nowrap" title={cert.created_at || ''}><span class="stack-label">Last Modified</span>
                 {cert.created_at ? formatDateTime(cert.created_at) : '-'}
               </td>
-              <td class="nowrap">
+              <td class="nowrap"><span class="stack-label">Expires</span><span class="stack-value">
                 {#if cert.not_after && st.text !== 'Does Not Expire'}<div>{formatDate(cert.not_after)}</div>{/if}
                 <span
                   class="pill"
@@ -380,16 +380,16 @@
                   class:err={st.kind === 'expired' || st.kind === 'future'}
                   class:warn={st.kind === 'soon'}
                 >{st.text}</span>
-              </td>
-              <td>
+              </span></td>
+              <td><span class="stack-label">Used By</span><span class="stack-value">
                 {#if cert.in_use?.length}
                   {#each cert.in_use as l (l)}<span class="pill used">{l}</span>{/each}
                 {:else}
                   <span class="muted">Not Used</span>
                 {/if}
-              </td>
+              </span></td>
               {#if !isViewer}
-                <td class="num">
+                <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end; flex-wrap: nowrap">
                     {#if cert.acme}
                       <IconButton icon="refresh" label={cert.not_after ? 'Renew now: ask the CA for a new certificate' : 'Retry: ask the CA for the certificate again'} disabled={busy || cert.acme.status === 'pending'} onclick={() => renew(cert)} />

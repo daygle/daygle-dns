@@ -428,12 +428,10 @@
   /* The block layout itself is .stacked-rows (app.css), shared with the trial
      table. Only what this table needs on top of it lives here: prose and domain
      names get their own line instead of being right-aligned in a row. */
-  @media (max-width: 640px) {
-    .verdicts td.domain-cell,
-    .verdicts td.evidence { display: block; }
-    .verdicts td.domain-cell > .stack-label,
-    .verdicts td.evidence > .stack-label { display: block; margin-bottom: 2px; }
-    .verdicts .category-cell { justify-content: flex-end; }
-    .verdicts .category-select { min-width: 0; max-width: 100%; }
-  }
+  :global(.verdicts.is-stacked) td.domain-cell,
+  :global(.verdicts.is-stacked) td.evidence { display: block; }
+  :global(.verdicts.is-stacked) td.domain-cell > .stack-label,
+  :global(.verdicts.is-stacked) td.evidence > .stack-label { display: block; margin-bottom: 2px; }
+  :global(.verdicts.is-stacked) .category-cell { justify-content: flex-end; }
+  :global(.verdicts.is-stacked) .category-select { min-width: 0; max-width: 100%; }
 </style>

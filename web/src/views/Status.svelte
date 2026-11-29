@@ -425,10 +425,14 @@
     <div class="card">
       <h3 style="margin: 0 0 10px">Top Clients <span class="muted small-h">Since Start</span></h3>
       {#if stats?.top_clients?.length}
-        <table>
+        <table class="stacked-rows">
           <tbody>
             {#each stats.top_clients as row, i (row.key)}
-              <tr><td class="muted">#{i + 1}</td><td><ClientLabel address={row.key} /></td><td class="num">{fmt(row.count)}</td></tr>
+              <tr>
+                <td class="muted step">#{i + 1}</td>
+                <td><span class="stack-label">Client</span><ClientLabel address={row.key} /></td>
+                <td class="num"><span class="stack-label">Lookups</span>{fmt(row.count)}</td>
+              </tr>
             {/each}
           </tbody>
         </table>

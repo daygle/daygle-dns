@@ -112,16 +112,16 @@
   {#if modelsError}
     <p style="color: var(--danger)">{modelsError}</p>
   {:else if models}
-    <table>
+    <table class="stacked-rows">
       <thead>
         <tr><th>File</th><th class="num">Size</th><th>SHA-256</th></tr>
       </thead>
       <tbody>
         {#each models.files as f (f.file)}
           <tr>
-            <td><code>{f.file}</code></td>
-            <td class="num">{f.present ? formatBytes(f.size) : 'Missing'}</td>
-            <td><code class="muted">{f.sha256 ? f.sha256.slice(0, 16) + '...' : '-'}</code></td>
+            <td><span class="stack-label">File</span><code>{f.file}</code></td>
+            <td class="num"><span class="stack-label">Size</span>{f.present ? formatBytes(f.size) : 'Missing'}</td>
+            <td><span class="stack-label">SHA-256</span><code class="muted">{f.sha256 ? f.sha256.slice(0, 16) + '...' : '-'}</code></td>
           </tr>
         {/each}
       </tbody>

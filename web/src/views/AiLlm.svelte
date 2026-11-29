@@ -327,7 +327,7 @@
       {/if}
       {#if llm.models?.length}
         <div class="table-wrap">
-          <table>
+          <table class="stacked-rows">
             <thead>
               <tr>
                 <th>Model</th><th>Size</th><th>Details</th><th>Updated</th>
@@ -337,15 +337,15 @@
           <tbody>
             {#each llm.models as m (m.name)}
               <tr>
-                <td>
+                <td><span class="stack-label">Model</span><span class="stack-value">
                   <code>{m.name}</code>
                   {#if m.name === llm.model}<span class="pill ok">In Use</span>{/if}
-                </td>
-                <td>{formatBytes(m.size)}</td>
-                <td class="muted">{[m.parameter_size, m.quantization].filter(Boolean).join(', ') || '-'}</td>
-                <td class="muted">{m.modified_at ? formatDateTime(m.modified_at) : '-'}</td>
+                </span></td>
+                <td><span class="stack-label">Size</span>{formatBytes(m.size)}</td>
+                <td class="muted"><span class="stack-label">Details</span>{[m.parameter_size, m.quantization].filter(Boolean).join(', ') || '-'}</td>
+                <td class="muted"><span class="stack-label">Updated</span>{m.modified_at ? formatDateTime(m.modified_at) : '-'}</td>
                 {#if isAdmin}
-                  <td class="actions">
+                  <td class="actions actions-cell">
                     {#if m.name !== llm.model}
                       <button class="secondary small-btn" onclick={() => useModel(m.name)} disabled={busy || urlPending} aria-label={`Use ${m.name}`}>Use</button>
                     {/if}

@@ -516,7 +516,7 @@
       {/if}
 
       <div class="table-wrap">
-        <table>
+        <table class="stacked-rows">
           <thead>
             <tr>
               <th>Name</th>
@@ -532,12 +532,12 @@
           <tbody>
             {#each shown as record (record.id)}
               <tr class:disabled={record.disabled}>
-                <td><code title={record.name}>{relativeName(record.name)}</code></td>
-                {#if show('type')}<td>{record.rtype}</td>{/if}
-                {#if show('value')}<td class="value"><code>{record.content}</code></td>{/if}
-                {#if show('ttl')}<td class="num" title={duration(record.ttl)}>{record.ttl}</td>{/if}
+                <td><span class="stack-label">Name</span><code title={record.name}>{relativeName(record.name)}</code></td>
+                {#if show('type')}<td><span class="stack-label">Type</span>{record.rtype}</td>{/if}
+                {#if show('value')}<td class="value"><span class="stack-label">Value</span><code>{record.content}</code></td>{/if}
+                {#if show('ttl')}<td class="num" title={duration(record.ttl)}><span class="stack-label">TTL</span>{record.ttl}</td>{/if}
                 {#if show('status')}
-                <td>
+                <td><span class="stack-label">Status</span><span class="stack-value">
                   <span class="pill" class:ok={!record.disabled} title={record.disabled ? 'Not served until enabled' : 'Record is active'}>{record.disabled ? 'Disabled' : 'Enabled'}</span>
                   {#if health[record.id]}
                     <span
@@ -550,11 +550,11 @@
                   {#if weights[record.id]}
                     <span class="pill" title="Load balanced: answers hold one address, picked in proportion to the weights">Weight {weights[record.id]}</span>
                   {/if}
-                </td>
+                </span></td>
                 {/if}
-                {#if show('last-used')}<td class="muted" title={record.last_used_at || ''}>{record.last_used_at ? formatDateTime(record.last_used_at) : 'Never'}</td>{/if}
-                {#if show('last-modified')}<td class="muted" title={record.last_modified_at || ''}>{record.last_modified_at ? formatDateTime(record.last_modified_at) : '-'}</td>{/if}
-                <td class="num">
+                {#if show('last-used')}<td class="muted" title={record.last_used_at || ''}><span class="stack-label">Last Used</span>{record.last_used_at ? formatDateTime(record.last_used_at) : 'Never'}</td>{/if}
+                {#if show('last-modified')}<td class="muted" title={record.last_modified_at || ''}><span class="stack-label">Last Modified</span>{record.last_modified_at ? formatDateTime(record.last_modified_at) : '-'}</td>{/if}
+                <td class="num actions-cell">
                   {#if selected.zone_type !== 'secondary'}
                     <div class="row" style="gap: 6px; justify-content: flex-end; flex-wrap: nowrap">
                       <IconButton icon="edit" label="Edit" onclick={() => startEdit(record)} />
