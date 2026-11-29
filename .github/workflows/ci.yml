@@ -56,6 +56,10 @@ jobs:
         working-directory: web
         run: npm ci && npm run build
 
+      - name: Test the console helpers
+        working-directory: web
+        run: npm test
+
       - name: Fail when the committed bundle is stale
         run: |
           if [ -n "$(git status --porcelain -- web/dist)" ]; then
