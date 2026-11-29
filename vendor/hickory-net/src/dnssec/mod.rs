@@ -810,6 +810,22 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 return Err(ProofError::ds_should_exist(name));
             }
 
+            // A cut this lookup already settled answers again from that
+            // record. Only a cut whose DS lookup is still running is skipped
+            // below: skipping a settled one sent a second RRset in the same
+            // unsigned zone (a CNAME's target) to the signed parent's DS, which
+            // made it bogus.
+            if let Some(insecure) = self.ds_resolved.lock().get(&ancestor).copied() {
+                return if insecure {
+                    Err(ProofError::new(
+                        Proof::Insecure,
+                        ProofErrorKind::DsResponseInsecure { name },
+                    ))
+                } else {
+                    Ok(())
+                };
+            }
+
             // An unsigned SOA in a DS response can send validation back to the
             // same cut. That response cannot prove itself. Check higher cuts
             // for independent proof that this branch has no chain of trust.
@@ -860,21 +876,32 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             ancestor = ancestor.base_name();
         };
 
-        // Record this cut on the handle that owns the lookup, so a later
-        // question about the same cut in this chain (0.26.4 asks the parent
-        // twice: while a DS denial is checked, and again after the response
-        // is verified) does not ask the network a second time.
+        // Mark this cut in progress on the handle that owns the lookup, so a
+        // DS denial that sends validation back to it while it is fetched looks
+        // for independent proof higher up instead of re-entering. Once it is
+        // settled, the result is recorded for both the name and the cut, so a
+        // later question about the same cut in this chain (0.26.4 asks the
+        // parent twice: while a DS denial is checked, and again after the
+        // response is verified; and every RRset in the zone asks) is answered
+        // from that record without asking the network a second time.
         self.ds_ancestors.lock().push(zone.clone());
-        let result = self.fetch_ds_records(zone, options).await;
-        match &result {
-            Ok(_) => {
-                self.ds_resolved.lock().insert(name.clone(), false);
+        let result = self.fetch_ds_records(zone.clone(), options).await;
+        {
+            let mut in_progress = self.ds_ancestors.lock();
+            if let Some(at) = in_progress.iter().rposition(|cut| *cut == zone) {
+                in_progress.remove(at);
             }
-            Err(err) if err.proof == Proof::Insecure => {
-                self.ds_resolved.lock().insert(name.clone(), true);
-            }
+        }
+        let settled = match &result {
+            Ok(_) => Some(false),
+            Err(err) if err.proof == Proof::Insecure => Some(true),
             // Not a settled answer for the cut: ask again if asked again.
-            Err(_) => {}
+            Err(_) => None,
+        };
+        if let Some(insecure) = settled {
+            let mut resolved = self.ds_resolved.lock();
+            resolved.insert(name.clone(), insecure);
+            resolved.insert(zone, insecure);
         }
         result?;
         Ok(())

@@ -71,11 +71,16 @@ where
     }
 }
 
+/// What the verify stage appends to a threat's evidence when the verifier
+/// agrees. The signal report ([`crate::assessment`]) and the corroborated-
+/// training query in the store read it back, so all three share this.
+pub(crate) const CORROBORATED_NOTE: &str = ", corroborated by ";
+
 fn corroborated(v: Verdict, base: Verdict) -> Verdict {
     Verdict {
         confidence: base.confidence.max(v.confidence),
         evidence: format!(
-            "{}, corroborated by {} ({})",
+            "{}{CORROBORATED_NOTE}{} ({})",
             base.evidence, v.category, v.evidence
         ),
         ..base

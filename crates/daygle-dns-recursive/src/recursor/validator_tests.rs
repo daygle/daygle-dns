@@ -460,3 +460,92 @@ async fn a_ds_denial_does_not_reenter_its_own_validation() {
     assert_eq!(response.answers[0].proof, Proof::Insecure);
     assert_eq!(intermediate_ds.load(Ordering::Relaxed), 1);
 }
+
+/// Two unsigned RRsets in one unsigned zone, whose zone cut probe succeeds:
+/// `unsigned.` answers its NS question with its NS record, as a working zone
+/// does. The first RRset's search records the cut; the second must still be
+/// proved insecure from that same cut's DS denial, whether it is validated
+/// alongside the first (a CNAME and its target in one response) or after it.
+#[tokio::test]
+async fn two_rrsets_in_one_unsigned_zone_with_a_readable_cut_are_both_insecure() {
+    #[derive(Clone)]
+    struct Zone {
+        root: Fake,
+    }
+
+    impl DnsHandle for Zone {
+        type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
+        type Runtime = TokioRuntimeProvider;
+
+        fn send(&self, request: DnsRequest) -> Self::Response {
+            let query = request.queries.first().unwrap().clone();
+            let owner = query.name().clone();
+            let zone = name("unsigned.");
+            let alias = name("alias.unsigned.");
+            let target = name("target.unsigned.");
+            let mut message = Message::response(request.metadata.id, OpCode::Query);
+            message.queries.push(query.clone());
+            message.metadata.authoritative = true;
+            match query.query_type() {
+                RecordType::A if owner == alias => {
+                    message.add_answer(Record::from_rdata(
+                        owner,
+                        300,
+                        RData::CNAME(CNAME(target.clone())),
+                    ));
+                    message.add_answer(Record::from_rdata(
+                        target,
+                        300,
+                        RData::A(A::new(198, 51, 100, 7)),
+                    ));
+                }
+                RecordType::NS if owner == zone => {
+                    message.add_answer(Record::from_rdata(
+                        zone,
+                        300,
+                        RData::NS(NS(name("ns.unsigned."))),
+                    ));
+                }
+                // Not a cut: an unsigned NODATA from the zone's servers.
+                RecordType::NS if owner == alias || owner == target => {}
+                _ => return self.root.send(request),
+            }
+            stream::once(std::future::ready(
+                DnsResponse::from_message(message).map_err(NetError::from),
+            ))
+            .boxed()
+        }
+    }
+
+    let root = Arc::new(Root::new());
+    let validator = DnssecDnsHandle::with_trust_anchor(
+        Zone {
+            root: Fake(root.clone()),
+        },
+        Arc::new(root.anchor.clone()),
+    );
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        validator
+            .lookup(
+                hickory_proto::op::Query::query(name("alias.unsigned."), RecordType::A),
+                DnsRequestOptions::default(),
+            )
+            .first_answer(),
+    )
+    .await
+    .expect("validation finishes")
+    .unwrap();
+    for rtype in [RecordType::CNAME, RecordType::A] {
+        assert_eq!(
+            response
+                .answers
+                .iter()
+                .find(|record| record.record_type() == rtype)
+                .unwrap()
+                .proof,
+            Proof::Insecure,
+            "{rtype}: {response:?}"
+        );
+    }
+}

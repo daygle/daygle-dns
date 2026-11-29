@@ -735,18 +735,23 @@ impl AuthorityCatalog {
     /// matches all of them. Empty unless such a row was written before
     /// records were size-checked, or straight into the database.
     pub fn oversized_records(&self, name: &str, rtype: &str) -> Vec<OversizedRecord> {
+        // Asked on every authoritative and split-horizon query, and almost
+        // always empty: skip the name conversion and scans then.
+        let zone_oversized = self.oversized.load();
+        let split_horizon = self.split_horizon.load();
+        if zone_oversized.is_empty() && !split_horizon.has_oversized() {
+            return Vec::new();
+        }
         let name = ascii_name(name);
         let any = rtype.eq_ignore_ascii_case("ANY");
-        let mut found: Vec<OversizedRecord> = self
-            .oversized
-            .load()
+        let mut found: Vec<OversizedRecord> = zone_oversized
             .iter()
             .filter(|record| {
                 record.name == name && (any || record.rtype.eq_ignore_ascii_case(rtype))
             })
             .cloned()
             .collect();
-        found.extend(self.split_horizon.load().oversized_records(&name, rtype));
+        found.extend(split_horizon.oversized_records(&name, rtype));
         found
     }
 

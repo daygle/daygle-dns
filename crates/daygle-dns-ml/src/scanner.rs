@@ -52,6 +52,14 @@ const LLM_MIN_START: std::time::Duration = std::time::Duration::from_secs(60);
 /// (the name and the page) agreeing strongly reach blocking confidence; a
 /// weaker agreement adds a little, never to blocking. Never lowers, and
 /// `ai.page_rule = "evidence"` only records.
+/// What the language-model stage's note begins with, for every reading.
+pub(crate) const LLM_NOTE: &str = "language model ";
+/// What it adds when the reading raised the verdict's confidence. A note
+/// without it is a reading that did not raise: benign, or not sure enough.
+pub(crate) const LLM_RAISED_NOTE: &str = " - confidence now ";
+/// What a replay appends when the stored reading would have raised it.
+pub(crate) const LLM_REPLAY_NOTE: &str = ", language model corroborated";
+
 pub(crate) fn llm_raise(
     cfg: &AiSettings,
     base: f32,
@@ -130,6 +138,9 @@ pub struct Scanner {
     /// cycle cannot publish one computed before an override landed.
     publishing: std::sync::Mutex<()>,
     scoring_staged: std::sync::atomic::AtomicBool,
+    /// When scoring was staged (Unix seconds), so a change left staged by a
+    /// failed undo can be told from one still being applied.
+    staged_since: std::sync::atomic::AtomicI64,
     /// Set after the first snapshot is published: the blocks already in
     /// force at startup are not news.
     primed: std::sync::atomic::AtomicBool,
@@ -179,6 +190,7 @@ impl Scanner {
             last_expiry: AtomicI64::new(0),
             publishing: std::sync::Mutex::new(()),
             scoring_staged: std::sync::atomic::AtomicBool::new(false),
+            staged_since: std::sync::atomic::AtomicI64::new(0),
             primed: std::sync::atomic::AtomicBool::new(false),
             maintenance: std::sync::OnceLock::new(),
             page_reader: std::sync::OnceLock::new(),
@@ -333,8 +345,10 @@ impl Scanner {
         source: &daygle_dns_authoritative::ZoneStore,
     ) -> Result<usize> {
         if self.scoring_staged.load(Ordering::Acquire) {
+            self.alert_if_held(Utc::now().timestamp());
             return Ok(0);
         }
+        daygle_dns_core::alerts::resolve(SCORING_HELD_ALERT);
         let cfg = self.settings.load().clone();
         let now = Utc::now().timestamp();
 
@@ -783,7 +797,7 @@ impl Scanner {
             };
             read += 1;
             let said = format!(
-                "language model {} reads {}{} ({:.0}%){}",
+                "{LLM_NOTE}{} reads {}{} ({:.0}%){}",
                 cfg.llm_model,
                 reading.category.as_deref().unwrap_or("no listed category"),
                 if reading.threat { ", a threat" } else { "" },
@@ -797,7 +811,7 @@ impl Scanner {
             let (note, confidence, category) = if candidate.channel == "threat" {
                 match llm_raise(cfg, candidate.confidence, &reading) {
                     Some(raised) => (
-                        format!("{said} - confidence now {:.0}%", raised * 100.0),
+                        format!("{said}{LLM_RAISED_NOTE}{:.0}%", raised * 100.0),
                         Some(raised),
                         None,
                     ),
@@ -1621,7 +1635,42 @@ impl Scanner {
 
     pub(crate) fn stage_scoring(&self, staged: bool) {
         let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
+        if staged && !self.scoring_staged.load(Ordering::Acquire) {
+            self.staged_since
+                .store(Utc::now().timestamp(), Ordering::Release);
+        }
         self.scoring_staged.store(staged, Ordering::Release);
+    }
+
+    /// Whether scoring has been held staged for longer than a change takes.
+    /// A change that could not be fully undone leaves it staged: the scanner
+    /// then classifies nothing and the block snapshot (with every "not a
+    /// threat" mark made since) is frozen until a restart, which fails safe
+    /// but silently. Raise it so the operator knows.
+    pub fn scoring_held(&self, now: i64) -> bool {
+        self.scoring_staged.load(Ordering::Acquire)
+            && now - self.staged_since.load(Ordering::Acquire) >= SCORING_HELD_SECS
+    }
+
+    fn alert_if_held(&self, now: i64) {
+        if !self.scoring_held(now) {
+            return;
+        }
+        let minutes = (now - self.staged_since.load(Ordering::Acquire)) / 60;
+        self.log_warn(format!(
+            "AI scanning has been paused for {minutes} min: a scoring change could not be fully applied or undone"
+        ));
+        daygle_dns_core::alerts::raise(
+            daygle_dns_core::alerts::AlertKind::AiModel,
+            SCORING_HELD_ALERT,
+            "AI scanning is paused after a failed scoring change",
+            format!(
+                "A change to the AI's model or scoring could not be fully applied or undone {minutes} minutes ago, \
+                 so the scanner is holding the blocks it had: it classifies no new domains, and \
+                 \"not a threat\" marks made since do not take effect (allow exemptions still do). \
+                 Check the AI log for the failure, then restart Daygle-DNS to recover."
+            ),
+        );
     }
 
     /// The published exemptions, for the policy plugin.
@@ -1690,6 +1739,11 @@ impl Scanner {
 
 /// Most distinct domains recorded from the query log per cycle.
 const HARVEST_LIMIT: u32 = 100_000;
+
+/// How long scoring may stay staged before it counts as held (see
+/// [`Scanner::scoring_held`]): far longer than re-scoring stored verdicts takes.
+const SCORING_HELD_SECS: i64 = 600;
+const SCORING_HELD_ALERT: &str = "ai-scoring-held";
 
 /// The number of new blocks one refresh may publish. [`MAX_NEW_BLOCKS_PER_REFRESH`]
 /// is a ceiling: a configured authority limit can only tighten it, never
@@ -1783,6 +1837,35 @@ pub fn looks_like_domain(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Staged scoring is normal for the moment a change takes, and a fault
+    /// once it outlasts that: only then is it reported as held.
+    #[test]
+    fn scoring_left_staged_is_reported_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::new(
+            Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap()),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        let now = Utc::now().timestamp();
+        assert!(!scanner.scoring_held(now));
+        scanner.stage_scoring(true);
+        assert!(
+            !scanner.scoring_held(now),
+            "a change in progress is not held"
+        );
+        assert!(scanner.scoring_held(now + SCORING_HELD_SECS));
+        // Staging again while staged keeps the original start.
+        scanner.stage_scoring(true);
+        assert!(scanner.scoring_held(now + SCORING_HELD_SECS));
+        scanner.stage_scoring(false);
+        assert!(!scanner.scoring_held(now + SCORING_HELD_SECS));
+    }
 
     fn verdict(domain: &str, severity: &str, status: &str, confidence: f32) -> NewVerdict {
         NewVerdict {

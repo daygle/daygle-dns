@@ -131,6 +131,11 @@ impl SplitHorizonIndex {
         }
     }
 
+    /// Whether any entry record was left out for being too large.
+    pub fn has_oversized(&self) -> bool {
+        !self.oversized.is_empty()
+    }
+
     /// Whether the index contains any usable rule.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -142,6 +147,11 @@ impl SplitHorizonIndex {
     /// `ANY` matches all of them. Empty unless such an entry was written
     /// before the limit, or straight into the database.
     pub fn oversized_records(&self, qname: &str, rtype: &str) -> Vec<OversizedRecord> {
+        // Asked on every split-horizon query: with nothing left out (the
+        // normal case) it must not build a name list per query.
+        if self.oversized.is_empty() {
+            return Vec::new();
+        }
         let qname = qname.trim().trim_end_matches('.').to_ascii_lowercase();
         let any = rtype.eq_ignore_ascii_case("ANY");
         // The same domains `lookup` tries, in the same order.

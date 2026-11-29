@@ -406,7 +406,10 @@ fn verifier(input: &AssessmentInput, now: i64) -> SignalObservation {
             ObservationScope::host(input.domain),
         );
     }
-    if evidence.contains("verifier corroborated") || evidence.contains("verifier agreed") {
+    // The phrase the verify stage writes. This read "verifier corroborated",
+    // which nothing writes, so an agreeing verifier was reported as not
+    // consulted and never reached fusion.
+    if evidence.contains(crate::verify::CORROBORATED_NOTE) {
         return SignalObservation::new(
             SignalSource::Verifier,
             Direction::Threat,
@@ -688,13 +691,38 @@ fn is_threat_label(category: &str) -> bool {
 }
 
 /// The language model's effect, read from the note the LLM stage appends.
+///
+/// The stage appends a note for every reading, benign ones included, and only
+/// a raise adds [`crate::scanner::LLM_RAISED_NOTE`]. Any note at all used to
+/// count as a threat reading (and so did "llm" anywhere in the evidence), so
+/// a language model that read the page as harmless pushed the fused score
+/// toward blocking. The latest reading decides. A reading that did not raise
+/// is neutral rather than benign: the page chooses what the model reads, so
+/// it must not be able to argue a name's score down.
 fn llm(input: &AssessmentInput, now: i64) -> SignalObservation {
-    if input.evidence.contains("language model") || input.evidence.contains("llm") {
+    use crate::scanner::{LLM_NOTE, LLM_RAISED_NOTE, LLM_REPLAY_NOTE};
+    let latest = input
+        .evidence
+        .lines()
+        .rev()
+        .find_map(|line| line.find(LLM_NOTE).map(|at| &line[at..]));
+    let raised = input.evidence.contains(LLM_REPLAY_NOTE)
+        || latest.is_some_and(|note| note.contains(LLM_RAISED_NOTE));
+    if raised {
         SignalObservation::new(
             SignalSource::Llm,
             Direction::Threat,
             Some(input.confidence),
             "the language model read the page as a threat and raised the verdict",
+            now,
+            ObservationScope::host(input.domain),
+        )
+    } else if latest.is_some() {
+        SignalObservation::new(
+            SignalSource::Llm,
+            Direction::Neutral,
+            None,
+            "the language model read the page and did not raise the verdict",
             now,
             ObservationScope::host(input.domain),
         )
@@ -784,6 +812,106 @@ mod tests {
             assert_eq!(row.family, row.source.family());
             assert_eq!(row.observed_at, 1_700_000_000);
         }
+    }
+
+    /// A reading that raised is a threat row; a note that did not raise
+    /// (benign, or not sure enough) is neutral, and "llm" inside a name in the
+    /// evidence is no reading at all.
+    #[test]
+    fn only_a_raising_language_model_reading_is_a_threat() {
+        let (_dir, store) = store();
+        let intel = IntelIndex::default();
+        let ctx = Context {
+            store: &store,
+            intel: &intel,
+        };
+        let llm = |evidence: &str| {
+            observe(&ctx, &input("bad.example", evidence))
+                .into_iter()
+                .find(|r| r.source == SignalSource::Llm)
+                .unwrap()
+                .direction
+        };
+        let benign = format!(
+            "model, phishing\n{}qwen reads news (90%): an ordinary news site",
+            crate::scanner::LLM_NOTE
+        );
+        assert_eq!(llm(&benign), Direction::Neutral);
+        let raised = format!(
+            "model, phishing\n{}qwen reads phishing, a threat (95%){}97%",
+            crate::scanner::LLM_NOTE,
+            crate::scanner::LLM_RAISED_NOTE
+        );
+        assert_eq!(llm(&raised), Direction::Threat);
+        // The latest reading decides: a later benign one replaces the raise.
+        assert_eq!(llm(&format!("{raised}\n{benign}")), Direction::Neutral);
+        assert_eq!(
+            llm(&format!(
+                "model, phishing{}",
+                crate::scanner::LLM_REPLAY_NOTE
+            )),
+            Direction::Threat
+        );
+        assert_eq!(
+            llm("model, phishing, but its registered domain allmart.example reads as shopping"),
+            Direction::Unknown
+        );
+    }
+
+    /// Read the evidence the verify stage really writes, not a phrase made up
+    /// for the test: an agreeing verifier is a threat-side verifier row, and a
+    /// disagreeing one is a benign-side row.
+    #[test]
+    fn the_verifier_row_reads_what_the_verify_stage_writes() {
+        use crate::backend::{ClassificationInput, DomainClassifier, Severity, Verdict};
+
+        struct Fixed(&'static str);
+        impl DomainClassifier for Fixed {
+            fn name(&self) -> String {
+                "fixed".to_string()
+            }
+            fn categories(&self) -> Vec<String> {
+                vec![self.0.to_string()]
+            }
+            fn classify(&self, _: &ClassificationInput) -> Option<Verdict> {
+                Some(Verdict {
+                    category: self.0.to_string(),
+                    confidence: 0.9,
+                    severity: Severity::Threat,
+                    evidence: format!("model, {}", self.0),
+                    threat_score: Some(0.9),
+                })
+            }
+        }
+        let (_dir, store) = store();
+        let intel = IntelIndex::default();
+        let ctx = Context {
+            store: &store,
+            intel: &intel,
+        };
+        let row = |verifier: &'static str| {
+            let verdict =
+                crate::verify::VerifyingBackend::new(Fixed("phishing"), Fixed(verifier), 0.35)
+                    .classify(&ClassificationInput::domain_only("bad.example".to_string()))
+                    .unwrap();
+            let severity = match verdict.severity {
+                Severity::Disputed => "disputed",
+                _ => "threat",
+            };
+            observe(
+                &ctx,
+                &AssessmentInput {
+                    severity,
+                    evidence: &verdict.evidence,
+                    ..input("bad.example", "")
+                },
+            )
+            .into_iter()
+            .find(|r| r.source == SignalSource::Verifier)
+            .unwrap()
+        };
+        assert_eq!(row("phishing").direction, Direction::Threat);
+        assert_eq!(row("news").direction, Direction::Benign);
     }
 
     #[test]

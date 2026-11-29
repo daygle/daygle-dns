@@ -889,10 +889,8 @@ impl AiEngine {
     /// Returns the build, if one ran.
     pub fn run_due_maintenance(&self) -> Option<Result<learn::TrainingStats>> {
         // With autonomy off the AI does not build, trial or promote models on
-        // its own; the operator's explicit retrain still runs.
-        if !self.settings.load().autonomy {
-            return None;
-        }
+        // its own (see `Maintenance::run`, which the scan loop calls too); the
+        // operator's explicit retrain still runs.
         self.maintenance.run()
     }
 
@@ -908,7 +906,10 @@ impl AiEngine {
         let settings = self.settings.load_full();
         let verified = self.store.threshold_verified_domains()?;
         let samples = self.threshold_samples(&settings, &verified, false)?;
-        Ok((threshold::readiness(&samples), verified))
+        Ok((
+            threshold::readiness(&samples, settings.threshold_fpr_target),
+            verified,
+        ))
     }
 
     pub fn add_threshold_verified_domains(&self, domains: &[String], threat: bool) -> Result<()> {
@@ -1011,10 +1012,11 @@ impl AiEngine {
         let scoring = self.threshold_scoring_context(&settings);
         let verified = self.store.threshold_verified_domains()?;
         let samples = self.threshold_samples(&settings, &verified, true)?;
-        let report = threshold::run(
+        let report = threshold::run_above(
             &samples,
             settings.threshold_fpr_target,
             settings.block_threshold,
+            settings.confidence_floor,
         );
         if model != threshold::model_version(&self.live_model_path())
             || scoring != self.threshold_scoring_context(&self.settings.load_full())

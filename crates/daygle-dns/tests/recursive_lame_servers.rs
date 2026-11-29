@@ -41,14 +41,17 @@ const IP6: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 20);
 const REVERSE: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 21);
 /// Serves `broken.test.`, sending a malformed copy before each valid NS reply.
 const BROKEN: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 30);
+/// Serves `cutonly.test.`, answering every NS question with nothing but a
+/// datagram cut short, as the `wip.accv.es` load balancer does.
+const CUT_ONLY: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 31);
 /// Delegated first for `silent.test.` and never answers: it reads the query
 /// and drops it, as a decommissioned address does (no reply, no refusal).
 const SILENT: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 40);
 /// Serves `silent.test.`, delegated second.
 const LIVE: Ipv4Addr = Ipv4Addr::new(127, 0, 4, 41);
 
-const SERVERS: [Ipv4Addr; 11] = [
-    ROOT, TLD, LAME[0], LAME[1], LAME[2], LAME[3], IP6, REVERSE, BROKEN, SILENT, LIVE,
+const SERVERS: [Ipv4Addr; 12] = [
+    ROOT, TLD, LAME[0], LAME[1], LAME[2], LAME[3], IP6, REVERSE, BROKEN, CUT_ONLY, SILENT, LIVE,
 ];
 
 /// The address with a PTR record in the reverse zone.
@@ -60,6 +63,8 @@ enum Reply {
     NonAuthAnswer(Vec<Record>),
     /// A truncated datagram followed by the full NODATA reply.
     MalformedThenNoData(Record),
+    /// Only a truncated datagram, never a readable reply.
+    CutShort,
     /// No reply at all, as a server that has stopped answering sends none.
     Silent,
     Referral(Vec<Record>, Vec<Record>),
@@ -159,6 +164,12 @@ fn handle(server: Ipv4Addr, qname: &str, qtype: RecordType) -> Reply {
                 return Reply::Referral(
                     vec![ns("broken.test.", "ns.broken.test.")],
                     vec![a("ns.broken.test.", BROKEN)],
+                );
+            }
+            if under(qname, "cutonly.test.") {
+                return Reply::Referral(
+                    vec![ns("cutonly.test.", "ns.cutonly.test.")],
+                    vec![a("ns.cutonly.test.", CUT_ONLY)],
                 );
             }
             if under(qname, "silent.test.") {
@@ -278,6 +289,13 @@ fn handle(server: Ipv4Addr, qname: &str, qtype: RecordType) -> Reply {
             ("ns2.silent.test.", RecordType::A) => Reply::Answer(vec![a("ns2.silent.test.", LIVE)]),
             _ => Reply::NoData(soa("silent.test.")),
         },
+        s if s == CUT_ONLY => match (qname, qtype) {
+            (_, RecordType::NS) => Reply::CutShort,
+            ("www.cutonly.test.", RecordType::A) => {
+                Reply::NonAuthAnswer(vec![a(qname, Ipv4Addr::new(198, 51, 100, 31))])
+            }
+            _ => Reply::NoData(soa("cutonly.test.")),
+        },
         s if s == BROKEN => match (qname, qtype) {
             (_, RecordType::NS) => Reply::MalformedThenNoData(soa("broken.test.")),
             ("www.broken.test.", RecordType::A) => {
@@ -305,6 +323,7 @@ fn spawn_fake(socket: tokio::net::UdpSocket, server: Ipv4Addr) {
                 query.metadata.op_code,
             );
             let mut cut_short = false;
+            let mut only_cut_short = false;
             let mut silent = false;
             for q in query.queries.iter() {
                 response.queries.push(q.clone());
@@ -320,6 +339,7 @@ fn spawn_fake(socket: tokio::net::UdpSocket, server: Ipv4Addr) {
                         response.metadata.authoritative = true;
                         response.authorities.push(soa);
                     }
+                    Reply::CutShort => only_cut_short = true,
                     Reply::Silent => silent = true,
                     Reply::Referral(authority, glue) => {
                         response.authorities.extend(authority);
@@ -342,6 +362,16 @@ fn spawn_fake(socket: tokio::net::UdpSocket, server: Ipv4Addr) {
                 continue;
             }
             let bytes = response.to_vec().unwrap();
+            if only_cut_short {
+                if socket
+                    .send_to(&bytes[..bytes.len() - 2], peer)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
             // Hickory discards malformed UDP datagrams and keeps waiting
             // for a valid response to the same request.
             if cut_short
@@ -592,6 +622,44 @@ async fn a_valid_ns_reply_after_a_malformed_one_is_cached() {
         let body: serde_json::Value = lookup().await.unwrap().json().await.unwrap();
         assert_eq!(body["rcode"], "NOERROR", "{body}");
         assert_eq!(asked_ns(&body), 0, "{body}");
+    }
+    shutdown(server).await;
+}
+
+/// A server that only ever sends an unreadable reply to NS questions (the
+/// `wip.accv.es` load balancer). Hickory 0.26.4 drops a malformed UDP reply
+/// and keeps waiting, so the question ends in a timeout rather than a decode
+/// error. The broken server must still not cost that wait on every walk down
+/// to the name.
+#[tokio::test]
+async fn an_ns_question_only_answered_with_broken_replies_is_not_asked_again() {
+    let (server, _dir) = spawn_recursive().await;
+    let base = format!("http://{}/api", server.api_addr);
+    let client = reqwest::Client::new();
+    let lookup = || {
+        client
+            .post(format!("{base}/resolver/lookup"))
+            .json(&serde_json::json!({ "name": "www.cutonly.test", "type": "A", "fresh": false }))
+            .send()
+    };
+    let asked_ns = |body: &serde_json::Value| {
+        body["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == "www.cutonly.test." && s["type"] == "NS")
+            .count()
+    };
+
+    let body: serde_json::Value = lookup().await.unwrap().json().await.unwrap();
+    assert_eq!(body["rcode"], "NOERROR", "{body}");
+    assert_eq!(body["answers"][0]["data"], "198.51.100.31", "{body}");
+    for _ in 0..3 {
+        let started = Instant::now();
+        let body: serde_json::Value = lookup().await.unwrap().json().await.unwrap();
+        assert_eq!(body["rcode"], "NOERROR", "{body}");
+        assert_eq!(asked_ns(&body), 0, "{body}");
+        assert!(started.elapsed() < Duration::from_millis(500), "{body}");
     }
     shutdown(server).await;
 }

@@ -100,11 +100,15 @@ All are worth offering upstream.
    `dnssec/mod.rs`). An unsigned SOA in a DS denial can cause the validator to
    ask for the same DS while checking that SOA. 0.26.4 asks the same cut a
    second time when it verifies the denial's own response, so each lookup now
-   records the cuts it has asked about and the answer given, and answers a
-   repeat from that record. The zone-cut search still skips a cut whose
-   lookup is in progress and looks for independent proof at a higher cut. A
+   records the answer each settled cut gave (by the cut and by the name asked
+   about) and answers a repeat from that record. The zone-cut search skips
+   only a cut whose DS lookup is still in progress, and looks for independent
+   proof at a higher cut. It once skipped every cut the lookup had already
+   asked about, so the second RRset in an unsigned zone (a CNAME's target in
+   the same zone) found the signed parent's DS instead and came out bogus. A
    positive DS or an unproven denial still cannot establish an insecure
-   delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`.
+   delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`
+   and `two_rrsets_in_one_unsigned_zone_with_a_readable_cut_are_both_insecure`.
 
 9. **Validate independent record sets in a top-level response concurrently**
    (`hickory-net` `dnssec/mod.rs`). A long CNAME chain can cross several
@@ -113,6 +117,29 @@ All are worth offering upstream.
    keeps its serial order. This reduces cold lookup latency for chains like
    `global.cainiao.com`. Covered by
    `alias_rrsets_are_validated_concurrently_with_separate_proofs`.
+
+10. **An unparseable UDP reply ends the query after a short grace period**
+    (`hickory-net` `udp/udp_client_stream.rs`). 0.26.4 ignores a reply that
+    cannot be parsed and keeps waiting for a valid one, so a forged datagram
+    cannot end the query. A server that only ever sends broken replies (the
+    load balancer for `wip.accv.es` cuts short every reply to an NS
+    question) then turned into a timeout instead of a decode error, and a
+    timed-out NS probe ends the recursor's walk down to the name: the lookup
+    was SERVFAIL, and `BrokenNsReplies` in
+    `crates/daygle-dns-recursive/src/recursor.rs` never saw an error to
+    remember. A valid reply is now waited for 500 ms after the first broken
+    one, and the parse error is returned when none comes, as 0.26.3 did at
+    once. Covered by
+    `an_ns_question_only_answered_with_broken_replies_is_not_asked_again` and
+    `a_valid_ns_reply_after_a_malformed_one_is_cached` in
+    `crates/daygle-dns/tests/recursive_lame_servers.rs`.
+
+11. **The HTTP/3 connection state is built only with `__h3`**
+    (`hickory-resolver` `name_server.rs`). 0.26.4 creates the `h3`
+    connection metadata under `__tls` while every use of it is under `__h3`,
+    so a build with TLS but not HTTP/3 has an unused variable, which the
+    workspace's `-D warnings` gate rejects. Drop this once upstream matches the
+    two.
 
 ## Upgrading hickory
 

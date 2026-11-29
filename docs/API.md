@@ -1743,7 +1743,10 @@ off the cycle still runs the expiry check and refreshes the block snapshot;
 (`ai.threshold_fpr_target`), `model` (the live model's `sha256:<artifact digest>`,
 `builtin` when there is none), `in_force` (the applied trial, or `null`) and
 the last 20 `trials`. `readiness` includes the benign counts in the tuning
-and holdout sets, the minimum per set and whether both sets meet it.
+and holdout sets (`tuning_benign`, `holdout_benign`), the minimum each needs
+(`required_tuning_benign`, which depends on the target and is `null` for a 0%
+target, and `required_holdout_benign`; `required_benign` is the 20-name floor
+on either) and whether both sets meet it.
 `verified_domains` lists evaluation-only labels. Administrators can add or
 replace labels in one batch with `POST /api/ai/threshold/evidence` and remove
 an exact saved hostname with `DELETE /api/ai/threshold/evidence/{domain}`.
@@ -1751,7 +1754,8 @@ Both mutations return `204` on success and leave the live threshold alone.
 `POST /api/ai/threshold/trial` runs one: it scores the
 store's threat verdicts by the score `ai.block_threshold` compares,
 chooses the lowest threshold whose false-positive rate on labelled benign
-domains meets the target, and validates it on a held-out fifth of the
+domains meets the target at 95% confidence (the upper end of a one-sided
+Wilson interval, reported per set as `fpr_upper`), and validates it on a held-out fifth of the
 evidence, records it with the model version and returns `{trial, message}`.
 The trial also reports `provenance` (where each label came from and how far it
 can be trusted: operator corrections strong, feed listings moderate,
