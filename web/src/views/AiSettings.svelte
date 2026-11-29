@@ -261,7 +261,7 @@
     </p>
     <p class="muted help">
       The false-positive target is what a threshold trial aims for on
-      established and unseen domains: run one on the Threats tab. A trial never
+      established and unseen domains: run one on the Tuning tab. A trial never
       changes the threshold by itself.
     </p>
 

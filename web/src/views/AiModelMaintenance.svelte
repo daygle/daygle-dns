@@ -1,0 +1,357 @@
+<script>
+  import { onDestroy } from 'svelte';
+  import { api, formatApiError, getStoredUser } from '../api.js';
+  import { formatDateTime } from '../datetime.svelte.js';
+  import { duration, titleCase } from '../aiLabels.js';
+
+  // Retraining, trials and rollbacks: what the AI learns from, and how a new
+  // model replaces the current one without breaking anything.
+  let status = $state(null);
+  let loading = $state(true);
+  let notice = $state(null);
+  let error = $state(null);
+  let switching = $state(false);
+  let retraining = $state(false);
+  let rollingBack = $state(false);
+
+  const readinessLabels = {
+    autonomy_off: 'Autonomy is off',
+    retraining_off: 'Automatic retraining is off',
+    validating: 'Validating a candidate in a shadow trial',
+    paused_after_trial: 'Retraining paused after a rejected trial or rollback',
+    waiting_for_evidence: 'Waiting for independently validated training evidence',
+    build_failed: 'The last candidate build failed a check',
+    scheduled: 'Waiting for the next scheduled retraining check',
+  };
+
+  // Viewers are read-only; with sign-in off there is no stored user at all.
+  const isAdmin = getStoredUser()?.role !== 'viewer';
+
+  async function load(quiet = false) {
+    if (!quiet) loading = true;
+    error = null;
+    try {
+      status = await api.aiStatus();
+    } catch (e) {
+      status = null;
+      // 404 means the scanner is off: an empty state, not a failure.
+      error = e.status === 404 ? null : formatApiError(e);
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function saveSwitch(body, apply, message) {
+    if (switching) return;
+    switching = true;
+    notice = null;
+    error = null;
+    try {
+      await api.updateSettings(body);
+      if (apply) status = { ...status, ...apply };
+      notice = message;
+      if (!apply) await load(true);
+    } catch (e) {
+      error = formatApiError(e);
+      await load(true);
+    } finally {
+      switching = false;
+    }
+  }
+
+  const SWITCHES = {
+    auto_retrain: [
+      'Automatic retraining is on.',
+      'Automatic retraining is off. The current model stays as it is.',
+    ],
+    trial_new_models: [
+      'New models are now trialled before they replace the current one.',
+      'New models now go live straight away. Use Restore Previous Model if needed.',
+    ],
+    learn_negatives: [
+      'Your "not a threat" marks will now train the model. Turn this off if it starts missing threats.',
+      'Your "not a threat" marks no longer train the model. They still stop blocks.',
+    ],
+  };
+
+  function setSwitch(key, value) {
+    const [on, off] = SWITCHES[key];
+    return saveSwitch({ ai: { [key]: value } }, { [key]: value }, value ? on : off);
+  }
+
+  function setVerifier(value) {
+    // The verifier's file and the threat channel change on the server, so
+    // the page reloads what it reports instead of guessing.
+    return saveSwitch(
+      { ai: { verifier_enabled: value } },
+      null,
+      value
+        ? 'The verifier now double-checks every threat.'
+        : 'The verifier is off.',
+    );
+  }
+
+  // `[updates]` is replaced as a unit by the API, so the whole section is
+  // read and sent back with the one field changed.
+  async function setAutoRefreshModels(value) {
+    let updates;
+    try {
+      updates = (await api.config()).updates || {};
+    } catch (e) {
+      error = formatApiError(e);
+      return;
+    }
+    return saveSwitch(
+      { updates: { ...updates, auto_refresh_models: value } },
+      { auto_refresh_models: value },
+      value
+        ? 'New shipped models will install automatically.'
+        : 'Shipped models now update only when you choose.',
+    );
+  }
+
+  async function rollbackModel() {
+    rollingBack = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await api.aiRollback();
+      notice = result?.message || 'The previous model is in use again.';
+      await load(true);
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      rollingBack = false;
+    }
+  }
+
+  async function retrain() {
+    retraining = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await api.aiRetrain();
+      notice = `Retrained from ${fmt(result.examples)} examples. The new model is in use now.`;
+      await load(true);
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      retraining = false;
+    }
+  }
+
+  function fmt(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  load();
+</script>
+
+{#if status}
+  <div class="card" style="margin-bottom: 14px">
+    <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
+      <h3 style="margin: 0">Model Maintenance</h3>
+      {#if isAdmin}
+        <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem">
+          <input
+            type="checkbox"
+            style="width: auto"
+            checked={!!status.auto_retrain}
+            onchange={(event) => setSwitch('auto_retrain', event.currentTarget.checked)}
+            disabled={switching}
+          />
+          <span>Retrain Automatically</span>
+        </label>
+        <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem">
+          <input
+            type="checkbox"
+            style="width: auto"
+            checked={!!status.learn_negatives}
+            onchange={(event) => setSwitch('learn_negatives', event.currentTarget.checked)}
+            disabled={switching}
+          />
+          <span>Learn "Not a Threat"</span>
+        </label>
+        <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem">
+          <input
+            type="checkbox"
+            style="width: auto"
+            checked={!!status.trial_new_models || (status.threat_backend || '').startsWith('fasttext-binary')}
+            onchange={(event) => setSwitch('trial_new_models', event.currentTarget.checked)}
+            disabled={switching || (status.threat_backend || '').startsWith('fasttext-binary')}
+          />
+          <span>{(status.threat_backend || '').startsWith('fasttext-binary')
+            ? 'Binary candidates always run a trial'
+            : 'Trial New Models First'}</span>
+        </label>
+        {#if status.verifier_supported === false}
+          <label class="row muted" style="gap: 6px; align-items: center; font-size: 0.85rem" title="This build has no ONNX support. The threat feeds and evidence checks stand in for it.">
+            <input type="checkbox" style="width: auto" checked={false} disabled />
+            <span>Second Opinion (Verifier) - not in this build</span>
+          </label>
+        {:else if status.verifier_installed || status.verifier_enabled}
+          <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem" title="A second AI model double-checks every threat">
+            <input
+              type="checkbox"
+              style="width: auto"
+              checked={!!status.verifier_enabled}
+              onchange={(event) => setVerifier(event.currentTarget.checked)}
+              disabled={switching}
+            />
+            <span>Second Opinion (Verifier)</span>
+            {#if status.verifier_enabled && status.verifier_running === false}
+              <span class="pill" title="Configured, but the threat channel is not running it: check the server log for why the model did not load">Not Running</span>
+            {/if}
+          </label>
+        {/if}
+        <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem">
+          <input
+            type="checkbox"
+            style="width: auto"
+            checked={!!status.auto_refresh_models}
+            onchange={(event) => setAutoRefreshModels(event.currentTarget.checked)}
+            disabled={switching}
+          />
+          <span>Install New Shipped Models</span>
+        </label>
+      {/if}
+    </div>
+    <p class="muted help" style="margin: 0 0 6px">
+      The AI retrains itself on a schedule. A new model replaces the current
+      one only if it proves at least as good.
+    </p>
+    {#if notice}<p class="muted" role="status" style="margin: 0 0 6px">{notice}</p>{/if}
+    {#if error}<p class="dialog-error" role="alert" style="margin: 0 0 6px">{error}</p>{/if}
+    <details class="how" style="margin: 0 0 10px">
+      <summary class="muted">How retraining stays safe</summary>
+      <ul class="how-list muted">
+        <li><strong>Learns from:</strong> your corrections, the threat feeds, and
+          its own verdicts only when something independent agrees.</li>
+        <li><strong>Tested first:</strong> a new model must still catch held-out
+          threats and must not flag domains your network uses every day.</li>
+        <li><strong>Trial New Models First:</strong> the new model shadows the
+          current one for a while and is only switched in if it did as well.
+          A failed model changes nothing and raises an alert.</li>
+        <li><strong>Watched after going live:</strong> for 3 days, a new model
+          that starts blocking far more, or gets 3 "not a threat" marks, is
+          rolled back automatically and you are alerted.</li>
+        <li><strong>Learn "Not a Threat":</strong> your "not a threat" marks also
+          train the model. Turn off if it starts missing threats.</li>
+        <li><strong>Install New Shipped Models:</strong> updated models from new
+          releases install automatically, after the same checks.</li>
+        <li><strong>Retrain Now</strong> skips the trial and goes live at once;
+          <strong>Restore Previous Model</strong> undoes it.</li>
+      </ul>
+    </details>
+    {#if status.autonomy_readiness}
+      {@const readiness = status.autonomy_readiness}
+      <section aria-label="Learning and enforcement progress" style="margin: 12px 0">
+        <p><strong>{readinessLabels[readiness.state] || 'Learning status unavailable'}</strong></p>
+        {#if ['waiting_for_evidence', 'build_failed'].includes(readiness.state) && readiness.last_attempt?.detail}
+          <p class="muted">{readiness.last_attempt.detail}</p>
+        {/if}
+        {#if readiness.state === 'paused_after_trial' && status.learned_model?.trial?.last_outcome}
+          <p class="muted">{status.learned_model.trial.last_outcome}</p>
+        {/if}
+        {#if readiness.enforcement_holds.global_record_only}
+          <p class="muted">The default AI mode is Train. Filtering group overrides can change that mode.</p>
+        {/if}
+        {#if readiness.enforcement_holds.binary_starter}
+          <p class="muted">Starter name findings stay in monitor mode until a candidate passes validation.</p>
+        {/if}
+        {#if status.monitor_page_discovery && readiness.enforcement_holds.page_policy}
+          <p class="muted">Page findings are held below enforcement by the current page settings.</p>
+        {/if}
+        {#if readiness.authority?.length}
+          <ul style="padding-left: 18px">
+            {#each readiness.authority as decision (decision.source)}
+              <li>
+                <strong>{titleCase(decision.source)} · {titleCase(decision.effective)}</strong>
+                <span class="muted">(configured {readiness.advancement ? 'ceiling' : 'stage'} {titleCase(decision.configured)})</span>
+                <div class="muted">{decision.reason}</div>
+                {#if decision.next_review_target != null}
+                  <div class="muted">
+                    Current scoring version: {fmt(decision.confirmed_reviews + decision.corrected_reviews)}
+                    of {fmt(decision.next_review_target)} reviews toward the next stage.
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {/if}
+    {@render maintained('Classifier', status.learned_model)}
+    {#if isAdmin}
+      <p class="muted" style="font-size: 0.8rem; margin: 6px 0 0">
+        Scheduled retrains run at most every {duration(status.retrain_interval_secs)} when automatic retraining is on.
+      </p>
+    {/if}
+  </div>
+{/if}
+
+{#snippet maintained(title, m)}
+  {#if m}
+    <div style="border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px">
+      <p style="margin: 0 0 6px; font-size: 0.9rem"><strong>{title}</strong>
+        {#if m.active}
+          <span class="pill ok">Retrained Model Live</span>
+        {:else}
+          <span class="pill">Configured Model Live</span>
+        {/if}
+        {#if m.trial?.ends_at}
+          <span class="pill">Candidate on Trial until {formatDateTime(m.trial.ends_at * 1000)}</span>
+        {/if}
+        {#if m.watch?.until}
+          <span class="pill" title="This model went live on its own. If it blocks far more than before, or you mark 3 of its new detections 'not a threat', the previous model comes back automatically.">Watched until {formatDateTime(m.watch.until * 1000)}</span>
+        {/if}
+      </p>
+      {#if m.present}
+        <p class="muted" style="margin: 0 0 6px; font-size: 0.85rem">
+          <code>{m.path}</code>
+          {#if m.last?.trained_at}
+            - retrained {formatDateTime(Date.parse(m.last.trained_at))}
+          {/if}
+          {#if m.last}
+            from {fmt(m.last.examples)} examples across {fmt(m.last.labels)} labels
+            {#if m.last.unconfirmed}({fmt(m.last.unconfirmed)} unconfirmed verdicts left out){/if}
+          {/if}
+        </p>
+      {/if}
+      {#if m.trial?.retry_after && m.trial.retry_after * 1000 > Date.now()}
+        <p class="muted" style="margin: 0 0 6px; font-size: 0.85rem">
+          Retraining paused after a rejected candidate; it resumes {formatDateTime(m.trial.retry_after * 1000)}.
+        </p>
+      {/if}
+      {#if m.trial?.history?.length}
+        <details style="margin: 0 0 6px; font-size: 0.85rem">
+          <summary class="muted">Trial history ({m.trial.history.length})</summary>
+          <ul style="margin: 4px 0 0 18px; padding: 0">
+            {#each m.trial.history as entry (entry.at + entry.outcome)}
+              <li><span class="muted">{formatDateTime(entry.at * 1000)}</span> - {entry.outcome}</li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
+      {#if isAdmin}
+        <div class="row" style="gap: 8px; flex-wrap: wrap">
+          <button class="secondary" onclick={retrain} disabled={retraining}>
+            {retraining ? 'Retraining...' : 'Retrain Now'}
+          </button>
+          {#if m.previous}
+            <button class="secondary" onclick={rollbackModel} disabled={rollingBack} title="Restore the model the last retrain or promotion replaced">
+              {rollingBack ? 'Restoring...' : 'Restore Previous Model'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+<style>
+  .dialog-error { color: var(--danger); margin: 0 0 10px; }
+  .how summary { cursor: pointer; font-size: 0.85rem; }
+  .how-list { margin: 6px 0 0; padding-left: 18px; font-size: 0.85rem; line-height: 1.45; }
+  .how-list li { margin: 3px 0; }
+</style>

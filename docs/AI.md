@@ -288,7 +288,7 @@ enforcement or model training. The trial replays the current threat pipeline
 with available stored evidence, without fetching or visiting the imported names.
 
 `ai.block_threshold` can be tuned instead of guessed. A trial
-(`POST /api/ai/threshold/trial`, or **Run Trial** on the AI → Threats tab)
+(`POST /api/ai/threshold/trial`, or **Run Trial** on the AI → Tuning tab)
 replays the scanner's scored verdicts and any verified domains. It picks the
 lowest threshold whose false-positive rate on labelled benign names meets
 `ai.threshold_fpr_target` (1% by default), then checks that threshold on the

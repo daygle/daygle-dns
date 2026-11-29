@@ -3,7 +3,7 @@
   import { icons } from '../icons.svelte.js';
   import AiStatus from './AiStatus.svelte';
   import AiThreats from './AiThreats.svelte';
-  import AiExemptions from './AiExemptions.svelte';
+  import AiTuning from './AiTuning.svelte';
   import AiVerdicts from './AiVerdicts.svelte';
   import AiSettings from './AiSettings.svelte';
   import AiLlm from './AiLlm.svelte';
@@ -30,13 +30,13 @@
       id: 'threats',
       label: 'Threats',
       tagline:
-        'Domains flagged as threats, most confident first. Choose which labels count as threats, check why a domain is or is not blocked, and correct mistakes.',
+        'Domains flagged as threats, most confident first. Choose which labels count as threats, check why a domain is or is not blocked, correct mistakes, and manage the domains the AI never blocks.',
     },
     {
-      id: 'exemptions',
-      label: 'Exemptions',
+      id: 'tuning',
+      label: 'Tuning',
       tagline:
-        'Domains the AI will never block. Remove one when it is no longer needed.',
+        'How the scanner judges: the block threshold, what the model learns from, the evidence it checks against, and the model files. Nothing here changes enforcement until you apply it.',
     },
     {
       id: 'llm',
@@ -100,8 +100,8 @@
     <AiSettings />
   {:else if current.id === 'threats'}
     <AiThreats />
-  {:else if current.id === 'exemptions'}
-    <AiExemptions />
+  {:else if current.id === 'tuning'}
+    <AiTuning />
   {:else if current.id === 'llm'}
     <AiLlm />
   {:else}
