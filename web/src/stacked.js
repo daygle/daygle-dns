@@ -77,6 +77,19 @@ function collect() {
 
 // Cards change width when the nav docks, the window is dragged or a column is
 // hidden - not only when the window resizes.
+let settling = false;
+function settle() {
+  if (settling) return;
+  settling = true;
+  requestAnimationFrame(() => {
+    settling = false;
+    refresh();
+  });
+}
+
+// A width can change over several frames - the nav rail collapsing, a window
+// being dragged - so one confirming pass follows the change, after the frame
+// that moved the card. This is a resize path, never a DOM-mutation path.
 const resize = new ResizeObserver((entries) => {
   let changed = false;
   for (const entry of entries) {
@@ -86,17 +99,48 @@ const resize = new ResizeObserver((entries) => {
       changed = true;
     }
   }
-  if (changed) refresh();
+  if (!changed) return;
+  refresh();
+  settle();
 });
+
+// Pages like Status and Logs rewrite parts of the DOM all the time - counters,
+// charts, live rows elsewhere on the page. Measuring once per mutation would
+// mean a forced layout per change, so a batch is only measured when it can
+// change an answer: a table was added or removed, or something inside a
+// measured table changed. Everything else is ignored without touching layout.
+function relevant(records) {
+  for (const record of records) {
+    for (const node of record.addedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (node.matches('table') || node.querySelector('table')) return true;
+    }
+    for (const node of record.removedNodes) {
+      if (node.nodeType !== 1) continue;
+      if (node.matches('table') || node.querySelector('table')) return true;
+    }
+    const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+    const table = target?.closest?.('table');
+    if (table && tracked.has(table)) return true;
+  }
+  return false;
+}
 
 // Tables come and go with the page being viewed and with filters, columns and
 // rows changing; the callback runs before the paint that would show them.
-const mutations = new MutationObserver(collect);
+const mutations = new MutationObserver((records) => {
+  if (relevant(records)) collect();
+});
 
 export function autoStackTables() {
   const root = document.getElementById('app') ?? document.body;
+  // From here on the measured rule is the decision; the CSS fallback in
+  // app.css only covers a document whose bundle never ran.
+  document.documentElement.classList.add('tables-measured');
   collect();
-  mutations.observe(root, { childList: true, subtree: true });
+  // characterData too: a counter or a resolved device name changes the text of
+  // a cell without adding or removing a node, and that can widen it.
+  mutations.observe(root, { childList: true, characterData: true, subtree: true });
   window.addEventListener('resize', refresh);
   // A web font finishing late changes column widths without any DOM change to
   // notice.
