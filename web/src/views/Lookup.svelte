@@ -193,7 +193,7 @@
                 <td class="mono">{s.server}</td>
                 <td class="mono wrap">{s.name} {s.type}</td>
                 <td class="wrap">
-                  {#if s.rcode}<span class="pill {rcodeClass(s.rcode)}">{s.rcode}</span>{:else}<span class="pill bad">No answer</span>{/if}
+                  {#if s.rcode}<span class="pill {rcodeClass(s.rcode)}">{s.rcode}</span>{:else}<span class="pill bad">No Answer</span>{/if}
                   {#if s.outcome !== s.rcode}<span class="outcome">{s.outcome}</span>{/if}
                 </td>
                 <td class="num">{s.elapsed_ms.toLocaleString()} ms</td>

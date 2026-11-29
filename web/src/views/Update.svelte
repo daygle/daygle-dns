@@ -373,7 +373,7 @@
           {:else if info.updater_outdated === false}
             <span class="pill ok" title={releaseTooltip()}>Up to date</span>
           {:else if info.updater_outdated}
-            <span class="pill new" title={releaseTooltip()}>Update available</span>
+            <span class="pill new" title={releaseTooltip()}>Update Available</span>
           {/if}
         </div>
         {#if isAdmin}

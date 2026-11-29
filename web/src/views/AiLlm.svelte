@@ -235,7 +235,7 @@
       {#if llm.reachable}
         <span class="pill ok">Connected to Ollama {llm.version}</span>
       {:else}
-        <span class="pill bad">Ollama not reachable</span>
+        <span class="pill bad">Ollama Not Reachable</span>
       {/if}
     </div>
     <p class="muted help" style="margin: 0 0 6px">
