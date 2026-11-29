@@ -52,6 +52,14 @@ const LLM_MIN_START: std::time::Duration = std::time::Duration::from_secs(60);
 /// (the name and the page) agreeing strongly reach blocking confidence; a
 /// weaker agreement adds a little, never to blocking. Never lowers, and
 /// `ai.page_rule = "evidence"` only records.
+/// What the language-model stage's note begins with, for every reading.
+pub(crate) const LLM_NOTE: &str = "language model ";
+/// What it adds when the reading raised the verdict's confidence. A note
+/// without it is a reading that did not raise: benign, or not sure enough.
+pub(crate) const LLM_RAISED_NOTE: &str = " - confidence now ";
+/// What a replay appends when the stored reading would have raised it.
+pub(crate) const LLM_REPLAY_NOTE: &str = ", language model corroborated";
+
 pub(crate) fn llm_raise(
     cfg: &AiSettings,
     base: f32,
@@ -789,7 +797,7 @@ impl Scanner {
             };
             read += 1;
             let said = format!(
-                "language model {} reads {}{} ({:.0}%){}",
+                "{LLM_NOTE}{} reads {}{} ({:.0}%){}",
                 cfg.llm_model,
                 reading.category.as_deref().unwrap_or("no listed category"),
                 if reading.threat { ", a threat" } else { "" },
@@ -803,7 +811,7 @@ impl Scanner {
             let (note, confidence, category) = if candidate.channel == "threat" {
                 match llm_raise(cfg, candidate.confidence, &reading) {
                     Some(raised) => (
-                        format!("{said} - confidence now {:.0}%", raised * 100.0),
+                        format!("{said}{LLM_RAISED_NOTE}{:.0}%", raised * 100.0),
                         Some(raised),
                         None,
                     ),

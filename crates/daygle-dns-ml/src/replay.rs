@@ -202,7 +202,7 @@ impl<'a> ReplayContext<'a> {
                 if let Some(raised) = crate::scanner::llm_raise(self.settings, confidence, &reading)
                 {
                     confidence = raised;
-                    evidence.push_str(", language model corroborated");
+                    evidence.push_str(crate::scanner::LLM_REPLAY_NOTE);
                 }
             }
         }
