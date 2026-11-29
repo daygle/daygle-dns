@@ -76,6 +76,14 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/ai/retrain", &[("post", "Ai retrain")]),
     ("/ai/rollback", &[("post", "Ai rollback")]),
     ("/ai/threshold", &[("get", "Ai threshold")]),
+    (
+        "/ai/threshold/evidence",
+        &[("post", "Add verified threshold domains")],
+    ),
+    (
+        "/ai/threshold/evidence/{domain}",
+        &[("delete", "Remove a verified threshold domain")],
+    ),
     ("/ai/threshold/trial", &[("post", "Ai threshold trial")]),
     ("/ai/threshold/apply", &[("post", "Ai threshold apply")]),
     (
@@ -3960,15 +3968,36 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
         ("get", "/ai/threshold") => Some(json!({
             "responses": {
                 "200": json!({
-                    "description": "The false-positive target, the block threshold in force, the live model's version, the applied trial and the last 20 trials with the model each was measured on."
+                    "description": "The active threshold, false-positive target, live model, trial history, evidence readiness counts and verified domains."
                 }),
+                "404": ai_unavailable
+            }
+        })),
+        ("post", "/ai/threshold/evidence") => Some(json!({
+            "requestBody": request_body(json!({
+                "type": "object",
+                "required": ["domains", "threat"],
+                "properties": {
+                    "domains": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500},
+                    "threat": {"type": "boolean", "description": "True for verified threats, false for verified benign domains."}
+                }
+            }), "Verified labels for threshold trials.", true),
+            "responses": {
+                "204": {"description": "Saved the evidence without applying a threshold."},
+                "400": {"description": "Invalid hostnames or too many verified domains."},
+                "404": ai_unavailable
+            }
+        })),
+        ("delete", "/ai/threshold/evidence/{domain}") => Some(json!({
+            "responses": {
+                "204": {"description": "Removed the evidence without applying a threshold."},
                 "404": ai_unavailable
             }
         })),
         ("post", "/ai/threshold/trial") => Some(json!({
             "responses": {
                 "200": json!({
-                    "description": "A threshold trial: the lowest threshold whose false-positive rate on established and unseen domains met the target, checked on a held-out fifth of the evidence and recorded with the model version. Nothing is applied."
+                    "description": "A threshold trial selects a candidate using labelled benign evidence and validates it on the held-out set. The result is recorded with the model version. Nothing is applied."
                 }),
                 "404": ai_unavailable
             }
@@ -3987,7 +4016,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "description": "That trial's threshold is published as `ai.block_threshold`. The model is unchanged, and any other applied trial is rolled back."
                 }),
                 "400": json!({
-                    "description": "The trial did not keep the false-positive target on the held-out half.",
+                    "description": "The trial did not keep the false-positive target on the held-out set.",
                     "content": { "application/json": { "schema": error } }
                 }),
                 "404": ai_unavailable,

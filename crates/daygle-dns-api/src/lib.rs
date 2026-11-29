@@ -727,6 +727,14 @@ pub fn router(state: AppState) -> Router {
         .route("/ai/corrections", get(handlers::ai_corrections))
         .route("/ai/retrain", post(handlers::ai_retrain))
         .route("/ai/threshold", get(handlers::ai_threshold))
+        .route(
+            "/ai/threshold/evidence",
+            post(handlers::ai_threshold_add_evidence),
+        )
+        .route(
+            "/ai/threshold/evidence/{domain}",
+            axum::routing::delete(handlers::ai_threshold_remove_evidence),
+        )
         .route("/ai/threshold/trial", post(handlers::ai_threshold_trial))
         .route("/ai/threshold/apply", post(handlers::ai_threshold_apply))
         .route(

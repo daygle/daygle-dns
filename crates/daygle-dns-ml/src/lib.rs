@@ -902,6 +902,102 @@ impl AiEngine {
         self.maintenance.lock_scoring_change().await
     }
 
+    pub fn threshold_evidence(
+        &self,
+    ) -> Result<(threshold::Readiness, Vec<store::ThresholdVerifiedDomain>)> {
+        let settings = self.settings.load_full();
+        let verified = self.store.threshold_verified_domains()?;
+        let samples = self.threshold_samples(&settings, &verified, false)?;
+        Ok((threshold::readiness(&samples), verified))
+    }
+
+    pub fn add_threshold_verified_domains(&self, domains: &[String], threat: bool) -> Result<()> {
+        if domains.is_empty() || domains.len() > 500 {
+            return Err(DaygleError::Config("Enter 1 to 500 hostnames".to_string()));
+        }
+        let normalized = daygle_dns_core::config::normalize_domains(domains.iter().cloned());
+        for domain in &normalized {
+            if domain.len() > 253
+                || !domain.contains('.')
+                || domain.parse::<std::net::IpAddr>().is_ok()
+                || domain.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return Err(DaygleError::Config(format!("Invalid hostname: {domain}")));
+            }
+        }
+        if normalized.is_empty() {
+            return Err(DaygleError::Config(
+                "Enter at least one hostname".to_string(),
+            ));
+        }
+        self.store
+            .save_threshold_verified_domains(&normalized.into_iter().collect::<Vec<_>>(), threat)
+    }
+
+    fn threshold_samples(
+        &self,
+        settings: &AiSettings,
+        verified: &[store::ThresholdVerifiedDomain],
+        score_verified: bool,
+    ) -> Result<Vec<threshold::Sample>> {
+        let index = self.intel.index();
+        let mut samples = threshold::collect(&self.store, &index, settings, THRESHOLD_SAMPLES)?;
+        if verified.is_empty() {
+            return Ok(samples);
+        }
+        let names: std::collections::HashSet<_> =
+            verified.iter().map(|entry| entry.domain.as_str()).collect();
+        samples.retain(|sample| !names.contains(sample.domain.as_str()));
+        let calibration = self.scanner.calibration_map();
+        let scored = if score_verified {
+            let context = replay::ReplayContext::new(
+                &self.store,
+                settings,
+                calibration.as_ref(),
+                self.scanner.signal_weights(),
+            )?;
+            let pending: Vec<_> = verified
+                .iter()
+                .map(|entry| (entry.domain.clone(), Channel::Threat))
+                .collect();
+            let now = chrono::Utc::now().timestamp();
+            self.scanner
+                .classify_all(&pending, 1)
+                .iter()
+                .zip(verified)
+                .map(|(verdict, entry)| {
+                    let replay =
+                        context.replay_review(&entry.domain, verdict.as_ref(), &index, now);
+                    (replay.gate_score(), replay.policy_blocked)
+                })
+                .collect()
+        } else {
+            vec![(0.0, None); verified.len()]
+        };
+        for (entry, (score, policy_blocked)) in verified.iter().zip(scored) {
+            samples.push(threshold::Sample {
+                domain: entry.domain.clone(),
+                registrable: assessment::registrable(&entry.domain),
+                score,
+                group: threshold::Group::Correction,
+                label: threshold::LabelSource::VerifiedDomain,
+                threat: Some(entry.threat),
+                // A replay has no historical live classification time.
+                scored_at: 0,
+                policy_blocked,
+            });
+        }
+        Ok(samples)
+    }
+
     /// Run a threshold trial over the stored verdicts and the operator's
     /// corrections, and record it. It changes nothing: the candidate is
     /// applied only when the operator says so.
@@ -909,8 +1005,8 @@ impl AiEngine {
         let settings = self.settings.load_full();
         let model = threshold::model_version(&self.live_model_path());
         let scoring = self.threshold_scoring_context(&settings);
-        let index = self.intel.index();
-        let samples = threshold::collect(&self.store, &index, &settings, THRESHOLD_SAMPLES)?;
+        let verified = self.store.threshold_verified_domains()?;
+        let samples = self.threshold_samples(&settings, &verified, true)?;
         let report = threshold::run(
             &samples,
             settings.threshold_fpr_target,

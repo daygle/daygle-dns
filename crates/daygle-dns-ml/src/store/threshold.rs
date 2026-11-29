@@ -31,7 +31,17 @@ CREATE TABLE IF NOT EXISTS ai_threshold_trials (
     restored_threshold REAL NOT NULL DEFAULT 0,
     applied_model      TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS ai_threshold_verified_domains (
+    domain TEXT PRIMARY KEY,
+    threat INTEGER NOT NULL
+);
 ";
+
+#[derive(Debug, serde::Serialize)]
+pub struct ThresholdVerifiedDomain {
+    pub domain: String,
+    pub threat: bool,
+}
 
 /// The one score expression: the number the gate compares, the threshold trial
 /// is fitted on and the threat export reports. `calibration_version` says a map
@@ -150,6 +160,52 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<ThresholdTrial> {
 }
 
 impl AiStore {
+    pub fn threshold_verified_domains(&self) -> Result<Vec<ThresholdVerifiedDomain>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare("SELECT domain, threat FROM ai_threshold_verified_domains ORDER BY domain")?;
+        let rows = statement.query_map([], |row| {
+            Ok(ThresholdVerifiedDomain {
+                domain: row.get(0)?,
+                threat: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_threshold_verified_domains(&self, domains: &[String], threat: bool) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO ai_threshold_verified_domains (domain, threat) VALUES (?1, ?2)
+                 ON CONFLICT(domain) DO UPDATE SET threat = excluded.threat",
+            )?;
+            for domain in domains {
+                statement.execute(params![domain, threat])?;
+            }
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM ai_threshold_verified_domains",
+            [],
+            |row| row.get(0),
+        )?;
+        if count > 500 {
+            return Err(daygle_dns_core::error::DaygleError::Config(
+                "A threshold evidence set can contain at most 500 verified domains".to_string(),
+            ));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_threshold_verified_domain(&self, domain: &str) -> Result<()> {
+        self.lock()?.execute(
+            "DELETE FROM ai_threshold_verified_domains WHERE domain = ?1",
+            params![domain],
+        )?;
+        Ok(())
+    }
     /// Record a trial. Nothing is applied: the threshold stays as it was until
     /// the operator applies this trial.
     pub fn save_threshold_trial(&self, trial: &NewThresholdTrial) -> Result<ThresholdTrial> {
