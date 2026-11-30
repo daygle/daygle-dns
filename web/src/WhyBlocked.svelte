@@ -221,10 +221,12 @@
      it stacks there and stays a table wherever the card can hold it. Only
      while it is a table: a block row keeps its own width. */
   .checks:not(.is-stacked) td:last-child { min-width: 240px; }
-  /* Same for the recent-blocks reason: left to shrink, a table that has just
-     become possible gives it ~76px, so a one-line reason wraps to three and
-     every row is a third taller than it is at 700px. */
-  .recent:not(.is-stacked) td:last-child { min-width: 150px; }
+  /* Same for the recent-blocks reason. A block shows it at the card's full
+     width; a table that has only just become possible would give it ~76px, so
+     even a short reason wraps to three lines and a long one to nine, leaving
+     rows taller than the blocks they replaced (185px against 128px). 240px is
+     the width at which a long reason costs about the same either way. */
+  .recent:not(.is-stacked) td:last-child { min-width: 240px; }
   .verdict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--ok); border-radius: 8px; margin-bottom: 14px; }
   .verdict.blocked { border-color: var(--danger); }
   .verdict .small { flex-basis: 100%; }
