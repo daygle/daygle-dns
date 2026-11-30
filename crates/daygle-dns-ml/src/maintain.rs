@@ -1183,6 +1183,8 @@ impl Retrainer {
             {
                 ("waiting_for_evidence", Some(reason.clone()))
             }
+            // The reason alone here too: the console shows it as is.
+            Err(DaygleError::Config(reason)) => ("build_failed", Some(reason.clone())),
             Err(error) => ("build_failed", Some(error.to_string())),
         };
         let record = serde_json::json!({ "at": now, "state": state, "detail": detail });

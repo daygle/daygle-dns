@@ -562,6 +562,33 @@ pub fn collect_dataset_with(
         threat_validation = spread_by_family(held_pairs, MAX_PROBE);
     }
 
+    let starter = match sources.starter {
+        Some(text) => starter_pairs_from(text),
+        None => starter_pairs(),
+    };
+    // Feed names are threats only. Unchecked, the 1,000 per label the feeds
+    // offer outnumber every ordinary example together, and the candidate
+    // learns that most names are threats: it flagged over half of a
+    // network's established domains. So feed names train at most one per
+    // INTEL_SHARE ordinary examples, spread evenly across the feeds.
+    let ordinary = pairs
+        .iter()
+        .filter(|(label, _)| !is_threat_label(settings, label))
+        .count()
+        + starter
+            .iter()
+            .filter(|(label, domain)| {
+                label != BENIGN_LABEL
+                    && !is_threat_label(settings, label)
+                    && known.is_none_or(|known| known.contains(label))
+                    && !labelled.contains(domain)
+                    && !corrected.contains(domain)
+            })
+            .map(|(_, domain)| domain.as_str())
+            .collect::<HashSet<&str>>()
+            .len();
+    let intel_training = balance_intel(intel_training, ordinary / INTEL_SHARE);
+
     // Threat-feed names next: after everything local, so a domain this
     // network labelled keeps that label, and before the starter corpus, so
     // current threat names outweigh the shipped examples.
@@ -578,10 +605,6 @@ pub fn collect_dataset_with(
     // The starter corpus last: it fills in labels the network has not
     // produced, never outweighs or contradicts local material, and never
     // re-teaches a label for a domain the operator corrected.
-    let starter = match sources.starter {
-        Some(text) => starter_pairs_from(text),
-        None => starter_pairs(),
-    };
     for (label, domain) in starter {
         if known.is_some_and(|known| !known.contains(&label)) {
             continue;
@@ -608,6 +631,40 @@ pub fn collect_dataset_with(
         intel_validation,
         stats,
     })
+}
+
+/// Ordinary training examples per threat-feed name, at least.
+pub const INTEL_SHARE: usize = 4;
+
+/// At most `budget` of the feed names, the same number from each label
+/// (a label with fewer gives its share to the others), evenly spaced
+/// within each so the sample stays stable between retrains.
+fn balance_intel(pairs: Vec<(String, String)>, budget: usize) -> Vec<(String, String)> {
+    if pairs.len() <= budget {
+        return pairs;
+    }
+    let mut by_label: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (label, domain) in pairs {
+        by_label.entry(label).or_default().push(domain);
+    }
+    let mut sizes: Vec<(String, usize)> = by_label
+        .iter()
+        .map(|(label, names)| (label.clone(), names.len()))
+        .collect();
+    sizes.sort_by_key(|(_, len)| *len);
+    let mut left = budget;
+    let mut quota: BTreeMap<String, usize> = BTreeMap::new();
+    for (at, (label, len)) in sizes.iter().enumerate() {
+        let share = (left / (sizes.len() - at)).min(*len);
+        quota.insert(label.clone(), share);
+        left -= share;
+    }
+    let mut out = Vec::with_capacity(budget);
+    for (label, names) in by_label {
+        let n = quota[&label];
+        out.extend((0..n).map(|i| (label.clone(), names[i * names.len() / n].clone())));
+    }
+    out
 }
 
 /// The whole set, held-out labels included: what the tests and callers that
