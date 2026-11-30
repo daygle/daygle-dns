@@ -736,6 +736,41 @@ impl AiStore {
         Ok(queued)
     }
 
+    /// The domains whose classified content verdict carries one of `labels`.
+    pub fn content_domains_labelled(&self, labels: &[&str]) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT domain FROM ai_verdicts
+             WHERE channel = 'content' AND status = 'classified' AND lower(category) = ?1",
+        )?;
+        let mut out = Vec::new();
+        for label in labels {
+            out.extend(
+                stmt.query_map(params![label.to_ascii_lowercase()], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<String>, _>>()?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Send these domains' content verdicts back to the scan queue.
+    pub fn requeue_content_domains(&self, domains: &[String]) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut queued = 0usize;
+        {
+            let mut update = tx.prepare(
+                "UPDATE ai_verdicts SET status = 'pending'
+                 WHERE channel = 'content' AND domain = ?1 AND status = 'classified'",
+            )?;
+            for domain in domains {
+                queued += update.execute(params![domain])?;
+            }
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
+
     pub fn requeue_threat_domains(&self, domains: &[String]) -> Result<usize> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
