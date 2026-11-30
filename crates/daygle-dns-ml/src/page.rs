@@ -360,6 +360,12 @@ const CATEGORY_CUES: &[Cue] = &[
     cue("hide your ip", "vpn-proxy", 1.5),
     cue("vpn", "vpn-proxy", 1.0),
     cue("proxy server", "vpn-proxy", 1.0),
+    cue("domain registry", "internet-infrastructure", 1.5),
+    cue("accredited registrar", "internet-infrastructure", 1.5),
+    cue("domain registration", "internet-infrastructure", 1.0),
+    cue("registration data", "internet-infrastructure", 1.0),
+    cue("whois", "internet-infrastructure", 1.0),
+    cue("rdap", "internet-infrastructure", 1.0),
 ];
 
 fn classify_with(table: &[Cue], title: &str, text: &str) -> Option<TextVerdict> {

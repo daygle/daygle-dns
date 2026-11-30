@@ -158,6 +158,11 @@ impl SafeBrowsing {
         }
     }
 
+    /// The host the lists and full hashes are fetched from.
+    pub fn host(&self) -> Option<String> {
+        crate::rdap::host_of(&(self.settings)().1)
+    }
+
     /// Whether the local lists are current: an API key is set and the last
     /// successful update is less than [`CURRENT_FOR`] old.
     pub fn current(&self) -> bool {

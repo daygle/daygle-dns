@@ -128,6 +128,9 @@ pub struct Scanner {
     categories: Arc<ArcSwap<CategorySnapshot>>,
     /// The operator's AI exemptions, for the plugin's query-time check.
     exemptions: Arc<ArcSwap<ExemptionSnapshot>>,
+    /// Hosts this server contacts itself (see [`Self::refresh_own_hosts`]):
+    /// never judged, and exempt like an operator exemption.
+    own_hosts: ArcSwap<HashSet<String>>,
     logs: Arc<LogStore>,
     /// Wakes the scan loop for an immediate cycle (rescan API, settings
     /// changes).
@@ -191,6 +194,7 @@ impl Scanner {
             snapshot,
             categories,
             exemptions: Arc::new(ArcSwap::from_pointee(ExemptionSnapshot::new())),
+            own_hosts: ArcSwap::from_pointee(HashSet::new()),
             logs,
             rescan_notify: Arc::new(Notify::new()),
             last_expiry: AtomicI64::new(0),
@@ -370,6 +374,7 @@ impl Scanner {
         }
         let cfg = self.settings.load().clone();
         let now = Utc::now().timestamp();
+        let own_hosts = self.refresh_own_hosts(&cfg);
 
         // 1. Expiry: stale verdicts re-enter pending.
         let last_expiry = self.last_expiry.load(Ordering::Relaxed);
@@ -419,11 +424,12 @@ impl Scanner {
         // Recording a sighting is cheap, so the harvest cap is generous;
         // `max_domains_per_scan` bounds the expensive part, classification.
         // Names inside the zones this server hosts are its own: never
-        // candidates for blocking.
+        // candidates for blocking. Nor are the hosts it contacts itself.
         let hosted: HashSet<String> = source
             .list_zones()?
             .into_iter()
             .map(|z| z.name.trim_end_matches('.').to_ascii_lowercase())
+            .chain(own_hosts.iter().cloned())
             .collect();
         // Each name comes with the clients that looked it up: how widely and
         // for how long the network uses a domain is evidence the name alone
@@ -764,6 +770,47 @@ impl Scanner {
             ));
         }
         Some(score.gate())
+    }
+
+    /// Collect the hosts this server contacts itself: the RDAP bootstrap file
+    /// and every registry server it names (the Newly Registered Domains
+    /// check and the age stage ask them), Google Safe Browsing and the
+    /// language model's server. Their lookups pass through this resolver like
+    /// a client's, so without this they were judged: `rdap.registry.click`
+    /// read as malware from its TLD. Threat verdicts already stored on them
+    /// are dropped. The set only grows: before the bootstrap file is in, the
+    /// registry servers are missing from a reading, not gone.
+    fn refresh_own_hosts(&self, cfg: &AiSettings) -> Arc<HashSet<String>> {
+        let mut hosts = self
+            .domain_age
+            .get()
+            .map(|age| age.own_hosts())
+            .unwrap_or_default();
+        hosts.extend(self.safe_browsing.get().and_then(|sb| sb.host()));
+        if cfg.llm_enabled {
+            hosts.extend(daygle_dns_policy::rdap::host_of(&cfg.llm_url));
+        }
+        // IP literals and local names are never candidates anyway.
+        hosts.retain(|host| is_candidate(host, &HashSet::new()));
+        let previous = self.own_hosts.load_full();
+        if hosts.is_subset(&previous) {
+            return previous;
+        }
+        let mut forget: Vec<String> = hosts.difference(&previous).cloned().collect();
+        forget.sort();
+        match self.store.delete_threats_for_domains(&forget) {
+            Ok(0) => {}
+            Ok(n) => self.log_info(format!(
+                "AI dropped {n} threat verdict(s) on hosts this server contacts itself"
+            )),
+            Err(e) => self.log_warn(format!(
+                "AI could not drop threat verdicts on this server's own hosts: {e}"
+            )),
+        }
+        hosts.extend(previous.iter().cloned());
+        let hosts = Arc::new(hosts);
+        self.own_hosts.store(hosts.clone());
+        hosts
     }
 
     /// Ask the configured language model (see [`crate::llm`]) to read kept
@@ -1986,6 +2033,8 @@ impl Scanner {
         // must never meet a block or category snapshot that still matches it
         // without the exemption that clears it, and a failed block query
         // below must not keep the new exemptions from the plugin.
+        let mut overrides = overrides;
+        overrides.extend(self.own_hosts.load().iter().cloned());
         let overrides = Arc::new(overrides);
         self.exemptions.store(overrides.clone());
         if self.scoring_staged.load(Ordering::Acquire) {
@@ -2450,6 +2499,69 @@ mod tests {
     /// A registry takedown confirms a finding only when an earlier check saw
     /// the domain active; one already on hold at its first check is no
     /// prediction, and while outcomes are held a takedown waits.
+    /// The hosts this server contacts itself are exempt and lose the threat
+    /// verdicts they were given before; other verdicts stay.
+    #[test]
+    fn the_servers_own_hosts_are_never_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let cfg = AiSettings {
+            llm_enabled: true,
+            llm_url: "http://llm.example.net:11434".into(),
+            ..AiSettings::default()
+        };
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(cfg.clone())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        // No runtime here: the age lookups contribute the bootstrap host.
+        scanner.set_domain_age(crate::age::DomainAge::new(
+            store.clone(),
+            daygle_dns_policy::rdap::IANA_BOOTSTRAP,
+        ));
+        for domain in ["llm.example.net", "data.iana.org", "bad.example"] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "malware",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, malware",
+                    3_600,
+                )
+                .unwrap();
+        }
+        let hosts = scanner.refresh_own_hosts(&cfg);
+        assert!(hosts.contains("llm.example.net"));
+        assert!(hosts.contains("data.iana.org"));
+        for (domain, kept) in [
+            ("llm.example.net", false),
+            ("data.iana.org", false),
+            ("bad.example", true),
+        ] {
+            assert_eq!(
+                store.verdict(domain, "threat").unwrap().is_some(),
+                kept,
+                "{domain}"
+            );
+        }
+        scanner.refresh_snapshot(&cfg, Utc::now().timestamp());
+        let exempted = scanner.exemptions().load_full();
+        assert!(exempt("data.iana.org", &exempted));
+        assert!(exempt("llm.example.net", &exempted));
+        assert!(!exempt("bad.example", &exempted));
+        assert!(!is_candidate("data.iana.org", &hosts));
+    }
+
     #[test]
     fn a_registry_takedown_confirms_only_a_domain_first_seen_active() {
         use daygle_dns_policy::rdap::RegistryStatus;

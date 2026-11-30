@@ -1290,3 +1290,114 @@ __label__system secure.globalsign.com
 __label__gaming secure.square-enix.com
 __label__gaming verify.riotgames.com
 __label__cloud secure.backblaze.com
+# ── internet infrastructure: registries, registrars, WHOIS and RDAP ─────
+# The services that run the naming and numbering of the internet. Daygle DNS
+# asks the RDAP servers itself (the Newly Registered Domains check), and their
+# names sit under every TLD, including ones the harm examples use (.click,
+# .xyz, .top): the name has to read as a registry, not as the TLD.
+__label__internet-infrastructure iana.org
+__label__internet-infrastructure data.iana.org
+__label__internet-infrastructure rdap.iana.org
+__label__internet-infrastructure whois.iana.org
+__label__internet-infrastructure icann.org
+__label__internet-infrastructure lookup.icann.org
+__label__internet-infrastructure rdap.verisign.com
+__label__internet-infrastructure whois.verisign-grs.com
+__label__internet-infrastructure verisign.com
+__label__internet-infrastructure rdap.publicinterestregistry.org
+__label__internet-infrastructure whois.pir.org
+__label__internet-infrastructure rdap.centralnic.com
+__label__internet-infrastructure whois.centralnic.com
+__label__internet-infrastructure centralnic.com
+__label__internet-infrastructure rdap.identitydigital.services
+__label__internet-infrastructure identity.digital
+__label__internet-infrastructure rdap.donuts.co
+__label__internet-infrastructure rdap.registry.click
+__label__internet-infrastructure rdap.nic.top
+__label__internet-infrastructure whois.nic.top
+__label__internet-infrastructure rdap.nic.xyz
+__label__internet-infrastructure whois.nic.xyz
+__label__internet-infrastructure rdap.nominet.uk
+__label__internet-infrastructure whois.nic.uk
+__label__internet-infrastructure nominet.uk
+__label__internet-infrastructure rdap.auda.org.au
+__label__internet-infrastructure whois.auda.org.au
+__label__internet-infrastructure auda.org.au
+__label__internet-infrastructure rdap.cira.ca
+__label__internet-infrastructure cira.ca
+__label__internet-infrastructure rdap.nic.fr
+__label__internet-infrastructure afnic.fr
+__label__internet-infrastructure rdap.sidn.nl
+__label__internet-infrastructure sidn.nl
+__label__internet-infrastructure denic.de
+__label__internet-infrastructure eurid.eu
+__label__internet-infrastructure registro.br
+__label__internet-infrastructure rdap.registro.br
+__label__internet-infrastructure jprs.jp
+__label__internet-infrastructure rdap.arin.net
+__label__internet-infrastructure whois.arin.net
+__label__internet-infrastructure arin.net
+__label__internet-infrastructure rdap.db.ripe.net
+__label__internet-infrastructure whois.ripe.net
+__label__internet-infrastructure ripe.net
+__label__internet-infrastructure rdap.apnic.net
+__label__internet-infrastructure whois.apnic.net
+__label__internet-infrastructure apnic.net
+__label__internet-infrastructure rdap.lacnic.net
+__label__internet-infrastructure lacnic.net
+__label__internet-infrastructure rdap.afrinic.net
+__label__internet-infrastructure afrinic.net
+__label__internet-infrastructure root-servers.org
+__label__internet-infrastructure tucows.com
+__label__internet-infrastructure opensrs.com
+__label__internet-infrastructure enom.com
+__label__internet-infrastructure hover.com
+__label__internet-infrastructure namecheap.com
+__label__internet-infrastructure rdap.namecheap.com
+__label__internet-infrastructure whois.namecheap.com
+__label__internet-infrastructure godaddy.com
+__label__internet-infrastructure rdap.godaddy.com
+__label__internet-infrastructure whois.godaddy.com
+__label__internet-infrastructure porkbun.com
+__label__internet-infrastructure gandi.net
+__label__internet-infrastructure dynadot.com
+__label__internet-infrastructure name.com
+__label__internet-infrastructure namesilo.com
+__label__internet-infrastructure markmonitor.com
+__label__internet-infrastructure rdap.markmonitor.com
+__label__internet-infrastructure whois.markmonitor.com
+__label__internet-infrastructure crazydomains.com.au
+__label__internet-infrastructure ventraip.com.au
+__label__internet-infrastructure whois.com
+__label__internet-infrastructure who.is
+# ── video file hosts: where streaming sites embed their players ──────────
+# Hosts of uploaded video, embedded by streaming and piracy sites. Their
+# pages are a script-built player with no readable text, so the name is all
+# the categorizer has; unknown, under .biz or .sx, it read as malware.
+__label__file-sharing vidmoly.biz
+__label__file-sharing vidmoly.to
+__label__file-sharing vidmoly.me
+__label__file-sharing streamtape.com
+__label__file-sharing streamtape.to
+__label__file-sharing doodstream.com
+__label__file-sharing dood.watch
+__label__file-sharing mixdrop.co
+__label__file-sharing mixdrop.ag
+__label__file-sharing filemoon.sx
+__label__file-sharing filemoon.to
+__label__file-sharing voe.sx
+__label__file-sharing upstream.to
+__label__file-sharing streamwish.to
+__label__file-sharing vidhide.com
+__label__file-sharing vidoza.net
+__label__file-sharing uqload.to
+__label__file-sharing streamlare.com
+# Mobile game studios: daily reward pages share "rewards" with the scams.
+__label__gaming nordcurrent.com
+__label__gaming rewards.nordcurrent.com
+__label__gaming playrix.com
+__label__gaming rewards.playrix.com
+__label__gaming supercell.com
+__label__gaming king.com
+__label__gaming rovio.com
+__label__gaming zynga.com

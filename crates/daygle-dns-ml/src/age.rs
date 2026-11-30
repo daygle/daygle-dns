@@ -68,6 +68,26 @@ impl DomainAge {
         }
     }
 
+    /// The hosts the registration-date lookups contact (see
+    /// [`RegistrationDates::server_hosts`]), without waiting: before the
+    /// bootstrap file is in, only its own host, and a fetch of it is started
+    /// (when there is a Tokio runtime) so a later call has the servers.
+    pub fn own_hosts(&self) -> std::collections::HashSet<String> {
+        let dates = self.dates.load_full();
+        if let Some(hosts) = dates.cached_server_hosts() {
+            return hosts;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let dates = Arc::clone(&dates);
+            runtime.spawn(async move {
+                dates.server_hosts().await;
+            });
+        }
+        daygle_dns_policy::rdap::host_of(dates.bootstrap_url())
+            .into_iter()
+            .collect()
+    }
+
     /// Look up and apply the age of new threat verdicts. Returns how many
     /// verdicts changed confidence. Runs on the scan's blocking thread and
     /// needs a Tokio runtime to wait on; without one (direct test calls) it
