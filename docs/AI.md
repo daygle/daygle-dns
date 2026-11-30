@@ -411,9 +411,13 @@ scanner paused, holding the blocks it had. It classifies nothing new, and
 "not a threat" marks made since do not take effect until it resumes. After 10
 minutes it raises an alert, and the next scan puts the scoring the store
 records as in force back exactly as startup would, re-scores the stored
-verdicts and resumes, retrying every 15 minutes if that fails. A scheduled
-activation still marked pending is the one case left to a restart, because
-startup also restores or completes the model file it names.
+verdicts and resumes, retrying every 15 minutes if that fails. The same step
+finishes the other things an interrupted change can leave behind, as startup
+does, without waiting: a model-file rotation that did not commit has its files
+put back, and a scheduled activation still marked pending has its model
+restored or confirmed and loaded into the running scanner before its trial and
+watch are completed. A restart is only needed if a model that cannot be loaded
+keeps the repair failing; the alert stays up until then.
 
 **Graduated authority** (`ai.authority`, off in the built-in defaults and on for fresh installs) decides which
 evidence may block: feed-confirmed findings can be enforced while model-only
@@ -489,6 +493,20 @@ scheduled DNS report carries the same line. It only measures findings some
 source could settle: a threat no feed ever lists and no registry takes down
 is never counted, so the
 figure describes the checkable findings, not every finding.
+
+**When the AI needs you.** Two alerts tell you when its own record says so,
+each sent once and cleared when it ends:
+
+- *AI accuracy has fallen*: at least 20 findings checked, and even the top of
+  the 95% range on the share confirmed is below 80%. Authority demotion still
+  happens on its own; the alert is so you can look at what it has been
+  flagging.
+- *AI has not earned blocking authority*: with earned authority on, the
+  model's own findings have stayed at monitor for 28 days, so only
+  feed-confirmed threats block. Usually the feeds are not updating, checking
+  is paused, or it has too little to check.
+
+The paused-scanning alert is likewise sent once a spell.
 
 AI Status shows why training is waiting, validating or paused, and shows
 each source's current authority, configured ceiling and review progress.

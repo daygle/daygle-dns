@@ -85,6 +85,11 @@ fn begin_rotation(store: &AiStore, learned: &Path) -> Result<()> {
     store.record_model_rotation(&journal, &files)
 }
 
+/// Whether a model rotation's journal is still waiting for recovery.
+pub(crate) fn rotation_pending(store: &AiStore) -> Result<bool> {
+    Ok(store.model_rotation_backup(ROTATION_KEY)?.is_some())
+}
+
 /// A rotation with a durable marker was interrupted. Restore its original
 /// files before choosing a model. Keep the marker if any recovery step fails.
 pub(crate) fn recover_rotation(store: &AiStore, learned: &Path) -> Result<bool> {
