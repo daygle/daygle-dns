@@ -1,7 +1,7 @@
 <script>
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
-  import { csvQuery, saveText } from '../download.js';
+  import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { backendLabel, percent, stampTime, STATUS_LABELS, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
@@ -212,9 +212,13 @@
     error = null;
     notice = null;
     try {
-      const text = await api.aiVerdictsCsv(csvQuery(qs()));
-      saveText(text, 'text/csv;charset=utf-8', 'ai-classifications.csv');
-      notice = 'Exported every classification that matches the filters.';
+      const query = qs();
+      const text = await api.aiVerdictsCsv(csvQuery(query));
+      const filename = exportFilename('classifications', 'csv');
+      saveText(text, 'text/csv;charset=utf-8', filename);
+      notice = isFiltered(query)
+        ? `Saved ${filename}: every classification that matches your filters.`
+        : `Saved ${filename}: every classification.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -299,8 +303,8 @@
             <option value={f.value}>{f.label}</option>
           {/each}
         </select>
-        <button class="secondary" title="Every classification the filters match, as CSV" onclick={exportCsv} disabled={exporting}>
-          {exporting ? 'Exporting...' : 'Export CSV'}
+        <button class="secondary" title="For review: every classification that matches your filters, with its evidence (CSV)" onclick={exportCsv} disabled={exporting}>
+          {exporting ? 'Exporting...' : 'Export All Classifications'}
         </button>
         <button class="secondary" onclick={load}>Reload</button>
         <ColumnPicker table="ai-verdicts" columns={COLUMNS} />

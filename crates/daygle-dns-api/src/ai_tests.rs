@@ -276,6 +276,16 @@ async fn threat_export_and_corrections_are_served_as_csv() {
         headers.get(header::CONTENT_TYPE).unwrap(),
         "text/csv; charset=utf-8"
     );
+    // The file says what it is: the AI's block list, dated.
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        disposition.contains("filename=\"daygle-ai-block-list-") && disposition.ends_with(".csv\""),
+        "{disposition}"
+    );
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[0], "domain,category,confidence,expires_at", "{body}");
     assert_eq!(lines.len(), 3, "header plus two rows: {body}");
@@ -464,7 +474,7 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("ai-threat-findings.csv"));
+        .contains("daygle-ai-threat-findings-"));
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(
         lines[0],
@@ -513,7 +523,7 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("ai-classifications.csv"));
+        .contains("daygle-ai-classifications-"));
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(
         lines[0],

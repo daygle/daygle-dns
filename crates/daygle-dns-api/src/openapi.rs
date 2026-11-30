@@ -3725,7 +3725,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["csv"] },
-                    "description": "`csv` downloads every row the filters match as `ai-classifications.csv`, unpaged."
+                    "description": "`csv` downloads every row the filters match as `daygle-ai-classifications-<date>.csv`, unpaged."
                 }
             ])),
             "responses": {
@@ -3764,7 +3764,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["csv"] },
-                    "description": "`csv` downloads every row the filters match as `ai-threat-findings.csv`, unpaged: monitored and disputed findings included, unlike `/ai/threats/export`."
+                    "description": "`csv` downloads every row the filters match as `daygle-ai-threat-findings-<date>.csv`, unpaged: monitored and disputed findings included, unlike `/ai/threats/export`."
                 }
             ])),
             "responses": {

@@ -1262,6 +1262,21 @@ fn query_log_filter(
 /// bound on the response.
 const LIST_EXPORT_MAX: u32 = 100_000;
 
+/// An AI export's file name, `daygle-ai-<what>-<YYYY-MM-DD>.<ext>` (UTC):
+/// the same names the console saves under, so a file says where it came
+/// from, what it holds and when.
+fn export_filename(what: &str, ext: &str) -> String {
+    format!(
+        "daygle-ai-{what}-{}.{ext}",
+        chrono::Utc::now().format("%Y-%m-%d")
+    )
+}
+
+/// The `Content-Disposition` value that downloads as `filename`.
+fn attachment(filename: &str) -> String {
+    format!("attachment; filename=\"{filename}\"")
+}
+
 /// Whether a list endpoint's `format` asks for the CSV download.
 fn wants_csv(format: Option<&str>) -> bool {
     format.is_some_and(|f| f.trim().eq_ignore_ascii_case("csv"))
@@ -1327,9 +1342,9 @@ fn csv_cell(column: &str, value: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// A list endpoint's rows as a CSV download named `filename`, one column per
-/// name in `columns`, in that order.
-fn rows_csv(entries: &[serde_json::Value], columns: &[&str], filename: &str) -> Response {
+/// A list endpoint's rows as a CSV download (see [`export_filename`]), one
+/// column per name in `columns`, in that order.
+fn rows_csv(entries: &[serde_json::Value], columns: &[&str], what: &str) -> Response {
     let mut csv = columns.join(",");
     csv.push('\n');
     for entry in entries {
@@ -1340,11 +1355,13 @@ fn rows_csv(entries: &[serde_json::Value], columns: &[&str], filename: &str) -> 
         csv.push_str(&cells.join(","));
         csv.push('\n');
     }
-    let disposition = format!("attachment; filename=\"{filename}\"");
     (
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::CONTENT_DISPOSITION,
+                attachment(&export_filename(what, "csv")),
+            ),
         ],
         csv,
     )
@@ -1720,7 +1737,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
 
 /// `GET /api/ai/verdicts?page=&per_page=&status=` - paginated verdict list.
 /// `format=csv` downloads every row the filters match instead
-/// (`ai-classifications.csv`), unpaged.
+/// (`daygle-ai-classifications-<date>.csv`), unpaged.
 pub async fn ai_verdicts(
     State(state): State<AppState>,
     Query(query): Query<AiVerdictsQuery>,
@@ -1785,7 +1802,7 @@ pub async fn ai_verdicts(
                         "classified_at",
                         "expires_at",
                     ],
-                    "ai-classifications.csv",
+                    "classifications",
                 );
             }
             (
@@ -1890,7 +1907,7 @@ fn threat_reason(
 /// place of the detected label.
 ///
 /// `format=csv` downloads every row the filters match instead
-/// (`ai-threat-findings.csv`), unpaged, with the same fields: monitored and
+/// (`daygle-ai-threat-findings-<date>.csv`), unpaged, with the same fields: monitored and
 /// disputed findings included, unlike `/api/ai/threats/export`, which holds
 /// only what blocks.
 pub async fn ai_threats(
@@ -2018,7 +2035,7 @@ pub async fn ai_threats(
                         "classified_at",
                         "expires_at",
                     ],
-                    "ai-threat-findings.csv",
+                    "threat-findings",
                 );
             }
             (
@@ -2195,10 +2212,13 @@ pub async fn ai_threats_export(
             body.push('\n');
         }
         let headers = [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"ai-threats.txt\"",
+                attachment(&export_filename("block-list", "txt")),
             ),
         ];
         return (headers, body).into_response();
@@ -2217,10 +2237,10 @@ pub async fn ai_threats_export(
         ));
     }
     let headers = [
-        (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
         (
             header::CONTENT_DISPOSITION,
-            "attachment; filename=\"ai-threats.csv\"",
+            attachment(&export_filename("block-list", "csv")),
         ),
     ];
     (headers, csv).into_response()
@@ -2626,10 +2646,10 @@ pub async fn ai_corrections(
             ));
         }
         let headers = [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"ai-corrections.csv\"",
+                attachment(&export_filename("my-corrections", "csv")),
             ),
         ];
         return (headers, csv).into_response();
