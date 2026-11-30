@@ -141,6 +141,9 @@ pub struct Scanner {
     /// When scoring was staged (Unix seconds), so a change left staged by a
     /// failed undo can be told from one still being applied.
     staged_since: std::sync::atomic::AtomicI64,
+    /// Whether this held spell was alerted already: an `AiModel` alert is
+    /// sent every time it is raised, and a held scanner is checked each cycle.
+    held_alerted: std::sync::atomic::AtomicBool,
     /// Set after the first snapshot is published: the blocks already in
     /// force at startup are not news.
     primed: std::sync::atomic::AtomicBool,
@@ -191,6 +194,7 @@ impl Scanner {
             publishing: std::sync::Mutex::new(()),
             scoring_staged: std::sync::atomic::AtomicBool::new(false),
             staged_since: std::sync::atomic::AtomicI64::new(0),
+            held_alerted: std::sync::atomic::AtomicBool::new(false),
             primed: std::sync::atomic::AtomicBool::new(false),
             maintenance: std::sync::OnceLock::new(),
             page_reader: std::sync::OnceLock::new(),
@@ -348,7 +352,9 @@ impl Scanner {
             self.alert_if_held(Utc::now().timestamp());
             return Ok(0);
         }
-        daygle_dns_core::alerts::resolve(SCORING_HELD_ALERT);
+        if self.held_alerted.swap(false, Ordering::AcqRel) {
+            daygle_dns_core::alerts::resolve(SCORING_HELD_ALERT);
+        }
         let cfg = self.settings.load().clone();
         let now = Utc::now().timestamp();
 
@@ -539,6 +545,12 @@ impl Scanner {
                 }
             )),
             Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
+        }
+
+        // 3d. Tell the operator when the AI's own record says it needs them:
+        //     accuracy confidently low, or authority stalled at monitor.
+        if let Err(e) = self.autonomy_health_stage(&cfg, Utc::now().timestamp()) {
+            self.log_warn(format!("AI could not check its own track record: {e}"));
         }
 
         // 4. Refresh the block snapshot.
@@ -1924,8 +1936,118 @@ impl Scanner {
             && now - self.staged_since.load(Ordering::Acquire) >= SCORING_HELD_SECS
     }
 
+    /// Alert when the AI's own track record needs the operator:
+    ///
+    /// * its accuracy is confidently low: at least [`LOW_ACCURACY_MIN`]
+    ///   findings checked, and even the top of the 95% range on the share
+    ///   confirmed is below [`LOW_ACCURACY_CEILING`];
+    /// * with earned authority on, the model has stayed at monitor for
+    ///   [`STALLED_AUTHORITY_SECS`], so its own findings still block nothing.
+    ///
+    /// Each alert is raised once a spell and resolved when it ends; the state
+    /// is kept in the store, so a restart does not send it again.
+    pub(crate) fn autonomy_health_stage(&self, cfg: &AiSettings, now: i64) -> Result<()> {
+        let counts = self.store.finding_outcomes(now)?;
+        let low = counts.decided() >= LOW_ACCURACY_MIN
+            && counts
+                .accuracy()
+                .is_some_and(|(_, _, high)| high < LOW_ACCURACY_CEILING);
+        self.alert_once(LOW_ACCURACY_ALERT, low, || {
+            let (estimate, low, high) = counts.accuracy().unwrap_or_default();
+            (
+                "AI accuracy has fallen".to_string(),
+                format!(
+                    "Of {} of its own findings checked against threat feeds and registry takedowns in the \
+                     last {} days, only {:.0}% were confirmed (95% range {:.0}%-{:.0}%), and {} were \
+                     contradicted. Its blocking authority is taken away automatically when contradictions \
+                     pass the limit. Review its recent findings under AI -> Threats and its record under \
+                     AI -> Tuning.",
+                    counts.decided(),
+                    crate::store::OUTCOME_WINDOW_SECS / 86_400,
+                    estimate * 100.0,
+                    low * 100.0,
+                    high * 100.0,
+                    counts.contradicted
+                ),
+            )
+        })?;
+
+        let model = if cfg.authority.enabled && cfg.authority.advancement {
+            self.authority_decisions(cfg)?
+                .into_iter()
+                .find(|decision| decision.source == crate::authority::Source::Model)
+        } else {
+            None
+        };
+        let at_monitor = model.as_ref().is_some_and(|decision| {
+            decision.effective == daygle_dns_core::config::AuthorityStage::Monitor
+                && decision.configured != daygle_dns_core::config::AuthorityStage::Monitor
+        });
+        let since = self
+            .store
+            .meta(MONITOR_SINCE_KEY)?
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|since| *since > 0);
+        let since = match (at_monitor, since) {
+            (true, Some(since)) => Some(since),
+            (true, None) => {
+                self.store.set_meta(MONITOR_SINCE_KEY, &now.to_string())?;
+                Some(now)
+            }
+            (false, Some(_)) => {
+                self.store.set_meta(MONITOR_SINCE_KEY, "0")?;
+                None
+            }
+            (false, None) => None,
+        };
+        let stalled = since.is_some_and(|since| now - since >= STALLED_AUTHORITY_SECS);
+        self.alert_once(STALLED_AUTHORITY_ALERT, stalled, || {
+            let reason = model.as_ref().map_or("", |decision| decision.reason.as_str());
+            (
+                "AI has not earned blocking authority".to_string(),
+                format!(
+                    "For {} days the AI's own findings have stayed at monitor, so only threats a feed \
+                     confirms are blocked. Why: {reason}. It earns authority from findings a threat feed \
+                     or a registry later confirms, so check under AI -> Tuning that the feeds are \
+                     updating and that checking is not paused; reviewing its findings under AI -> \
+                     Threats also counts.",
+                    STALLED_AUTHORITY_SECS / 86_400
+                ),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Raise `key` once when `condition` starts to hold, and resolve it when it
+    /// stops. Whether it is raised is kept in the store across restarts.
+    fn alert_once(
+        &self,
+        key: &str,
+        condition: bool,
+        alert: impl FnOnce() -> (String, String),
+    ) -> Result<()> {
+        let flag = format!("alerted:{key}");
+        let raised = self.store.meta(&flag)?.as_deref() == Some("1");
+        if condition && !raised {
+            let (title, message) = alert();
+            self.log_warn(format!("{title}: {message}"));
+            daygle_dns_core::alerts::raise(
+                daygle_dns_core::alerts::AlertKind::AiModel,
+                key,
+                title,
+                message,
+            );
+            self.store.set_meta(&flag, "1")?;
+        } else if !condition && raised {
+            daygle_dns_core::alerts::resolve(key);
+            self.store.set_meta(&flag, "0")?;
+        }
+        Ok(())
+    }
+
     fn alert_if_held(&self, now: i64) {
-        if !self.scoring_held(now) {
+        // Once per held spell: the cycle that finds it held runs every scan.
+        if !self.scoring_held(now) || self.held_alerted.swap(true, Ordering::AcqRel) {
             return;
         }
         let minutes = (now - self.staged_since.load(Ordering::Acquire)) / 60;
@@ -2029,6 +2151,19 @@ pub(crate) struct OutcomeStage {
 /// Hostnames under a popular or established site whose page is read per scan
 /// for a possible hacked subdomain (see [`Scanner::trusted_parent_discovery`]).
 const TRUSTED_PARENT_PER_SCAN: usize = 2;
+
+/// Findings checked against independent evidence before low accuracy is
+/// alerted on.
+const LOW_ACCURACY_MIN: i64 = 20;
+/// Accuracy is alerted on when even the top of its 95% range is below this.
+const LOW_ACCURACY_CEILING: f32 = 0.8;
+const LOW_ACCURACY_ALERT: &str = "ai-accuracy-low";
+/// How long the model may stay at monitor under earned authority before the
+/// operator is told.
+const STALLED_AUTHORITY_SECS: i64 = 28 * 86_400;
+const STALLED_AUTHORITY_ALERT: &str = "ai-authority-stalled";
+/// When the model was first seen at monitor in its current spell (store meta).
+const MONITOR_SINCE_KEY: &str = "model_monitor_since";
 
 /// Most open findings checked for an outcome per cycle, oldest first.
 const OUTCOME_BATCH: u32 = 2_000;
@@ -2450,6 +2585,129 @@ mod tests {
             .page_discovery(host, now + crate::store::TRUSTED_PARENT_KEPT_SECS)
             .unwrap()
             .is_none());
+    }
+
+    fn health_scanner(dir: &std::path::Path) -> (Arc<AiStore>, Arc<Scanner>) {
+        let store = Arc::new(AiStore::open(&dir.join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        (store, scanner)
+    }
+
+    /// `confirmed` then `contradicted` settled model findings, named from
+    /// `start` so a later call adds new ones.
+    fn settle(store: &AiStore, start: usize, confirmed: usize, contradicted: usize) {
+        for i in start..start + confirmed + contradicted {
+            let domain = format!("h{i}.example");
+            store.observe(&domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    &domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        store.open_finding_outcomes(&|_| false).unwrap();
+        for i in start..start + confirmed + contradicted {
+            let outcome = if i < start + confirmed {
+                crate::store::Outcome::Confirmed
+            } else {
+                crate::store::Outcome::Contradicted
+            };
+            store
+                .decide_finding_outcome(&format!("h{i}.example"), outcome, "test")
+                .unwrap();
+        }
+    }
+
+    fn alerted(store: &AiStore, key: &str) -> bool {
+        store.meta(&format!("alerted:{key}")).unwrap().as_deref() == Some("1")
+    }
+
+    /// Confidently low accuracy is alerted once, and cleared when the record
+    /// recovers.
+    #[test]
+    fn confidently_low_accuracy_raises_an_alert_until_it_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, scanner) = health_scanner(dir.path());
+        let cfg = AiSettings::default();
+        let now = Utc::now().timestamp();
+        // Too few checked findings: nothing to say yet.
+        settle(&store, 0, 1, 9);
+        scanner.autonomy_health_stage(&cfg, now).unwrap();
+        assert!(!alerted(&store, LOW_ACCURACY_ALERT));
+        // 5 of 25 confirmed: even the top of the range is far below 80%.
+        settle(&store, 10, 4, 11);
+        scanner.autonomy_health_stage(&cfg, now).unwrap();
+        assert!(alerted(&store, LOW_ACCURACY_ALERT));
+        // Many confirmations later, the range reaches 80% again: cleared.
+        settle(&store, 100, 200, 0);
+        scanner.autonomy_health_stage(&cfg, now).unwrap();
+        assert!(!alerted(&store, LOW_ACCURACY_ALERT));
+    }
+
+    /// Under earned authority, a model still at monitor after four weeks is
+    /// alerted on, measured from when it was first seen there.
+    #[test]
+    fn authority_stalled_at_monitor_for_weeks_raises_an_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, scanner) = health_scanner(dir.path());
+        let cfg = AiSettings {
+            authority: daygle_dns_core::config::AuthoritySettings {
+                enabled: true,
+                advancement: true,
+                model_stage: daygle_dns_core::config::AuthorityStage::Enforce,
+                ..Default::default()
+            },
+            ..AiSettings::default()
+        };
+        let now = Utc::now().timestamp();
+        scanner.autonomy_health_stage(&cfg, now).unwrap();
+        assert!(!alerted(&store, STALLED_AUTHORITY_ALERT), "just started");
+        scanner
+            .autonomy_health_stage(&cfg, now + STALLED_AUTHORITY_SECS - 1)
+            .unwrap();
+        assert!(!alerted(&store, STALLED_AUTHORITY_ALERT));
+        scanner
+            .autonomy_health_stage(&cfg, now + STALLED_AUTHORITY_SECS)
+            .unwrap();
+        assert!(
+            alerted(&store, STALLED_AUTHORITY_ALERT),
+            "four weeks at monitor"
+        );
+        // Without earned authority there is nothing to earn: cleared.
+        scanner
+            .autonomy_health_stage(&AiSettings::default(), now + STALLED_AUTHORITY_SECS)
+            .unwrap();
+        assert!(!alerted(&store, STALLED_AUTHORITY_ALERT));
+    }
+
+    /// A held scanner is checked every cycle; its alert goes out once a spell.
+    #[test]
+    fn a_held_scanner_is_alerted_once_a_spell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, scanner) = health_scanner(dir.path());
+        let now = Utc::now().timestamp();
+        scanner.stage_scoring_since_for_test(now - 3_600);
+        scanner.alert_if_held(now);
+        assert!(scanner.held_alerted.load(Ordering::Acquire));
+        // A second check in the same spell leaves the flag as it is.
+        scanner.alert_if_held(now);
+        assert!(scanner.held_alerted.load(Ordering::Acquire));
     }
 
     /// Record a current download of every threat feed and the popular list,

@@ -494,6 +494,20 @@ source could settle: a threat no feed ever lists and no registry takes down
 is never counted, so the
 figure describes the checkable findings, not every finding.
 
+**When the AI needs you.** Two alerts tell you when its own record says so,
+each sent once and cleared when it ends:
+
+- *AI accuracy has fallen*: at least 20 findings checked, and even the top of
+  the 95% range on the share confirmed is below 80%. Authority demotion still
+  happens on its own; the alert is so you can look at what it has been
+  flagging.
+- *AI has not earned blocking authority*: with earned authority on, the
+  model's own findings have stayed at monitor for 28 days, so only
+  feed-confirmed threats block. Usually the feeds are not updating, checking
+  is paused, or it has too little to check.
+
+The paused-scanning alert is likewise sent once a spell.
+
 AI Status shows why training is waiting, validating or paused, and shows
 each source's current authority, configured ceiling and review progress.
 The last scheduled training outcome survives restart. Passing model
