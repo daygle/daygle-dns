@@ -2059,9 +2059,19 @@ mod tests {
         // The released verdict waits as pending: it is not released again.
         assert_eq!(scanner.outcome_stage(&cfg, now).unwrap().released, 0);
 
-        // Every list current again: the held findings settle.
+        // Every list downloaded, but two days ago with no failure since: a
+        // server back after days offline. The copies are old, so still held.
         download_every_list(&store, &["listed.example"]);
         scanner.intel.get().unwrap().reload();
+        let later = now + crate::intel::STALE_SECS;
+        let stage = scanner.outcome_stage(&cfg, later).unwrap();
+        assert!(
+            stage.held.is_some(),
+            "old copies are not current: {stage:?}"
+        );
+        assert_eq!(store.finding_outcomes(now).unwrap().open, 2);
+
+        // Every list current again: the held findings settle.
         let stage = scanner.outcome_stage(&cfg, now).unwrap();
         assert!(stage.held.is_none(), "{stage:?}");
         assert_eq!((stage.confirmed, stage.contradicted), (1, 1));

@@ -524,8 +524,11 @@ impl Intel {
             .map(|f| (f.id, f.source))
             .chain(std::iter::once((POPULAR.id, POPULAR.source)));
         for (id, source) in lists {
+            // By age alone, not by `stale`, which waits for a failed download:
+            // a server back after days offline has old copies and no failure
+            // recorded until its first retry.
             match states.get(id) {
-                Some(state) if state.updated_at > 0 && !stale(state, now) => {}
+                Some(state) if state.updated_at > 0 && now - state.updated_at < STALE_SECS => {}
                 Some(state) if state.updated_at > 0 => {
                     return Some(format!("{source} has not updated for two days or more"));
                 }
