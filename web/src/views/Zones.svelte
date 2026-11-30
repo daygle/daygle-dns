@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
@@ -726,175 +727,171 @@
 </div>
 
 {#if showAdd}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeAddZone()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="add-zone-title">
-      <div class="spread modal-title">
-        <h3 id="add-zone-title" style="margin: 0">{editingName ? `Edit Zone - ${editingName}` : 'Add Zone'}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeAddZone} aria-label="Close">✕</button>
-      </div>
-      {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
+  <Modal labelledBy="add-zone-title" width={760} onDismiss={() => closeAddZone()}>
+    <div class="spread modal-title">
+      <h3 id="add-zone-title" style="margin: 0">{editingName ? `Edit Zone - ${editingName}` : 'Add Zone'}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeAddZone} aria-label="Close">✕</button>
+    </div>
+    {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
 
-      <div class="grid2">
-        <label>Zone Name <input placeholder="example.com or 192.168.0.0/24" bind:value={newZone.name} disabled={newZone.zone_type === 'root'} /></label>
-        <label>Zone Type
-          <select bind:value={newZone.zone_type} onchange={chooseZoneType} disabled={editingName !== null}>
-            <option value="primary">Primary Zone</option>
-            <option value="secondary">Secondary Zone</option>
-            <option value="stub">Stub Zone</option>
-            <option value="forwarder">Conditional Forwarder Zone</option>
-            <option value="root" disabled={rootEnabled && editingName === null}>Secondary ROOT Zone</option>
-          </select>
-        </label>
-      </div>
-      {#if reverse?.name}
-        <p class="muted help">Creates the reverse zone <code>{reverse.name}</code>.</p>
-      {:else if reverse?.error}
-        <p class="help" style="color: var(--danger)">{reverse.error}</p>
-      {/if}
+    <div class="grid2">
+      <label>Zone Name <input placeholder="example.com or 192.168.0.0/24" bind:value={newZone.name} disabled={newZone.zone_type === 'root'} /></label>
+      <label>Zone Type
+        <select bind:value={newZone.zone_type} onchange={chooseZoneType} disabled={editingName !== null}>
+          <option value="primary">Primary Zone</option>
+          <option value="secondary">Secondary Zone</option>
+          <option value="stub">Stub Zone</option>
+          <option value="forwarder">Conditional Forwarder Zone</option>
+          <option value="root" disabled={rootEnabled && editingName === null}>Secondary ROOT Zone</option>
+        </select>
+      </label>
+    </div>
+    {#if reverse?.name}
+      <p class="muted help">Creates the reverse zone <code>{reverse.name}</code>.</p>
+    {:else if reverse?.error}
+      <p class="help" style="color: var(--danger)">{reverse.error}</p>
+    {/if}
 
-      {#if newZone.zone_type === 'stub'}
-        <div class="section-title">Stub Nameservers</div>
-        <label>Nameservers <textarea rows="3" placeholder={'192.0.2.53\nns1.branch.example.com'} bind:value={newZone.nssText}></textarea></label>
-        <div class="grid2">
-          <label>Refresh Interval (Seconds) <span class="hint">{hint(newZone.refresh_secs)}</span><input type="number" min="60" bind:value={newZone.refresh_secs} /></label>
-          <label class="checkbox"><input type="checkbox" bind:checked={newZone.stubEnabled} /><span>Enabled</span></label>
-        </div>
-        <p class="muted help">
-          Queries for this zone go straight to its own nameservers instead of the
-          upstreams. Use IPs, IP:port, or hostnames (resolved when the zone is
-          applied). One per line.
-        </p>
-      {:else if newZone.zone_type === 'root'}
-        <div class="section-title">Root Zone Sources</div>
-        <label>Transfer Servers <textarea rows="3" placeholder={'Leave empty for the IANA defaults\n(ICANN transfer servers and root servers b, c, d, f, g, k)'} bind:value={newZone.sourcesText}></textarea></label>
-        <p class="muted help">
-          Keeps a local copy of the root zone (RFC 8806), transferred over AXFR
-          and accepted only when its ZONEMD digest and DNSSEC signatures verify
-          against the root trust anchor. In recursive mode root queries are
-          answered from it; in forwarding mode names under top-level domains
-          that do not exist are answered NXDOMAIN without asking the upstreams
-          (use a conditional forwarder for private TLDs such as
-          <code>.lan</code>). Refreshed on the zone's own schedule; a copy
-          that cannot be refreshed for a week stops being used. Use IP,
-          IP:port or [IPv6]:port, one per line.
-        </p>
-      {:else if newZone.zone_type === 'forwarder'}
-        <div class="section-title">Forwarder Upstreams</div>
-        <label>Upstream Servers <textarea rows="3" placeholder={'10.0.0.53\ntls://10.0.0.53:853@dns.corp.example'} bind:value={newZone.upstreamsText}></textarea></label>
-        <p class="muted help">
-          Queries for this zone and its subdomains are resolved through these
-          servers instead of the default upstreams. Accepts the same forms as
-          Settings → Resolver. One per line.
-        </p>
-      {:else}
-      <div class="section-title">SOA Settings</div>
+    {#if newZone.zone_type === 'stub'}
+      <div class="section-title">Stub Nameservers</div>
+      <label>Nameservers <textarea rows="3" placeholder={'192.0.2.53\nns1.branch.example.com'} bind:value={newZone.nssText}></textarea></label>
       <div class="grid2">
-        <label>Primary Nameserver <input placeholder={dnsServerDomain || 'ns1.example.com.'} bind:value={newZone.primary_ns} /></label>
-        <label>Administrator Email <input placeholder={`admin@${newZone.name.trim().replace(/\.$/, '') || 'example.com'}`} bind:value={newZone.admin_mailbox} /></label>
-        <label>Serial <input type="number" min="1" bind:value={newZone.serial} disabled={newZone.serial_date_scheme} /></label>
-        <label class="checkbox"><input type="checkbox" bind:checked={newZone.serial_date_scheme} /><span>Date-Based Serial (YYYYMMDDnn)</span></label>
-        <label>Refresh (Seconds) <span class="hint">{hint(newZone.refresh)}</span><input type="number" min="1" bind:value={newZone.refresh} /></label>
-        <label>Retry (Seconds) <span class="hint">{hint(newZone.retry)}</span><input type="number" min="1" bind:value={newZone.retry} /></label>
-        <label>Expire (Seconds) <span class="hint">{hint(newZone.expire)}</span><input type="number" min="1" bind:value={newZone.expire} /></label>
-        <label>Minimum TTL (Seconds) <span class="hint">{hint(newZone.minimum)}</span><input type="number" min="1" bind:value={newZone.minimum} /></label>
+        <label>Refresh Interval (Seconds) <span class="hint">{hint(newZone.refresh_secs)}</span><input type="number" min="60" bind:value={newZone.refresh_secs} /></label>
+        <label class="checkbox"><input type="checkbox" bind:checked={newZone.stubEnabled} /><span>Enabled</span></label>
       </div>
       <p class="muted help">
-        Pre-filled from the Settings tab, or when those are
-        empty, this server's name and the first administrator's email. The
-        timers tell secondary servers how often to check for changes; the
-        defaults suit most zones.
+        Queries for this zone go straight to its own nameservers instead of the
+        upstreams. Use IPs, IP:port, or hostnames (resolved when the zone is
+        applied). One per line.
       </p>
-
-      {#if newZone.zone_type === 'secondary'}
-        <div class="section-title">Secondary Masters</div>
-        <label>Master Servers <textarea rows="3" placeholder="192.0.2.10&#10;192.0.2.11:5353" bind:value={newZone.mastersText}></textarea></label>
-        <label>Refresh Interval (Seconds) <span class="hint">{hint(newZone.refresh_secs)}</span><input type="number" min="1" bind:value={newZone.refresh_secs} /></label>
-        <p class="muted help">The first reachable master is used for AXFR/IXFR. Secondary records are read-only and refresh automatically.</p>
-      {:else}
-        <div class="section-title">Import (Optional)</div>
-        <label>Import Zone File
-          <input type="file" accept=".zone,.db,.txt,text/plain" onchange={chooseZoneFile} />
-        </label>
-        {#if zoneFileName}
-          <p class="muted help">Selected: {zoneFileName}. SOA values found in the file will be used unless you override them above.</p>
-        {:else}
-          <p class="muted help">A BIND-style zone file, such as one downloaded with Export. Leave empty to start with an empty zone.</p>
-        {/if}
-      {/if}
-      {/if}
-
-      <div class="row actions">
-        <button onclick={createZone} disabled={savingZone || !newZone.name.trim()}>
-          {savingZone ? 'Saving...' : editingName ? 'Save Zone' : 'Create Zone'}
-        </button>
-        <button class="secondary" onclick={closeAddZone} disabled={savingZone}>Cancel</button>
-      </div>
+    {:else if newZone.zone_type === 'root'}
+      <div class="section-title">Root Zone Sources</div>
+      <label>Transfer Servers <textarea rows="3" placeholder={'Leave empty for the IANA defaults\n(ICANN transfer servers and root servers b, c, d, f, g, k)'} bind:value={newZone.sourcesText}></textarea></label>
+      <p class="muted help">
+        Keeps a local copy of the root zone (RFC 8806), transferred over AXFR
+        and accepted only when its ZONEMD digest and DNSSEC signatures verify
+        against the root trust anchor. In recursive mode root queries are
+        answered from it; in forwarding mode names under top-level domains
+        that do not exist are answered NXDOMAIN without asking the upstreams
+        (use a conditional forwarder for private TLDs such as
+        <code>.lan</code>). Refreshed on the zone's own schedule; a copy
+        that cannot be refreshed for a week stops being used. Use IP,
+        IP:port or [IPv6]:port, one per line.
+      </p>
+    {:else if newZone.zone_type === 'forwarder'}
+      <div class="section-title">Forwarder Upstreams</div>
+      <label>Upstream Servers <textarea rows="3" placeholder={'10.0.0.53\ntls://10.0.0.53:853@dns.corp.example'} bind:value={newZone.upstreamsText}></textarea></label>
+      <p class="muted help">
+        Queries for this zone and its subdomains are resolved through these
+        servers instead of the default upstreams. Accepts the same forms as
+        Settings → Resolver. One per line.
+      </p>
+    {:else}
+    <div class="section-title">SOA Settings</div>
+    <div class="grid2">
+      <label>Primary Nameserver <input placeholder={dnsServerDomain || 'ns1.example.com.'} bind:value={newZone.primary_ns} /></label>
+      <label>Administrator Email <input placeholder={`admin@${newZone.name.trim().replace(/\.$/, '') || 'example.com'}`} bind:value={newZone.admin_mailbox} /></label>
+      <label>Serial <input type="number" min="1" bind:value={newZone.serial} disabled={newZone.serial_date_scheme} /></label>
+      <label class="checkbox"><input type="checkbox" bind:checked={newZone.serial_date_scheme} /><span>Date-Based Serial (YYYYMMDDnn)</span></label>
+      <label>Refresh (Seconds) <span class="hint">{hint(newZone.refresh)}</span><input type="number" min="1" bind:value={newZone.refresh} /></label>
+      <label>Retry (Seconds) <span class="hint">{hint(newZone.retry)}</span><input type="number" min="1" bind:value={newZone.retry} /></label>
+      <label>Expire (Seconds) <span class="hint">{hint(newZone.expire)}</span><input type="number" min="1" bind:value={newZone.expire} /></label>
+      <label>Minimum TTL (Seconds) <span class="hint">{hint(newZone.minimum)}</span><input type="number" min="1" bind:value={newZone.minimum} /></label>
     </div>
-  </div>
+    <p class="muted help">
+      Pre-filled from the Settings tab, or when those are
+      empty, this server's name and the first administrator's email. The
+      timers tell secondary servers how often to check for changes; the
+      defaults suit most zones.
+    </p>
+
+    {#if newZone.zone_type === 'secondary'}
+      <div class="section-title">Secondary Masters</div>
+      <label>Master Servers <textarea rows="3" placeholder="192.0.2.10&#10;192.0.2.11:5353" bind:value={newZone.mastersText}></textarea></label>
+      <label>Refresh Interval (Seconds) <span class="hint">{hint(newZone.refresh_secs)}</span><input type="number" min="1" bind:value={newZone.refresh_secs} /></label>
+      <p class="muted help">The first reachable master is used for AXFR/IXFR. Secondary records are read-only and refresh automatically.</p>
+    {:else}
+      <div class="section-title">Import (Optional)</div>
+      <label>Import Zone File
+        <input type="file" accept=".zone,.db,.txt,text/plain" onchange={chooseZoneFile} />
+      </label>
+      {#if zoneFileName}
+        <p class="muted help">Selected: {zoneFileName}. SOA values found in the file will be used unless you override them above.</p>
+      {:else}
+        <p class="muted help">A BIND-style zone file, such as one downloaded with Export. Leave empty to start with an empty zone.</p>
+      {/if}
+    {/if}
+    {/if}
+
+    <div class="row actions">
+      <button onclick={createZone} disabled={savingZone || !newZone.name.trim()}>
+        {savingZone ? 'Saving...' : editingName ? 'Save Zone' : 'Create Zone'}
+      </button>
+      <button class="secondary" onclick={closeAddZone} disabled={savingZone}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 {#if soaEdit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeSoa()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="edit-soa-title">
-      <div class="spread modal-title">
-        <h3 id="edit-soa-title" style="margin: 0">Edit Zone - {soaEdit.zone.name}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeSoa} aria-label="Close">✕</button>
-      </div>
-      {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
-
-      <label class="checkbox plain">
-        <input type="checkbox" bind:checked={soaEdit.disabled} />
-        <span>Disabled (Keep for Later)</span>
-      </label>
-      <p class="muted help">
-        A disabled zone keeps its records but is not answered until it is
-        enabled again.
-      </p>
-
-      {#if soaEdit.secondary}
-        <p class="muted help">
-          This is a secondary zone: its SOA record comes from the master, so
-          only its serving state can be changed here.
-        </p>
-      {:else}
-        <div class="section-title">SOA Parameters</div>
-        <div class="grid2">
-          <label>Primary Nameserver <input placeholder={dnsServerDomain || 'ns1.example.com.'} bind:value={soaEdit.primary_ns} /></label>
-          <label>Administrator Email <input placeholder="hostmaster@example.com" bind:value={soaEdit.admin_mailbox} /></label>
-          <label>Serial <input type="number" min="1" bind:value={soaEdit.serial} disabled={soaEdit.bumpSerial} /></label>
-          <label class="checkbox"><input type="checkbox" bind:checked={soaEdit.bumpSerial} /><span>Increment Serial on Save</span></label>
-          <label>Refresh (Seconds) <span class="hint">{hint(soaEdit.refresh)}</span><input type="number" min="1" bind:value={soaEdit.refresh} /></label>
-          <label>Retry (Seconds) <span class="hint">{hint(soaEdit.retry)}</span><input type="number" min="1" bind:value={soaEdit.retry} /></label>
-          <label>Expire (Seconds) <span class="hint">{hint(soaEdit.expire)}</span><input type="number" min="1" bind:value={soaEdit.expire} /></label>
-          <label>Minimum TTL (Seconds) <span class="hint">{hint(soaEdit.minimum)}</span><input type="number" min="1" bind:value={soaEdit.minimum} /></label>
-        </div>
-        {#if soaEdit.bumpSerial}
-          <p class="muted help">The serial is incremented automatically so downstream secondaries and transfers pick up the change.</p>
-        {:else}
-          <p class="muted help">Serial is set exactly to the value above. Prefer automatic increments unless you know the zone's history.</p>
-        {/if}
-      {/if}
-
-      {#if !soaEdit.zone.name.endsWith('.arpa')}
-        <div class="section-title">Aliases</div>
-        <label>Also Serve This Zone As <textarea rows="2" placeholder={'example.net\nexample.org'} bind:value={soaEdit.aliasesText} spellcheck="false"></textarea></label>
-        <p class="muted help">
-          One domain per line. Every name in an alias answers with this zone's
-          records (<code>www.example.net</code> like <code>www.{soaEdit.zone.name}</code>),
-          with the record data as it is. Aliases are served unsigned, are not
-          transferred to secondaries, and cannot be a zone hosted here.
-        </p>
-      {/if}
-
-      <div class="row actions">
-        <button
-          onclick={saveSoa}
-          disabled={savingSoa || (soaEdit.secondary && soaEdit.disabled === soaEdit.disabledBefore && !aliasesChanged(soaEdit))}
-        >{savingSoa ? 'Saving...' : 'Save Zone'}</button>
-        <button class="secondary" onclick={closeSoa} disabled={savingSoa}>Cancel</button>
-      </div>
+  <Modal labelledBy="edit-soa-title" width={760} onDismiss={() => closeSoa()}>
+    <div class="spread modal-title">
+      <h3 id="edit-soa-title" style="margin: 0">Edit Zone - {soaEdit.zone.name}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeSoa} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
+
+    <label class="checkbox plain">
+      <input type="checkbox" bind:checked={soaEdit.disabled} />
+      <span>Disabled (Keep for Later)</span>
+    </label>
+    <p class="muted help">
+      A disabled zone keeps its records but is not answered until it is
+      enabled again.
+    </p>
+
+    {#if soaEdit.secondary}
+      <p class="muted help">
+        This is a secondary zone: its SOA record comes from the master, so
+        only its serving state can be changed here.
+      </p>
+    {:else}
+      <div class="section-title">SOA Parameters</div>
+      <div class="grid2">
+        <label>Primary Nameserver <input placeholder={dnsServerDomain || 'ns1.example.com.'} bind:value={soaEdit.primary_ns} /></label>
+        <label>Administrator Email <input placeholder="hostmaster@example.com" bind:value={soaEdit.admin_mailbox} /></label>
+        <label>Serial <input type="number" min="1" bind:value={soaEdit.serial} disabled={soaEdit.bumpSerial} /></label>
+        <label class="checkbox"><input type="checkbox" bind:checked={soaEdit.bumpSerial} /><span>Increment Serial on Save</span></label>
+        <label>Refresh (Seconds) <span class="hint">{hint(soaEdit.refresh)}</span><input type="number" min="1" bind:value={soaEdit.refresh} /></label>
+        <label>Retry (Seconds) <span class="hint">{hint(soaEdit.retry)}</span><input type="number" min="1" bind:value={soaEdit.retry} /></label>
+        <label>Expire (Seconds) <span class="hint">{hint(soaEdit.expire)}</span><input type="number" min="1" bind:value={soaEdit.expire} /></label>
+        <label>Minimum TTL (Seconds) <span class="hint">{hint(soaEdit.minimum)}</span><input type="number" min="1" bind:value={soaEdit.minimum} /></label>
+      </div>
+      {#if soaEdit.bumpSerial}
+        <p class="muted help">The serial is incremented automatically so downstream secondaries and transfers pick up the change.</p>
+      {:else}
+        <p class="muted help">Serial is set exactly to the value above. Prefer automatic increments unless you know the zone's history.</p>
+      {/if}
+    {/if}
+
+    {#if !soaEdit.zone.name.endsWith('.arpa')}
+      <div class="section-title">Aliases</div>
+      <label>Also Serve This Zone As <textarea rows="2" placeholder={'example.net\nexample.org'} bind:value={soaEdit.aliasesText} spellcheck="false"></textarea></label>
+      <p class="muted help">
+        One domain per line. Every name in an alias answers with this zone's
+        records (<code>www.example.net</code> like <code>www.{soaEdit.zone.name}</code>),
+        with the record data as it is. Aliases are served unsigned, are not
+        transferred to secondaries, and cannot be a zone hosted here.
+      </p>
+    {/if}
+
+    <div class="row actions">
+      <button
+        onclick={saveSoa}
+        disabled={savingSoa || (soaEdit.secondary && soaEdit.disabled === soaEdit.disabledBefore && !aliasesChanged(soaEdit))}
+      >{savingSoa ? 'Saving...' : 'Save Zone'}</button>
+      <button class="secondary" onclick={closeSoa} disabled={savingSoa}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
@@ -908,8 +905,6 @@
   label:has(.hint) { position: relative; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(760px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   /* Matches the Users dialog section headings. */
   .section-title {

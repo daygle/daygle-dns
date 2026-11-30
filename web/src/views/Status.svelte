@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import { api, formatApiError, formatUptime, getStoredUser } from '../api.js';
   import PageHeader from '../PageHeader.svelte';
@@ -40,6 +41,7 @@
   // Host stats are admin-only; a viewer's request would only ever be refused.
   const isAdmin = getStoredUser()?.role !== 'viewer';
   let window_ = $state('1h');
+  let loadedWindow = $state(null);
   let error = $state(null);
   // When the data on screen was fetched (shown if a later refresh fails).
   let loadedAt = $state(null);
@@ -54,16 +56,18 @@
     // but we don't want overlapping requests stacking up if the server stalls.
     if (inFlight) return;
     inFlight = true;
+    const requestedWindow = window_;
     error = null;
     try {
       const [s, m, st] = await Promise.all([
         api.status(),
         api.metrics(),
-        api.stats(window_),
+        api.stats(requestedWindow),
       ]);
       status = s;
       metrics = m;
       stats = st;
+      loadedWindow = requestedWindow;
       // Host stats ride along on the same cadence but must never fail the
       // page: an error keeps whatever is already on screen and says why.
       // A host that reported it cannot collect them is not asked again.
@@ -82,6 +86,7 @@
       error = formatApiError(e);
     } finally {
       inFlight = false;
+      if (requestedWindow !== window_) refresh();
     }
   }
 
@@ -102,7 +107,9 @@
   const windowText = $derived(WINDOWS.find(([w]) => w === window_)?.[2] || '');
 
   function chooseWindow(w) {
+    if (w === window_) return;
     window_ = w;
+    hover = null;
     refresh();
   }
 
@@ -119,13 +126,14 @@
   // `bind:clientWidth`) so a 1:1 viewBox keeps strokes crisp and markers round
   // - a fixed viewBox with `preserveAspectRatio="none"` would stretch them.
   let cw = $state(720); // measured container width in px
+  let chartDataOpen = $state(false);
   let hover = $state(null); // nearest-point readout under the cursor
   const H = 190;
   const PAD = 10; // top / right / bottom padding
   const PAD_L = 40; // left padding - room for the y-axis labels
   const W = $derived(Math.max(320, Math.round(cw)));
 
-  const series = $derived(stats?.series ?? []);
+  const series = $derived(loadedWindow === window_ ? stats?.series ?? [] : []);
   const totals = $derived({
     queries: series.reduce((a, p) => a + p.queries, 0),
     blocked: series.reduce((a, p) => a + p.blocked, 0),
@@ -148,7 +156,7 @@
     const area = (key) =>
       `${x(0).toFixed(1)},${H - PAD} ${pts(key)} ${x(n - 1).toFixed(1)},${H - PAD}`;
     // Label every sixth point with the wall-clock time.
-    const every = Math.max(1, Math.round(n / 6));
+    const every = Math.max(1, Math.round(n / (cw < 460 ? 3 : 6)));
     const labels = series
       .map((p, i) => ({ i, t: p.t }))
       .filter(({ i }) => i % every === 0)
@@ -273,7 +281,7 @@
         <strong>Update Available</strong>
         <p class="muted small" style="margin: 2px 0 0">
           Release v{status.latest_release} is available; this server runs
-          v{status.version}. Open the Update page to install it.
+          v{status.version}. Open the Update page for release details.
         </p>
       </div>
       {#if onOpenUpdate}
@@ -361,11 +369,13 @@
       </div>
     </div>
 
-    <div class="row" style="margin-bottom: 8px; font-size: 0.85rem">
-      <span class="legend"><span class="dot accent"></span> {fmt(totals.queries)} queries</span>
-      <span class="legend"><span class="dot danger"></span> {fmt(totals.blocked)} blocked</span>
-      <span class="legend muted">{fmt(totals.errors)} errors · {fmt(totals.rate_limited)} rate-limited · in {windowText}, per minute</span>
-    </div>
+    {#if loadedWindow === window_}
+      <div class="row" style="margin-bottom: 8px; font-size: 0.85rem">
+        <span class="legend"><span class="dot accent"></span> {fmt(totals.queries)} queries</span>
+        <span class="legend"><span class="dot danger"></span> {fmt(totals.blocked)} blocked</span>
+        <span class="legend muted">{fmt(totals.errors)} errors · {fmt(totals.rate_limited)} rate-limited · in {windowText}, per minute</span>
+      </div>
+    {/if}
 
     {#if chart}
       <div class="chart-wrap" bind:clientWidth={cw}>
@@ -416,6 +426,30 @@
           <span style="left: {(l.x / W) * 100}%">{l.label}</span>
         {/each}
       </div>
+      <details class="chart-data" bind:open={chartDataOpen}>
+        <summary>View query volume data</summary>
+        {#if chartDataOpen}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users need to scroll the data) -->
+          <div class="table-wrap" role="region" aria-label="Query volume data" tabindex="0">
+            <table>
+              <thead><tr><th>Time</th><th class="num">Queries</th><th class="num">Blocked</th><th class="num">Errors</th><th class="num">Rate-limited</th></tr></thead>
+              <tbody>
+                {#each series as point (point.t)}
+                  <tr>
+                    <th scope="row">{clockLabel(point.t)}</th>
+                    <td class="num">{fmt(point.queries)}</td>
+                    <td class="num">{fmt(point.blocked)}</td>
+                    <td class="num">{fmt(point.errors)}</td>
+                    <td class="num">{fmt(point.rate_limited)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </details>
+    {:else if loadedWindow !== window_}
+      <p class="muted" role="status">{error ? 'Query volume is unavailable for this time window.' : 'Loading query volume…'}</p>
     {:else}
       <p class="muted">No traffic yet - the chart fills in as queries arrive.</p>
     {/if}
@@ -500,21 +534,19 @@
 {/if}
 
 {#if why}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && (why = null)}>
-    <div class="modal card wide" role="dialog" aria-modal="true" aria-labelledby="why-title">
-      <div class="spread" style="margin-bottom: 10px">
-        <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
-      </div>
-      {#if why.block}
-        <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
-      {:else if why.note}
-        <p class="muted" style="margin-top: 0">{why.note}</p>
-      {/if}
-      <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
-      <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={Boolean(why.client)} />
+  <Modal labelledBy="why-title" width={980} onDismiss={() => (why = null)}>
+    <div class="spread" style="margin-bottom: 10px">
+      <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if why.block}
+      <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
+    {:else if why.note}
+      <p class="muted" style="margin-top: 0">{why.note}</p>
+    {/if}
+    <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
+    <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={Boolean(why.client)} />
+  </Modal>
 {/if}
 
 <style>
@@ -531,8 +563,6 @@
     text-align: left;
   }
   .why { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 16px; z-index: 50; }
-  .modal.wide { width: min(980px, 100%); max-height: calc(100vh - 32px); overflow: auto; }
   .help { margin-bottom: 0; }
 
   /* Five tiles: one row, or rows of three and two, or (on phones) Total

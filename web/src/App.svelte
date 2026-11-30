@@ -1,5 +1,5 @@
 <script>
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api, setUnauthorizedHandler, getStoredUser, clearLocalSession } from './api.js';
   import Login from './views/Login.svelte';
   import Setup from './views/Setup.svelte';
@@ -21,10 +21,10 @@
   import Account from './views/Account.svelte';
   import Dhcp from './views/Dhcp.svelte';
   import { icons } from './icons.svelte.js';
-  import { sidebar, setSidebar, isNarrow, toggleSidebar } from './nav.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
 
   let view = $state('status');
+  let checkingSetup = $state(getStoredUser() === null);
 
   // A page left open across a server update keeps running the console bundle
   // it loaded, so new features never appear until a reload. The public health
@@ -43,7 +43,8 @@
     try {
       const health = await api.health();
       const served = health?.console_build || '';
-      consoleOutdated = !!served && served !== runningBundle();
+      const running = runningBundle();
+      consoleOutdated = !!(served && running && served !== running);
     } catch (_) {
       // The server may be restarting mid-update: keep the current banner state.
     }
@@ -65,7 +66,7 @@
   let logsClient = $state(null);
   function openLogs(client) {
     logsClient = client;
-    view = 'logs';
+    navigate('logs');
   }
   // Zone preselected on the Zones page's Records tab (remembered across visits).
   let recordZoneId = $state(null);
@@ -77,6 +78,8 @@
   // Shown only before the first admin account exists (auth setup).
   let needsSetup = $state(false);
   let logoutError = $state('');
+  let signingOut = $state(false);
+  let settingsPage = $state();
   // Viewer accounts are read-only: they never see the write-only views.
   const isViewer = $derived(user?.role === 'viewer');
 
@@ -85,6 +88,9 @@
   // shell for a session that no longer exists.
   setUnauthorizedHandler(() => {
     clearLocalSession();
+    user = null;
+    drawerOpen = false;
+    view = 'status';
     authed = false;
   });
 
@@ -128,6 +134,9 @@
       })
       .catch(() => {
         if (!cancelled) needsSetup = false;
+      })
+      .finally(() => {
+        if (!cancelled) checkingSetup = false;
       });
     return () => {
       cancelled = true;
@@ -135,13 +144,19 @@
   });
 
   async function handleLogout() {
+    if (signingOut || (settingsPage && !settingsPage.allowNavigation())) return;
+    signingOut = true;
     logoutError = '';
     try {
       await api.logout();
       user = null;
       authed = false;
+      drawerOpen = false;
+      view = 'status';
     } catch (e) {
       logoutError = `Sign out failed: ${e.message || e}. Please try again.`;
+    } finally {
+      signingOut = false;
     }
   }
 
@@ -150,23 +165,62 @@
     if (authed) loadDisplayPreferences();
   });
 
-  let menuButton = $state(null);
+  const mobileViewport = window.matchMedia('(width < 900px)');
+  let narrow = $state(mobileViewport.matches);
+  let desktopExpanded = $state(true);
+  let drawerOpen = $state(false);
+  let menuButton = $state();
+  let drawerClose = $state();
+  let sidebarElement = $state();
+  let mainContent = $state();
 
-  function closeNavigation() {
-    setSidebar(false);
+  $effect(() => {
+    function resize(event) {
+      narrow = event.matches;
+      drawerOpen = false;
+    }
+    mobileViewport.addEventListener('change', resize);
+    return () => mobileViewport.removeEventListener('change', resize);
+  });
+
+  async function openNavigation() {
+    drawerOpen = true;
+    await tick();
+    drawerClose?.focus();
+  }
+
+  async function closeNavigation() {
+    drawerOpen = false;
+    await tick();
     menuButton?.focus();
   }
 
-  function onWindowKeydown(event) {
-    if (event.key === 'Escape' && isNarrow() && sidebar.open) {
+  function handleNavigationKey(event) {
+    if (!drawerOpen) return;
+    if (event.key === 'Escape') {
       event.preventDefault();
       closeNavigation();
+    } else if (event.key === 'Tab') {
+      const buttons = sidebarElement.querySelectorAll('button:not(:disabled)');
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   }
 
-  function openAccount() {
-    view = 'account';
-    if (isNarrow()) closeNavigation();
+  async function navigate(next) {
+    if (next !== view && settingsPage && !settingsPage.allowNavigation()) return;
+    drawerOpen = false;
+    view = next;
+    await tick();
+    window.scrollTo({ top: 0 });
+    mainContent?.focus({ preventScroll: true });
   }
 
   // Remember the zone chosen on the Records tab so it is restored next visit.
@@ -190,20 +244,20 @@
       { id: 'status', label: 'Status', icon: icons.status, section: 'monitor' },
       { id: 'reports', label: 'Reports', icon: icons.reports, section: 'monitor' },
       { id: 'logs', label: 'Logs', icon: icons.logs, section: 'monitor' },
-      { id: 'zones', label: 'Zones', icon: icons.zones, viewer: true, section: 'dns' },
-      { id: 'filtering', label: 'Filtering', icon: icons.filtering, viewer: true, section: 'dns' },
-      { id: 'clients', label: 'Clients', icon: icons.clients, viewer: true, section: 'dns' },
+      { id: 'zones', label: 'Zones', icon: icons.zones, adminOnly: true, section: 'dns' },
+      { id: 'filtering', label: 'Filtering', icon: icons.filtering, adminOnly: true, section: 'dns' },
+      { id: 'clients', label: 'Clients', icon: icons.clients, adminOnly: true, section: 'dns' },
       { id: 'dhcp', label: 'DHCP', icon: icons.dhcp, section: 'dns' },
-      { id: 'ai', label: 'AI', icon: icons.ai, viewer: true, section: 'dns' },
+      { id: 'ai', label: 'AI', icon: icons.ai, adminOnly: true, section: 'dns' },
       { id: 'cache', label: 'Cache', icon: icons.cache, section: 'dns' },
-      { id: 'lookup', label: 'Lookup', icon: icons.lookup, viewer: true, section: 'dns' },
-      { id: 'settings', label: 'Settings', icon: icons.settings, viewer: true, section: 'server' },
+      { id: 'lookup', label: 'Lookup', icon: icons.lookup, adminOnly: true, section: 'dns' },
+      { id: 'settings', label: 'Settings', icon: icons.settings, adminOnly: true, section: 'server' },
       { id: 'certificates', label: 'Certificates', icon: icons.certificates, section: 'server' },
-      { id: 'users', label: 'Users', icon: icons.users, viewer: true, section: 'server' },
+      { id: 'users', label: 'Users', icon: icons.users, adminOnly: true, section: 'server' },
       { id: 'update', label: 'Update', icon: icons.update, section: 'server' },
       { id: 'about', label: 'About', icon: icons.about, section: 'info' },
       { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
-    ].filter((t) => !isViewer || !t.viewer),
+    ].filter((t) => !isViewer || !t.adminOnly),
   );
   const navSections = $derived(
     SECTIONS.map((s) => ({ ...s, items: tabs.filter((t) => t.section === s.id) })).filter(
@@ -212,10 +266,12 @@
   );
 </script>
 
-<svelte:window onkeydown={onWindowKeydown} />
+<svelte:window onkeydown={handleNavigationKey} />
 
 {#if !authed}
-  {#if needsSetup}
+  {#if checkingSetup}
+    <main class="auth-page"><p role="status">Connecting to Daygle DNS…</p></main>
+  {:else if needsSetup}
     <Setup />
   {:else}
     <!-- Signing in reloads the page, which starts the console afresh. -->
@@ -223,46 +279,56 @@
   {/if}
 {:else}
   {#if consoleOutdated}
-    <div class="update-banner" role="status">
-      <span>
+    <div class="update-banner" inert={drawerOpen}>
+      <span role="status">
         Daygle DNS has been updated with new features. Reload the console to load them.
       </span>
       <button onclick={() => location.reload()}>Reload Console</button>
     </div>
   {/if}
-  <a class="skip-link" href="#main-content">Skip to content</a>
+  <a class="skip-link" href="#main-content" inert={drawerOpen}>Skip to content</a>
+  {#if narrow}
+    <header class="mobile-bar" inert={drawerOpen}>
+      <button class="menu-btn" type="button" aria-expanded={drawerOpen} aria-controls="primary-navigation" bind:this={menuButton} onclick={openNavigation}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+        Menu
+      </button>
+      <strong>Daygle DNS</strong>
+    </header>
+  {/if}
   <div class="shell">
-    <button
-      type="button"
-      class="backdrop"
-      class:show={sidebar.open}
-      aria-label="Close navigation"
-      aria-hidden={!sidebar.open}
-      inert={!sidebar.open}
-      onclick={closeNavigation}
-    ></button>
-    <aside class:open={sidebar.open} class:closed={!sidebar.open}>
+    {#if drawerOpen}
+      <div class="backdrop" role="presentation" onclick={closeNavigation}></div>
+    {/if}
+    <aside
+      class:closed={!narrow && !desktopExpanded}
+      class:drawer-open={drawerOpen}
+      inert={narrow && !drawerOpen}
+      bind:this={sidebarElement}
+    >
       <div class="side-head">
         <div class="brand">
-          <span class="logo">⬡</span>
-          <div>
-            <strong>Daygle DNS</strong>
-            <div class="muted" style="font-size:0.75rem">Modern DNS server</div>
-          </div>
+          <img src="/favicon.svg" width="24" height="24" alt="" />
+          <strong>Daygle DNS</strong>
         </div>
+        {#if narrow}
+          <button type="button" class="menu-btn" aria-label="Close navigation" bind:this={drawerClose} onclick={closeNavigation}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+          </button>
+        {:else}
         <button
           type="button"
           class="menu-btn"
-          aria-label="Toggle navigation"
-          aria-expanded={sidebar.open}
+          aria-label={desktopExpanded ? 'Collapse navigation' : 'Expand navigation'}
+          aria-expanded={desktopExpanded}
           aria-controls="primary-navigation"
-          bind:this={menuButton}
-          onclick={toggleSidebar}
+          onclick={() => (desktopExpanded = !desktopExpanded)}
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d={sidebar.open ? icons.sidebarCollapse : icons.sidebarExpand} />
+            <path d={desktopExpanded ? icons.sidebarCollapse : icons.sidebarExpand} />
           </svg>
         </button>
+        {/if}
       </div>
       <nav id="primary-navigation" aria-label="Primary navigation">
         {#each navSections as section (section.id)}
@@ -272,13 +338,12 @@
           <button
             class="nav-btn"
             class:active={view === tab.id}
-            title={!sidebar.open ? tab.label : undefined}
+            title={!narrow && !desktopExpanded ? tab.label : undefined}
             aria-label={tab.label}
             aria-current={view === tab.id ? 'page' : undefined}
             onclick={() => {
-              view = tab.id;
               logsClient = null;
-              if (isNarrow()) closeNavigation();
+              navigate(tab.id);
             }}
           >
             <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -299,20 +364,20 @@
               <div class="user-role" class:admin={!isViewer}>{isViewer ? 'Read-Only' : 'Administrator'}</div>
             </div>
           </div>
-          {#if logoutError}<div role="alert">{logoutError}</div>{/if}
+          {#if logoutError}<div class="auth-error" role="alert">{logoutError}</div>{/if}
           <div class="user-actions">
-            <button class="secondary" class:current={view === 'account'} onclick={openAccount} title="Your preferences, password, two-factor login and API tokens">Account</button>
-            <button class="secondary" onclick={handleLogout} title="End this session">Sign Out</button>
+            <button class="secondary" class:current={view === 'account'} aria-current={view === 'account' ? 'page' : undefined} onclick={() => navigate('account')} title="Your preferences, password, two-factor login and API tokens">Account</button>
+            <button class="secondary" onclick={handleLogout} disabled={signingOut}>{signingOut ? 'Signing Out…' : 'Sign Out'}</button>
           </div>
         </div>
       {/if}
     </aside>
 
-    <main id="main-content" tabindex="-1">
+    <main id="main-content" tabindex="-1" bind:this={mainContent} inert={drawerOpen}>
       {#if view === 'account'}
         <Account {user} />
       {:else if view === 'status' || (isViewer && !tabs.some((t) => t.id === view))}
-        <Status onOpenUpdate={() => (view = 'update')} />
+        <Status onOpenUpdate={() => navigate('update')} />
       {:else if view === 'zones'}
         <ZonesPage {recordZoneId} onSelectZone={setRecordZone} canEdit={!isViewer} />
       {:else if view === 'filtering'}
@@ -344,7 +409,7 @@
           <Logs initialClient={logsClient} />
         {/key}
       {:else}
-        <Settings />
+        <Settings bind:this={settingsPage} />
       {/if}
     </main>
   </div>
@@ -357,7 +422,8 @@
     justify-content: center;
     gap: 14px;
     padding: 9px 16px;
-    background: var(--accent);
+    flex-wrap: wrap;
+    background: var(--primary);
     color: #fff;
     font-size: 0.88rem;
     text-align: center;
@@ -367,7 +433,7 @@
     padding: 4px 12px;
     font-size: 0.82rem;
     background: rgba(255, 255, 255, 0.16);
-    border-color: rgba(255, 255, 255, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.75);
     color: #fff;
     white-space: nowrap;
   }
@@ -375,7 +441,7 @@
     background: rgba(255, 255, 255, 0.28);
   }
 
-  .shell { display: flex; min-height: 100vh; }
+  .shell { display: flex; min-height: 100dvh; }
 
   .skip-link {
     position: fixed;
@@ -400,11 +466,11 @@
     gap: 20px;
     position: sticky;
     top: 0;
-    height: 100vh;
+    height: 100dvh;
+    flex-shrink: 0;
   }
 
   .brand { display: flex; gap: 10px; align-items: center; }
-  .logo { font-size: 1.6rem; color: var(--accent); }
 
   .side-head {
     display: flex;
@@ -436,7 +502,7 @@
   }
   .menu-btn svg { width: 20px; height: 20px; }
 
-  nav { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; }
+  nav { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; padding: 4px; }
   .nav-section { display: flex; flex-direction: column; gap: 2px; }
   .nav-section + .nav-section { margin-top: 10px; }
   .nav-heading {
@@ -446,7 +512,6 @@
     letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--muted);
-    opacity: 0.8;
   }
   /* About and Donate: smaller, at the foot of the list. */
   .nav-section.info { margin-top: auto; padding-top: 10px; }
@@ -462,7 +527,7 @@
     gap: 10px;
   }
   .nav-btn:hover { background: var(--panel-2); color: var(--text); }
-  .nav-btn.active { background: var(--accent); color: #fff; }
+  .nav-btn.active { background: var(--primary); color: #fff; }
   .nav-icon {
     width: 17px;
     height: 17px;
@@ -525,17 +590,18 @@
   .user-actions .current { border-color: var(--accent); color: var(--accent); }
 
   .backdrop { display: none; }
+  .mobile-bar { display: none; }
 
   @media (prefers-reduced-motion: no-preference) {
     .skip-link { transition: transform 0.15s ease; }
   }
 
   main { flex: 1; min-width: 0; padding: 24px 28px; }
+  main.auth-page { padding: 16px; }
+  main:focus { outline: none; }
 
-  /* Collapsed, the sidebar is a slim icon rail on every screen size so
-     navigation stays one tap away without covering the page. */
   aside.closed {
-    width: 52px;
+    width: 60px;
     padding: 16px 6px;
   }
   aside.closed .side-head { justify-content: center; }
@@ -554,24 +620,36 @@
   aside.closed .nav-heading { display: none; }
   aside.closed .nav-section + .nav-section { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
 
-  /* Narrow screens: the rail is pinned to the left edge and expanding it
-     opens the full sidebar as an overlay drawer over the page. */
-  @media (max-width: 899px) {
+  @media (width < 900px) {
+    .mobile-bar {
+      display: flex;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .mobile-bar .menu-btn { width: auto; min-height: 44px; padding-inline: 10px; gap: 6px; }
     aside {
       position: fixed;
       top: 0;
       left: 0;
       z-index: 40;
-      transition: width 0.2s ease;
+      width: min(280px, calc(100% - 24px));
+      visibility: hidden;
+      box-shadow: var(--shadow);
     }
-    aside.open {
-      width: 240px;
-      overflow-y: auto;
+    aside.drawer-open { visibility: visible; }
+    aside .menu-btn, aside .nav-btn, aside .user-actions button { min-height: 44px; }
+    .nav-section.info .nav-btn { min-height: 44px; }
+    .shell {
+      display: block;
+      min-height: auto;
     }
-    main {
-      margin-left: 52px;
-      padding: 16px 12px;
-    }
+    main { padding: 16px 12px; }
 
     .backdrop {
       display: block;
@@ -579,13 +657,7 @@
       inset: 0;
       z-index: 30;
       background: rgba(0, 0, 0, 0.5);
-      border: none;
-      border-radius: 0;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.2s ease;
     }
-    .backdrop.show { opacity: 1; pointer-events: auto; }
   }
 
 </style>

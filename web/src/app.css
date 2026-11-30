@@ -5,10 +5,18 @@
   --border: #2a3350;
   --text: #e6e9f2;
   --muted: #8b93a7;
-  --accent: #5b8cff;
+  --accent: #85a8ff;
+  --primary: #365fc1;
+  --primary-hover: #2d52ac;
+  --accent-subtle: #24365e;
+  --control-border: #697794;
   --danger: #ff5b6a;
+  --danger-fill: #b42338;
   --ok: #34d399;
   --warn: #f5b041;
+  --card-padding: clamp(12px, 2vw, 18px);
+  --shadow: 0 14px 40px rgb(4 10 25 / 0.28);
+  --mobile-bar-height: 61px;
   color-scheme: dark;
 }
 
@@ -21,10 +29,15 @@
   --border: #d4dae6;
   --text: #182033;
   --muted: #5b6478;
-  --accent: #3d6fe0;
-  --danger: #d63a4a;
-  --ok: #0e8f62;
-  --warn: #a8670a;
+  --accent: #2c57b7;
+  --primary: #2c57b7;
+  --primary-hover: #234797;
+  --accent-subtle: #e1eaff;
+  --control-border: #78849a;
+  --danger: #ae2135;
+  --ok: #12704d;
+  --warn: #885305;
+  --shadow: 0 14px 40px rgb(25 39 73 / 0.15);
   color-scheme: light;
 }
 
@@ -37,6 +50,8 @@ body {
   color: var(--text);
 }
 
+a { color: var(--accent); }
+
 button, input, select {
   font: inherit;
   color: inherit;
@@ -44,21 +59,14 @@ button, input, select {
 
 input, select, textarea {
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 6px 8px;
   /* Typed text stays full-contrast even inside a muted label. */
   color: var(--text);
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
-
-/* Keep field captions and choice labels consistent without changing values. */
-label { text-transform: capitalize; }
-input, textarea { text-transform: none; }
-/* Names, addresses and paths shown as code are data: never re-case them.
-   Selects and pills are not re-cased either: their options and contents are
-   often data (account, certificate and network names, CIDRs, syslog
-   facilities), so their text is written in the case it should show in. */
-code, kbd, samp, pre { text-transform: none; }
 
 textarea {
   font: inherit;
@@ -66,32 +74,34 @@ textarea {
 }
 
 button {
-  background: var(--accent);
+  background: var(--primary);
   border: none;
   border-radius: 6px;
   padding: 7px 14px;
   cursor: pointer;
   color: #fff;
 }
+button:where(:hover:enabled) { background: var(--primary-hover); }
 
 button.secondary {
   background: var(--panel-2);
   border: 1px solid var(--border);
   color: var(--text);
 }
+button.secondary:hover:enabled { background: var(--panel-2); border-color: var(--accent); }
 
 button.danger {
-  background: var(--danger);
+  background: var(--danger-fill);
   color: #fff;
-  border-color: var(--danger);
+  border-color: var(--danger-fill);
 }
-button.danger:hover {
-  background: color-mix(in srgb, var(--danger) 85%, black);
+button.danger:hover:enabled {
+  background: color-mix(in srgb, var(--danger-fill) 85%, black);
 }
 
 button:disabled { opacity: 0.5; cursor: default; }
 
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -136,6 +146,7 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
 /* Scrolls a wide table inside its card instead of the page. */
 .table-wrap {
   overflow-x: auto;
+  max-inline-size: 100%;
 }
 
 /* A table marked .stacked-rows becomes one labelled block per row when the card
@@ -169,6 +180,7 @@ table.stacked-rows.is-stacked td {
   border: none;
   padding: 3px 0;
   overflow-wrap: anywhere;
+  white-space: normal;
 }
 /* A cell made of several pieces (a name and its pills): keep them together as
    one value instead of spreading each beside the label. */
@@ -188,7 +200,6 @@ table.stacked-rows.is-stacked td.actions-cell {
    number. */
 table.stacked-rows.is-stacked td.step { justify-content: flex-start; }
 /* Widths meant for a table cell, not for a row of a block. */
-table.stacked-rows.is-stacked td.nowrap { white-space: normal; }
 table.stacked-rows.is-stacked td.evidence { max-width: none; white-space: normal; overflow: visible; }
 
 /* Minimum widths for free-text columns.
@@ -214,12 +225,15 @@ table.stacked-rows:not(.is-stacked) td.col-value { min-width: 170px; }
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 16px;
+  padding: var(--card-padding);
+  min-inline-size: 0;
 }
+.card :where(h1, h2, h3, h4, p) { overflow-wrap: anywhere; }
 
 .muted { color: var(--muted); }
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-.spread { display: flex; justify-content: space-between; align-items: center; }
+.spread { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.spread > *, .row > * { min-inline-size: 0; }
 .pill {
   display: inline-block;
   padding: 2px 8px;
@@ -229,8 +243,7 @@ table.stacked-rows:not(.is-stacked) td.col-value { min-width: 170px; }
   border: 1px solid var(--border);
 }
 .pill.ok { color: var(--ok); border-color: var(--ok); }
-.pill.bad { color: var(--danger); border-color: var(--danger); }
-.pill.err { color: var(--danger); border-color: var(--danger); }
+.pill.bad, .pill.err { color: var(--danger); border-color: var(--danger); }
 
 code, pre { font-family: ui-monospace, "Cascadia Code", monospace; }
 
@@ -238,7 +251,6 @@ code, pre { font-family: ui-monospace, "Cascadia Code", monospace; }
 .help { font-size: 0.82rem; line-height: 1.45; margin: 6px 0 0; }
 .small { font-size: 0.82rem; }
 
-/* Page-level tabs (Settings, Logs, AI). */
 .tabs {
   display: flex;
   gap: 4px;
@@ -250,11 +262,58 @@ code, pre { font-family: ui-monospace, "Cascadia Code", monospace; }
   background: none;
   border: none;
   border-bottom: 2px solid transparent;
-  padding: 8px 14px;
+  min-height: 44px;
+  padding: 8px 12px;
   cursor: pointer;
   color: var(--muted);
 }
-.tab.active {
+.tab:hover:enabled { background: var(--panel-2); color: var(--text); }
+.tab[aria-selected="true"] {
   color: var(--text);
   border-bottom-color: var(--accent);
+  background: var(--accent-subtle);
 }
+
+@media (max-width: 600px) {
+  .tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 4px;
+    scrollbar-width: thin;
+  }
+  .tab { flex: 0 0 auto; }
+}
+
+.auth-page {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 16px;
+}
+.auth-panel {
+  width: min(100%, 420px);
+  padding: clamp(20px, 5vw, 32px);
+  box-shadow: var(--shadow);
+}
+.auth-panel h1 { margin: 0 0 12px; font-size: 1.5rem; }
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 20px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.auth-form { display: grid; gap: 10px; }
+.auth-form label { font-weight: 600; }
+.auth-form input, .auth-form button { min-height: 44px; }
+.auth-form button[type="submit"] { margin-top: 6px; font-weight: 600; }
+.auth-error { color: var(--danger); font-size: 0.9rem; }
+
+.chart-data { margin-top: 12px; }
+.chart-data summary { width: fit-content; padding: 6px 0; color: var(--accent); cursor: pointer; }
+.chart-data .table-wrap { max-height: 20rem; margin-top: 8px; }
+
+html:has(dialog[open], .drawer-open) { overflow: hidden; }
+@media (width >= 900px) { html { scrollbar-gutter: stable; } }
+@media (width < 900px) { html { scroll-padding-top: var(--mobile-bar-height); } }

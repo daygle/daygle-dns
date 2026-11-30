@@ -542,8 +542,7 @@
       <p class="muted small" style="margin-top: 10px">{info.note}</p>
     {/if}
     <p class="muted small" style="margin-top: 10px">
-      The one-line installer is available directly from the project repository:
-      <a href={info.install_script} target="_blank" rel="noreferrer">{info.install_script}</a>
+      <a href={info.install_script} target="_blank" rel="noreferrer">View the installer script</a>
     </p>
   </div>
 {:else if busy}

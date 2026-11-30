@@ -863,7 +863,7 @@ async fn console_sessions_use_an_httponly_cookie() {
     let client = reqwest::Client::new();
     let resp = client
         .post(api_url(server.api_addr, "/api/auth/login"))
-        .json(&json!({ "username": "admin", "password": "secret" }))
+        .json(&json!({ "username": "auditor", "password": "watch" }))
         .send()
         .await
         .unwrap();
@@ -911,7 +911,7 @@ async fn console_sessions_use_an_httponly_cookie() {
         .unwrap();
     assert!(ok.status().is_success(), "{}", ok.status());
 
-    // Signing out clears the cookie and revokes the session behind it.
+    // A viewer can clear their session cookie and revoke the session behind it.
     let out = client
         .post(api_url(server.api_addr, "/api/auth/logout"))
         .header("cookie", &cookie)

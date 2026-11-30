@@ -1,4 +1,5 @@
 <script>
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import AiStatus from './AiStatus.svelte';
@@ -57,47 +58,16 @@
   let tab = $state('scanner');
   const current = $derived(tabs.find((t) => t.id === tab) || tabs[0]);
 
+  let pageTabs = $state();
   function selectTab(id) {
     tab = id;
-    const el = document.getElementById(`ai-tab-${id}`);
-    el?.focus();
-    // The strip scrolls sideways on a narrow screen, so a tab reached from
-    // another tab's link has to be brought into view.
-    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }
-
-  function tabKey(event) {
-    const index = tabs.findIndex((item) => item.id === current.id);
-    const offset = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-    let next;
-    if (event.key === 'Home') next = 0;
-    else if (event.key === 'End') next = tabs.length - 1;
-    else if (offset) next = (index + offset + tabs.length) % tabs.length;
-    else return;
-    event.preventDefault();
-    selectTab(tabs[next].id);
+    pageTabs?.focusTab(id);
   }
 </script>
 
 <PageHeader icon={icons.ai} title="AI" tagline={current.tagline} />
 
-<div class="tabs ai-tabs" role="tablist" aria-label="AI">
-  {#each tabs as t (t.id)}
-    <button
-      class="tab"
-      class:active={current.id === t.id}
-      id={`ai-tab-${t.id}`}
-      role="tab"
-      aria-selected={current.id === t.id}
-      aria-controls="ai-tabpanel"
-      tabindex={current.id === t.id ? 0 : -1}
-      onkeydown={tabKey}
-      onclick={() => selectTab(t.id)}
-    >{t.label}</button>
-  {/each}
-</div>
-
-<div id="ai-tabpanel" role="tabpanel" aria-labelledby={`ai-tab-${current.id}`}>
+<PageTabs label="AI" tabs={tabs} active={current.id} onSelect={(id) => (tab = id)} bind:this={pageTabs}>
   {#if current.id === 'scanner'}
     <AiStatus onOpenThreats={() => selectTab('threats')} />
   {:else if current.id === 'settings'}
@@ -111,20 +81,4 @@
   {:else}
     <AiVerdicts />
   {/if}
-</div>
-
-<style>
-  /* The six AI tabs fit on one row on a desktop. Below the sidebar breakpoint
-     they wrapped to two or three rows, pushing the page down, so the strip
-     scrolls sideways instead. */
-  @media (max-width: 900px) {
-    .ai-tabs {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      scrollbar-width: thin;
-    }
-    .ai-tabs .tab {
-      flex: 0 0 auto;
-    }
-  }
-</style>
+</PageTabs>

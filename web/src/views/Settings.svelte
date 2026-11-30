@@ -1,5 +1,6 @@
 <script>
   import { api, formatApiError } from '../api.js';
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import BackupRestore from './BackupRestore.svelte';
   import NetworkPicker from '../NetworkPicker.svelte';
@@ -25,6 +26,8 @@
     ['alerts', 'Notifications'],
     ['backup', 'Backup'],
   ];
+  const pageTabs = TABS.map(([id, label]) => ({ id, label }));
+
   const TAGLINES = {
     general: 'How the web console is reached (HTTP, HTTPS or both), and how dates, times and colours are shown by default.',
     listeners: 'Where clients reach this server: plain DNS over UDP and TCP, encrypted DNS over TLS, HTTPS and QUIC with the certificate each one presents, and advertising them to devices.',
@@ -357,8 +360,12 @@
     }
   }
 
+  export function allowNavigation() {
+    return !dirty || confirm('Discard your unsaved settings changes?');
+  }
+
   function reload() {
-    if (dirty && !confirm('Discard your unsaved changes?')) return;
+    if (!allowNavigation()) return;
     notice = null;
     load();
   }
@@ -379,8 +386,9 @@
   // Fill the current tab's fields with the built-in defaults. Nothing is
   // saved until Save Changes, so Discard Changes undoes it.
   async function resetTab() {
-    const label = TABS.find(([id]) => id === tab)?.[1] || tab;
-    const keeps = RESET_KEEPS[tab] ? ` ${RESET_KEEPS[tab]}` : '';
+    const targetTab = tab;
+    const label = TABS.find(([id]) => id === targetTab)?.[1] || targetTab;
+    const keeps = RESET_KEEPS[targetTab] ? ` ${RESET_KEEPS[targetTab]}` : '';
     if (!confirm(`Reset the ${label} settings to their defaults?${keeps} Nothing is saved until you click Save Changes.`)) return;
     notice = null;
     error = null;
@@ -393,9 +401,9 @@
     }
     const pick = (src, keys) => Object.fromEntries(keys.map((k) => [k, src[k]]));
     const r = d.recursive;
-    if (tab === 'general') {
+    if (targetTab === 'general') {
       display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', ...d.display };
-    } else if (tab === 'recursive') {
+    } else if (targetTab === 'recursive') {
       rootHintsText = (r.root_hints || []).join('\n');
       recursive = {
         ...recursive,
@@ -408,20 +416,20 @@
       server = { ...server, client_timeout_ms: d.server.client_timeout_ms };
       dns64 = { ...dns64, enabled: !!d.dns64?.enabled, prefix: d.dns64?.prefix || '64:ff9b::/96' };
       ecs = { ...ecs, ...pick(d.ecs, ['enabled', 'ipv4_prefix', 'ipv6_prefix']) };
-    } else if (tab === 'listeners') {
+    } else if (targetTab === 'listeners') {
       server = { ...server, ...pick(d.server, ['tcp_timeout_ms', 'tcp_max_connections', 'dns_cookies']) };
       ddr_ = { ...ddr_, enabled: d.ddr.enabled };
       dot = { ...dot, ...pick(d.dot, ['enabled', 'port', 'handshake_timeout_secs', 'idle_timeout_secs', 'max_connections']) };
       doh = { ...doh, ...pick(d.doh, ['enabled', 'port', 'handshake_timeout_secs', 'max_connections', 'endpoint', 'http3']) };
       doq = { ...doq, ...pick(d.doq, ['enabled', 'port', 'max_connections', 'max_concurrent_streams', 'idle_timeout_secs']) };
-    } else if (tab === 'logging') {
+    } else if (targetTab === 'logging') {
       syslog_ = { ...syslog_, ...pick(d.syslog, ['enabled', 'facility', 'level', 'queries']) };
       logging_ = { ...logging_, ...pick(d.logging, Object.keys(LOGGING_DEFAULTS)) };
-    } else if (tab === 'rate-limiting') {
+    } else if (targetTab === 'rate-limiting') {
       // The never-limited list lives in rrlExempt, which is left alone.
       rrl_ = { ...rrl_, ...d.rrl };
       rateLimit_ = { ...d.rate_limit };
-    } else if (tab === 'alerts') {
+    } else if (targetTab === 'alerts') {
       alerts_ = {
         ...alerts_,
         enabled: d.alerts.enabled,
@@ -599,8 +607,9 @@
       setDisplayDefaults(body.display);
       // If this page's own address stopped being served, follow the
       // console to where it now is.
-      const next = consoleUrlAfter(body.web);
+      const next = changedConsoleUrl(body.web);
       if (next) {
+        savedBody = JSON.stringify(body);
         notice = `Settings saved. The console has moved: opening ${next} ...`;
         setTimeout(() => (window.location.href = next), 1500);
         return;
@@ -632,30 +641,44 @@
     return url('http', web.http_port);
   }
 
+  function changedConsoleUrl(web) {
+    const previous = savedBody ? JSON.parse(savedBody).web : null;
+    const next = consoleUrlAfter(web);
+    return previous && next !== consoleUrlAfter(previous) ? next : null;
+  }
+
+  const nextConsoleUrl = $derived(changedConsoleUrl({
+    ...web_,
+    http_port: Number(web_.http_port),
+    https_port: Number(web_.https_port),
+    redirect_http: web_.redirect_http && web_.http_enabled && web_.https_enabled,
+  }));
+
 </script>
+
+<svelte:window onbeforeunload={dirty ? (event) => {
+  event.preventDefault();
+  event.returnValue = '';
+} : undefined} />
 
 <PageHeader icon={icons.settings} title="Settings" tagline={TAGLINES[tab]} />
 
 {#if notice}
-  <div class="card" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
+  <div class="card" role="status" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
 {/if}
 {#if error}
-  <div class="card" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px">{error}</div>
+  <div class="card" role="alert" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px">{error}</div>
 {/if}
 
 {#if config}
-  <div class="tabs">
-    {#each TABS as [id, label] (id)}
-      <button class="tab" class:active={tab === id} onclick={() => (tab = id)}>{label}</button>
-    {/each}
-  </div>
+  <PageTabs label="Settings" tabs={pageTabs} active={tab} onSelect={(id) => (tab = id)}>
 
   {#if tab !== 'backup'}
   <div class="actions" class:dirty>
     <button onclick={save} disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save Changes'}</button>
     <button class="secondary" onclick={reload} disabled={busy}>{dirty ? 'Discard Changes' : 'Reload'}</button>
-    <button class="secondary" onclick={resetTab} disabled={busy}>Reset to Defaults</button>
-    {#if dirty}<span class="unsaved">Unsaved changes (Save covers every tab)</span>{/if}
+    <button class="secondary" onclick={resetTab} disabled={busy}>Reset This Tab</button>
+    {#if dirty}<span class="unsaved" role="status">Unsaved changes across Settings</span>{/if}
   </div>
   {/if}
 
@@ -683,10 +706,10 @@
     </div>
     {#if !web_.http_enabled && !web_.https_enabled}
       <p class="help restart">Turn on HTTP, HTTPS or both, or the console cannot be reached.</p>
-    {:else if consoleUrlAfter({ ...web_, http_port: Number(web_.http_port), https_port: Number(web_.https_port), redirect_http: web_.redirect_http && web_.http_enabled && web_.https_enabled })}
+    {:else if nextConsoleUrl}
       <p class="help restart">
         After saving, this page moves to
-        <strong>{consoleUrlAfter({ ...web_, http_port: Number(web_.http_port), https_port: Number(web_.https_port), redirect_http: web_.redirect_http && web_.http_enabled && web_.https_enabled })}</strong>.
+        <strong>{nextConsoleUrl}</strong>.
       </p>
     {/if}
     <p class="muted help">
@@ -1428,6 +1451,7 @@
   {:else if tab === 'backup'}
   <BackupRestore />
   {/if}
+  </PageTabs>
 {:else}
   <div class="card">
     <p class="muted">Loading...</p>
@@ -1435,7 +1459,7 @@
 {/if}
 
 <style>
-  .actions { display: flex; gap: 10px; margin-bottom: 16px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
   .events { display: flex; flex-direction: column; gap: 8px; }
   .stacked {
     display: flex;
@@ -1445,7 +1469,7 @@
   }
   .form-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
     gap: 12px;
     align-items: end;
   }
@@ -1473,10 +1497,15 @@
   .access { display: flex; flex-direction: column; gap: 10px; }
   .access-row { display: grid; grid-template-columns: 110px 140px minmax(0, 1fr); gap: 12px; align-items: end; }
   .access-row label.check { padding-bottom: 8px; }
-  @media (max-width: 640px) {
-    .access-row { grid-template-columns: 1fr 1fr; }
-  }
-  /* Below the field, so it never collides with a label that wraps. */
   .facts { width: auto; }
   .facts th { text-align: left; padding-right: 24px; color: var(--muted); font-weight: 500; }
+  .facts td { overflow-wrap: anywhere; }
+  @media (width < 900px) {
+    .actions { top: var(--mobile-bar-height); }
+  }
+  @media (max-width: 640px) {
+    .access-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .access-row > :nth-child(3) { grid-column: 1 / -1; }
+    .facts th { padding-right: 10px; white-space: normal; width: 42%; }
+  }
 </style>

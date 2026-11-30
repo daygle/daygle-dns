@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
@@ -287,8 +288,8 @@
       answer).
     </p>
     <form class="row" style="flex-wrap: wrap; gap: 8px" onsubmit={(e) => { e.preventDefault(); runTest(); }}>
-      <input style="flex: 1; min-width: 160px" bind:value={testClient} placeholder="Client IP, e.g. 192.168.1.50" />
-      <input style="flex: 1; min-width: 160px" bind:value={testDomain} placeholder="Domain, e.g. bad.example.com" />
+      <input style="flex: 1; min-width: 160px" bind:value={testClient} aria-label="Client IP address" placeholder="Client IP, e.g. 192.168.1.50" />
+      <input style="flex: 1; min-width: 160px" bind:value={testDomain} aria-label="Domain to test" placeholder="Domain, e.g. bad.example.com" />
       <button type="submit" disabled={!testClient.trim() || !testDomain.trim()}>Test</button>
     </form>
     {#if testResult}
@@ -312,109 +313,105 @@
 {/if}
 
 {#if edit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="rpz-title">
-      <div class="spread modal-title">
-        <h3 id="rpz-title" style="margin: 0">{edit.index === null ? edit.duplicateOf ? 'Duplicate Response Policy Zone' : 'Add Response Policy Zone' : `Edit Zone - ${zones[edit.index].name}`}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
-      </div>
-      {#if error}<p class="dialog-error">{error}</p>{/if}
-      {#if edit.duplicateOf}
-        <p class="muted help">
-          Copied from "{edit.duplicateOf}" under a new name, added below it
-          and disabled, so the original still decides first. Review the name,
-          source and policy, then enable it.
-        </p>
-      {/if}
+  <Modal labelledBy="rpz-title" width={760} onDismiss={() => closeEdit()}>
+    <div class="spread modal-title">
+      <h3 id="rpz-title" style="margin: 0">{edit.index === null ? edit.duplicateOf ? 'Duplicate Response Policy Zone' : 'Add Response Policy Zone' : `Edit Zone - ${zones[edit.index].name}`}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
+    </div>
+    {#if error}<p class="dialog-error">{error}</p>{/if}
+    {#if edit.duplicateOf}
+      <p class="muted help">
+        Copied from "{edit.duplicateOf}" under a new name, added below it
+        and disabled, so the original still decides first. Review the name,
+        source and policy, then enable it.
+      </p>
+    {/if}
+    <div class="grid2">
+      <label>Zone Name <input bind:value={edit.name} placeholder="rpz.example.com" spellcheck="false" /></label>
+      <label>Rules From
+        <select bind:value={edit.source}>
+          {#each SOURCES as s (s.value)}<option value={s.value}>{s.label}</option>{/each}
+        </select>
+      </label>
+    </div>
+    <label class="checkbox"><input type="checkbox" bind:checked={edit.enabled} /><span>Enabled</span></label>
+
+    {#if edit.source === 'local'}
+      <div class="section-title">Rules</div>
+      <textarea rows="10" class="mono" bind:value={edit.rules} spellcheck="false" placeholder={'; One rule per line: trigger, then the action.\nbad.example.com          CNAME .\n*.ads.example.com        CNAME .\nok.ads.example.com       CNAME rpz-passthru.\nquiet.example.com        CNAME rpz-drop.\nempty.example.com        CNAME *.\nlocal.example.com        A 192.0.2.80\nwalled.example.com       CNAME garden.example.net.\n32.7.1.168.192.rpz-client-ip  CNAME rpz-drop.\n24.0.113.0.203.rpz-ip    CNAME .'}></textarea>
+      <p class="muted help">
+        Zone-file lines (owner names relative to the zone). Actions:
+        <code>CNAME .</code> NXDOMAIN, <code>CNAME *.</code> NODATA,
+        <code>CNAME rpz-passthru.</code> exempt, <code>CNAME rpz-drop.</code>
+        no answer, <code>CNAME rpz-tcp-only.</code> retry over TCP; any other
+        records are answered instead (a <code>CNAME</code> to another name
+        is a walled garden). Triggers: a domain or <code>*.domain</code>; a
+        client address as <code>prefix.reversed-address.rpz-client-ip</code>
+        (<code>32.7.1.168.192</code> is 192.168.1.7); an answer address as
+        <code>prefix.reversed-address.rpz-ip</code>; a name server of the
+        answer's domain as <code>ns.example.rpz-nsdname</code> (or
+        <code>*.example.rpz-nsdname</code>) or by address as
+        <code>prefix.reversed-address.rpz-nsip</code>. IPv6 words are
+        reversed too, with <code>zz</code> for <code>::</code>.
+      </p>
+    {:else if edit.source === 'url'}
+      <div class="section-title">Source</div>
       <div class="grid2">
-        <label>Zone Name <input bind:value={edit.name} placeholder="rpz.example.com" spellcheck="false" /></label>
-        <label>Rules From
-          <select bind:value={edit.source}>
-            {#each SOURCES as s (s.value)}<option value={s.value}>{s.label}</option>{/each}
+        <label>Zone File URL <input bind:value={edit.url} placeholder="https://feed.example/rpz.zone" spellcheck="false" /></label>
+        <label>Check for Changes Every (Seconds) <input type="number" min="60" bind:value={edit.refresh_secs} /></label>
+      </div>
+    {:else}
+      <div class="section-title">Source</div>
+      <div class="grid2">
+        <label>Feed Servers <textarea rows="2" bind:value={edit.primaries} placeholder={'192.0.2.53\n[2001:db8::53]:53'} spellcheck="false"></textarea></label>
+        <label>TSIG Key
+          <select bind:value={edit.tsig_key}>
+            <option value="">None</option>
+            {#each tsigKeys as k (k)}<option value={k}>{k}</option>{/each}
           </select>
         </label>
-      </div>
-      <label class="checkbox"><input type="checkbox" bind:checked={edit.enabled} /><span>Enabled</span></label>
-
-      {#if edit.source === 'local'}
-        <div class="section-title">Rules</div>
-        <textarea rows="10" class="mono" bind:value={edit.rules} spellcheck="false" placeholder={'; One rule per line: trigger, then the action.\nbad.example.com          CNAME .\n*.ads.example.com        CNAME .\nok.ads.example.com       CNAME rpz-passthru.\nquiet.example.com        CNAME rpz-drop.\nempty.example.com        CNAME *.\nlocal.example.com        A 192.0.2.80\nwalled.example.com       CNAME garden.example.net.\n32.7.1.168.192.rpz-client-ip  CNAME rpz-drop.\n24.0.113.0.203.rpz-ip    CNAME .'}></textarea>
-        <p class="muted help">
-          Zone-file lines (owner names relative to the zone). Actions:
-          <code>CNAME .</code> NXDOMAIN, <code>CNAME *.</code> NODATA,
-          <code>CNAME rpz-passthru.</code> exempt, <code>CNAME rpz-drop.</code>
-          no answer, <code>CNAME rpz-tcp-only.</code> retry over TCP; any other
-          records are answered instead (a <code>CNAME</code> to another name
-          is a walled garden). Triggers: a domain or <code>*.domain</code>; a
-          client address as <code>prefix.reversed-address.rpz-client-ip</code>
-          (<code>32.7.1.168.192</code> is 192.168.1.7); an answer address as
-          <code>prefix.reversed-address.rpz-ip</code>; a name server of the
-          answer's domain as <code>ns.example.rpz-nsdname</code> (or
-          <code>*.example.rpz-nsdname</code>) or by address as
-          <code>prefix.reversed-address.rpz-nsip</code>. IPv6 words are
-          reversed too, with <code>zz</code> for <code>::</code>.
-        </p>
-      {:else if edit.source === 'url'}
-        <div class="section-title">Source</div>
-        <div class="grid2">
-          <label>Zone File URL <input bind:value={edit.url} placeholder="https://feed.example/rpz.zone" spellcheck="false" /></label>
-          <label>Check for Changes Every (Seconds) <input type="number" min="60" bind:value={edit.refresh_secs} /></label>
-        </div>
-      {:else}
-        <div class="section-title">Source</div>
-        <div class="grid2">
-          <label>Feed Servers <textarea rows="2" bind:value={edit.primaries} placeholder={'192.0.2.53\n[2001:db8::53]:53'} spellcheck="false"></textarea></label>
-          <label>TSIG Key
-            <select bind:value={edit.tsig_key}>
-              <option value="">None</option>
-              {#each tsigKeys as k (k)}<option value={k}>{k}</option>{/each}
-            </select>
-          </label>
-          <label>Check for Changes Every (Seconds) <input type="number" min="60" bind:value={edit.refresh_secs} /></label>
-        </div>
-        <p class="muted help">
-          The zone is transferred (AXFR) from the first server that answers,
-          and again only when its SOA serial changes. Feeds that sign
-          transfers need their TSIG key, defined under
-          <code>[authoritative] tsig_keys</code> in <code>daygle-dns.toml</code>
-          (keys are not editable in the console).{#if !tsigKeys.length} No keys are defined yet.{/if}
-        </p>
-      {/if}
-
-      <div class="section-title">Policy</div>
-      <div class="grid2">
-        <label>Action
-          <select bind:value={edit.policy}>
-            {#each POLICIES as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
-          </select>
-        </label>
-        {#if edit.policy === 'cname'}
-          <label>Redirect To <input bind:value={edit.cname_target} placeholder="blocked.example.net" spellcheck="false" /></label>
-        {/if}
+        <label>Check for Changes Every (Seconds) <input type="number" min="60" bind:value={edit.refresh_secs} /></label>
       </div>
       <p class="muted help">
-        Overrides the actions written in the zone. Log Only is a safe way to
-        try a new feed: matches are counted in the Matches column, and
-        queries are answered as if the zone were not there.
+        The zone is transferred (AXFR) from the first server that answers,
+        and again only when its SOA serial changes. Feeds that sign
+        transfers need their TSIG key, defined under
+        <code>[authoritative] tsig_keys</code> in <code>daygle-dns.toml</code>
+        (keys are not editable in the console).{#if !tsigKeys.length} No keys are defined yet.{/if}
       </p>
+    {/if}
 
-      <div class="row actions">
-        <button onclick={saveZone} disabled={saving || !edit.name.trim()}>
-          {saving ? 'Saving...' : edit.index === null ? 'Add Zone' : 'Save Zone'}
-        </button>
-        <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
-      </div>
+    <div class="section-title">Policy</div>
+    <div class="grid2">
+      <label>Action
+        <select bind:value={edit.policy}>
+          {#each POLICIES as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
+        </select>
+      </label>
+      {#if edit.policy === 'cname'}
+        <label>Redirect To <input bind:value={edit.cname_target} placeholder="blocked.example.net" spellcheck="false" /></label>
+      {/if}
     </div>
-  </div>
+    <p class="muted help">
+      Overrides the actions written in the zone. Log Only is a safe way to
+      try a new feed: matches are counted in the Matches column, and
+      queries are answered as if the zone were not there.
+    </p>
+
+    <div class="row actions">
+      <button onclick={saveZone} disabled={saving || !edit.name.trim()}>
+        {saving ? 'Saving...' : edit.index === null ? 'Add Zone' : 'Save Zone'}
+      </button>
+      <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
   textarea { width: 100%; }
   .mono { font-family: ui-monospace, "Cascadia Code", monospace; font-size: 0.82rem; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(760px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .section-title {
     margin: 14px 0 8px;
@@ -438,6 +435,6 @@
   .err { color: var(--danger); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   tr.disabled td { opacity: 0.6; }
   @media (max-width: 640px) {
-    .grid2 { grid-template-columns: 1fr; }
+    .grid2 { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

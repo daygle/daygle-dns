@@ -1,6 +1,7 @@
 <script>
   import { tick } from 'svelte';
   import IconButton from '../IconButton.svelte';
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { api, formatApiError } from '../api.js';
@@ -350,11 +351,7 @@
   </p>
 </div>
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={tab === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Reports" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if report}
   {#if tab === 'overview'}
@@ -380,7 +377,25 @@
         <div class="axis" aria-hidden="true">
           {#each axis as label, i (i)}<span>{label}</span>{/each}
         </div>
-        <p class="muted help">Busiest {hours > 48 ? 'day' : 'hour'}: {fmt(peak)} queries. Hover a bar for its numbers.</p>
+        <p class="muted help">Busiest {hours > 48 ? 'day' : 'hour'}: {fmt(peak)} queries.</p>
+        <details class="chart-data">
+          <summary>View activity data</summary>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users need to scroll the data) -->
+          <div class="table-wrap" role="region" aria-label="Activity data" tabindex="0">
+            <table>
+              <thead><tr><th>{hours > 48 ? 'Date' : 'Time'}</th><th class="num">Queries</th><th class="num">Blocked</th></tr></thead>
+              <tbody>
+                {#each buckets as bucket (bucket.key)}
+                  <tr>
+                    <th scope="row">{bucket.title}</th>
+                    <td class="num">{fmt(bucket.queries)}</td>
+                    <td class="num">{fmt(bucket.blocked)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </details>
       {:else}
         <p class="muted">No queries in this period.</p>
       {/if}
@@ -787,6 +802,7 @@
     <p class="muted">None in this period.</p>
   {/if}
 {/snippet}
+</PageTabs>
 
 <style>
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 12px; }

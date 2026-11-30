@@ -1,6 +1,8 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { api, CONSOLE_HEADERS, formatApiError, getStoredUser } from '../api.js';
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons, actionIcons } from '../icons.svelte.js';
   import { formatDateTime, displayZoneName, zonedInputToIso } from '../datetime.svelte.js';
@@ -375,11 +377,7 @@
 
 <PageHeader icon={icons.logs} title="Logs" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={tab === t.id} onclick={() => openTab(t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Logs" tabs={TABS} active={tab} onSelect={openTab}>
 
 {#if tab === 'audit'}
   {#if auditError}
@@ -389,8 +387,8 @@
     <form class="spread" style="margin-bottom: 10px; gap: 10px; flex-wrap: wrap" onsubmit={(e) => { e.preventDefault(); loadAudit(); }}>
       <h3 style="margin: 0">Audit Log</h3>
       <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <input type="search" placeholder="User" bind:value={auditUser} style="width: 140px" />
-        <input type="search" placeholder="Search Actions" bind:value={auditSearch} style="min-width: 200px" />
+        <input type="search" placeholder="User" aria-label="Filter by user" bind:value={auditUser} style="width: 140px" />
+        <input type="search" placeholder="Search Actions" aria-label="Search audit actions" bind:value={auditSearch} style="min-width: 200px" />
         <button type="submit" class="secondary">Search</button>
         <ColumnPicker table="audit-log" columns={AUDIT_COLUMNS} />
       </div>
@@ -456,7 +454,7 @@
     <div class="spread" style="margin-bottom: 10px; gap: 10px; flex-wrap: wrap">
       <h3 style="margin: 0">Server Log ({fmt(shownLogs.length)}{shownLogs.length !== logs.length ? ` of ${fmt(logs.length)}` : ''})</h3>
       <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <input type="search" placeholder="Search Messages" bind:value={logSearch} style="min-width: 200px" />
+        <input type="search" placeholder="Search Messages" aria-label="Search server log messages" bind:value={logSearch} style="min-width: 200px" />
         <select bind:value={logComponent} aria-label="Component">
           <option value="">All Components</option>
           {#each logComponents as c (c)}<option value={c}>{componentLabel(c)}</option>{/each}
@@ -669,20 +667,19 @@
 {/if}
 
 {#if why}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && (why = null)}>
-    <div class="modal card wide" role="dialog" aria-modal="true" aria-labelledby="why-title">
-      <div class="spread" style="margin-bottom: 10px">
-        <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
-      </div>
-      {#if why.block}
-        <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
-      {/if}
-      <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
-      <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={true} />
+  <Modal labelledBy="why-title" width={980} onDismiss={() => (why = null)}>
+    <div class="spread" style="margin-bottom: 10px">
+      <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if why.block}
+      <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
+    {/if}
+    <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
+    <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={true} />
+  </Modal>
 {/if}
+</PageTabs>
 
 <style>
   /* The DNS account a query came in on: a clickable, accent-tinted pill.
@@ -704,13 +701,11 @@
   .pill.account:hover,
   .pill.account:focus-visible {
     color: #fff;
-    background: var(--accent);
+    background: var(--primary);
   }
   .small { font-size: 0.78rem; margin-top: 2px; }
   .reason { max-width: 340px; }
   .why { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 16px; z-index: 50; }
-  .modal.wide { width: min(980px, 100%); max-height: calc(100vh - 32px); overflow: auto; }
   .filter-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));

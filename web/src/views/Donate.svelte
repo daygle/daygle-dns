@@ -78,7 +78,7 @@
   }
   .sponsor-btn {
     flex: 0 0 auto;
-    background: var(--accent);
+    background: var(--primary);
     color: #fff;
     font-weight: 600;
     border-radius: 6px;

@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
@@ -169,12 +170,6 @@
   });
 </script>
 
-<svelte:window
-  onkeydown={(event) => {
-    if (event.key === 'Escape' && form && !saving) close();
-  }}
-/>
-
 <div class="card" style="margin-bottom: 14px">
   <div class="spread" style="margin-bottom: 10px">
     <h3 style="margin: 0">Resolution Policies ({policies.length})</h3>
@@ -232,54 +227,50 @@
 </div>
 
 {#if form}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="policy-title">
-      <div class="spread modal-title">
-        <h3 id="policy-title" style="margin: 0">{form.index === null ? form.duplicateOf ? 'Duplicate Resolution Policy' : 'Add Resolution Policy' : `Edit Resolution Policy - ${policies[form.index].name}`}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={close} aria-label="Close">✕</button>
-      </div>
-      {#if dialogError}<p class="notice error">{dialogError}</p>{/if}
-      {#if form.duplicateOf}
-        <p class="muted help">
-          Copied from "{form.duplicateOf}" without its clients: pick the
-          networks or addresses this policy should cover.
-        </p>
-      {/if}
-      <div class="grid2">
-        <label>Name <input placeholder="Kids' Devices" bind:value={form.name} /></label>
-        <label>Resolution
-          <select bind:value={form.action}>
-            {#each Object.entries(ACTIONS) as [value, label]}
-              <option {value}>{label}</option>
-            {/each}
-          </select>
-        </label>
-      </div>
-      <label class="checkbox"><input type="checkbox" bind:checked={form.enabled} /><span>Enabled</span></label>
-      <div class="section-title">Clients</div>
-      <NetworkPicker {networks} devices bind:value={form.clients} />
-      <p class="muted help">Tick named networks and/or type addresses.</p>
-      {#if form.action === 'forward'}
-        <div class="section-title">Upstreams</div>
-        <label>Upstream Servers <textarea rows="3" placeholder={'1.1.1.3\ntls://1.1.1.3:853@family.cloudflare-dns.com'} bind:value={form.upstreamsText}></textarea></label>
-        <p class="muted help">Same forms as the default upstreams, one per line.</p>
-      {/if}
-      <div class="row actions">
-        <button onclick={save} disabled={saving}>{saving ? 'Saving...' : form.index === null ? 'Add Policy' : 'Save Policy'}</button>
-        <button class="secondary" onclick={close} disabled={saving}>Cancel</button>
-      </div>
+  <Modal labelledBy="policy-title" onDismiss={() => close()}>
+    <div class="spread modal-title">
+      <h3 id="policy-title" style="margin: 0">{form.index === null ? form.duplicateOf ? 'Duplicate Resolution Policy' : 'Add Resolution Policy' : `Edit Resolution Policy - ${policies[form.index].name}`}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={close} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if dialogError}<p class="notice error">{dialogError}</p>{/if}
+    {#if form.duplicateOf}
+      <p class="muted help">
+        Copied from "{form.duplicateOf}" without its clients: pick the
+        networks or addresses this policy should cover.
+      </p>
+    {/if}
+    <div class="grid2">
+      <label>Name <input placeholder="Kids' Devices" bind:value={form.name} /></label>
+      <label>Resolution
+        <select bind:value={form.action}>
+          {#each Object.entries(ACTIONS) as [value, label]}
+            <option {value}>{label}</option>
+          {/each}
+        </select>
+      </label>
+    </div>
+    <label class="checkbox"><input type="checkbox" bind:checked={form.enabled} /><span>Enabled</span></label>
+    <div class="section-title">Clients</div>
+    <NetworkPicker {networks} devices bind:value={form.clients} />
+    <p class="muted help">Tick named networks and/or type addresses.</p>
+    {#if form.action === 'forward'}
+      <div class="section-title">Upstreams</div>
+      <label>Upstream Servers <textarea rows="3" placeholder={'1.1.1.3\ntls://1.1.1.3:853@family.cloudflare-dns.com'} bind:value={form.upstreamsText}></textarea></label>
+      <p class="muted help">Same forms as the default upstreams, one per line.</p>
+    {/if}
+    <div class="row actions">
+      <button onclick={save} disabled={saving}>{saving ? 'Saving...' : form.index === null ? 'Add Policy' : 'Save Policy'}</button>
+      <button class="secondary" onclick={close} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
   .notice { margin: 0 0 10px; }
   .notice.error { color: var(--danger); }
   .notice.ok { color: var(--ok); }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(640px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .section-title {
     margin: 14px 0 8px;
@@ -295,4 +286,7 @@
   .checkbox input { width: auto; }
   .checkbox span { color: var(--text); }
   .actions { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border); }
+  @media (max-width: 640px) {
+    .grid2 { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>

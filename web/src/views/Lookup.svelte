@@ -24,7 +24,7 @@
 
   async function lookup() {
     const query = reverse || name.trim();
-    if (!query) return;
+    if (busy || !query) return;
     busy = true;
     error = null;
     result = null;
@@ -97,31 +97,35 @@
   tagline="Resolve a name the way client queries are resolved and see why it works or fails: the answer, the reason for a failure, and every query sent to other name servers on the way. Filtering does not apply here; use Filtering → Domain Check for that."
 />
 
-<div class="card">
-  <form class="lookup" onsubmit={(e) => { e.preventDefault(); lookup(); }}>
+<form class="card" onsubmit={(e) => { e.preventDefault(); lookup(); }}>
+  <div class="lookup">
     <label class="name">
       <span>Domain Name or IP Address</span>
       <input placeholder="www.example.com or 2001:db8::1" bind:value={name} autocomplete="off" spellcheck="false" />
     </label>
     <label>
       <span>Record Type</span>
-      <select bind:value={type} disabled={!!reverse}>
+      <select value={reverse ? 'PTR' : type} onchange={(event) => (type = event.currentTarget.value)} disabled={!!reverse}>
         {#each TYPES as t (t)}<option value={t}>{t}</option>{/each}
       </select>
     </label>
     <button type="submit" disabled={busy || !name.trim()}>{busy ? 'Looking Up...' : 'Look Up'}</button>
-  </form>
+  </div>
   <label class="check">
     <input type="checkbox" bind:checked={fresh} />
-    Start from empty caches (every step from the root servers is taken and listed)
+    Bypass the resolver cache for this lookup
   </label>
   {#if reverse}
     <p class="muted help">Looking up the PTR record of this address: <code>{reverse}</code></p>
   {/if}
+</form>
+
+<div class="lookup-progress" role="status">
+  {#if busy}Looking up {name.trim()}…{:else if result}Lookup complete. {result.answers.length} {result.answers.length === 1 ? 'answer' : 'answers'}.{/if}
 </div>
 
 {#if error}
-  <div class="card" style="border-color: var(--danger); color: var(--danger); margin-top: 14px">{error}</div>
+  <div class="card" role="alert" style="border-color: var(--danger); color: var(--danger); margin-top: 14px">{error}</div>
 {/if}
 
 {#if result}
@@ -154,16 +158,16 @@
 
     {#if result.answers.length}
       <div class="table-wrap">
-        <table>
+        <table class="stacked-rows">
           <thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Data</th><th>DNSSEC</th></tr></thead>
           <tbody>
             {#each result.answers as r, i (i)}
               <tr>
-                <td class="mono wrap">{r.name}</td>
-                <td>{r.type}</td>
-                <td>{r.ttl}</td>
-                <td class="mono wrap">{r.data}</td>
-                <td><span class="pill {r.dnssec === 'secure' ? 'ok' : r.dnssec === 'bogus' ? 'bad' : ''}">{r.dnssec ? r.dnssec[0].toUpperCase() + r.dnssec.slice(1) : ''}</span></td>
+                <td class="mono wrap"><span class="stack-label">Name</span>{r.name}</td>
+                <td><span class="stack-label">Type</span>{r.type}</td>
+                <td><span class="stack-label">TTL</span>{r.ttl}</td>
+                <td class="mono wrap"><span class="stack-label">Data</span>{r.data}</td>
+                <td><span class="stack-label">DNSSEC</span><span class="pill {r.dnssec === 'secure' ? 'ok' : r.dnssec === 'bogus' ? 'bad' : ''}">{r.dnssec ? r.dnssec[0].toUpperCase() + r.dnssec.slice(1) : '—'}</span></td>
               </tr>
             {/each}
           </tbody>
@@ -179,8 +183,7 @@
     </div>
     {#if result.trace.length === 0}
       <p class="muted help">
-        No queries left the server: the answer came from the cache. Tick
-        "Start from empty caches" to see every step.
+        No queries were sent to other name servers. The answer may have come from the cache or a local zone.
       </p>
     {:else}
       <div class="table-wrap">
@@ -216,6 +219,7 @@
 
 <style>
   .lookup { display: grid; grid-template-columns: minmax(0, 1fr) 160px auto; gap: 12px; align-items: end; }
+  .lookup-progress { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (max-width: 640px) {
     .lookup { grid-template-columns: 1fr; }
   }

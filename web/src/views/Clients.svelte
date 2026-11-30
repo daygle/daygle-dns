@@ -1,4 +1,5 @@
 <script>
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import Devices from './Devices.svelte';
@@ -57,11 +58,7 @@
 
 <PageHeader icon={icons.clients} title="Clients" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={tab === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Clients" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if tab === 'devices'}
   <Devices />
@@ -76,3 +73,4 @@
 {:else}
   <ClientPolicies />
 {/if}
+</PageTabs>

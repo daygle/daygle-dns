@@ -30,6 +30,7 @@
 const CLASS = 'is-stacked';
 
 const tracked = new Set();
+const observedBoxes = new Set();
 // The width each card had at the last look, so a card whose height alone
 // changed (because a table just became blocks) does not start another pass.
 const cardWidths = new WeakMap();
@@ -66,11 +67,22 @@ function refresh() {
 }
 
 function collect() {
+  const boxes = new Set();
   for (const table of document.querySelectorAll('table.stacked-rows')) {
-    if (tracked.has(table)) continue;
     tracked.add(table);
     const card = box(table);
-    if (card) resize.observe(card);
+    if (card) boxes.add(card);
+  }
+  for (const card of observedBoxes) {
+    if (boxes.has(card)) continue;
+    resize.unobserve(card);
+    observedBoxes.delete(card);
+    cardWidths.delete(card);
+  }
+  for (const card of boxes) {
+    if (observedBoxes.has(card)) continue;
+    observedBoxes.add(card);
+    resize.observe(card);
   }
   refresh();
 }
@@ -113,11 +125,11 @@ function relevant(records) {
   for (const record of records) {
     for (const node of record.addedNodes) {
       if (node.nodeType !== 1) continue;
-      if (node.matches('table') || node.querySelector('table')) return true;
+      if (node.matches('table.stacked-rows') || node.querySelector('table.stacked-rows')) return true;
     }
     for (const node of record.removedNodes) {
       if (node.nodeType !== 1) continue;
-      if (node.matches('table') || node.querySelector('table')) return true;
+      if (node.matches('table.stacked-rows') || node.querySelector('table.stacked-rows')) return true;
     }
     const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
     const table = target?.closest?.('table');

@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
@@ -415,106 +416,102 @@
 {/if}
 
 {#if draft}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEditor()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="source-title">
-      <div class="spread modal-title">
-        <h3 id="source-title" style="margin: 0">
-          {draft.originalName ? `Edit Blocklist - ${draft.originalName}` : 'Add Blocklist'}
-        </h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeEditor} aria-label="Close">✕</button>
-      </div>
-
-      <div class="form-grid">
-        <label>
-          <span>Name</span>
-          <input bind:value={draft.name} placeholder="StevenBlack Hosts" />
-        </label>
-        <label>
-          <span>Refresh Every</span>
-          <select bind:value={draft.refreshHours}>
-            {#each REFRESH_OPTIONS as o (o.hours)}
-              <option value={o.hours}>{o.label}</option>
-            {/each}
-          </select>
-        </label>
-        <label class="wide">
-          <span>URL</span>
-          <input
-            bind:value={draft.url}
-            placeholder="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
-          />
-        </label>
-        <label>
-          <span>Format</span>
-          <select bind:value={draft.format}>
-            {#each FORMAT_OPTIONS as o (o.value)}
-              <option value={o.value}>{o.label}</option>
-            {/each}
-          </select>
-        </label>
-        <label>
-          <span>Applies To</span>
-          <select bind:value={draft.scope}>
-            {#if !draft.scope}
-              <option value="" disabled>Choose a replacement scope for this legacy source</option>
-            {/if}
-            <option value="everyone">Everyone</option>
-            <option value="groups">Selected Filtering Groups Only</option>
-          </select>
-        </label>
-      </div>
-      <label class="checkbox"><input type="checkbox" bind:checked={draft.enabled} /> <span>Enabled</span></label>
-      <p class="muted help">
-        The list is downloaded and checked before it is saved: Auto-Detect
-        works out the format, a chosen format must match the content.
-        Validate checks it without saving. A list for selected filtering groups
-        only blocks for the groups that tick it under Clients → Filtering Groups.
-        Existing DoT-only sources are kept for compatibility; when editing
-        one, choose a replacement scope explicitly. For listener-specific
-        filtering, create a filtering group matching DOT, DOH, or DOQ and select
-        the source there. An RPZ list here simply blocks every name it lists;
-        to use its own actions (redirects, NODATA, passthru, client and answer
-        address rules), add it under Response Policy Zones instead.
-      </p>
-
-      {#if draft.result}
-        <div
-          class="result"
-          style="border-color: {draft.result.ok ? 'var(--ok)' : 'var(--danger)'}"
-        >
-          {#if draft.result.ok}
-            <span class="pill ok">Valid</span>
-          {:else}
-            <span class="pill err">{draft.result.transport ? 'Unreachable' : 'Invalid'}</span>
-          {/if}
-          <span class="muted">{draft.result.msg}</span>
-        </div>
-      {/if}
-
-      <div class="row actions">
-        <button onclick={saveSource} disabled={saving}>
-          {saving ? 'Saving...' : draft.originalName ? 'Save Blocklist' : 'Add Blocklist'}
-        </button>
-        <button class="secondary" onclick={validateDraft} disabled={saving}>Validate</button>
-        <button class="secondary" onclick={closeEditor} disabled={saving}>Cancel</button>
-      </div>
+  <Modal labelledBy="source-title" width={680} onDismiss={() => closeEditor()}>
+    <div class="spread modal-title">
+      <h3 id="source-title" style="margin: 0">
+        {draft.originalName ? `Edit Blocklist - ${draft.originalName}` : 'Add Blocklist'}
+      </h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeEditor} aria-label="Close">✕</button>
     </div>
-  </div>
+
+    <div class="form-grid">
+      <label>
+        <span>Name</span>
+        <input bind:value={draft.name} placeholder="StevenBlack Hosts" />
+      </label>
+      <label>
+        <span>Refresh Every</span>
+        <select bind:value={draft.refreshHours}>
+          {#each REFRESH_OPTIONS as o (o.hours)}
+            <option value={o.hours}>{o.label}</option>
+          {/each}
+        </select>
+      </label>
+      <label class="wide">
+        <span>URL</span>
+        <input
+          bind:value={draft.url}
+          placeholder="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+        />
+      </label>
+      <label>
+        <span>Format</span>
+        <select bind:value={draft.format}>
+          {#each FORMAT_OPTIONS as o (o.value)}
+            <option value={o.value}>{o.label}</option>
+          {/each}
+        </select>
+      </label>
+      <label>
+        <span>Applies To</span>
+        <select bind:value={draft.scope}>
+          {#if !draft.scope}
+            <option value="" disabled>Choose a replacement scope for this legacy source</option>
+          {/if}
+          <option value="everyone">Everyone</option>
+          <option value="groups">Selected Filtering Groups Only</option>
+        </select>
+      </label>
+    </div>
+    <label class="checkbox"><input type="checkbox" bind:checked={draft.enabled} /> <span>Enabled</span></label>
+    <p class="muted help">
+      The list is downloaded and checked before it is saved: Auto-Detect
+      works out the format, a chosen format must match the content.
+      Validate checks it without saving. A list for selected filtering groups
+      only blocks for the groups that tick it under Clients → Filtering Groups.
+      Existing DoT-only sources are kept for compatibility; when editing
+      one, choose a replacement scope explicitly. For listener-specific
+      filtering, create a filtering group matching DOT, DOH, or DOQ and select
+      the source there. An RPZ list here simply blocks every name it lists;
+      to use its own actions (redirects, NODATA, passthru, client and answer
+      address rules), add it under Response Policy Zones instead.
+    </p>
+
+    {#if draft.result}
+      <div
+        class="result"
+        style="border-color: {draft.result.ok ? 'var(--ok)' : 'var(--danger)'}"
+      >
+        {#if draft.result.ok}
+          <span class="pill ok">Valid</span>
+        {:else}
+          <span class="pill err">{draft.result.transport ? 'Unreachable' : 'Invalid'}</span>
+        {/if}
+        <span class="muted">{draft.result.msg}</span>
+      </div>
+    {/if}
+
+    <div class="row actions">
+      <button onclick={saveSource} disabled={saving}>
+        {saving ? 'Saving...' : draft.originalName ? 'Save Blocklist' : 'Add Blocklist'}
+      </button>
+      <button class="secondary" onclick={validateDraft} disabled={saving}>Validate</button>
+      <button class="secondary" onclick={closeEditor} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
   .url { font-size: 0.78rem; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .fetch-error { font-size: 0.78rem; color: var(--danger); max-width: 320px; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(680px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .checkbox { display: inline-flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.85rem; }
   .checkbox input { width: auto; }
   .actions { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--border); }
   .form-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
   .form-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
@@ -533,6 +530,6 @@
      being cut off or widening the block. */
   :global(table.stacked-rows.is-stacked) .url { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   @media (max-width: 640px) {
-    .form-grid { grid-template-columns: 1fr; }
+    .form-grid { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

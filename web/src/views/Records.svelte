@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
@@ -589,135 +590,131 @@
 {/if}
 
 {#if edit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="record-title">
-      <form onsubmit={(e) => { e.preventDefault(); saveEdit(); }}>
-        <div class="spread modal-title">
-          <h3 id="record-title" style="margin: 0">{edit.isNew ? `${edit.duplicateOf ? 'Duplicate' : 'Add'} Record - ${selected.name}` : `Edit Record - ${selected.name}`}</h3>
-          <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
-        </div>
-        {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
-        {#if edit.duplicateOf}
-          <p class="muted help">Copied from {edit.duplicateOf}; the original record is left untouched.</p>
-        {/if}
-        <div class="grid2">
-          <label>Name <input placeholder="www, or @ for {selected.name}" bind:value={edit.name} /></label>
-          <label>Type<select bind:value={edit.rtype}>{#each TYPES as t (t)}<option value={t}>{t}</option>{/each}</select></label>
-        </div>
-        <label class="full">Value <input placeholder={EXAMPLES[edit.rtype]} bind:value={edit.content} /></label>
-        {#if (edit.rtype === 'A' || edit.rtype === 'AAAA') && ptrTarget}
-          {#if ptrTarget.zone && ptrTarget.zone.zone_type === 'secondary'}
-            <p class="muted help">The matching reverse zone <code>{ptrTarget.zone.name}</code> is secondary and read-only; add PTR records on its master.</p>
-          {:else}
+  <Modal labelledBy="record-title" onDismiss={() => closeEdit()}>
+    <form onsubmit={(e) => { e.preventDefault(); saveEdit(); }}>
+      <div class="spread modal-title">
+        <h3 id="record-title" style="margin: 0">{edit.isNew ? `${edit.duplicateOf ? 'Duplicate' : 'Add'} Record - ${selected.name}` : `Edit Record - ${selected.name}`}</h3>
+        <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
+      </div>
+      {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
+      {#if edit.duplicateOf}
+        <p class="muted help">Copied from {edit.duplicateOf}; the original record is left untouched.</p>
+      {/if}
+      <div class="grid2">
+        <label>Name <input placeholder="www, or @ for {selected.name}" bind:value={edit.name} /></label>
+        <label>Type<select bind:value={edit.rtype}>{#each TYPES as t (t)}<option value={t}>{t}</option>{/each}</select></label>
+      </div>
+      <label class="full">Value <input placeholder={EXAMPLES[edit.rtype]} bind:value={edit.content} /></label>
+      {#if (edit.rtype === 'A' || edit.rtype === 'AAAA') && ptrTarget}
+        {#if ptrTarget.zone && ptrTarget.zone.zone_type === 'secondary'}
+          <p class="muted help">The matching reverse zone <code>{ptrTarget.zone.name}</code> is secondary and read-only; add PTR records on its master.</p>
+        {:else}
+          <label class="checkbox option">
+            <input type="checkbox" bind:checked={edit.updatePtr} />
+            <span>
+              Update reverse (PTR) record{#if ptrTarget.zone} in <code>{ptrTarget.zone.name}</code>{/if}
+            </span>
+          </label>
+          {#if edit.updatePtr && !ptrTarget.zone}
             <label class="checkbox option">
-              <input type="checkbox" bind:checked={edit.updatePtr} />
-              <span>
-                Update reverse (PTR) record{#if ptrTarget.zone} in <code>{ptrTarget.zone.name}</code>{/if}
-              </span>
+              <input type="checkbox" bind:checked={edit.createZone} />
+              <span>Create reverse zone <code>{defaultReverseZone(ptrTarget.name)}</code> for the PTR record</span>
             </label>
-            {#if edit.updatePtr && !ptrTarget.zone}
-              <label class="checkbox option">
-                <input type="checkbox" bind:checked={edit.createZone} />
-                <span>Create reverse zone <code>{defaultReverseZone(ptrTarget.name)}</code> for the PTR record</span>
-              </label>
-            {/if}
-            <p class="muted help">
-              The PTR record follows this record: it moves when the address
-              or name changes and is removed with it. A PTR record for another
-              name at this address is left as it is.
-              {#if !ptrTarget.zone && !edit.createZone}No reverse zone covering this address is hosted yet.{/if}
-            </p>
           {/if}
-        {/if}
-        <p class="muted help value-help">
-          Format: <code>{EXAMPLES[edit.rtype]}</code>{#if edit.rtype === 'MX' || edit.rtype === 'SRV'} (the priority is the first number){/if}.
-          {#if edit.rtype === 'ALIAS'}
-            Like a CNAME, but allowed at the zone's own name (<code>@</code>) and
-            next to its other records: A and AAAA questions are answered with the
-            target's current addresses. The name cannot also have A, AAAA or
-            CNAME records, and a DNSSEC-signed zone cannot have ALIAS records.
-          {/if}
-          {#if edit.rtype === 'AUTOPTR'}
-            In a reverse zone: every address under this name without a PTR
-            record of its own is answered with the host name the template
-            makes, <code>{'{ip}'}</code> becoming the address with dashes
-            (<code>ip-192-168-1-47.home.arpa.</code>). Use <code>@</code> to
-            cover the whole zone. A DNSSEC-signed zone cannot have AUTOPTR
-            records.
-          {/if}
-          End a host name with a dot when it is a full name.
-        </p>
-        <div class="grid2" style="margin-top: 10px">
-          <label>TTL (Seconds) <input type="number" min="0" bind:value={edit.ttl} /></label>
-          {#if edit.rtype === 'A' || edit.rtype === 'AAAA'}
-            <label>Failover Priority <span class="hint">0 = primary</span><input type="number" min="0" bind:value={edit.priority} /></label>
-            <label>Load-Balancing Weight <span class="hint">0 = off</span><input type="number" min="0" max="10000" bind:value={edit.weight} /></label>
-          {/if}
-        </div>
-        {#if (edit.rtype === 'A' || edit.rtype === 'AAAA') && Number(edit.weight) > 0}
           <p class="muted help">
-            Answers for this name hold one of its weighted addresses, picked
-            in proportion to the weights (3 gets three times the share of 1);
-            addresses without a weight get none. Failover still leaves out
-            addresses that are down. DNSSEC-signed zones always answer with
-            every address.
+            The PTR record follows this record: it moves when the address
+            or name changes and is removed with it. A PTR record for another
+            name at this address is left as it is.
+            {#if !ptrTarget.zone && !edit.createZone}No reverse zone covering this address is hosted yet.{/if}
           </p>
         {/if}
-        <label class="checkbox option">
-          <input type="checkbox" bind:checked={edit.disabled} />
-          <span>Disabled (Keep for Later)</span>
-        </label>
-        <div class="row actions">
-          <button type="submit" disabled={saving || !edit.content.trim()}>{saving ? 'Saving...' : edit.isNew ? 'Add Record' : 'Save Record'}</button>
-          <button type="button" class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
-        </div>
-      </form>
-    </div>
-  </div>
+      {/if}
+      <p class="muted help value-help">
+        Format: <code>{EXAMPLES[edit.rtype]}</code>{#if edit.rtype === 'MX' || edit.rtype === 'SRV'} (the priority is the first number){/if}.
+        {#if edit.rtype === 'ALIAS'}
+          Like a CNAME, but allowed at the zone's own name (<code>@</code>) and
+          next to its other records: A and AAAA questions are answered with the
+          target's current addresses. The name cannot also have A, AAAA or
+          CNAME records, and a DNSSEC-signed zone cannot have ALIAS records.
+        {/if}
+        {#if edit.rtype === 'AUTOPTR'}
+          In a reverse zone: every address under this name without a PTR
+          record of its own is answered with the host name the template
+          makes, <code>{'{ip}'}</code> becoming the address with dashes
+          (<code>ip-192-168-1-47.home.arpa.</code>). Use <code>@</code> to
+          cover the whole zone. A DNSSEC-signed zone cannot have AUTOPTR
+          records.
+        {/if}
+        End a host name with a dot when it is a full name.
+      </p>
+      <div class="grid2" style="margin-top: 10px">
+        <label>TTL (Seconds) <input type="number" min="0" bind:value={edit.ttl} /></label>
+        {#if edit.rtype === 'A' || edit.rtype === 'AAAA'}
+          <label>Failover Priority <span class="hint">0 = primary</span><input type="number" min="0" bind:value={edit.priority} /></label>
+          <label>Load-Balancing Weight <span class="hint">0 = off</span><input type="number" min="0" max="10000" bind:value={edit.weight} /></label>
+        {/if}
+      </div>
+      {#if (edit.rtype === 'A' || edit.rtype === 'AAAA') && Number(edit.weight) > 0}
+        <p class="muted help">
+          Answers for this name hold one of its weighted addresses, picked
+          in proportion to the weights (3 gets three times the share of 1);
+          addresses without a weight get none. Failover still leaves out
+          addresses that are down. DNSSEC-signed zones always answer with
+          every address.
+        </p>
+      {/if}
+      <label class="checkbox option">
+        <input type="checkbox" bind:checked={edit.disabled} />
+        <span>Disabled (Keep for Later)</span>
+      </label>
+      <div class="row actions">
+        <button type="submit" disabled={saving || !edit.content.trim()}>{saving ? 'Saving...' : edit.isNew ? 'Add Record' : 'Save Record'}</button>
+        <button type="button" class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
+      </div>
+    </form>
+  </Modal>
 {/if}
 
 {#if healthEdit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && !saving && (healthEdit = null)}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="health-title">
-      <form onsubmit={(e) => { e.preventDefault(); saveHealth(); }}>
-        <div class="spread modal-title">
-          <h3 id="health-title" style="margin: 0">Health Check - {relativeName(healthEdit.record.name)} {healthEdit.record.rtype} {healthEdit.record.content}</h3>
-          <button type="button" class="secondary" style="padding: 2px 10px" onclick={() => (healthEdit = null)} aria-label="Close">✕</button>
-        </div>
-        {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
-        <div class="grid2">
-          <label>Check
-            <select bind:value={healthEdit.kind}>
-              <option value="tcp">TCP Connection</option>
-              <option value="http">HTTP Request</option>
-              <option value="https">HTTPS Request</option>
-            </select>
-          </label>
-          <label>Port <input type="number" min="1" max="65535" bind:value={healthEdit.port} /></label>
-          {#if healthEdit.kind !== 'tcp'}
-            <label>Path <input placeholder="/health" bind:value={healthEdit.path} /></label>
-            <label>Host Name <input placeholder={relativeName(healthEdit.record.name) === '@' ? selected.name : healthEdit.record.name} bind:value={healthEdit.host} /></label>
-          {/if}
-          <label>Every (Seconds) <input type="number" min="5" max="86400" bind:value={healthEdit.interval_secs} /></label>
-        </div>
-        <p class="muted help">
-          The address is checked on this schedule; after 2 failures in a row it is
-          left out of answers, and it returns after 2 passes. At a name with
-          several addresses, only the healthy ones with the lowest Failover
-          Priority are served (set a higher priority on a record to make it a
-          backup). If every address is down, all are served. HTTP(S) checks pass
-          on any status below 400 and do not verify certificates.
-        </p>
-        <div class="row actions">
-          <button type="submit" disabled={saving}>{saving ? 'Saving...' : 'Save Check'}</button>
-          {#if healthEdit.exists}
-            <button type="button" class="danger" onclick={removeHealth} disabled={saving}>Remove Check</button>
-          {/if}
-          <button type="button" class="secondary" onclick={() => (healthEdit = null)} disabled={saving}>Cancel</button>
-        </div>
-      </form>
-    </div>
-  </div>
+  <Modal labelledBy="health-title" onDismiss={() => !saving && (healthEdit = null)}>
+    <form onsubmit={(e) => { e.preventDefault(); saveHealth(); }}>
+      <div class="spread modal-title">
+        <h3 id="health-title" style="margin: 0">Health Check - {relativeName(healthEdit.record.name)} {healthEdit.record.rtype} {healthEdit.record.content}</h3>
+        <button type="button" class="secondary" style="padding: 2px 10px" onclick={() => (healthEdit = null)} aria-label="Close">✕</button>
+      </div>
+      {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
+      <div class="grid2">
+        <label>Check
+          <select bind:value={healthEdit.kind}>
+            <option value="tcp">TCP Connection</option>
+            <option value="http">HTTP Request</option>
+            <option value="https">HTTPS Request</option>
+          </select>
+        </label>
+        <label>Port <input type="number" min="1" max="65535" bind:value={healthEdit.port} /></label>
+        {#if healthEdit.kind !== 'tcp'}
+          <label>Path <input placeholder="/health" bind:value={healthEdit.path} /></label>
+          <label>Host Name <input placeholder={relativeName(healthEdit.record.name) === '@' ? selected.name : healthEdit.record.name} bind:value={healthEdit.host} /></label>
+        {/if}
+        <label>Every (Seconds) <input type="number" min="5" max="86400" bind:value={healthEdit.interval_secs} /></label>
+      </div>
+      <p class="muted help">
+        The address is checked on this schedule; after 2 failures in a row it is
+        left out of answers, and it returns after 2 passes. At a name with
+        several addresses, only the healthy ones with the lowest Failover
+        Priority are served (set a higher priority on a record to make it a
+        backup). If every address is down, all are served. HTTP(S) checks pass
+        on any status below 400 and do not verify certificates.
+      </p>
+      <div class="row actions">
+        <button type="submit" disabled={saving}>{saving ? 'Saving...' : 'Save Check'}</button>
+        {#if healthEdit.exists}
+          <button type="button" class="danger" onclick={removeHealth} disabled={saving}>Remove Check</button>
+        {/if}
+        <button type="button" class="secondary" onclick={() => (healthEdit = null)} disabled={saving}>Cancel</button>
+      </div>
+    </form>
+  </Modal>
 {/if}
 
 <style>
@@ -791,8 +788,6 @@
   .filters input { flex: 0 1 280px; min-width: 180px; }
   .value { word-break: break-all; }
   .full { margin-top: 10px; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(640px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .actions { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
   .hint { position: absolute; right: 0; top: 0; font-size: 0.75rem; }

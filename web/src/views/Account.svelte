@@ -1,4 +1,5 @@
 <script>
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { api } from '../api.js';
@@ -122,11 +123,7 @@
 
 <PageHeader icon={icons.account} title="Account" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={current.id === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Account" tabs={TABS} active={current.id} onSelect={(id) => (tab = id)}>
 
 {#if current.id === 'preferences'}
   <form class="card panel" onsubmit={submitPrefs}>
@@ -205,6 +202,7 @@
 {:else}
   <ApiTokens readOnlyAccount={isViewer} />
 {/if}
+</PageTabs>
 
 <style>
   .panel { display: flex; flex-direction: column; gap: 12px; }

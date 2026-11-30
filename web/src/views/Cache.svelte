@@ -1,5 +1,6 @@
 <script>
   import { api, formatApiError } from '../api.js';
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import CacheSettings from './CacheSettings.svelte';
@@ -110,13 +111,7 @@
 
 <PageHeader icon={icons.cache} title="Cache" tagline={current.tagline} />
 
-{#if tabs.length > 1}
-  <div class="tabs">
-    {#each tabs as t (t.id)}
-      <button class="tab" class:active={current.id === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-    {/each}
-  </div>
-{/if}
+<PageTabs label="Cache" tabs={tabs} active={current.id} onSelect={(id) => (tab = id)}>
 
 {#if current.id === 'settings'}
   <CacheSettings onSaved={load} />
@@ -203,6 +198,7 @@
   </div>
 {/if}
 {/if}
+</PageTabs>
 
 <style>
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }

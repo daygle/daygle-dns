@@ -1,6 +1,8 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
@@ -300,11 +302,7 @@
 
 <PageHeader icon={icons.dhcp} title="DHCP" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={tab === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="DHCP" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if notice}
   <div class="card" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
@@ -510,93 +508,92 @@
 
 {#if edit}
   {@const f = edit.form}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="dhcp-title">
-      <div class="spread modal-title">
-        <h3 id="dhcp-title" style="margin: 0">{edit.index === null ? `Add ${edit.kind === 'v4' ? 'IPv4' : 'IPv6'} Scope` : `Edit Scope - ${f.name}`}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
-      </div>
-      {#if error}<p class="dialog-error">{error}</p>{/if}
-      <div class="grid2">
-        <label>Name <input bind:value={f.name} placeholder={edit.kind === 'v4' ? 'LAN' : 'LAN IPv6'} /></label>
-        <label>Interface
-          <select bind:value={f.interface}>
-            <option value="">Any with an address in the network</option>
-            {#each interfaces as i (i.name)}<option value={i.name}>{i.name}</option>{/each}
-            {#if f.interface && !interfaces.some((i) => i.name === f.interface)}<option value={f.interface}>{f.interface}</option>{/if}
-          </select>
-        </label>
-      </div>
-      <label class="checkbox"><input type="checkbox" bind:checked={f.enabled} /><span>Enabled</span></label>
-
-      <div class="section-title">Addresses</div>
-      {#if edit.kind === 'v4'}
-        <div class="grid2">
-          <label>Network <input bind:value={f.subnet} placeholder="192.168.1.0/24" spellcheck="false" /></label>
-          <label>Gateway (Router) <input bind:value={f.router} placeholder="192.168.1.1" spellcheck="false" /></label>
-          <label>Range Start <input bind:value={f.range_start} placeholder="192.168.1.100" spellcheck="false" /></label>
-          <label>Range End <input bind:value={f.range_end} placeholder="192.168.1.199" spellcheck="false" /></label>
-          <label>Lease Time (Hours) <input type="number" min="0.1" step="any" bind:value={f.lease_hours} /></label>
-        </div>
-      {:else}
-        <div class="grid2">
-          <label>Prefix <input bind:value={f.prefix} placeholder="fd00:1::/64" spellcheck="false" /></label>
-        </div>
-        <label class="checkbox"><input type="checkbox" bind:checked={f.stateless} /><span>DNS settings only (no addresses: stateless DHCPv6)</span></label>
-        {#if !f.stateless}
-          <div class="grid2" style="margin-top: 10px">
-            <label>Range Start <input bind:value={f.range_start} placeholder="fd00:1::1000" spellcheck="false" /></label>
-            <label>Range End <input bind:value={f.range_end} placeholder="fd00:1::1fff" spellcheck="false" /></label>
-            <label>Valid Lifetime (Hours) <input type="number" min="0.1" step="any" bind:value={f.valid_hours} /></label>
-            <label>Preferred Lifetime (Hours) <input type="number" min="0" step="any" bind:value={f.preferred_hours} /></label>
-          </div>
-        {/if}
-      {/if}
-
-      <div class="section-title">DNS</div>
-      <div class="grid2">
-        <label>DNS Servers <input bind:value={f.dns_servers} placeholder="Empty: this server" spellcheck="false" /></label>
-        {#if edit.kind === 'v4'}
-          <label>Domain Name <input bind:value={f.domain_name} placeholder="home.arpa" spellcheck="false" /></label>
-          <label>NTP Servers <input bind:value={f.ntp_servers} placeholder="192.168.1.1" spellcheck="false" /></label>
-        {:else}
-          <label>Search Domains <input bind:value={f.domain_search} placeholder="home.arpa" spellcheck="false" /></label>
-        {/if}
-      </div>
-      <p class="muted help">
-        Separate several with commas. With no DNS servers given, devices are
-        told to use this server's own address on their network.
-      </p>
-
-      {#if edit.kind === 'v4' || !f.stateless}
-        <div class="section-title">Reservations</div>
-        <textarea rows="4" class="mono" bind:value={f.reservations} spellcheck="false"
-          placeholder={edit.kind === 'v4' ? '02:11:22:33:44:55, 192.168.1.20, printer' : '000100012a3b4c5d001122334455, fd00:1::20, nas'}></textarea>
-        <p class="muted help">
-          One per line: the device's {edit.kind === 'v4' ? 'MAC address' : 'DUID (shown on the Leases tab)'}, the address
-          it always gets, and optionally its name. Reserved addresses may be
-          outside the range.
-        </p>
-      {/if}
-
-      {#if edit.kind === 'v4'}
-        <div class="section-title">Other Options</div>
-        <textarea rows="3" class="mono" bind:value={f.options} spellcheck="false" placeholder={'66 tftp.home.arpa\n150 0xc0a80105'}></textarea>
-        <p class="muted help">
-          One DHCP option per line: its number, then the value as text, or as
-          hex bytes starting <code>0x</code>.
-        </p>
-      {/if}
-
-      <div class="row actions">
-        <button onclick={saveScope} disabled={saving || !f.name.trim()}>
-          {saving ? 'Saving...' : edit.index === null ? 'Add Scope' : 'Save Scope'}
-        </button>
-        <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
-      </div>
+  <Modal labelledBy="dhcp-title" width={760} onDismiss={() => closeEdit()}>
+    <div class="spread modal-title">
+      <h3 id="dhcp-title" style="margin: 0">{edit.index === null ? `Add ${edit.kind === 'v4' ? 'IPv4' : 'IPv6'} Scope` : `Edit Scope - ${f.name}`}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if error}<p class="dialog-error">{error}</p>{/if}
+    <div class="grid2">
+      <label>Name <input bind:value={f.name} placeholder={edit.kind === 'v4' ? 'LAN' : 'LAN IPv6'} /></label>
+      <label>Interface
+        <select bind:value={f.interface}>
+          <option value="">Any with an address in the network</option>
+          {#each interfaces as i (i.name)}<option value={i.name}>{i.name}</option>{/each}
+          {#if f.interface && !interfaces.some((i) => i.name === f.interface)}<option value={f.interface}>{f.interface}</option>{/if}
+        </select>
+      </label>
+    </div>
+    <label class="checkbox"><input type="checkbox" bind:checked={f.enabled} /><span>Enabled</span></label>
+
+    <div class="section-title">Addresses</div>
+    {#if edit.kind === 'v4'}
+      <div class="grid2">
+        <label>Network <input bind:value={f.subnet} placeholder="192.168.1.0/24" spellcheck="false" /></label>
+        <label>Gateway (Router) <input bind:value={f.router} placeholder="192.168.1.1" spellcheck="false" /></label>
+        <label>Range Start <input bind:value={f.range_start} placeholder="192.168.1.100" spellcheck="false" /></label>
+        <label>Range End <input bind:value={f.range_end} placeholder="192.168.1.199" spellcheck="false" /></label>
+        <label>Lease Time (Hours) <input type="number" min="0.1" step="any" bind:value={f.lease_hours} /></label>
+      </div>
+    {:else}
+      <div class="grid2">
+        <label>Prefix <input bind:value={f.prefix} placeholder="fd00:1::/64" spellcheck="false" /></label>
+      </div>
+      <label class="checkbox"><input type="checkbox" bind:checked={f.stateless} /><span>DNS settings only (no addresses: stateless DHCPv6)</span></label>
+      {#if !f.stateless}
+        <div class="grid2" style="margin-top: 10px">
+          <label>Range Start <input bind:value={f.range_start} placeholder="fd00:1::1000" spellcheck="false" /></label>
+          <label>Range End <input bind:value={f.range_end} placeholder="fd00:1::1fff" spellcheck="false" /></label>
+          <label>Valid Lifetime (Hours) <input type="number" min="0.1" step="any" bind:value={f.valid_hours} /></label>
+          <label>Preferred Lifetime (Hours) <input type="number" min="0" step="any" bind:value={f.preferred_hours} /></label>
+        </div>
+      {/if}
+    {/if}
+
+    <div class="section-title">DNS</div>
+    <div class="grid2">
+      <label>DNS Servers <input bind:value={f.dns_servers} placeholder="Empty: this server" spellcheck="false" /></label>
+      {#if edit.kind === 'v4'}
+        <label>Domain Name <input bind:value={f.domain_name} placeholder="home.arpa" spellcheck="false" /></label>
+        <label>NTP Servers <input bind:value={f.ntp_servers} placeholder="192.168.1.1" spellcheck="false" /></label>
+      {:else}
+        <label>Search Domains <input bind:value={f.domain_search} placeholder="home.arpa" spellcheck="false" /></label>
+      {/if}
+    </div>
+    <p class="muted help">
+      Separate several with commas. With no DNS servers given, devices are
+      told to use this server's own address on their network.
+    </p>
+
+    {#if edit.kind === 'v4' || !f.stateless}
+      <div class="section-title">Reservations</div>
+      <textarea rows="4" class="mono" bind:value={f.reservations} spellcheck="false"
+        placeholder={edit.kind === 'v4' ? '02:11:22:33:44:55, 192.168.1.20, printer' : '000100012a3b4c5d001122334455, fd00:1::20, nas'}></textarea>
+      <p class="muted help">
+        One per line: the device's {edit.kind === 'v4' ? 'MAC address' : 'DUID (shown on the Leases tab)'}, the address
+        it always gets, and optionally its name. Reserved addresses may be
+        outside the range.
+      </p>
+    {/if}
+
+    {#if edit.kind === 'v4'}
+      <div class="section-title">Other Options</div>
+      <textarea rows="3" class="mono" bind:value={f.options} spellcheck="false" placeholder={'66 tftp.home.arpa\n150 0xc0a80105'}></textarea>
+      <p class="muted help">
+        One DHCP option per line: its number, then the value as text, or as
+        hex bytes starting <code>0x</code>.
+      </p>
+    {/if}
+
+    <div class="row actions">
+      <button onclick={saveScope} disabled={saving || !f.name.trim()}>
+        {saving ? 'Saving...' : edit.index === null ? 'Add Scope' : 'Save Scope'}
+      </button>
+      <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
+</PageTabs>
 
 <style>
   textarea { width: 100%; }
@@ -605,8 +602,6 @@
      convention in app.css. */
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(760px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .section-title {
     margin: 14px 0 8px;

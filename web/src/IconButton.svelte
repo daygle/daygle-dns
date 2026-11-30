@@ -19,6 +19,11 @@
     align-items: center;
     justify-content: center;
     padding: 6px 8px;
+    min-width: 32px;
+    min-height: 30px;
     line-height: 0;
+  }
+  @media (pointer: coarse) {
+    .icon-button { min-width: 44px; min-height: 44px; }
   }
 </style>

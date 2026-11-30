@@ -1,14 +1,10 @@
 <script>
-  import { sidebar } from './nav.svelte.js';
-  import { icons } from './icons.svelte.js';
-
   let { icon, title, lead, tagline } = $props();
-  let showSidebarIcon = $derived(!icon && sidebar.open !== undefined);
 </script>
 
-<div class="hero card">
-  <span class="hero-mark">
-    {#if icon}
+<header class="hero card">
+  {#if icon}
+    <span class="hero-mark" aria-hidden="true">
       <svg
         viewBox="0 0 24 24"
         fill="none"
@@ -20,23 +16,10 @@
       >
         <path d={icon} />
       </svg>
-    {:else if showSidebarIcon}
-      <svg
-        class="sidebar-icon"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <path d={sidebar.open ? icons.sidebarCollapse : icons.sidebarExpand} />
-      </svg>
-    {/if}
-  </span>
+    </span>
+  {/if}
 
-  <div>
+  <div class="copy">
     <h1>{title}</h1>
     {#if lead}
       {#if typeof lead === 'function'}
@@ -53,13 +36,13 @@
       {/if}
     {/if}
   </div>
-</div>
+</header>
 
 <style>
   .hero {
     display: flex;
     gap: 16px;
-    align-items: center;
+    align-items: flex-start;
     margin-bottom: 18px;
   }
   .hero-mark {
@@ -67,7 +50,7 @@
     width: 52px;
     height: 52px;
     border-radius: 12px;
-    background: rgba(91, 140, 255, 0.14);
+    background: var(--accent-subtle);
     color: var(--accent);
     display: inline-flex;
     align-items: center;
@@ -77,9 +60,7 @@
     width: 28px;
     height: 28px;
   }
-  .hero-mark .sidebar-icon {
-    display: block;
-  }
+  .copy { min-width: 0; max-width: 85ch; overflow-wrap: anywhere; }
   .hero h1 {
     margin: 0;
     font-size: clamp(1.25rem, 1rem + 1vw, 1.55rem);
@@ -94,5 +75,10 @@
     margin: 4px 0 0;
     font-size: 0.9rem;
     line-height: 1.5;
+  }
+  @media (max-width: 600px) {
+    .hero { gap: 10px; }
+    .hero-mark { width: 36px; height: 36px; border-radius: 8px; }
+    .hero-mark svg { width: 22px; height: 22px; }
   }
 </style>

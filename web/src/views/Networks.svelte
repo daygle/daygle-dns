@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
@@ -158,35 +159,33 @@
 </div>
 
 {#if edit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="network-title">
-      <div class="spread" style="margin-bottom: 12px">
-        <h3 id="network-title" style="margin: 0">{edit.originalName ? `Edit Network - ${edit.originalName}` : 'Add Network'}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
-      </div>
-      {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
-      <div class="grid2">
-        <label>Name <input bind:value={edit.name} placeholder="LAN" maxlength="64" /></label>
-        <label>Description (Optional) <input bind:value={edit.description} placeholder="Home devices" /></label>
-      </div>
-      <label style="margin-top: 10px">Addresses
-        <textarea rows="4" bind:value={edit.cidrs} placeholder={'192.168.20.0/24\nfd00:20::/64\n10.0.0.5'}></textarea>
-      </label>
-      <p class="muted help">CIDR networks or single addresses, one per line.</p>
-      {#if edit.usedBy.length}
-        <p class="muted help">
-          Used by {edit.usedBy.join(', ')}. A change applies to all of them at
-          once.
-        </p>
-      {/if}
-      <div class="row actions">
-        <button onclick={save} disabled={saving || !edit.name.trim() || !edit.cidrs.trim()}>
-          {saving ? 'Saving...' : edit.originalName ? 'Save Network' : 'Add Network'}
-        </button>
-        <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
-      </div>
+  <Modal labelledBy="network-title" width={620} onDismiss={() => closeEdit()}>
+    <div class="spread" style="margin-bottom: 12px">
+      <h3 id="network-title" style="margin: 0">{edit.originalName ? `Edit Network - ${edit.originalName}` : 'Add Network'}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if dialogError}<p class="dialog-error">{dialogError}</p>{/if}
+    <div class="grid2">
+      <label>Name <input bind:value={edit.name} placeholder="LAN" maxlength="64" /></label>
+      <label>Description (Optional) <input bind:value={edit.description} placeholder="Home devices" /></label>
+    </div>
+    <label style="margin-top: 10px">Addresses
+      <textarea rows="4" bind:value={edit.cidrs} placeholder={'192.168.20.0/24\nfd00:20::/64\n10.0.0.5'}></textarea>
+    </label>
+    <p class="muted help">CIDR networks or single addresses, one per line.</p>
+    {#if edit.usedBy.length}
+      <p class="muted help">
+        Used by {edit.usedBy.join(', ')}. A change applies to all of them at
+        once.
+      </p>
+    {/if}
+    <div class="row actions">
+      <button onclick={save} disabled={saving || !edit.name.trim() || !edit.cidrs.trim()}>
+        {saving ? 'Saving...' : edit.originalName ? 'Save Network' : 'Add Network'}
+      </button>
+      <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
@@ -195,8 +194,6 @@
   textarea { width: 100%; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(620px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .actions { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
   .dialog-error { color: var(--danger); margin: 0 0 10px; }
   @media (max-width: 640px) {

@@ -1,4 +1,5 @@
 <script>
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import Zones from './Zones.svelte';
@@ -54,11 +55,7 @@
 
 <PageHeader icon={icons.zones} title="Zones" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each tabs as t (t.id)}
-    <button class="tab" class:active={current.id === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Zones" tabs={tabs} active={current.id} onSelect={(id) => (tab = id)}>
 
 {#if current.id === 'zones'}
   <Zones onOpenRecords={openRecords} />
@@ -69,3 +66,4 @@
 {:else}
   <SplitHorizon />
 {/if}
+</PageTabs>

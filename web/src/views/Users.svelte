@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
@@ -303,153 +304,149 @@
 </div>
 
 {#if add}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeAdd()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="add-user-title">
-      <form onsubmit={createUser}>
-        <div class="spread modal-title">
-          <h3 id="add-user-title" style="margin: 0">Add User</h3>
-          <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeAdd} aria-label="Close">✕</button>
-        </div>
-        {#if addError}<p class="dialog-error">{addError}</p>{/if}
-
-        <div class="section-title">Sign-In</div>
-        <div class="grid2">
-          <label>
-            <span>Username</span>
-            <input type="text" bind:value={add.username} placeholder="jane" autocomplete="off" spellcheck="false" />
-          </label>
-          <label>
-            <span>Password</span>
-            <input type="password" bind:value={add.password} placeholder="At least {MIN_PASSWORD} characters" autocomplete="new-password" />
-          </label>
-        </div>
-        <label class="full">
-          <span>Role</span>
-          <select bind:value={add.role}>
-            <option value="admin">Administrator - can change everything</option>
-            <option value="viewer">Read-Only - can view but not change</option>
-          </select>
-        </label>
-
-        <div class="section-title">Profile (Optional)</div>
-        <div class="grid2">
-          <label>
-            <span>First Name</span>
-            <input type="text" bind:value={add.first_name} placeholder="Jane" autocomplete="off" />
-          </label>
-          <label>
-            <span>Last Name</span>
-            <input type="text" bind:value={add.last_name} placeholder="Doe" autocomplete="off" />
-          </label>
-        </div>
-        <label class="full">
-          <span>Email</span>
-          <input type="email" bind:value={add.email} placeholder="jane@example.com" autocomplete="off" />
-        </label>
-
-        <div class="row actions">
-          <button type="submit" disabled={busy || !add.username.trim() || !add.password}>{busy ? 'Creating...' : 'Create Account'}</button>
-          <button type="button" class="secondary" onclick={closeAdd} disabled={busy}>Cancel</button>
-        </div>
-      </form>
-    </div>
-  </div>
-{/if}
-
-{#if editUser}
-  {@const locked = lockReason(editUser)}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="card modal" role="dialog" aria-modal="true" aria-labelledby="edit-user-title">
+  <Modal labelledBy="add-user-title" width={560} onDismiss={() => closeAdd()}>
+    <form onsubmit={createUser}>
       <div class="spread modal-title">
-        <h3 id="edit-user-title" style="margin: 0">Edit Account - {editUser.username}</h3>
-        <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
+        <h3 id="add-user-title" style="margin: 0">Add User</h3>
+        <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeAdd} aria-label="Close">✕</button>
       </div>
-      {#if editError}<p class="dialog-error">{editError}</p>{/if}
+      {#if addError}<p class="dialog-error">{addError}</p>{/if}
 
-      <div class="section-title">Profile</div>
+      <div class="section-title">Sign-In</div>
+      <div class="grid2">
+        <label>
+          <span>Username</span>
+          <input type="text" bind:value={add.username} placeholder="jane" autocomplete="off" spellcheck="false" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" bind:value={add.password} placeholder="At least {MIN_PASSWORD} characters" autocomplete="new-password" />
+        </label>
+      </div>
+      <label class="full">
+        <span>Role</span>
+        <select bind:value={add.role}>
+          <option value="admin">Administrator - can change everything</option>
+          <option value="viewer">Read-Only - can view but not change</option>
+        </select>
+      </label>
+
+      <div class="section-title">Profile (Optional)</div>
       <div class="grid2">
         <label>
           <span>First Name</span>
-          <input type="text" bind:value={editUser.first_name} autocomplete="off" />
+          <input type="text" bind:value={add.first_name} placeholder="Jane" autocomplete="off" />
         </label>
         <label>
           <span>Last Name</span>
-          <input type="text" bind:value={editUser.last_name} autocomplete="off" />
+          <input type="text" bind:value={add.last_name} placeholder="Doe" autocomplete="off" />
         </label>
       </div>
       <label class="full">
         <span>Email</span>
-        <input type="email" bind:value={editUser.email} autocomplete="off" />
+        <input type="email" bind:value={add.email} placeholder="jane@example.com" autocomplete="off" />
       </label>
 
-      <div class="section-title">Access</div>
-      <div class="grid2">
-        <label>
-          <span>Role</span>
-          <select bind:value={editUser.role} disabled={editSaving || !!locked}>
-            <option value="admin">Administrator</option>
-            <option value="viewer">Read-Only</option>
-          </select>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={editUser.enabled} disabled={editSaving || !!locked} />
-          <span>Account Enabled</span>
-        </label>
+      <div class="row actions">
+        <button type="submit" disabled={busy || !add.username.trim() || !add.password}>{busy ? 'Creating...' : 'Create Account'}</button>
+        <button type="button" class="secondary" onclick={closeAdd} disabled={busy}>Cancel</button>
       </div>
-      {#if locked}
-        <p class="muted help">{locked}</p>
-      {:else}
-        <p class="muted help">A disabled account keeps its settings but cannot sign in.</p>
-      {/if}
+    </form>
+  </Modal>
+{/if}
 
-      <div class="section-title">Reset Password</div>
-      {#if isMe(editUser)}
-        <p class="muted help">
-          Use the Password tab of your <strong>Account</strong> page; it asks
-          for your current password and keeps this session signed in.
-        </p>
-      {:else}
-        <form class="reset" onsubmit={saveReset}>
-          <input type="password" bind:value={resetPassword} placeholder="New password (at least {MIN_PASSWORD} characters)" autocomplete="new-password" aria-label="New password" />
-          <button type="submit" class="secondary" disabled={editSaving || !resetPassword}>Reset Password</button>
-        </form>
-        {#if resetError}<p class="dialog-error" style="margin-top: 8px">{resetError}</p>{/if}
-        {#if resetNotice}<p class="reset-ok">{resetNotice}</p>{/if}
-        <p class="muted help">Applies immediately and signs out this account's sessions.</p>
-      {/if}
-
-      <div class="section-title">Two-Factor Login</div>
-      {#if isMe(editUser)}
-        <p class="muted help">
-          Use the Two-Factor Login tab of your <strong>Account</strong> page.
-        </p>
-      {:else if editUser.two_factor}
-        <div class="row" style="gap: 10px; align-items: center">
-          <span class="pill ok">On</span>
-          <button type="button" class="secondary" disabled={editSaving} onclick={resetTwoFactor}>Reset Two-Factor Login</button>
-        </div>
-        <p class="muted help">
-          For someone who lost their phone and their recovery codes: they sign in
-          with their password alone until they set it up again.
-        </p>
-      {:else}
-        <p class="muted help">
-          Off. Each person turns it on for their own account, on their
-          <strong>Account</strong> page.
-        </p>
-      {/if}
-
-      <div class="row actions" style="justify-content: space-between">
-        <div class="row" style="gap: 8px">
-          <button type="button" disabled={editSaving} onclick={saveEdit}>{editSaving ? 'Saving...' : 'Save Changes'}</button>
-          <button type="button" class="secondary" onclick={closeEdit} disabled={editSaving}>Cancel</button>
-        </div>
-        {#if !isLastAdmin(editOriginal) && !isMe(editUser)}
-          <button type="button" class="danger" disabled={editSaving || busy} onclick={() => remove(editUser)}>Delete Account</button>
-        {/if}
-      </div>
+{#if editUser}
+  {@const locked = lockReason(editUser)}
+  <Modal labelledBy="edit-user-title" width={560} onDismiss={() => closeEdit()}>
+    <div class="spread modal-title">
+      <h3 id="edit-user-title" style="margin: 0">Edit Account - {editUser.username}</h3>
+      <button type="button" class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if editError}<p class="dialog-error">{editError}</p>{/if}
+
+    <div class="section-title">Profile</div>
+    <div class="grid2">
+      <label>
+        <span>First Name</span>
+        <input type="text" bind:value={editUser.first_name} autocomplete="off" />
+      </label>
+      <label>
+        <span>Last Name</span>
+        <input type="text" bind:value={editUser.last_name} autocomplete="off" />
+      </label>
+    </div>
+    <label class="full">
+      <span>Email</span>
+      <input type="email" bind:value={editUser.email} autocomplete="off" />
+    </label>
+
+    <div class="section-title">Access</div>
+    <div class="grid2">
+      <label>
+        <span>Role</span>
+        <select bind:value={editUser.role} disabled={editSaving || !!locked}>
+          <option value="admin">Administrator</option>
+          <option value="viewer">Read-Only</option>
+        </select>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" bind:checked={editUser.enabled} disabled={editSaving || !!locked} />
+        <span>Account Enabled</span>
+      </label>
+    </div>
+    {#if locked}
+      <p class="muted help">{locked}</p>
+    {:else}
+      <p class="muted help">A disabled account keeps its settings but cannot sign in.</p>
+    {/if}
+
+    <div class="section-title">Reset Password</div>
+    {#if isMe(editUser)}
+      <p class="muted help">
+        Use the Password tab of your <strong>Account</strong> page; it asks
+        for your current password and keeps this session signed in.
+      </p>
+    {:else}
+      <form class="reset" onsubmit={saveReset}>
+        <input type="password" bind:value={resetPassword} placeholder="New password (at least {MIN_PASSWORD} characters)" autocomplete="new-password" aria-label="New password" />
+        <button type="submit" class="secondary" disabled={editSaving || !resetPassword}>Reset Password</button>
+      </form>
+      {#if resetError}<p class="dialog-error" style="margin-top: 8px">{resetError}</p>{/if}
+      {#if resetNotice}<p class="reset-ok">{resetNotice}</p>{/if}
+      <p class="muted help">Applies immediately and signs out this account's sessions.</p>
+    {/if}
+
+    <div class="section-title">Two-Factor Login</div>
+    {#if isMe(editUser)}
+      <p class="muted help">
+        Use the Two-Factor Login tab of your <strong>Account</strong> page.
+      </p>
+    {:else if editUser.two_factor}
+      <div class="row" style="gap: 10px; align-items: center">
+        <span class="pill ok">On</span>
+        <button type="button" class="secondary" disabled={editSaving} onclick={resetTwoFactor}>Reset Two-Factor Login</button>
+      </div>
+      <p class="muted help">
+        For someone who lost their phone and their recovery codes: they sign in
+        with their password alone until they set it up again.
+      </p>
+    {:else}
+      <p class="muted help">
+        Off. Each person turns it on for their own account, on their
+        <strong>Account</strong> page.
+      </p>
+    {/if}
+
+    <div class="row actions" style="justify-content: space-between">
+      <div class="row" style="gap: 8px">
+        <button type="button" disabled={editSaving} onclick={saveEdit}>{editSaving ? 'Saving...' : 'Save Changes'}</button>
+        <button type="button" class="secondary" onclick={closeEdit} disabled={editSaving}>Cancel</button>
+      </div>
+      {#if !isLastAdmin(editOriginal) && !isMe(editUser)}
+        <button type="button" class="danger" disabled={editSaving || busy} onclick={() => remove(editUser)}>Delete Account</button>
+      {/if}
+    </div>
+  </Modal>
 {/if}
 
 <style>
@@ -469,8 +466,6 @@
   .reset input { flex: 1; }
   .reset-ok { color: var(--ok); margin: 8px 0 0; font-size: 0.85rem; }
   .dialog-error { color: var(--danger); margin: 0 0 10px; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(560px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .section-title {
     margin: 14px 0 8px;

@@ -1271,15 +1271,12 @@ async fn require_auth(
                     *req.method(),
                     axum::http::Method::GET | axum::http::Method::HEAD
                 );
-            // The self-service password change and two-factor settings are
-            // mutations on the caller's own credentials (the handlers
-            // re-verify the password), and display preferences and hidden
-            // columns only change the caller's own view, so read-only
-            // accounts may use them.
+            // Read-only accounts can end their own session and manage
+            // their own credentials, display preferences and table columns.
             let own_path = path.strip_prefix("/api").unwrap_or(path);
             let is_own_account_change = matches!(
                 own_path,
-                "/auth/password" | "/auth/preferences" | "/auth/columns"
+                "/auth/logout" | "/auth/password" | "/auth/preferences" | "/auth/columns"
             ) || own_path.starts_with("/auth/two-factor")
                 || own_path.starts_with("/auth/tokens");
             if mutating

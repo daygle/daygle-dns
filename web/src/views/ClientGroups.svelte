@@ -1,4 +1,5 @@
 <script>
+  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
@@ -448,16 +449,16 @@
     Check what the filtering groups would do with a domain asked by a given client.
   </p>
   <form class="row" style="flex-wrap: wrap; gap: 8px" onsubmit={(e) => { e.preventDefault(); runTest(); }}>
-    <input style="flex: 1; min-width: 160px" bind:value={testClient} placeholder="Client IP, e.g. 192.168.1.50" />
-    <input style="flex: 1; min-width: 160px" bind:value={testDomain} placeholder="Domain, e.g. ads.example.com" />
-    <select bind:value={testListener} title="Listener the query arrives on">
+    <input style="flex: 1; min-width: 160px" bind:value={testClient} aria-label="Client IP address" placeholder="Client IP, e.g. 192.168.1.50" />
+    <input style="flex: 1; min-width: 160px" bind:value={testDomain} aria-label="Domain to test" placeholder="Domain, e.g. ads.example.com" />
+    <select bind:value={testListener} aria-label="DNS listener">
       <option value="">Plain DNS</option>
       <option value="dot">DoT</option>
       <option value="doh">DoH</option>
       <option value="doq">DoQ</option>
     </select>
     {#if accountNames.length}
-      <select bind:value={testAccount} title="DNS account the query comes from">
+      <select bind:value={testAccount} aria-label="DNS account">
         <option value="">No Account</option>
         {#each accountNames as a (a)}<option value={a}>Account: {a}</option>{/each}
       </select>
@@ -494,286 +495,282 @@
 </div>
 
 {#if edit}
-  <div class="modal-backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && closeEdit()}>
-    <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="group-title">
-      <div class="spread modal-title">
-        <h3 id="group-title" style="margin: 0">{edit.id ? `Edit Filtering Group - ${edit.originalName}` : edit.duplicateOf ? 'Duplicate Filtering Group' : 'Add Filtering Group'}</h3>
-        <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
-      </div>
-      {#if error}
-        <p class="dialog-error">{error}</p>
-      {/if}
-      {#if edit.duplicateOf}
-        <p class="muted help">
-          Copied from "{edit.duplicateOf}" without its clients. It starts
-          disabled because a group with no clients covers every client:
-          choose this copy's clients, then enable it.
-        </p>
-      {/if}
-      <div class="grid2">
-        <label>Name <input bind:value={edit.name} placeholder="Kids' Devices" /></label>
-        <label>Blocked Response
-          <select bind:value={edit.responseKind}>
-            {#each RESPONSES as r (r.value)}<option value={r.value}>{r.label}</option>{/each}
-          </select>
-        </label>
-        {#if edit.responseKind === 'redirect'}
-          <label>Redirect Address <input bind:value={edit.redirectAddr} placeholder="0.0.0.0" /></label>
-        {/if}
-      </div>
-      <label class="checkbox"><input type="checkbox" bind:checked={edit.enabled} /><span>Enabled</span></label>
-
-      <div class="section-title">Clients</div>
-      <NetworkPicker {networks} listeners devices accounts={accountNames} bind:value={edit.clients} />
-      <p class="muted help">
-        Tick named networks, pick named devices (Clients → Devices) and/or
-        type addresses. A device is matched by its address, so give it a
-        DHCP reservation to keep the address fixed. DoT, DoH and DoQ match any
-        client connecting over that encrypted listener, wherever it is - use
-        them (alone or combined) to give public/remote users their own rules.
-        A DNS account (Clients → DNS Accounts) matches its devices wherever
-        they connect from, over DoT, DoH or DoQ. Leave empty for every client.
-      </p>
-
-      <div class="section-title">Schedule</div>
-      {#each edit.schedule as w, i (i)}
-        <div class="window">
-          <div class="days">
-            {#each DAYS as [day, label] (day)}
-              <label class="day" class:on={w.days.includes(day)}>
-                <input type="checkbox" checked={w.days.includes(day)} onchange={() => toggleDay(w, day)} />{label}
-              </label>
-            {/each}
-          </div>
-          <label class="time">From <input type="time" bind:value={w.start} required /></label>
-          <label class="time">Until <input type="time" bind:value={w.end} required /></label>
-          <button class="secondary" onclick={() => (edit.schedule = edit.schedule.filter((_, j) => j !== i))} aria-label="Remove time window">✕</button>
-        </div>
-      {/each}
-      <button class="secondary" style="margin-top: 4px" onclick={addWindow}>Add Time Window</button>
-      <p class="muted help">
-        {#if edit.schedule.length}
-          The group applies only inside these windows; at other times it is
-          skipped as if it did not exist, so the next group covering the
-          client (or nothing) applies.
-        {:else}
-          The group applies all the time. Add a time window to apply it only
-          at certain times, such as school hours or bedtime.
-        {/if}
-        A window ending earlier than it starts runs past midnight (21:00
-        until 07:00 on Friday covers Friday night into Saturday morning).
-        Times use the server's time zone under Settings → General → Display
-        Defaults.
-      </p>
-
-      <div class="section-title">Security</div>
-      <div class="security-list">
-        {#each securityCategories.filter((c) => c.section !== 'privacy') as c (c.id)}
-          <label class="security" title={c.feed?.url || ''}>
-            <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />
-            <span>
-              <strong>{c.name}</strong>
-              <span class="muted">{c.description}</span>
-              {#if c.feed}<span class="muted feed">{feedSummary(c)}</span>{/if}
-            </span>
-          </label>
-        {/each}
-        <label class="security">
-          <input type="checkbox" bind:checked={edit.block_local_addresses} />
-          <span>
-            <strong>Local Network Addresses</strong>
-            <span class="muted">Block answers that give a public name a private, loopback or link-local
-              address, which a web page could use to reach devices on your network (DNS rebinding).
-              Local names such as nas.lan or printer.home.arpa, conditional forwarders and stub zones
-              are not affected.</span>
-          </span>
-        </label>
-        <label class="security">
-          <input type="checkbox" bind:checked={edit.limit_payloads} />
-          <span>
-            <strong>DNS Payload Delivery</strong>
-            <span class="muted">Block answers carrying more data than everyday use needs (NULL records,
-              or over 1 KB of TXT data), which malware uses to receive hidden commands and files over
-              DNS. Websites and email are not affected.</span>
-          </span>
-        </label>
-      </div>
-      <label>
-        Blocked TLDs
-        <textarea rows="2" bind:value={edit.blocked_tlds} placeholder=".zip, .mov"></textarea>
-      </label>
-      <p class="muted help">
-        Blocks every domain under these top-level domains, one per line or
-        separated by commas. Custom Allow below still takes precedence over
-        both the security categories and blocked TLDs. Each list-based
-        category uses a maintained public list, downloaded and refreshed by the
-        server every 12 hours once a group uses it.
-      </p>
-
-      <div class="section-title">Privacy</div>
-      <div class="security-list">
-        {#each securityCategories.filter((c) => c.section === 'privacy' && !c.id.startsWith('native_')) as c (c.id)}
-          <label class="security" title={c.feed?.url || ''}>
-            <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />
-            <span>
-              <strong>{c.name}</strong>
-              <span class="muted">{c.description}</span>
-              {#if c.feed}<span class="muted feed">{feedSummary(c)}</span>{/if}
-            </span>
-          </label>
-        {/each}
-      </div>
-
-      <div class="service-category">Native Tracking</div>
-      <div class="services">
-        {#each securityCategories.filter((c) => c.id.startsWith('native_')) as c (c.id)}
-          <label class="service" class:on={edit.blocked_security.includes(c.id)} title={`${c.description}\n\n${feedSummary(c)}`}>
-            <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />{c.name.replace(/^Native Tracking: /, '')}
-          </label>
-        {/each}
-      </div>
-      <p class="muted help">
-        Blocks the telemetry, usage analytics and system ads that devices,
-        operating systems and apps send by themselves, using HaGeZi's
-        maintained Native Tracker lists (hover a vendor for its list's
-        status).
-      </p>
-
-      <div class="section-title">Blocked Services</div>
-      {#each serviceCategories as category (category)}
-        <div class="service-category">{category}</div>
-        <div class="services">
-          {#each services.filter((s) => s.category === category) as s (s.id)}
-            <label class="service" class:on={edit.blocked_services.includes(s.id)} title={s.domains.join(', ')}>
-              <input type="checkbox" checked={edit.blocked_services.includes(s.id)} onchange={() => toggleService(s.id)} />{s.name}
-            </label>
-          {/each}
-        </div>
-      {/each}
-      <p class="muted help">
-        Blocks every domain the service uses, and their subdomains (hover a
-        service to see them). Combine with a schedule to block, for example,
-        games and social media at bedtime only. Custom Allow below still takes
-        precedence. Apps change their domains from time to time, so a blocked
-        service may occasionally work partly until the list is updated.
-      </p>
-
-      <div class="section-title">Blocked Categories</div>
-      {#if categoryChoices.length}
-        <div class="services">
-          {#each categoryChoices as category (category)}
-            <label class="service" class:on={edit.blocked_categories.includes(category)}>
-              <input type="checkbox" checked={edit.blocked_categories.includes(category)} onchange={() => toggleCategory(category)} />{titleCase(category)}
-            </label>
-          {/each}
-        </div>
-        <p class="muted help">
-          Blocks domains the AI scanner has categorized as one of the ticked
-          categories, and their subdomains, for this group's clients. The AI
-          only supplies the label: this rule applies in both Train and Enforce
-          mode, and Custom Allow below still takes precedence. Categories come
-          from the loaded model, so changing the model can change the list.
-          {#if !aiCategories.length}
-            The AI scanner is off, so these ticked categories block nothing
-            until it is turned back on.
-          {/if}
-        </p>
-      {:else}
-        <p class="muted help">
-          No AI categories are available. Turn the AI scanner on under Settings
-          → AI Scanner (or check its model) to categorize domains, then come
-          back to block a category here.
-        </p>
-      {/if}
-
-      <div class="section-title">Blocklists</div>
-      {#if groupLists.length}
-        <div class="lists">
-          {#each groupLists as l (l.name)}
-            <label class="checkbox">
-              <input type="checkbox" checked={edit.blocklists.includes(l.name)} onchange={() => toggleList(l.name)} />
-              <span>{l.name}</span>
-              <span class="muted small">{Number(l.domains || 0).toLocaleString()} domains{l.enabled ? '' : ' · Disabled'}</span>
-            </label>
-          {/each}
-        </div>
-        <p class="muted help">
-          Blocks the domains on the ticked lists for this group's clients; the
-          Custom Allow below still takes precedence. Lists set to Everyone
-          already apply to
-          every client.
-        </p>
-      {:else}
-        <p class="muted help">
-          No blocklists are set to apply to selected filtering groups. Under
-          Filtering → Blocklists, add or edit a list and set <strong>Applies To</strong>
-          to <strong>Selected Filtering Groups Only</strong>, then tick it here.
-        </p>
-      {/if}
-
-      <div class="section-title">AI Threat Blocking</div>
-      <label class="checkbox">
-        <input type="radio" bind:group={edit.ai_mode} value="inherit" />
-        <span>Follow the global mode ({aiGlobalMode === 'enforce' ? 'Enforce' : 'Train'})</span>
-      </label>
-      <label class="checkbox">
-        <input type="radio" bind:group={edit.ai_mode} value="enforce" />
-        <span>Always enforce - auto-block detected threats</span>
-      </label>
-      <label class="checkbox">
-        <input type="radio" bind:group={edit.ai_mode} value="train" />
-        <span>Record only - never auto-block</span>
-      </label>
-      <p class="muted help">
-        Auto-blocking covers detected threats only; the Blocked Categories
-        above are this group's own rule and apply in either mode. A client
-        follows the first group (from the top) that covers it; clients in no
-        group follow the global mode.
-      </p>
-
-      <div class="section-title">Safe Search</div>
-      <label class="checkbox"><input type="checkbox" bind:checked={edit.safe_search} /><span>Force Safe Search on Google, Bing and DuckDuckGo</span></label>
-      <label class="checkbox"><input type="checkbox" bind:checked={edit.youtube_restricted} /><span>Force YouTube Restricted Mode</span></label>
-      <p class="muted help">
-        Hides explicit results whatever the device or account settings say.
-        A client follows the first group that covers it. To turn these on for
-        every client, use Filtering → Response Filters instead.
-      </p>
-
-      <div class="section-title">Domains</div>
-      <div class="grid2">
-        <label>Allow <textarea rows="4" bind:value={edit.allow} placeholder={'school.example.com\n*.work.example'}></textarea></label>
-        <label>Block <textarea rows="4" bind:value={edit.block} placeholder={'*.doubleclick.net\ngames.example'}></textarea></label>
-      </div>
-      <p class="muted help">One per line; <code>*.example.com</code> covers the subdomains. Allow beats block.</p>
-
-      <div class="section-title">Patterns (Optional)</div>
-      <div class="grid2">
-        <label>Allow Regex <textarea rows="2" bind:value={edit.allow_regex} placeholder={'^cdn\\d+\\.'}></textarea></label>
-        <label>Block Regex <textarea rows="2" bind:value={edit.block_regex} placeholder={'^ads?[0-9]*\\.'}></textarea></label>
-      </div>
-      <p class="muted help">
-        Regular expressions matched against the full domain name, one per
-        line, ignoring case. A pattern matches anywhere in the name unless
-        anchored with <code>^</code> and <code>$</code>.
-      </p>
-
-      <div class="row actions">
-        <button onclick={saveGroup} disabled={saving || !edit.name.trim()}>
-          {saving ? 'Saving...' : edit.id ? 'Save Group' : 'Add Group'}
-        </button>
-        <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
-      </div>
+  <Modal labelledBy="group-title" width={720} onDismiss={() => closeEdit()}>
+    <div class="spread modal-title">
+      <h3 id="group-title" style="margin: 0">{edit.id ? `Edit Filtering Group - ${edit.originalName}` : edit.duplicateOf ? 'Duplicate Filtering Group' : 'Add Filtering Group'}</h3>
+      <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-  </div>
+    {#if error}
+      <p class="dialog-error">{error}</p>
+    {/if}
+    {#if edit.duplicateOf}
+      <p class="muted help">
+        Copied from "{edit.duplicateOf}" without its clients. It starts
+        disabled because a group with no clients covers every client:
+        choose this copy's clients, then enable it.
+      </p>
+    {/if}
+    <div class="grid2">
+      <label>Name <input bind:value={edit.name} placeholder="Kids' Devices" /></label>
+      <label>Blocked Response
+        <select bind:value={edit.responseKind}>
+          {#each RESPONSES as r (r.value)}<option value={r.value}>{r.label}</option>{/each}
+        </select>
+      </label>
+      {#if edit.responseKind === 'redirect'}
+        <label>Redirect Address <input bind:value={edit.redirectAddr} placeholder="0.0.0.0" /></label>
+      {/if}
+    </div>
+    <label class="checkbox"><input type="checkbox" bind:checked={edit.enabled} /><span>Enabled</span></label>
+
+    <div class="section-title">Clients</div>
+    <NetworkPicker {networks} listeners devices accounts={accountNames} bind:value={edit.clients} />
+    <p class="muted help">
+      Tick named networks, pick named devices (Clients → Devices) and/or
+      type addresses. A device is matched by its address, so give it a
+      DHCP reservation to keep the address fixed. DoT, DoH and DoQ match any
+      client connecting over that encrypted listener, wherever it is - use
+      them (alone or combined) to give public/remote users their own rules.
+      A DNS account (Clients → DNS Accounts) matches its devices wherever
+      they connect from, over DoT, DoH or DoQ. Leave empty for every client.
+    </p>
+
+    <div class="section-title">Schedule</div>
+    {#each edit.schedule as w, i (i)}
+      <div class="window">
+        <div class="days">
+          {#each DAYS as [day, label] (day)}
+            <label class="day" class:on={w.days.includes(day)}>
+              <input type="checkbox" checked={w.days.includes(day)} onchange={() => toggleDay(w, day)} />{label}
+            </label>
+          {/each}
+        </div>
+        <label class="time">From <input type="time" bind:value={w.start} required /></label>
+        <label class="time">Until <input type="time" bind:value={w.end} required /></label>
+        <button class="secondary" onclick={() => (edit.schedule = edit.schedule.filter((_, j) => j !== i))} aria-label="Remove time window">✕</button>
+      </div>
+    {/each}
+    <button class="secondary" style="margin-top: 4px" onclick={addWindow}>Add Time Window</button>
+    <p class="muted help">
+      {#if edit.schedule.length}
+        The group applies only inside these windows; at other times it is
+        skipped as if it did not exist, so the next group covering the
+        client (or nothing) applies.
+      {:else}
+        The group applies all the time. Add a time window to apply it only
+        at certain times, such as school hours or bedtime.
+      {/if}
+      A window ending earlier than it starts runs past midnight (21:00
+      until 07:00 on Friday covers Friday night into Saturday morning).
+      Times use the server's time zone under Settings → General → Display
+      Defaults.
+    </p>
+
+    <div class="section-title">Security</div>
+    <div class="security-list">
+      {#each securityCategories.filter((c) => c.section !== 'privacy') as c (c.id)}
+        <label class="security" title={c.feed?.url || ''}>
+          <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />
+          <span>
+            <strong>{c.name}</strong>
+            <span class="muted">{c.description}</span>
+            {#if c.feed}<span class="muted feed">{feedSummary(c)}</span>{/if}
+          </span>
+        </label>
+      {/each}
+      <label class="security">
+        <input type="checkbox" bind:checked={edit.block_local_addresses} />
+        <span>
+          <strong>Local Network Addresses</strong>
+          <span class="muted">Block answers that give a public name a private, loopback or link-local
+            address, which a web page could use to reach devices on your network (DNS rebinding).
+            Local names such as nas.lan or printer.home.arpa, conditional forwarders and stub zones
+            are not affected.</span>
+        </span>
+      </label>
+      <label class="security">
+        <input type="checkbox" bind:checked={edit.limit_payloads} />
+        <span>
+          <strong>DNS Payload Delivery</strong>
+          <span class="muted">Block answers carrying more data than everyday use needs (NULL records,
+            or over 1 KB of TXT data), which malware uses to receive hidden commands and files over
+            DNS. Websites and email are not affected.</span>
+        </span>
+      </label>
+    </div>
+    <label>
+      Blocked TLDs
+      <textarea rows="2" bind:value={edit.blocked_tlds} placeholder=".zip, .mov"></textarea>
+    </label>
+    <p class="muted help">
+      Blocks every domain under these top-level domains, one per line or
+      separated by commas. Custom Allow below still takes precedence over
+      both the security categories and blocked TLDs. Each list-based
+      category uses a maintained public list, downloaded and refreshed by the
+      server every 12 hours once a group uses it.
+    </p>
+
+    <div class="section-title">Privacy</div>
+    <div class="security-list">
+      {#each securityCategories.filter((c) => c.section === 'privacy' && !c.id.startsWith('native_')) as c (c.id)}
+        <label class="security" title={c.feed?.url || ''}>
+          <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />
+          <span>
+            <strong>{c.name}</strong>
+            <span class="muted">{c.description}</span>
+            {#if c.feed}<span class="muted feed">{feedSummary(c)}</span>{/if}
+          </span>
+        </label>
+      {/each}
+    </div>
+
+    <div class="service-category">Native Tracking</div>
+    <div class="services">
+      {#each securityCategories.filter((c) => c.id.startsWith('native_')) as c (c.id)}
+        <label class="service" class:on={edit.blocked_security.includes(c.id)} title={`${c.description}\n\n${feedSummary(c)}`}>
+          <input type="checkbox" checked={edit.blocked_security.includes(c.id)} onchange={() => toggleSecurity(c.id)} />{c.name.replace(/^Native Tracking: /, '')}
+        </label>
+      {/each}
+    </div>
+    <p class="muted help">
+      Blocks the telemetry, usage analytics and system ads that devices,
+      operating systems and apps send by themselves, using HaGeZi's
+      maintained Native Tracker lists (hover a vendor for its list's
+      status).
+    </p>
+
+    <div class="section-title">Blocked Services</div>
+    {#each serviceCategories as category (category)}
+      <div class="service-category">{category}</div>
+      <div class="services">
+        {#each services.filter((s) => s.category === category) as s (s.id)}
+          <label class="service" class:on={edit.blocked_services.includes(s.id)} title={s.domains.join(', ')}>
+            <input type="checkbox" checked={edit.blocked_services.includes(s.id)} onchange={() => toggleService(s.id)} />{s.name}
+          </label>
+        {/each}
+      </div>
+    {/each}
+    <p class="muted help">
+      Blocks every domain the service uses, and their subdomains (hover a
+      service to see them). Combine with a schedule to block, for example,
+      games and social media at bedtime only. Custom Allow below still takes
+      precedence. Apps change their domains from time to time, so a blocked
+      service may occasionally work partly until the list is updated.
+    </p>
+
+    <div class="section-title">Blocked Categories</div>
+    {#if categoryChoices.length}
+      <div class="services">
+        {#each categoryChoices as category (category)}
+          <label class="service" class:on={edit.blocked_categories.includes(category)}>
+            <input type="checkbox" checked={edit.blocked_categories.includes(category)} onchange={() => toggleCategory(category)} />{titleCase(category)}
+          </label>
+        {/each}
+      </div>
+      <p class="muted help">
+        Blocks domains the AI scanner has categorized as one of the ticked
+        categories, and their subdomains, for this group's clients. The AI
+        only supplies the label: this rule applies in both Train and Enforce
+        mode, and Custom Allow below still takes precedence. Categories come
+        from the loaded model, so changing the model can change the list.
+        {#if !aiCategories.length}
+          The AI scanner is off, so these ticked categories block nothing
+          until it is turned back on.
+        {/if}
+      </p>
+    {:else}
+      <p class="muted help">
+        No AI categories are available. Turn the AI scanner on under Settings
+        → AI Scanner (or check its model) to categorize domains, then come
+        back to block a category here.
+      </p>
+    {/if}
+
+    <div class="section-title">Blocklists</div>
+    {#if groupLists.length}
+      <div class="lists">
+        {#each groupLists as l (l.name)}
+          <label class="checkbox">
+            <input type="checkbox" checked={edit.blocklists.includes(l.name)} onchange={() => toggleList(l.name)} />
+            <span>{l.name}</span>
+            <span class="muted small">{Number(l.domains || 0).toLocaleString()} domains{l.enabled ? '' : ' · Disabled'}</span>
+          </label>
+        {/each}
+      </div>
+      <p class="muted help">
+        Blocks the domains on the ticked lists for this group's clients; the
+        Custom Allow below still takes precedence. Lists set to Everyone
+        already apply to
+        every client.
+      </p>
+    {:else}
+      <p class="muted help">
+        No blocklists are set to apply to selected filtering groups. Under
+        Filtering → Blocklists, add or edit a list and set <strong>Applies To</strong>
+        to <strong>Selected Filtering Groups Only</strong>, then tick it here.
+      </p>
+    {/if}
+
+    <div class="section-title">AI Threat Blocking</div>
+    <label class="checkbox">
+      <input type="radio" bind:group={edit.ai_mode} value="inherit" />
+      <span>Follow the global mode ({aiGlobalMode === 'enforce' ? 'Enforce' : 'Train'})</span>
+    </label>
+    <label class="checkbox">
+      <input type="radio" bind:group={edit.ai_mode} value="enforce" />
+      <span>Always enforce - auto-block detected threats</span>
+    </label>
+    <label class="checkbox">
+      <input type="radio" bind:group={edit.ai_mode} value="train" />
+      <span>Record only - never auto-block</span>
+    </label>
+    <p class="muted help">
+      Auto-blocking covers detected threats only; the Blocked Categories
+      above are this group's own rule and apply in either mode. A client
+      follows the first group (from the top) that covers it; clients in no
+      group follow the global mode.
+    </p>
+
+    <div class="section-title">Safe Search</div>
+    <label class="checkbox"><input type="checkbox" bind:checked={edit.safe_search} /><span>Force Safe Search on Google, Bing and DuckDuckGo</span></label>
+    <label class="checkbox"><input type="checkbox" bind:checked={edit.youtube_restricted} /><span>Force YouTube Restricted Mode</span></label>
+    <p class="muted help">
+      Hides explicit results whatever the device or account settings say.
+      A client follows the first group that covers it. To turn these on for
+      every client, use Filtering → Response Filters instead.
+    </p>
+
+    <div class="section-title">Domains</div>
+    <div class="grid2">
+      <label>Allow <textarea rows="4" bind:value={edit.allow} placeholder={'school.example.com\n*.work.example'}></textarea></label>
+      <label>Block <textarea rows="4" bind:value={edit.block} placeholder={'*.doubleclick.net\ngames.example'}></textarea></label>
+    </div>
+    <p class="muted help">One per line; <code>*.example.com</code> covers the subdomains. Allow beats block.</p>
+
+    <div class="section-title">Patterns (Optional)</div>
+    <div class="grid2">
+      <label>Allow Regex <textarea rows="2" bind:value={edit.allow_regex} placeholder={'^cdn\\d+\\.'}></textarea></label>
+      <label>Block Regex <textarea rows="2" bind:value={edit.block_regex} placeholder={'^ads?[0-9]*\\.'}></textarea></label>
+    </div>
+    <p class="muted help">
+      Regular expressions matched against the full domain name, one per
+      line, ignoring case. A pattern matches anywhere in the name unless
+      anchored with <code>^</code> and <code>$</code>.
+    </p>
+
+    <div class="row actions">
+      <button onclick={saveGroup} disabled={saving || !edit.name.trim()}>
+        {saving ? 'Saving...' : edit.id ? 'Save Group' : 'Add Group'}
+      </button>
+      <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
+    </div>
+  </Modal>
 {/if}
 
 <style>
   textarea { width: 100%; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
-  .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }
-  .modal { width: min(720px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
   .modal-title { margin-bottom: 12px; }
   .section-title {
     margin: 14px 0 8px;

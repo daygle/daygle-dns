@@ -1,4 +1,5 @@
 <script>
+  import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import Blocklists from './Blocklists.svelte';
@@ -54,11 +55,7 @@
 
 <PageHeader icon={icons.filtering} title="Filtering" tagline={current.tagline} />
 
-<div class="tabs">
-  {#each TABS as t (t.id)}
-    <button class="tab" class:active={tab === t.id} onclick={() => (tab = t.id)}>{t.label}</button>
-  {/each}
-</div>
+<PageTabs label="Filtering" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if tab === 'blocklists'}
   <Blocklists />
@@ -71,3 +68,4 @@
 {:else}
   <ResponseFilters />
 {/if}
+</PageTabs>
