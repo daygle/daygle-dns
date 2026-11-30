@@ -125,6 +125,12 @@ fn main() {
         ("myhome.duckdns.org", "dynamic-dns"),
         ("pastebin.com", "file-sharing"),
         ("bit.ly", "url-shortener"),
+        // Registry hosts under a TLD the malware examples use.
+        ("rdap.registry.click", "internet-infrastructure"),
+        ("whois.nic.click", "internet-infrastructure"),
+        ("rdap.nic.bond", "internet-infrastructure"),
+        ("vidmoly.biz", "file-sharing"),
+        ("rewards.nordcurrent.com", "gaming"),
     ];
     let mut failures = 0;
     for (probe, want) in probes {

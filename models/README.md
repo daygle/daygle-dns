@@ -43,7 +43,9 @@ whatever `ai.auto_block_categories` adds, minus `ai.auto_block_removals`).
     `system` (operating system and software updates, connectivity checks,
     certificate and time services), `iot` (smart-home and camera
     services), `security` (security vendors and tools), `ai` (assistants
-    and coding tools) and `messaging` (chat and calls).
+    and coding tools), `messaging` (chat and calls) and
+    `internet-infrastructure` (domain registries and registrars, WHOIS and
+    RDAP servers, internet number registries).
 
   Which labels count as harm is config: the default families above, adjusted
   by `ai.auto_block_categories` (adds labels) and `ai.auto_block_removals`

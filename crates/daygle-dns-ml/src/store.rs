@@ -790,6 +790,37 @@ impl AiStore {
         Ok(deleted)
     }
 
+    /// Drop the threat-channel verdicts on `domains` (exact names): hosts
+    /// this server contacts itself, which were judged before they were known
+    /// to be its own. Page readings left without a verdict go too, as for
+    /// [`Self::delete_threats_for_labels`]. Returns how many were deleted.
+    pub fn delete_threats_for_domains(&self, domains: &[String]) -> Result<usize> {
+        if domains.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut deleted = 0;
+        for chunk in domains.chunks(500) {
+            let marks = (0..chunk.len())
+                .map(|i| format!("?{}", 1 + i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            deleted += tx.execute(
+                &format!(
+                    "DELETE FROM ai_verdicts WHERE channel = 'threat' AND domain IN ({marks})"
+                ),
+                params_from_iter(chunk.iter()),
+            )?;
+        }
+        if deleted > 0 {
+            delete_orphaned_page_history(&tx)?;
+            list_relabelled(&tx)?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// Re-queue the threat-channel verdicts of the domains whose *content*
     /// verdict already carries one of `labels`: they were classified while
     /// the label was not treated as a threat, so the threat channel reported

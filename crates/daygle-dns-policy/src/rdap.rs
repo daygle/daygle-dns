@@ -12,7 +12,7 @@
 //! Each lookup tells the TLD's registry which domain was asked about (not
 //! who asked), which is why the category is opt-in per filtering group.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,25 @@ impl RegistrationDates {
             .map_or(true, |age| age < NEWLY_REGISTERED)
     }
 
+    /// The hosts these lookups contact: the bootstrap file's and every RDAP
+    /// server it names. They are this server's own traffic, never a client's
+    /// browsing, so the AI must not judge them: `rdap.registry.click` read as
+    /// malware from its TLD. Fetches the bootstrap file when it is missing or
+    /// a day old; without it, only the bootstrap file's host.
+    pub async fn server_hosts(&self) -> HashSet<String> {
+        let table = self.bootstrap().await;
+        hosts_of(&self.bootstrap_url, table.as_deref())
+    }
+
+    /// [`Self::server_hosts`] without waiting: from the bootstrap table
+    /// already fetched, or `None` while there is none (or it is being
+    /// fetched).
+    pub fn cached_server_hosts(&self) -> Option<HashSet<String>> {
+        let cached = self.bootstrap.try_lock().ok()?;
+        let (_, table) = cached.as_ref()?;
+        Some(hosts_of(&self.bootstrap_url, Some(table)))
+    }
+
     async fn look_up(&self, domain: &str) -> Option<DateTime<Utc>> {
         registration_date(&self.fetch(domain).await?)
     }
@@ -248,6 +267,26 @@ async fn read_json(mut response: reqwest::Response) -> Option<serde_json::Value>
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).ok()
+}
+
+/// The lowercase host of `url`, when it names one.
+pub fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url.trim())
+        .ok()?
+        .host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+}
+
+/// The bootstrap file's host and the host of every server in `table`.
+fn hosts_of(bootstrap_url: &str, table: Option<&Bootstrap>) -> HashSet<String> {
+    table
+        .into_iter()
+        .flat_map(|table| table.values())
+        .map(String::as_str)
+        .chain(std::iter::once(bootstrap_url))
+        .filter_map(host_of)
+        .collect()
 }
 
 /// The TLD -> base URL table of an RDAP bootstrap file (RFC 9224):
@@ -404,6 +443,38 @@ mod tests {
         assert_eq!(table["net"], "https://rdap.example/");
         assert_eq!(table["org"], "https://rdap.org.example/v1/");
         assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn the_server_hosts_are_the_bootstrap_and_every_rdap_server() {
+        let table = parse_bootstrap(&json!({
+            "services": [
+                [["com", "net"], ["https://rdap.verisign.com/com/v1/"]],
+                [["click"], ["https://RDAP.Registry.Click/rdap/"]],
+                [["org"], ["https://rdap.publicinterestregistry.org/rdap/"]]
+            ]
+        }))
+        .unwrap();
+        let hosts = hosts_of(IANA_BOOTSTRAP, Some(&table));
+        let mut hosts: Vec<_> = hosts.into_iter().collect();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            [
+                "data.iana.org",
+                "rdap.publicinterestregistry.org",
+                "rdap.registry.click",
+                "rdap.verisign.com"
+            ]
+        );
+        // Before the bootstrap file is in, only its own host.
+        assert_eq!(
+            hosts_of(IANA_BOOTSTRAP, None)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["data.iana.org"]
+        );
+        assert_eq!(host_of("not a url"), None);
     }
 
     #[test]

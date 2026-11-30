@@ -106,6 +106,46 @@ fn infrastructure_hosts_have_their_own_categories() {
     }
 }
 
+/// Registries, registrars and their WHOIS and RDAP servers have a category
+/// of their own. Before it, `rdap.registry.click` (the .click registry's
+/// RDAP server, which the Newly Registered Domains check asks itself) read
+/// as malware from its TLD alone. The held-out names are not in the dataset.
+#[test]
+fn registries_read_as_internet_infrastructure() {
+    let backend = FastTextBackend::load(STARTER_MODEL).expect("starter model loads");
+    for domain in [
+        "rdap.registry.click",
+        "rdap.nic.click",
+        "whois.nic.click",
+        "rdap.nic.bond",
+        "whois.registry.in",
+        "rdap.verisign.com",
+        "whois.arin.net",
+        "namecheap.com",
+    ] {
+        assert_eq!(
+            label(&backend, domain),
+            "internet-infrastructure",
+            "{domain}"
+        );
+    }
+}
+
+/// Video file hosts and game studios' reward pages are not threats. Both
+/// read as one from the name alone (`vidmoly.biz` as malware,
+/// `rewards.nordcurrent.com` as a scam).
+#[test]
+fn video_hosts_and_game_rewards_are_not_threats() {
+    let backend = FastTextBackend::load(STARTER_MODEL).expect("starter model loads");
+    for (domain, want) in [
+        ("vidmoly.biz", "file-sharing"),
+        ("streamtape.com", "file-sharing"),
+        ("rewards.nordcurrent.com", "gaming"),
+    ] {
+        assert_eq!(label(&backend, domain), want, "{domain}");
+    }
+}
+
 /// The new categories do not swallow what the model already told apart.
 #[test]
 fn new_categories_leave_the_others_alone() {
