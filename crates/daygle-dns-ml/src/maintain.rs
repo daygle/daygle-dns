@@ -191,6 +191,10 @@ pub struct Maintenance {
     retrainer: Arc<Retrainer>,
     after: Step,
     scoring_change: tokio::sync::Mutex<()>,
+    /// Brings the scanner out of a scoring change left staged, set by the
+    /// engine. It runs under the scoring-change lock, so never during a change
+    /// still in progress.
+    recovery: std::sync::OnceLock<Step>,
 }
 
 impl Maintenance {
@@ -199,7 +203,13 @@ impl Maintenance {
             retrainer,
             after,
             scoring_change: tokio::sync::Mutex::new(()),
+            recovery: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Set the step that recovers held scoring (see [`Self::run`]).
+    pub(crate) fn set_recovery(&self, recovery: Step) {
+        let _ = self.recovery.set(recovery);
     }
 
     pub(crate) async fn lock_scoring_change(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -211,6 +221,12 @@ impl Maintenance {
         // Leave due work queued while the API is publishing or restoring a
         // scoring change. DNS queries do not acquire this lock.
         let _scoring_change = self.scoring_change.try_lock().ok()?;
+        // A change left staged is recovered first, whatever the autonomy
+        // setting: putting the scoring in force back is a repair, not
+        // autonomous work.
+        if let Some(recover) = self.recovery.get() {
+            recover();
+        }
         let settings = self.retrainer.settings.load_full();
         if !settings.autonomy {
             // With autonomy off the AI builds, trials, promotes and refreshes
