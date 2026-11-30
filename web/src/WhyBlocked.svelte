@@ -171,7 +171,7 @@
                   {RESULT_LABELS[check.result] || check.result}
                 </span>
               </span></td>
-              <td><span class="stack-label">Details</span><span class="stack-value">{check.detail}{#if decides(check)} <span class="pill decided">Decides</span>{/if}</span></td>
+              <td class="col-wide"><span class="stack-label">Details</span><span class="stack-value">{check.detail}{#if decides(check)} <span class="pill decided">Decides</span>{/if}</span></td>
             </tr>
           {/each}
         </tbody>
@@ -199,7 +199,7 @@
               <td class="nowrap"><span class="stack-label">Time</span>{formatDateTime(row.ts)}</td>
               <td><span class="stack-label">Device</span><ClientLabel address={row.client} /></td>
               <td><span class="stack-label">Blocked By</span><span class="stack-value">{row.block ? blockSourceLabel(row.block.source) : '-'}{#if row.block?.group}<div class="muted small">{row.block.group}</div>{/if}</span></td>
-              <td class="muted"><span class="stack-label">Reason</span>{row.block?.reason || 'Logged before reasons were kept'}</td>
+              <td class="muted col-wide"><span class="stack-label">Reason</span>{row.block?.reason || 'Logged before reasons were kept'}</td>
             </tr>
           {/each}
         </tbody>
@@ -213,20 +213,8 @@
   .ask label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 160px; }
   .ask button { flex: 0 0 auto; }
   .error { color: var(--danger); }
-  /* The Details column holds the sentence explaining a check. Left to shrink,
-     a phone card squeezes it to about 130px and every row becomes five lines
-     of three words - while the table still "fits", because text that wraps
-     never overflows and the measured rule sees no reason to stack it. Saying
-     how wide the column has to be makes the table wider than that card, so
-     it stacks there and stays a table wherever the card can hold it. Only
-     while it is a table: a block row keeps its own width. */
-  .checks:not(.is-stacked) td:last-child { min-width: 240px; }
-  /* Same for the recent-blocks reason. A block shows it at the card's full
-     width; a table that has only just become possible would give it ~76px, so
-     even a short reason wraps to three lines and a long one to nine, leaving
-     rows taller than the blocks they replaced (185px against 128px). 240px is
-     the width at which a long reason costs about the same either way. */
-  .recent:not(.is-stacked) td:last-child { min-width: 240px; }
+  /* The Details and Reason cells carry .col-wide: see the column-minimum
+     convention in app.css. */
   .verdict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--ok); border-radius: 8px; margin-bottom: 14px; }
   .verdict.blocked { border-color: var(--danger); }
   .verdict .small { flex-basis: 100%; }

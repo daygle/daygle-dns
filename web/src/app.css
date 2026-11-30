@@ -191,6 +191,25 @@ table.stacked-rows.is-stacked td.step { justify-content: flex-start; }
 table.stacked-rows.is-stacked td.nowrap { white-space: normal; }
 table.stacked-rows.is-stacked td.evidence { max-width: none; white-space: normal; overflow: visible; }
 
+/* Minimum widths for free-text columns.
+
+   A wide table goes back to being a table when it fits its card, and that is
+   measured from the table itself (see stacked.js). Wrapped text never
+   overflows, so a card can always appear to fit a table by squeezing a prose
+   or value column down to about 80px: the table stays a table while every row
+   grows to five short lines. A cell that holds text - not a number, a pill or
+   a button - therefore states the width it needs, and the measured rule keeps
+   the table stacked until the card can give it that width:
+
+     .col-wide   a sentence: a block reason, a check's detail       240px
+     .col-value  one value: an address list, an interface name      170px
+
+   Both only apply while the table is a table; a stacked block always gets the
+   card's full width. Two sizes are enough for every table in the console: if
+   a new one needs a third, add it here rather than in a view. */
+table.stacked-rows:not(.is-stacked) td.col-wide { min-width: 240px; }
+table.stacked-rows:not(.is-stacked) td.col-value { min-width: 170px; }
+
 .card {
   background: var(--panel);
   border: 1px solid var(--border);
