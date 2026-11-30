@@ -191,7 +191,7 @@
     <p class="muted">No blocks of <code>{result.domain}</code> in the query log.</p>
   {:else}
     <div class="table-wrap">
-      <table class="stacked-rows">
+      <table class="recent stacked-rows">
         <thead><tr><th>Time</th><th>Device</th><th>Blocked By</th><th>Reason</th></tr></thead>
         <tbody>
           {#each result.recent as row (row.id)}
@@ -221,6 +221,10 @@
      it stacks there and stays a table wherever the card can hold it. Only
      while it is a table: a block row keeps its own width. */
   .checks:not(.is-stacked) td:last-child { min-width: 240px; }
+  /* Same for the recent-blocks reason: left to shrink, a table that has just
+     become possible gives it ~76px, so a one-line reason wraps to three and
+     every row is a third taller than it is at 700px. */
+  .recent:not(.is-stacked) td:last-child { min-width: 150px; }
   .verdict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--ok); border-radius: 8px; margin-bottom: 14px; }
   .verdict.blocked { border-color: var(--danger); }
   .verdict .small { flex-basis: 100%; }
