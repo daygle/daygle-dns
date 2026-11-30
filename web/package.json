@@ -9,7 +9,7 @@
     "build": "vite build && node scripts/normalize-dist.mjs",
     "preview": "vite preview",
     "sync-version": "node scripts/sync-version.mjs --check",
-    "test": "node --test src/**/*.test.js"
+    "test": "node --test 'src/**/*.test.js'"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",

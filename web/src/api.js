@@ -313,6 +313,9 @@ export const api = {
   aiStatus: () => request('GET', '/ai/status'),
   aiVerdicts: (qs) => request('GET', `/ai/verdicts${qs ? `?${qs}` : ''}`),
   aiThreats: (qs) => request('GET', `/ai/threats${qs ? `?${qs}` : ''}`),
+  // Every row the list's filters match, as CSV text (`qs` carries format=csv).
+  aiVerdictsCsv: (qs) => request('GET', `/ai/verdicts?${qs}`, undefined, { text: true }),
+  aiThreatsCsv: (qs) => request('GET', `/ai/threats?${qs}`, undefined, { text: true }),
   aiOverride: (domain, action, reason = '', category = '') =>
     request('POST', '/ai/override', { domain, action, reason, category }),
   aiOverrides: () => request('GET', '/ai/overrides'),

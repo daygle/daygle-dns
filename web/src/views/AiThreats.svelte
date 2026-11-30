@@ -1,6 +1,7 @@
 <script>
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate } from '../datetime.svelte.js';
   import { pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
@@ -268,19 +269,25 @@
     }
   }
 
-  // Hand `text` to the browser as a download. The link is attached for the
-  // click (Firefox ignores clicks on detached links) and the object URL is
-  // revoked afterwards: revoking it in the same tick can cancel the download
-  // before it starts, as the other export views already allow for.
-  function saveText(text, type, filename) {
-    const url = URL.createObjectURL(new Blob([text], { type }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Every finding the filters match, monitored and disputed included, with
+  // the reason and signals: the list as shown, for review.
+  async function exportFindings() {
+    exporting = 'findings';
+    error = null;
+    notice = null;
+    try {
+      const query = qs();
+      const text = await api.aiThreatsCsv(csvQuery(query));
+      const filename = exportFilename('threat-findings', 'csv');
+      saveText(text, 'text/csv;charset=utf-8', filename);
+      notice = isFiltered(query)
+        ? `Saved ${filename}: every threat finding that matches your filters.`
+        : `Saved ${filename}: every threat finding, including monitored and disputed ones.`;
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      exporting = '';
+    }
   }
 
   async function exportThreats(format) {
@@ -289,12 +296,12 @@
     notice = null;
     try {
       const text = await api.aiThreatsExport(format);
-      saveText(
-        text,
-        'text/plain;charset=utf-8',
-        format === 'list' ? 'ai-threats.txt' : 'ai-threats.csv',
-      );
-      notice = `Exported ${format === 'list' ? 'the plain domain list' : 'the CSV'} of active threats.`;
+      const list = format === 'list';
+      const filename = exportFilename('block-list', list ? 'txt' : 'csv');
+      saveText(text, list ? 'text/plain;charset=utf-8' : 'text/csv;charset=utf-8', filename);
+      notice = list
+        ? `Saved ${filename}: the domains the AI blocks, one per line, for another blocker.`
+        : `Saved ${filename}: the domains the AI blocks, with category, confidence and re-check date.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -310,8 +317,9 @@
     error = null;
     try {
       const text = await api.aiCorrections('csv');
-      saveText(text, 'text/csv;charset=utf-8', 'ai-corrections.csv');
-      notice = 'Exported your corrections.';
+      const filename = exportFilename('my-corrections', 'csv');
+      saveText(text, 'text/csv;charset=utf-8', filename);
+      notice = `Saved ${filename}: your exemptions, "not a threat" marks and relabels.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -605,14 +613,17 @@
             <option value={f.value}>{f.label}</option>
           {/each}
         </select>
-        <button class="secondary" onclick={() => exportThreats('csv')} disabled={!!exporting}>
-          {exporting === 'csv' ? 'Exporting...' : 'Export CSV'}
+        <button class="secondary" title="For review: every threat finding that matches your filters, including monitored and disputed ones, with why it was flagged and its signals (CSV)" onclick={exportFindings} disabled={!!exporting}>
+          {exporting === 'findings' ? 'Exporting...' : 'Export All Findings'}
         </button>
-        <button class="secondary" onclick={() => exportThreats('list')} disabled={!!exporting}>
-          {exporting === 'list' ? 'Exporting...' : 'Domain List'}
+        <button class="secondary" title="Only the domains the AI blocks (confident, undisputed, not exempt), with category, confidence and re-check date (CSV). Ignores the filters." onclick={() => exportThreats('csv')} disabled={!!exporting}>
+          {exporting === 'csv' ? 'Exporting...' : 'Export Block List (CSV)'}
         </button>
-        <button class="secondary" title="Every exemption, mislabelled mark and relabel, for retraining a model offline" onclick={exportCorrections} disabled={!!exporting}>
-          {exporting === 'corrections' ? 'Exporting...' : 'Corrections CSV'}
+        <button class="secondary" title="The same block list as plain domains, one per line, to load into another blocker (TXT). Ignores the filters." onclick={() => exportThreats('list')} disabled={!!exporting}>
+          {exporting === 'list' ? 'Exporting...' : 'Export Block List (TXT)'}
+        </button>
+        <button class="secondary" title="Your own exemptions, &quot;not a threat&quot; marks and relabels, e.g. for retraining a model offline (CSV)" onclick={exportCorrections} disabled={!!exporting}>
+          {exporting === 'corrections' ? 'Exporting...' : 'Export My Corrections'}
         </button>
         <button class="secondary" onclick={load}>Reload</button>
         <ColumnPicker table="ai-threats" columns={COLUMNS} />

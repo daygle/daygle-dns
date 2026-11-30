@@ -1258,6 +1258,116 @@ fn query_log_filter(
     })
 }
 
+/// Most rows a list export holds: far past any real verdict table, but a
+/// bound on the response.
+const LIST_EXPORT_MAX: u32 = 100_000;
+
+/// An AI export's file name, `daygle-ai-<what>-<YYYY-MM-DD>.<ext>` (UTC):
+/// the same names the console saves under, so a file says where it came
+/// from, what it holds and when.
+fn export_filename(what: &str, ext: &str) -> String {
+    format!(
+        "daygle-ai-{what}-{}.{ext}",
+        chrono::Utc::now().format("%Y-%m-%d")
+    )
+}
+
+/// The `Content-Disposition` value that downloads as `filename`.
+fn attachment(filename: &str) -> String {
+    format!("attachment; filename=\"{filename}\"")
+}
+
+/// Whether a list endpoint's `format` asks for the CSV download.
+fn wants_csv(format: Option<&str>) -> bool {
+    format.is_some_and(|f| f.trim().eq_ignore_ascii_case("csv"))
+}
+
+/// The paging a list request asks for, or every row for a CSV download.
+fn list_bounds(
+    csv: bool,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> (u32, u32, daygle_dns_ml::store::VerdictPage) {
+    if csv {
+        return (
+            1,
+            LIST_EXPORT_MAX,
+            daygle_dns_ml::store::VerdictPage {
+                limit: LIST_EXPORT_MAX,
+                offset: 0,
+            },
+        );
+    }
+    let per_page = per_page.unwrap_or(50).clamp(1, 500);
+    let page = page.unwrap_or(1).max(1);
+    (
+        page,
+        per_page,
+        daygle_dns_ml::store::VerdictPage {
+            limit: per_page,
+            offset: (page - 1).saturating_mul(per_page),
+        },
+    )
+}
+
+/// One CSV cell for a JSON value of a list row. `signals` (the Threats tab's
+/// evidence inputs) reads `model=threat 80%; popular=benign`, the way the
+/// tab's chips do.
+fn csv_cell(column: &str, value: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if n.is_f64() => format!("{f:.3}"),
+            _ => n.to_string(),
+        },
+        Some(Value::Array(items)) if column == "signals" => items
+            .iter()
+            .map(|signal| {
+                let name = signal.get("signal").and_then(Value::as_str).unwrap_or("");
+                let direction = signal
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match signal.get("value").and_then(Value::as_f64) {
+                    Some(v) => format!("{name}={direction} {:.0}%", v * 100.0),
+                    None => format!("{name}={direction}"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// A list endpoint's rows as a CSV download (see [`export_filename`]), one
+/// column per name in `columns`, in that order.
+fn rows_csv(entries: &[serde_json::Value], columns: &[&str], what: &str) -> Response {
+    let mut csv = columns.join(",");
+    csv.push('\n');
+    for entry in entries {
+        let cells: Vec<String> = columns
+            .iter()
+            .map(|column| csv_escape(&csv_cell(column, entry.get(*column))))
+            .collect();
+        csv.push_str(&cells.join(","));
+        csv.push('\n');
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                attachment(&export_filename(what, "csv")),
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
 /// Escape one CSV field (RFC 4180). Fields a spreadsheet would evaluate as a
 /// formula (`=`, `+`, `-`, `@`, tab, CR) get a leading `'`: query names are
 /// client-controlled, and an export is typically opened in a spreadsheet.
@@ -1293,6 +1403,8 @@ pub struct AiVerdictsQuery {
     /// Optional channel filter (`content`, `threat`); defaults to `content`,
     /// the categorization channel. The threat channel has its own endpoint.
     channel: Option<String>,
+    /// `csv` downloads every row the filters match, unpaged.
+    format: Option<String>,
     /// Optional domain substring search.
     q: Option<String>,
     page: Option<u32>,
@@ -1344,6 +1456,8 @@ pub struct AiThreatsQuery {
     q: Option<String>,
     page: Option<u32>,
     per_page: Option<u32>,
+    /// `csv` downloads every row the filters match, unpaged.
+    format: Option<String>,
 }
 
 /// `POST /api/ai/override` body.
@@ -1622,6 +1736,8 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
 }
 
 /// `GET /api/ai/verdicts?page=&per_page=&status=` - paginated verdict list.
+/// `format=csv` downloads every row the filters match instead
+/// (`daygle-ai-classifications-<date>.csv`), unpaged.
 pub async fn ai_verdicts(
     State(state): State<AppState>,
     Query(query): Query<AiVerdictsQuery>,
@@ -1629,12 +1745,8 @@ pub async fn ai_verdicts(
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
-    let per_page = query.per_page.unwrap_or(50).clamp(1, 500);
-    let page = query.page.unwrap_or(1).max(1);
-    let page_bounds = daygle_dns_ml::store::VerdictPage {
-        limit: per_page,
-        offset: (page - 1).saturating_mul(per_page),
-    };
+    let csv = wants_csv(query.format.as_deref());
+    let (page, per_page, page_bounds) = list_bounds(csv, query.page, query.per_page);
     let listed = run_blocking({
         let ai = ai.clone();
         move || {
@@ -1655,10 +1767,8 @@ pub async fn ai_verdicts(
     })
     .await;
     match listed {
-        Ok((rows, total)) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "entries": rows.iter().map(|r| serde_json::json!({
+        Ok((rows, total)) => {
+            let entries: Vec<serde_json::Value> = rows.iter().map(|r| serde_json::json!({
                     "domain": r.domain,
                     "channel": r.channel,
                     "category": r.category,
@@ -1675,13 +1785,37 @@ pub async fn ai_verdicts(
                     "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
                         .map(|t| t.to_rfc3339()),
                 }))
-                .collect::<Vec<_>>(),
-                "total": total,
-                "per_page": per_page,
-                "page": page,
-            })),
-        )
-            .into_response(),
+                .collect();
+            if csv {
+                return rows_csv(
+                    &entries,
+                    &[
+                        "domain",
+                        "category",
+                        "category_overridden",
+                        "status",
+                        "confidence",
+                        "observations",
+                        "overridden",
+                        "backend",
+                        "evidence",
+                        "classified_at",
+                        "expires_at",
+                    ],
+                    "classifications",
+                );
+            }
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "entries": entries,
+                    "total": total,
+                    "per_page": per_page,
+                    "page": page,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_err(e),
     }
 }
@@ -1771,6 +1905,11 @@ fn threat_reason(
 /// for that group's clients in either mode. `category_override`: the
 /// operator's relabel of the domain, if any, which the console shows in
 /// place of the detected label.
+///
+/// `format=csv` downloads every row the filters match instead
+/// (`daygle-ai-threat-findings-<date>.csv`), unpaged, with the same fields: monitored and
+/// disputed findings included, unlike `/api/ai/threats/export`, which holds
+/// only what blocks.
 pub async fn ai_threats(
     State(state): State<AppState>,
     Query(query): Query<AiThreatsQuery>,
@@ -1778,12 +1917,8 @@ pub async fn ai_threats(
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
-    let per_page = query.per_page.unwrap_or(50).clamp(1, 500);
-    let page = query.page.unwrap_or(1).max(1);
-    let page_bounds = daygle_dns_ml::store::VerdictPage {
-        limit: per_page,
-        offset: (page - 1).saturating_mul(per_page),
-    };
+    let csv = wants_csv(query.format.as_deref());
+    let (page, per_page, page_bounds) = list_bounds(csv, query.page, query.per_page);
     // The list shows the labels treated as threats right now, read from the
     // live settings: the operator's edit applies to the list immediately.
     let settings = ai.settings.load_full();
@@ -1841,9 +1976,7 @@ pub async fn ai_threats(
             let categories = ai.category_snapshot();
             let categories = categories.load();
             let groups = state.advanced_blocking.load();
-            (StatusCode::OK,
-                axum::Json(serde_json::json!({
-                    "entries": rows.iter().map(|(r, signals)| {
+            let entries: Vec<serde_json::Value> = rows.iter().map(|(r, signals)| {
                         let role = ai.automatic_threat_label_role(&r.category);
                         let exempt = daygle_dns_ml::scanner::exempt(&r.domain, &exemptions);
                         let blocked = !exempt && threat_block_entry(&r.domain, &snapshot, now).is_some();
@@ -1878,12 +2011,43 @@ pub async fn ai_threats(
                             .map(|t| t.to_rfc3339()),
                     })
                     })
-                    .collect::<Vec<_>>(),
+                    .collect();
+            if csv {
+                return rows_csv(
+                    &entries,
+                    &[
+                        "domain",
+                        "category",
+                        "category_override",
+                        "classification",
+                        "severity",
+                        "decision",
+                        "blocked",
+                        "category_blocked",
+                        "not_threat",
+                        "overridden",
+                        "confidence",
+                        "threat_score",
+                        "signals",
+                        "observations",
+                        "backend",
+                        "reason",
+                        "classified_at",
+                        "expires_at",
+                    ],
+                    "threat-findings",
+                );
+            }
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "entries": entries,
                     "total": total,
                     "per_page": per_page,
                     "page": page,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => map_err(e),
     }
@@ -2048,10 +2212,13 @@ pub async fn ai_threats_export(
             body.push('\n');
         }
         let headers = [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"ai-threats.txt\"",
+                attachment(&export_filename("block-list", "txt")),
             ),
         ];
         return (headers, body).into_response();
@@ -2070,10 +2237,10 @@ pub async fn ai_threats_export(
         ));
     }
     let headers = [
-        (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+        (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
         (
             header::CONTENT_DISPOSITION,
-            "attachment; filename=\"ai-threats.csv\"",
+            attachment(&export_filename("block-list", "csv")),
         ),
     ];
     (headers, csv).into_response()
@@ -2479,10 +2646,10 @@ pub async fn ai_corrections(
             ));
         }
         let headers = [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"ai-corrections.csv\"",
+                attachment(&export_filename("my-corrections", "csv")),
             ),
         ];
         return (headers, csv).into_response();
