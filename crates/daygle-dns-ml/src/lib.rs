@@ -854,12 +854,32 @@ impl AiEngine {
             && settings.monitor_page_discovery
             && settings.enforce_page_discovery
             && settings.page_rule != daygle_dns_core::config::PageRule::Evidence;
+        let now = chrono::Utc::now().timestamp();
+        status["accuracy"] = self
+            .store
+            .finding_outcomes(now)?
+            .accuracy_json(self.outcome_sources_unhealthy(now).as_deref());
         status["enforcement_holds"] = serde_json::json!({
             "global_record_only": settings.mode != daygle_dns_core::config::AiMode::Enforce,
             "binary_starter": backend::is_binary_starter(&self.threat_backend_name()),
             "page_policy": !page_can_enforce,
         });
         Ok(status)
+    }
+
+    /// Why outcomes of the model's findings are not being settled now (see
+    /// [`intel::Intel::outcome_sources_unhealthy`]), or `None`.
+    pub fn outcome_sources_unhealthy(&self, now: i64) -> Option<String> {
+        self.intel.outcome_sources_unhealthy(now)
+    }
+
+    /// The accuracy line for the scheduled report.
+    pub fn accuracy_report_line(&self) -> Result<String> {
+        let now = chrono::Utc::now().timestamp();
+        Ok(self
+            .store
+            .finding_outcomes(now)?
+            .accuracy_line(self.outcome_sources_unhealthy(now).as_deref()))
     }
 
     /// Run the scheduled maintenance step now - judge a candidate whose

@@ -455,6 +455,23 @@ Operator decisions still take effect through the existing override rules.
 `GET /api/ai/authority` reports each source's `confirmed_outcomes` and
 `contradicted_outcomes`.
 
+Outcomes are only settled while every list that settles them is current: threat
+feeds on, and each threat feed and the popular-sites list downloaded within
+the last two days. A stale or missing feed would stop confirmations while
+contradictions kept arriving, and a stale popular list would do the opposite,
+so either would skew the record. While one is not current, nothing is
+settled and the outcomes already settled keep counting, so earned authority
+holds steady. New findings still open, so each prediction keeps the time it
+was made. A finding the AI can already see is wrong (popular or established)
+still stops blocking at once. AI Status says why checking is paused.
+
+**Accuracy.** AI Status shows how often the model's own findings proved right
+over the same 90 days: the share of checked findings a threat feed later
+confirmed, with its 95% range, and how many cannot be checked yet. The
+scheduled DNS report carries the same line. It only measures findings some
+source could settle: a threat no feed ever lists is never counted, so the
+figure describes the checkable findings, not every finding.
+
 AI Status shows why training is waiting, validating or paused, and shows
 each source's current authority, configured ceiling and review progress.
 The last scheduled training outcome survives restart. Passing model

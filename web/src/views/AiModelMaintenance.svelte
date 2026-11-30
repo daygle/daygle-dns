@@ -262,6 +262,23 @@
         {#if status.monitor_page_discovery && readiness.enforcement_holds.page_policy}
           <p class="muted">Page findings are held below enforcement by the current page settings.</p>
         {/if}
+        {#if readiness.accuracy}
+          <p class="muted" style="margin: 6px 0">
+            {#if readiness.accuracy.estimate != null}
+              Accuracy over the last {fmt(readiness.accuracy.window_days)} days:
+              {Math.round(readiness.accuracy.estimate * 100)}% of {fmt(readiness.accuracy.confirmed + readiness.accuracy.contradicted)}
+              checked findings were later confirmed by a threat feed (95% range
+              {Math.round(readiness.accuracy.low * 100)}%–{Math.round(readiness.accuracy.high * 100)}%);
+              {fmt(readiness.accuracy.open)} cannot be checked yet.
+            {:else}
+              None of the AI's own findings could be checked against independent evidence yet
+              ({fmt(readiness.accuracy.open)} waiting).
+            {/if}
+            {#if readiness.accuracy.held}
+              Checking is paused: {readiness.accuracy.held}.
+            {/if}
+          </p>
+        {/if}
         {#if readiness.authority?.length}
           <ul style="padding-left: 18px">
             {#each readiness.authority as decision (decision.source)}
