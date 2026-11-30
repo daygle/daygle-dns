@@ -138,15 +138,6 @@ tr.disabled td:not(:last-child) { opacity: 0.55; }
   overflow-x: auto;
 }
 
-/* The card is also the container the fallback below measures, but only while
-   the document is unmeasured: a containment context makes the browser size and
-   contain every table wrapper on its own, which is work no measured page needs.
-   The moment stacked.js marks <html> the wrapper goes back to being a plain
-   block inside its card, and the fallback cannot fire anyway. */
-html:not(.tables-measured) .table-wrap {
-  container-type: inline-size;
-}
-
 /* A table marked .stacked-rows becomes one labelled block per row when the card
    it sits in is narrower than the table needs, and is a table again when it
    fits. stacked.js decides that by measuring the table itself, so no viewport
@@ -199,50 +190,6 @@ table.stacked-rows.is-stacked td.step { justify-content: flex-start; }
 /* Widths meant for a table cell, not for a row of a block. */
 table.stacked-rows.is-stacked td.nowrap { white-space: normal; }
 table.stacked-rows.is-stacked td.evidence { max-width: none; white-space: normal; overflow: visible; }
-
-/* A fallback for a document whose bundle has not run - a prerendered page, or
-   a bundle that failed to load. Until stacked.js marks <html>, CSS alone gives
-   a card this narrow the block layout, so the first paint is never a table
-   wider than its card. The measured rule above takes over the moment the
-   module runs, and this block does nothing after that.
-
-   It is a copy of the rules above rather than a shared definition because a
-   rule set cannot be reused across a container query, and the copy has to stay
-   deliberately simple: it is the version that runs without JavaScript. */
-@container (max-width: 640px) {
-  html:not(.tables-measured) table.stacked-rows thead { display: none; }
-  html:not(.tables-measured) table.stacked-rows tr {
-    display: block;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--border);
-  }
-  html:not(.tables-measured) table.stacked-rows tr:last-child { border-bottom: none; }
-  html:not(.tables-measured) table.stacked-rows td {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    justify-content: space-between;
-    align-items: baseline;
-    border: none;
-    padding: 3px 0;
-    overflow-wrap: anywhere;
-  }
-  html:not(.tables-measured) table.stacked-rows td > .stack-value { min-inline-size: 0; }
-  html:not(.tables-measured) table.stacked-rows td > .stack-label {
-    display: inline;
-    color: var(--muted);
-    font-size: 0.78rem;
-    font-weight: 600;
-    flex: 0 0 auto;
-  }
-  html:not(.tables-measured) table.stacked-rows td.actions-cell {
-    justify-content: flex-end;
-    padding-top: 6px;
-  }
-  html:not(.tables-measured) table.stacked-rows td.step { justify-content: flex-start; }
-  html:not(.tables-measured) table.stacked-rows td.nowrap { white-space: normal; }
-  html:not(.tables-measured) table.stacked-rows td.evidence { max-width: none; white-space: normal; overflow: visible; }
-}
 
 .card {
   background: var(--panel);

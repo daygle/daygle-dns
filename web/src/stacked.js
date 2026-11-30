@@ -134,9 +134,6 @@ const mutations = new MutationObserver((records) => {
 
 export function autoStackTables() {
   const root = document.getElementById('app') ?? document.body;
-  // From here on the measured rule is the decision; the CSS fallback in
-  // app.css only covers a document whose bundle never ran.
-  document.documentElement.classList.add('tables-measured');
   collect();
   // characterData too: a counter or a resolved device name changes the text of
   // a cell without adding or removing a node, and that can widen it.
