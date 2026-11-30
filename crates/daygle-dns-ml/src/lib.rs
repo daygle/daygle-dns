@@ -483,20 +483,30 @@ impl AiEngine {
             let scanner = scanner.clone();
             let settings_swap = settings_swap.clone();
             let model = shared.model.clone();
+            let install = install_model.clone();
+            let retrainer = shared.retrainer.clone();
+            let learned = learned_shared.clone();
             let logs = logs.clone();
             let last_attempt = std::sync::atomic::AtomicI64::new(0);
             Box::new(move || {
                 let now = chrono::Utc::now().timestamp();
-                if !scanner.scoring_held(now)
+                if !change_left_unfinished(&store, &scanner, now).unwrap_or(false)
                     || now - last_attempt.load(std::sync::atomic::Ordering::Relaxed)
                         < HELD_RECOVERY_RETRY_SECS
                 {
                     return;
                 }
                 last_attempt.store(now, std::sync::atomic::Ordering::Relaxed);
-                if let Err(error) =
-                    recover_held_scoring(&store, &scanner, &settings_swap, &model.load_full(), &logs)
-                {
+                if let Err(error) = recover_held_scoring(
+                    &store,
+                    &scanner,
+                    &settings_swap,
+                    &model,
+                    &install,
+                    &retrainer,
+                    &learned,
+                    &logs,
+                ) {
                     logs.warn(
                         "ai",
                         format!(
@@ -2595,28 +2605,58 @@ fn reconcile_scoring(
     Ok(mismatched_candidate)
 }
 
-/// Bring the scanner out of a scoring change left staged (see
-/// [`Scanner::scoring_held`]) without a restart: put its scoring back to what
-/// the store records as in force, exactly as startup does, re-score every
-/// stored verdict under it, and resume. A scheduled activation still marked
-/// pending is left to startup, which also restores or completes the model
-/// file it names; that case still needs a restart.
+/// What a change that did not finish left behind, for
+/// [`recover_held_scoring`]: the scanner's scoring held staged, an interrupted
+/// model-file rotation, or a scheduled activation still marked pending.
+/// Recovery runs under the scoring-change lock, so any of these it finds
+/// belongs to no change still in progress.
+fn change_left_unfinished(store: &AiStore, scanner: &Scanner, now: i64) -> Result<bool> {
+    Ok(scanner.scoring_held(now)
+        || maintain::rotation_pending(store)?
+        || store.pending_scheduled_activation()?.is_some())
+}
+
+/// Finish what a change that did not complete left behind, without a
+/// restart, by doing what startup does. First an interrupted model-file
+/// rotation has its files put back. Then a scheduled activation still marked
+/// pending has its model file restored or confirmed, and loaded into the
+/// running channels. The scanner's scoring then goes back to what the store
+/// records as in force, every stored verdict is re-scored under it, the
+/// activation's trial and watch bookkeeping is completed, and scanning
+/// resumes. A model that cannot be loaded fails the attempt, which is retried
+/// later as a restart would retry it.
+#[allow(clippy::too_many_arguments)]
 fn recover_held_scoring(
     store: &AiStore,
     scanner: &Scanner,
     settings_swap: &ArcSwap<AiSettings>,
-    live_model: &str,
+    model: &ArcSwap<String>,
+    install: &ModelInstaller,
+    retrainer: &maintain::Retrainer,
+    learned: &Path,
     logs: &LogStore,
 ) -> Result<()> {
-    if let Some(pending) = store.pending_scheduled_activation()? {
-        return Err(DaygleError::Config(format!(
-            "scheduled activation {} is still pending; restart Daygle-DNS to finish or undo it",
-            pending.version
-        )));
+    if maintain::recover_rotation(store, learned)? {
+        logs.warn(
+            "ai",
+            "restored learned model files after an interrupted rotation",
+        );
+        // The channels may hold a model the files no longer match.
+        let live = model.load_full();
+        if !live.trim().is_empty() {
+            install(Path::new(live.as_str()))?;
+        }
     }
-    reconcile_scoring(store, scanner, settings_swap, live_model, logs)?;
+    let activation = recover_scheduled_activation(store, learned, logs)?;
+    if activation.is_some() {
+        install(learned)?;
+    }
+    reconcile_scoring(store, scanner, settings_swap, &model.load_full(), logs)?;
     let settings = settings_swap.load_full();
     let rescored = scanner.rescore_assessments(&settings)?;
+    if let Some(candidate) = &activation {
+        retrainer.complete_recovered_activation(candidate)?;
+    }
     scanner.stage_scoring(false);
     scanner.refresh_snapshot(&settings, chrono::Utc::now().timestamp());
     logs.push(
