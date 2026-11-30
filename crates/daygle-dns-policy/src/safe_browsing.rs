@@ -46,6 +46,23 @@ const MAX_BACKOFF: Duration = Duration::from_secs(24 * 3600);
 const FIND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Most cached full-hash answers kept before the expired ones are dropped.
 const CACHE_CAP: usize = 50_000;
+/// How long after the last successful list update the local lists are still
+/// current enough to say a name is not listed ([`Lookup::Unlisted`]).
+const CURRENT_FOR: Duration = Duration::from_secs(48 * 3600);
+
+/// What the lists say about a name, for a caller that must tell "not listed"
+/// apart from "cannot tell".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// Google lists the name (or a parent) under this threat type.
+    Listed(String),
+    /// The lists are current and do not list it.
+    Unlisted,
+    /// No answer: no API key, no current lists (never downloaded, or no
+    /// successful update for [`CURRENT_FOR`]), or the full-hash request for a
+    /// matching prefix failed.
+    Unknown,
+}
 
 /// One local threat list.
 #[derive(Debug, Clone, Default)]
@@ -97,6 +114,9 @@ pub struct SafeBrowsing {
     full: Mutex<HashMap<[u8; 32], (String, Instant)>>,
     /// Prefixes known to match no threat, until.
     negative: Mutex<HashMap<Vec<u8>, Instant>>,
+    /// When the lists were last updated successfully; `None` before the
+    /// first update or after a reset.
+    updated: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for SafeBrowsing {
@@ -122,6 +142,7 @@ impl SafeBrowsing {
             db: RwLock::default(),
             full: Mutex::default(),
             negative: Mutex::default(),
+            updated: Mutex::default(),
         }
     }
 
@@ -131,10 +152,30 @@ impl SafeBrowsing {
     /// [`FIND_TIMEOUT`]; without an API key, or before the first update,
     /// nothing matches.
     pub async fn check(self: &Arc<Self>, qname: &str) -> Option<String> {
+        match self.lookup(qname).await {
+            Lookup::Listed(threat) => Some(threat),
+            Lookup::Unlisted | Lookup::Unknown => None,
+        }
+    }
+
+    /// Whether the local lists are current: an API key is set and the last
+    /// successful update is less than [`CURRENT_FOR`] old.
+    pub fn current(&self) -> bool {
+        self.configured()
+            && self
+                .updated
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|at| at.elapsed() < CURRENT_FOR)
+    }
+
+    /// Like [`Self::check`], but says when there is no answer
+    /// ([`Lookup::Unknown`]) instead of treating it as not listed.
+    pub async fn lookup(self: &Arc<Self>, qname: &str) -> Lookup {
         self.start();
         let (key, base) = (self.settings)();
         if key.is_empty() {
-            return None;
+            return Lookup::Unknown;
         }
         let hashes: Vec<[u8; 32]> = expressions(qname)
             .iter()
@@ -146,7 +187,7 @@ impl SafeBrowsing {
             for hash in &hashes {
                 if let Some((threat, until)) = full.get(hash) {
                     if *until > now {
-                        return Some(threat.clone());
+                        return Lookup::Listed(threat.clone());
                     }
                 }
             }
@@ -184,7 +225,11 @@ impl SafeBrowsing {
                 .collect()
         };
         if prefixes.is_empty() {
-            return None;
+            return if self.current() {
+                Lookup::Unlisted
+            } else {
+                Lookup::Unknown
+            };
         }
         let request = json!({
             "client": client_info(),
@@ -203,7 +248,7 @@ impl SafeBrowsing {
             "{}/v4/fullHashes:find?key={key}",
             base.trim_end_matches('/')
         );
-        let response = tokio::time::timeout(FIND_TIMEOUT, async {
+        let Some(response) = tokio::time::timeout(FIND_TIMEOUT, async {
             self.client
                 .post(&url)
                 .json(&request)
@@ -218,7 +263,9 @@ impl SafeBrowsing {
         })
         .await
         .ok()
-        .flatten()?;
+        .flatten() else {
+            return Lookup::Unknown;
+        };
         let now = Instant::now();
         let mut found = None;
         {
@@ -253,11 +300,17 @@ impl SafeBrowsing {
                 negative.insert(prefix, now + negative_ttl);
             }
         }
-        found
+        found.map_or(Lookup::Unlisted, Lookup::Listed)
     }
 
-    /// Start the background update loop, once.
-    fn start(self: &Arc<Self>) {
+    /// Whether an API key is set.
+    pub fn configured(&self) -> bool {
+        !(self.settings)().0.is_empty()
+    }
+
+    /// Start the background list updates, once (every lookup starts them
+    /// too). Needs a Tokio runtime context.
+    pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -315,6 +368,7 @@ impl SafeBrowsing {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Fetch list updates and apply them; returns how long to wait before
@@ -381,6 +435,11 @@ impl SafeBrowsing {
             }
         }
         db.reindex();
+        // Current only when every list holds an update: a rejected one was
+        // emptied above, so it would read as listing nothing until it is
+        // fetched whole again.
+        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) =
+            all_updated(&db.lists).then(Instant::now);
         info!(
             lists = db.lists.len(),
             prefixes = db.prefix_count(),
@@ -405,6 +464,12 @@ impl SafeBrowsing {
         }
         response.json().await.map_err(|e| e.to_string())
     }
+}
+
+/// Whether every list holds an applied update (a client state from the
+/// server). A list whose update was rejected has none until fetched again.
+fn all_updated(lists: &[List]) -> bool {
+    !lists.is_empty() && lists.iter().all(|l| !l.state.is_empty())
 }
 
 fn client_info() -> Value {
@@ -539,6 +604,65 @@ mod tests {
         );
         assert_eq!(expressions("example.com"), vec!["example.com/"]);
         assert_eq!(expressions("192.0.2.1"), vec!["192.0.2.1/"]);
+    }
+
+    /// A lookup says "not listed" only from current lists: without a key or
+    /// before the first update there is no answer, and a cached listing is
+    /// a listing.
+    #[tokio::test]
+    async fn lookups_tell_unlisted_from_no_answer() {
+        let key = Arc::new(Mutex::new(String::new()));
+        let sb = Arc::new(SafeBrowsing::new({
+            let key = key.clone();
+            Arc::new(move || {
+                (
+                    key.lock().unwrap().clone(),
+                    "http://127.0.0.1:9".to_string(),
+                )
+            })
+        }));
+        assert_eq!(sb.lookup("evil.example").await, Lookup::Unknown);
+        assert!(!sb.configured());
+        *key.lock().unwrap() = "test-key".to_string();
+        assert!(sb.configured());
+        assert_eq!(
+            sb.lookup("evil.example").await,
+            Lookup::Unknown,
+            "no list update yet"
+        );
+        *sb.updated.lock().unwrap() = Some(Instant::now());
+        assert!(sb.current());
+        assert_eq!(sb.lookup("evil.example").await, Lookup::Unlisted);
+        let hash: [u8; 32] = Sha256::digest(b"evil.example/").into();
+        sb.full.lock().unwrap().insert(
+            hash,
+            (
+                "MALWARE".to_string(),
+                Instant::now() + Duration::from_secs(300),
+            ),
+        );
+        assert_eq!(
+            sb.lookup("www.evil.example").await,
+            Lookup::Listed("MALWARE".to_string())
+        );
+        assert_eq!(sb.check("evil.example").await, Some("MALWARE".to_string()));
+        // Lists too old to trust are no answer either.
+        *sb.updated.lock().unwrap() = Instant::now().checked_sub(CURRENT_FOR);
+        assert!(!sb.current());
+        assert_eq!(sb.lookup("other.example").await, Lookup::Unknown);
+    }
+
+    /// The lists count as current only when every one holds an update: one
+    /// whose update was rejected lists nothing until fetched whole again.
+    #[test]
+    fn lists_are_current_only_when_every_list_updated() {
+        let list = |state: &str| List {
+            state: state.to_string(),
+            ..List::default()
+        };
+        assert!(!all_updated(&[]));
+        assert!(all_updated(&[list("a"), list("b")]));
+        assert!(!all_updated(&[list("a"), list("")]));
     }
 
     #[test]

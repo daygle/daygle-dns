@@ -157,6 +157,9 @@ pub struct Scanner {
     page_model: std::sync::OnceLock<Arc<crate::page_model::PageModel>>,
     /// Registration-date lookups, set once by the engine.
     domain_age: std::sync::OnceLock<Arc<crate::age::DomainAge>>,
+    /// Google Safe Browsing, set once by the server: the same lists the DNS
+    /// side blocks with, used here only to confirm findings.
+    safe_browsing: std::sync::OnceLock<Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>>,
     /// The calibration map in force. `None` (the default, and what a
     /// rollback to no calibration restores) leaves the confidence as the
     /// score the gate compares.
@@ -200,6 +203,7 @@ impl Scanner {
             page_reader: std::sync::OnceLock::new(),
             page_model: std::sync::OnceLock::new(),
             domain_age: std::sync::OnceLock::new(),
+            safe_browsing: std::sync::OnceLock::new(),
             calibration: Arc::new(ArcSwap::from_pointee(None)),
             weights: Arc::new(ArcSwap::from_pointee(SignalWeights::default())),
             classifier_digest: std::sync::OnceLock::new(),
@@ -326,6 +330,15 @@ impl Scanner {
     /// [`crate::age`]).
     pub fn set_domain_age(&self, age: Arc<crate::age::DomainAge>) {
         let _ = self.domain_age.set(age);
+    }
+
+    /// Hand the scanner Google Safe Browsing, to confirm its findings with
+    /// (see [`Self::apply_safe_browsing`]).
+    pub fn set_safe_browsing(
+        &self,
+        safe_browsing: Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>,
+    ) {
+        let _ = self.safe_browsing.set(safe_browsing);
     }
 
     fn log_info(&self, msg: String) {
@@ -896,8 +909,10 @@ impl Scanner {
 
     /// Open an outcome for each new model-only finding and settle the open ones
     /// that independent evidence now decides (see [`crate::store::Outcome`]):
-    /// a threat feed listing the name confirms it, and a popular or
-    /// established name contradicts it. Nothing the model said is evidence
+    /// a threat feed, a confirm-only list, a registry takedown or Google Safe
+    /// Browsing listing the name confirms it, and a popular or established
+    /// name contradicts it (ahead of a confirm-only list or Safe Browsing).
+    /// Nothing the model said is evidence
     /// here. With no feeds loaded nothing can be confirmed, and with no
     /// popular list only establishment can contradict.
     ///
@@ -915,16 +930,31 @@ impl Scanner {
         // otherwise one kind of outcome stops arriving and the record skews.
         // Findings still open, so the time of each prediction is kept, and a
         // block the AI can see is wrong is still released.
-        let held = match self.intel.get() {
-            Some(intel) => intel.outcome_sources_unhealthy(now),
-            None => Some("no threat feeds are configured".to_string()),
-        };
+        let held = self.outcomes_held(now);
         // Asked of the feeds themselves: the verdict's listing note is not
         // written with network evidence off.
+        // A name a confirm-only list already lists is no prediction either,
+        // unless it is popular or established: that contradicts it, as it
+        // would after opening, and a confirm-only list must not hide it.
+        let mut confirm_listed = HashSet::new();
+        if let Some(index) = intel.as_ref() {
+            for domain in self.store.unopened_finding_domains()? {
+                if index.confirmation(&domain).is_some()
+                    && !index.is_popular(&domain)
+                    && !self
+                        .store
+                        .sighting(&domain)?
+                        .is_some_and(|seen| seen.established())
+                {
+                    confirm_listed.insert(domain);
+                }
+            }
+        }
         self.store.open_finding_outcomes(&|domain| {
-            intel
-                .as_ref()
-                .is_some_and(|index| index.attribution(domain).is_some())
+            confirm_listed.contains(domain)
+                || intel
+                    .as_ref()
+                    .is_some_and(|index| index.attribution(domain).is_some())
         })?;
         self.store.prune_finding_outcomes(now)?;
         let mut stage = OutcomeStage {
@@ -951,6 +981,13 @@ impl Scanner {
                 Some((
                     crate::store::Outcome::Contradicted,
                     "established on this network".to_string(),
+                ))
+            } else if let Some(found) = intel.as_ref().and_then(|i| i.confirmation(&domain)) {
+                // Only after the contradictions: a confirm-only list never
+                // overrules a popular or established name.
+                Some((
+                    crate::store::Outcome::Confirmed,
+                    format!("{} lists {}", found.feed.source, found.listed_name),
                 ))
             } else {
                 None
@@ -992,7 +1029,138 @@ impl Scanner {
             stage.confirmed +=
                 self.apply_registry_statuses(&statuses, &active_at, held.is_some(), now)?;
         }
+        // So does Google Safe Browsing listing it after a check saw it
+        // unlisted (see [`Self::apply_safe_browsing`]).
+        if let Some(safe_browsing) = self.safe_browsing.get() {
+            stage.confirmed +=
+                self.safe_browsing_stage(safe_browsing, intel.as_deref(), &held, now)?;
+        }
         Ok(stage)
+    }
+
+    /// Why outcomes are not settled now, or `None`: a threat feed, a
+    /// confirm-only list or the popular list is not current (see
+    /// [`crate::intel::Intel::outcome_sources_unhealthy`]), or Google Safe
+    /// Browsing has a key but its lists are not current, which would stop
+    /// its confirmations while contradictions keep arriving.
+    pub(crate) fn outcomes_held(&self, now: i64) -> Option<String> {
+        let held = match self.intel.get() {
+            Some(intel) => intel.outcome_sources_unhealthy(now),
+            None => Some("no threat feeds are configured".to_string()),
+        };
+        held.or_else(|| {
+            let safe_browsing = self.safe_browsing.get()?;
+            (safe_browsing.configured() && !safe_browsing.current()).then(|| {
+                "Google Safe Browsing's lists are not current (not downloaded yet, or not updated for two days or more)"
+                    .to_string()
+            })
+        })
+    }
+
+    /// Check the findings due a Safe Browsing check against Google's lists.
+    /// A name the popular list or this network contradicts is left to that
+    /// (it is settled as contradicted above, and a listing must not overrule
+    /// it). Needs a Tokio runtime to wait on; without one it checks nothing.
+    fn safe_browsing_stage(
+        &self,
+        safe_browsing: &Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>,
+        intel: Option<&crate::intel::IntelIndex>,
+        held: &Option<String>,
+        now: i64,
+    ) -> Result<usize> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(0);
+        };
+        // Download the lists even when no DNS group uses them yet.
+        {
+            let _entered = runtime.enter();
+            safe_browsing.start();
+        }
+        let mut due = Vec::new();
+        for (domain, clear_at) in self
+            .store
+            .safe_browsing_candidates(now, SAFE_BROWSING_PER_SCAN)?
+        {
+            let contradicted = intel.is_some_and(|i| i.is_popular(&domain))
+                || self
+                    .store
+                    .sighting(&domain)?
+                    .is_some_and(|seen| seen.established());
+            if !contradicted {
+                due.push((domain, clear_at));
+            }
+        }
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let clear_at: HashMap<String, i64> = due.iter().cloned().collect();
+        let safe_browsing = Arc::clone(safe_browsing);
+        let results = runtime.block_on(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (domain, _) in due {
+                let safe_browsing = Arc::clone(&safe_browsing);
+                set.spawn(async move {
+                    let found = safe_browsing.lookup(&domain).await;
+                    (domain, found)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(done) = set.join_next().await {
+                if let Ok(row) = done {
+                    out.push(row);
+                }
+            }
+            out
+        });
+        self.apply_safe_browsing(&results, &clear_at, held.is_some(), now)
+    }
+
+    /// Settle open findings on what Google Safe Browsing said: a listing
+    /// confirms a finding only when an earlier check saw the name unlisted
+    /// (`clear_at`, the first time it was), so Google listed it after the AI
+    /// flagged it. A name already listed at its first check is set aside as
+    /// no prediction. No answer ([`Lookup::Unknown`]: no key, lists not
+    /// current, a failed request) records nothing, so the check is tried
+    /// again next scan. While outcomes are `held`, a listing is recorded as
+    /// checked and settles on a later check. Returns how many were confirmed.
+    ///
+    /// [`Lookup::Unknown`]: daygle_dns_policy::safe_browsing::Lookup::Unknown
+    pub(crate) fn apply_safe_browsing(
+        &self,
+        results: &[(String, daygle_dns_policy::safe_browsing::Lookup)],
+        clear_at: &HashMap<String, i64>,
+        held: bool,
+        now: i64,
+    ) -> Result<usize> {
+        use daygle_dns_policy::safe_browsing::Lookup;
+        let mut confirmed = 0;
+        for (domain, found) in results {
+            match found {
+                Lookup::Unknown => {}
+                Lookup::Unlisted => self.store.record_safe_browsing_check(domain, now, true)?,
+                Lookup::Listed(threat) => {
+                    self.store.record_safe_browsing_check(domain, now, false)?;
+                    let threat = safe_browsing_threat(threat);
+                    if clear_at.get(domain).copied().unwrap_or(0) == 0 {
+                        self.store.exclude_finding_outcome(
+                            domain,
+                            &format!(
+                                "Google Safe Browsing already listed it ({threat}) when first checked"
+                            ),
+                        )?;
+                    } else if !held
+                        && self.store.decide_finding_outcome(
+                            domain,
+                            crate::store::Outcome::Confirmed,
+                            &format!("Google Safe Browsing lists it ({threat})"),
+                        )?
+                    {
+                        confirmed += 1;
+                    }
+                }
+            }
+        }
+        Ok(confirmed)
     }
 
     /// Settle open findings on what their registries said
@@ -1957,7 +2125,7 @@ impl Scanner {
             (
                 "AI accuracy has fallen".to_string(),
                 format!(
-                    "Of {} of its own findings checked against threat feeds and registry takedowns in the \
+                    "Of {} of its own findings checked against independent evidence (threat feeds, registry takedowns, Google Safe Browsing) in the \
                      last {} days, only {:.0}% were confirmed (95% range {:.0}%-{:.0}%), and {} were \
                      contradicted. Its blocking authority is taken away automatically when contradictions \
                      pass the limit. Review its recent findings under AI -> Threats and its record under \
@@ -2168,6 +2336,19 @@ const MONITOR_SINCE_KEY: &str = "model_monitor_since";
 /// Most open findings checked for an outcome per cycle, oldest first.
 const OUTCOME_BATCH: u32 = 2_000;
 
+/// Findings checked against Google Safe Browsing per scan, at most.
+const SAFE_BROWSING_PER_SCAN: u32 = 256;
+
+/// A Safe Browsing threat type as the console words it.
+fn safe_browsing_threat(threat: &str) -> &'static str {
+    match threat {
+        "SOCIAL_ENGINEERING" => "phishing",
+        "UNWANTED_SOFTWARE" => "unwanted software",
+        "POTENTIALLY_HARMFUL_APPLICATION" => "harmful apps",
+        _ => "malware",
+    }
+}
+
 /// How long scoring may stay staged before it counts as held (see
 /// [`Scanner::scoring_held`]): far longer than re-scoring stored verdicts takes.
 const SCORING_HELD_SECS: i64 = 600;
@@ -2359,6 +2540,255 @@ mod tests {
             (1, 0, 1),
             "the held-at-first-check domain is excluded, the held one still open"
         );
+    }
+
+    /// Google Safe Browsing confirms a finding only when an earlier check saw
+    /// it unlisted. A name already listed at its first check is no
+    /// prediction, no answer records nothing, and while outcomes are held a
+    /// listing waits.
+    #[test]
+    fn safe_browsing_confirms_only_a_domain_first_seen_unlisted() {
+        use daygle_dns_policy::safe_browsing::Lookup;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        for domain in [
+            "listed-later.example",
+            "already-listed.example",
+            "waiting.example",
+            "unanswered.example",
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        store.open_finding_outcomes(&|_| false).unwrap();
+        let now = Utc::now().timestamp();
+        let check = |now: i64, results: Vec<(&str, Lookup)>, held: bool| {
+            let due: HashMap<String, i64> = store
+                .safe_browsing_candidates(now, 16)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let results: Vec<_> = results
+                .into_iter()
+                .filter(|(domain, _)| due.contains_key(*domain))
+                .map(|(domain, found)| (domain.to_string(), found))
+                .collect();
+            scanner
+                .apply_safe_browsing(&results, &due, held, now)
+                .unwrap()
+        };
+        let listed = || Lookup::Listed("SOCIAL_ENGINEERING".to_string());
+
+        // First check: two unlisted, one already listed, one unanswered.
+        assert_eq!(
+            check(
+                now,
+                vec![
+                    ("listed-later.example", Lookup::Unlisted),
+                    ("already-listed.example", listed()),
+                    ("waiting.example", Lookup::Unlisted),
+                    ("unanswered.example", Lookup::Unknown),
+                ],
+                false,
+            ),
+            0
+        );
+        // Checked domains wait before the next check; the unanswered one is
+        // tried again at once.
+        assert_eq!(
+            store.safe_browsing_candidates(now, 16).unwrap(),
+            vec![("unanswered.example".to_string(), 0)]
+        );
+        // A first answer that lists it is no prediction either.
+        let later = now + crate::store::SAFE_BROWSING_RECHECK_SECS;
+        assert_eq!(
+            check(later, vec![("unanswered.example", listed())], false),
+            0
+        );
+
+        // Later both unlisted domains are listed, but outcomes are held for
+        // one of the two checks.
+        assert_eq!(
+            check(later, vec![("listed-later.example", listed())], false),
+            1
+        );
+        assert_eq!(check(later, vec![("waiting.example", listed())], true), 0);
+        let counts = store.finding_outcomes(later).unwrap();
+        assert_eq!(
+            (counts.confirmed, counts.contradicted, counts.open),
+            (1, 0, 1),
+            "the listed-at-first-check domains are excluded, the held one still open"
+        );
+        // The held one settles on its next check.
+        let again = later + crate::store::SAFE_BROWSING_RECHECK_SECS;
+        assert_eq!(check(again, vec![("waiting.example", listed())], false), 1);
+    }
+
+    /// A confirm-only list settles findings like a threat feed (a name it
+    /// listed before the finding is no prediction, one it lists later
+    /// confirms), but never ahead of a contradiction, and nothing that blocks
+    /// or trains can see its names.
+    #[test]
+    fn a_confirm_only_list_confirms_but_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        let now = Utc::now().timestamp();
+        download_every_list(&store, &[]);
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|n| n.to_string()).collect()
+        };
+        store
+            .replace_intel("certpl", &set(&["*.early.example", "*.famous.example"]))
+            .unwrap();
+        store
+            .replace_intel(
+                crate::intel::POPULAR.id,
+                &set(&["popular-placeholder.example", "famous.example"]),
+            )
+            .unwrap();
+        for domain in [
+            "early.example",
+            "later.example",
+            "famous.example",
+            "plain.example",
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
+        let cfg = AiSettings::default();
+        let stage = scanner.outcome_stage(&cfg, now).unwrap();
+        assert!(stage.held.is_none(), "{stage:?}");
+        // The early one was listed when flagged; famous is contradicted.
+        assert_eq!((stage.confirmed, stage.contradicted), (0, 1), "{stage:?}");
+        assert_eq!(store.finding_outcomes(now).unwrap().open, 2);
+
+        // Both lists add names after the findings were flagged.
+        store
+            .replace_intel("certpl", &set(&["*.early.example", "*.later.example"]))
+            .unwrap();
+        store
+            .replace_intel("hagezi_tif_mini", &set(&["*.famous.example"]))
+            .unwrap();
+        let intel = scanner.intel.get().unwrap();
+        intel.reload();
+        let stage = scanner.outcome_stage(&cfg, now).unwrap();
+        assert_eq!((stage.confirmed, stage.contradicted), (1, 0), "{stage:?}");
+        let counts = store.finding_outcomes(now).unwrap();
+        assert_eq!(
+            (counts.confirmed, counts.contradicted, counts.open),
+            (1, 1, 1)
+        );
+
+        // Nothing that blocks, labels or trains sees a confirm-only name.
+        let index = intel.index();
+        for name in ["later.example", "sub.later.example"] {
+            assert_eq!(
+                index.confirmation(name).map(|found| found.feed.id),
+                Some("certpl")
+            );
+            assert!(index.attribution(name).is_none(), "{name}");
+            assert!(index.feed_for(name).is_none(), "{name}");
+            assert!(index.label_for(name).is_none(), "{name}");
+        }
+        let (training, probe) = index.sample(|_| true);
+        assert!(!training
+            .iter()
+            .chain(&probe)
+            .any(|(_, name)| name.contains("later.example")));
+    }
+
+    /// With a Safe Browsing key set, outcomes wait until its lists are
+    /// current, as they wait for every other list that settles them.
+    #[test]
+    fn outcomes_wait_for_current_safe_browsing_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        download_every_list(&store, &[]);
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
+        let now = Utc::now().timestamp();
+        let key = Arc::new(std::sync::Mutex::new(String::new()));
+        scanner.set_safe_browsing(Arc::new(
+            daygle_dns_policy::safe_browsing::SafeBrowsing::new({
+                let key = key.clone();
+                Arc::new(move || {
+                    (
+                        key.lock().unwrap().clone(),
+                        "http://127.0.0.1:9".to_string(),
+                    )
+                })
+            }),
+        ));
+        assert_eq!(
+            scanner.outcomes_held(now),
+            None,
+            "no key, nothing to wait for"
+        );
+        *key.lock().unwrap() = "test-key".to_string();
+        assert!(scanner
+            .outcomes_held(now)
+            .is_some_and(|why| why.contains("Google Safe Browsing")));
     }
 
     /// A new hostname under a popular or established site whose page passes
@@ -2720,6 +3150,16 @@ mod tests {
             .collect();
         for feed in crate::intel::INTEL_FEEDS {
             store.replace_intel(feed.id, &entries).unwrap();
+        }
+        for list in crate::intel::CONFIRM_LISTS {
+            store
+                .replace_intel(
+                    list.id,
+                    &["*.confirm-placeholder.example".to_string()]
+                        .into_iter()
+                        .collect(),
+                )
+                .unwrap();
         }
         store
             .replace_intel(

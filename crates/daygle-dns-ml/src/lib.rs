@@ -771,6 +771,16 @@ impl AiEngine {
         self.domain_age.set_bootstrap(url);
     }
 
+    /// Confirm the AI's own findings with Google Safe Browsing: the server's
+    /// one copy of the lists, which does nothing until
+    /// `policy.safe_browsing_key` is set. Set once, at startup.
+    pub fn set_safe_browsing(
+        &self,
+        safe_browsing: Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>,
+    ) {
+        self.scanner.set_safe_browsing(safe_browsing);
+    }
+
     /// The threat feed listing `domain` (as the AI uses the feeds now).
     pub fn threat_feed_for(&self, domain: &str) -> Option<&'static intel::IntelFeed> {
         self.intel.index().feed_for(domain)
@@ -899,9 +909,10 @@ impl AiEngine {
     }
 
     /// Why outcomes of the model's findings are not being settled now (see
-    /// [`intel::Intel::outcome_sources_unhealthy`]), or `None`.
+    /// [`intel::Intel::outcome_sources_unhealthy`]; also while Google Safe
+    /// Browsing has a key but no current lists), or `None`.
     pub fn outcome_sources_unhealthy(&self, now: i64) -> Option<String> {
-        self.intel.outcome_sources_unhealthy(now)
+        self.scanner.outcomes_held(now)
     }
 
     /// The accuracy line for the scheduled report.

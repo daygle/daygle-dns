@@ -145,7 +145,9 @@
         <li><strong>Use Threat Feeds:</strong> downloads public lists of known
           malware, phishing and scam domains, and of the most popular sites
           (your traffic is never sent). They help the AI learn and test new
-          models.</li>
+          models. Lists marked <em>Confirms findings only</em> never block or
+          train: they only confirm the AI's own findings after the fact, as
+          Google Safe Browsing does once its key is set.</li>
         <li><strong>Check Threats Against Evidence:</strong>
           <ul>
             <li>A domain on a threat feed is confirmed and can block.</li>
@@ -171,7 +173,7 @@
           {#each status.threat_feed_status as feed (feed.id)}
             <tr>
               <td><span class="stack-label">List</span>{feed.source}</td>
-              <td><span class="stack-label">Label</span>{titleCase(feed.label)}</td>
+              <td><span class="stack-label">Label</span>{#if feed.confirm_only}<span class="muted">Confirms findings only</span>{:else}{titleCase(feed.label)}{/if}</td>
               <td class="num"><span class="stack-label">Names</span>{feed.entries ? fmt(feed.entries) : '-'}</td>
               <td><span class="stack-label">Updated</span><span class="stack-value">
                 {#if feed.updated_at}{formatDateTime(feed.updated_at * 1000)}{:else}<span class="muted">Not yet</span>{/if}
