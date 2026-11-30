@@ -160,7 +160,7 @@
     <p class="muted">Nothing is set up that could block this domain for this device.</p>
   {:else}
     <div class="table-wrap">
-      <table class="stacked-rows">
+      <table class="checks stacked-rows">
         <thead><tr><th>Check</th><th>Result</th><th>Details</th></tr></thead>
         <tbody>
           {#each result.checks as check, i (i)}
@@ -213,6 +213,14 @@
   .ask label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 160px; }
   .ask button { flex: 0 0 auto; }
   .error { color: var(--danger); }
+  /* The Details column holds the sentence explaining a check. Left to shrink,
+     a phone card squeezes it to about 130px and every row becomes five lines
+     of three words - while the table still "fits", because text that wraps
+     never overflows and the measured rule sees no reason to stack it. Saying
+     how wide the column has to be makes the table wider than that card, so
+     it stacks there and stays a table wherever the card can hold it. Only
+     while it is a table: a block row keeps its own width. */
+  .checks:not(.is-stacked) td:last-child { min-width: 240px; }
   .verdict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--ok); border-radius: 8px; margin-bottom: 14px; }
   .verdict.blocked { border-color: var(--danger); }
   .verdict .small { flex-basis: 100%; }
