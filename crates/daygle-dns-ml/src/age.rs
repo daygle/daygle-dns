@@ -27,7 +27,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use daygle_dns_core::config::AiSettings;
 use daygle_dns_core::error::Result;
-use daygle_dns_policy::rdap::RegistrationDates;
+use daygle_dns_policy::rdap::{RegistrationDates, RegistryStatus};
 
 use crate::evidence::LISTED_CONFIDENCE;
 use crate::store::AiStore;
@@ -123,6 +123,50 @@ impl DomainAge {
             }
         }
         Ok(changed)
+    }
+}
+
+impl DomainAge {
+    /// Ask each finding's registry what it says about the domain now, for the
+    /// outcome stage (see [`crate::scanner`]). Keyed by the finding's name;
+    /// the registry is asked about its registered domain. A finding with no
+    /// answer (no RDAP server, a failed lookup, busy slots, a name with no
+    /// registered domain) is returned with `None`. Off with `ai.domain_age`,
+    /// the same switch that allows registration-date lookups, since each one
+    /// tells the TLD's registry which domain was asked about. Needs a Tokio
+    /// runtime to wait on; without one it asks nothing.
+    pub fn registry_statuses(
+        &self,
+        cfg: &AiSettings,
+        domains: Vec<String>,
+    ) -> Vec<(String, Option<RegistryStatus>)> {
+        if !cfg.domain_age || domains.is_empty() {
+            return Vec::new();
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Vec::new();
+        };
+        let dates = Arc::new(self.dates.load_full());
+        runtime.block_on(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for domain in domains {
+                let dates = Arc::clone(&dates);
+                set.spawn(async move {
+                    let status = match psl::domain_str(&domain) {
+                        Some(registered) => dates.registry_status(registered).await,
+                        None => None,
+                    };
+                    (domain, status)
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(done) = set.join_next().await {
+                if let Ok(row) = done {
+                    out.push(row);
+                }
+            }
+            out
+        })
     }
 }
 

@@ -7,7 +7,9 @@
 //!
 //! * **confirmed** - a threat feed lists the name (or covers it with a
 //!   wildcard) after the model flagged it. The feed did not list it at flag
-//!   time, so the model found it first.
+//!   time, so the model found it first. Or its registry or registrar takes
+//!   the domain down (puts it on hold) after a registry check saw it active,
+//!   with `ai.domain_age` allowing those lookups.
 //! * **contradicted** - the name turned out to be a popular site, or became
 //!   established on this network (used on many days by several clients).
 //!
@@ -48,9 +50,31 @@ CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
 /// not a prediction, and never counted.
 const EXCLUDED: &str = "excluded";
 
-pub(super) fn upgrade(_conn: &Connection) -> rusqlite::Result<()> {
+/// Add the registry-check columns a table from before them lacks:
+/// `registry_checked_at` (when the registry was last asked about the
+/// finding's domain) and `registry_active_at` (when it was first seen
+/// registered and not on hold; 0 when never).
+pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
+    for column in ["registry_checked_at", "registry_active_at"] {
+        let has: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_finding_outcomes') WHERE name = ?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE ai_finding_outcomes ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                ),
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
+
+/// How long after one registry check a finding's domain is asked about again.
+pub const REGISTRY_RECHECK_SECS: i64 = 86_400;
 
 /// What settled one finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +150,7 @@ impl OutcomeCounts {
         let days = OUTCOME_WINDOW_SECS / 86_400;
         let mut line = match self.accuracy() {
             Some((estimate, low, high)) => format!(
-                "AI accuracy (last {days} days): {:.0}% of {} checked findings confirmed by a threat feed \
+                "AI accuracy (last {days} days): {:.0}% of {} checked findings confirmed by a threat feed or a registry takedown \
                  (95% range {:.0}%-{:.0}%), {} contradicted, {} not yet checkable.",
                 estimate * 100.0,
                 self.decided(),
@@ -257,6 +281,57 @@ impl AiStore {
 
     /// Drop open findings nothing settled in time, and decided ones past the
     /// window, so the table stays bounded.
+    /// Open findings whose domain is due a registry check, with when it was
+    /// first seen active (0: never), checked longest ago first. Findings an
+    /// operator reviewed are left to the review.
+    pub(crate) fn registry_check_candidates(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.domain, f.registry_active_at FROM ai_finding_outcomes f
+             WHERE f.outcome = '' AND f.registry_checked_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)
+             ORDER BY f.registry_checked_at, f.flagged_at, f.domain LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now - REGISTRY_RECHECK_SECS, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Record a registry check of `domain`'s finding: `active` when the
+    /// registry had it registered and not on hold, which keeps the first time
+    /// that was seen.
+    pub(crate) fn record_registry_check(&self, domain: &str, now: i64, active: bool) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ai_finding_outcomes SET registry_checked_at = ?2,
+                 registry_active_at = CASE WHEN ?3 AND registry_active_at = 0 THEN ?2
+                                           ELSE registry_active_at END
+             WHERE domain = ?1",
+            params![domain, now, active],
+        )?;
+        Ok(())
+    }
+
+    /// Set an open finding aside for good, never counted: `why` says what
+    /// made it no prediction.
+    pub(crate) fn exclude_finding_outcome(&self, domain: &str, why: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE ai_finding_outcomes SET outcome = ?2, decided_at = ?3, detail = ?4
+             WHERE domain = ?1 AND outcome = ''",
+            params![domain, EXCLUDED, now_epoch(), why],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub(crate) fn prune_finding_outcomes(&self, now: i64) -> Result<usize> {
         let conn = self.lock()?;
         let pruned = conn.execute(
@@ -382,6 +457,35 @@ mod tests {
         let line = few.accuracy_line(Some("URLhaus has not updated for two days or more"));
         assert!(line.contains("90% of 10 checked findings"), "{line}");
         assert!(line.contains("Checking is paused"), "{line}");
+    }
+
+    /// A database from before the registry columns gains them on open, with
+    /// its findings kept and never yet checked.
+    #[test]
+    fn an_older_outcome_table_gains_the_registry_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ai_finding_outcomes (
+                     domain TEXT PRIMARY KEY, category TEXT NOT NULL,
+                     flagged_at INTEGER NOT NULL, outcome TEXT NOT NULL DEFAULT '',
+                     decided_at INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '',
+                     checked_at INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO ai_finding_outcomes (domain, category, flagged_at)
+                     VALUES ('old.example', 'phishing', 1);",
+            )
+            .unwrap();
+        }
+        let store = AiStore::open(&path).unwrap();
+        assert_eq!(
+            store.registry_check_candidates(now_epoch(), 10).unwrap(),
+            vec![("old.example".to_string(), 0)]
+        );
+        // Opening again is a no-op.
+        drop(store);
+        AiStore::open(&path).unwrap();
     }
 
     #[test]

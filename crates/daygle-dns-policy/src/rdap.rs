@@ -49,6 +49,19 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// TLD -> RDAP base URL, from the bootstrap file.
 type Bootstrap = HashMap<String, String>;
 
+/// What a domain's registry says about it now (its RDAP `status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryStatus {
+    /// Registered and not on hold.
+    Active,
+    /// Put on hold by the registry (`server hold`) or the registrar
+    /// (`client hold`): taken out of the DNS, which is how registries and
+    /// registrars take down abusive domains. Holds that are part of a
+    /// domain's normal expiry (`redemption period`, `pending delete`) are not
+    /// takedowns and read as [`Self::Active`]. Holds the named status.
+    Suspended(String),
+}
+
 /// Registration dates of registered domains, filled in the background.
 pub struct RegistrationDates {
     client: reqwest::Client,
@@ -119,6 +132,15 @@ impl RegistrationDates {
             .flatten()
     }
 
+    /// What `domain`'s registry says about it now: looked up fresh, never
+    /// cached, so a takedown is seen as soon as the registry publishes it.
+    /// `None` when the TLD has no RDAP server, the lookup failed, the domain
+    /// is not registered, or all lookup slots are busy.
+    pub async fn registry_status(self: &Arc<Self>, domain: &str) -> Option<RegistryStatus> {
+        let _permit = self.permits.try_acquire().ok()?;
+        registry_status_of(&self.fetch(domain).await?)
+    }
+
     /// Whether a domain registered at `date` is newly registered now.
     pub fn is_new(date: DateTime<Utc>) -> bool {
         Utc::now()
@@ -128,6 +150,12 @@ impl RegistrationDates {
     }
 
     async fn look_up(&self, domain: &str) -> Option<DateTime<Utc>> {
+        registration_date(&self.fetch(domain).await?)
+    }
+
+    /// `domain`'s RDAP domain object, from the registry the bootstrap file
+    /// names for its TLD.
+    async fn fetch(&self, domain: &str) -> Option<serde_json::Value> {
         // The name comes from a client's query and goes into a URL.
         if !is_host_name(domain) {
             return None;
@@ -147,7 +175,7 @@ impl RegistrationDates {
                 return None;
             }
         };
-        registration_date(&read_json(response).await?)
+        read_json(response).await
     }
 
     /// The bootstrap table, fetched when missing or a day old. A failed
@@ -249,6 +277,42 @@ fn parse_bootstrap(body: &serde_json::Value) -> Option<Bootstrap> {
     Some(table)
 }
 
+/// The registry's status of an RDAP domain object (RFC 9083 section 4.6; the
+/// values are RFC 8056's, written with spaces, though some servers send EPP's
+/// camel case). A missing status list reads as active: the object exists.
+fn registry_status_of(body: &serde_json::Value) -> Option<RegistryStatus> {
+    let statuses: Vec<String> = body
+        .get("status")
+        .and_then(|s| s.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .map(|v| v.to_ascii_lowercase().replace([' ', '_', '-'], ""))
+                .collect()
+        })
+        .unwrap_or_default();
+    let expiring = statuses.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "redemptionperiod" | "pendingdelete" | "pendingrestore"
+        )
+    });
+    let hold = statuses
+        .iter()
+        .find(|s| matches!(s.as_str(), "serverhold" | "clienthold"));
+    Some(match hold {
+        Some(hold) if !expiring => RegistryStatus::Suspended(
+            if hold == "serverhold" {
+                "server hold"
+            } else {
+                "client hold"
+            }
+            .to_string(),
+        ),
+        _ => RegistryStatus::Active,
+    })
+}
+
 /// The `registration` event's date of an RDAP domain object.
 fn registration_date(body: &serde_json::Value) -> Option<DateTime<Utc>> {
     body.get("events")?
@@ -323,6 +387,33 @@ mod tests {
         assert_eq!(table["net"], "https://rdap.example/");
         assert_eq!(table["org"], "https://rdap.org.example/v1/");
         assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn a_hold_reads_as_a_takedown_unless_the_domain_is_expiring() {
+        assert_eq!(
+            registry_status_of(&json!({"status": ["active"]})),
+            Some(RegistryStatus::Active)
+        );
+        assert_eq!(registry_status_of(&json!({})), Some(RegistryStatus::Active));
+        assert_eq!(
+            registry_status_of(&json!({"status": ["server hold", "client transfer prohibited"]})),
+            Some(RegistryStatus::Suspended("server hold".to_string()))
+        );
+        // EPP's camel case, as some servers send it.
+        assert_eq!(
+            registry_status_of(&json!({"status": ["clientHold"]})),
+            Some(RegistryStatus::Suspended("client hold".to_string()))
+        );
+        // A lapsed registration is held on its way out: not a takedown.
+        assert_eq!(
+            registry_status_of(&json!({"status": ["client hold", "redemption period"]})),
+            Some(RegistryStatus::Active)
+        );
+        assert_eq!(
+            registry_status_of(&json!({"status": ["server hold", "pending delete"]})),
+            Some(RegistryStatus::Active)
+        );
     }
 
     #[test]

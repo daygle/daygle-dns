@@ -45,7 +45,7 @@ pub use evidence::{
     client_tag, FeedState, Sighting, AGE_RETRY_SECS, ESTABLISHED_CLIENTS, ESTABLISHED_DAYS,
     PAGE_TEXT_CHARS,
 };
-pub use outcome::{Outcome, OutcomeCounts, OUTCOME_WINDOW_SECS};
+pub use outcome::{Outcome, OutcomeCounts, OUTCOME_WINDOW_SECS, REGISTRY_RECHECK_SECS};
 pub use threshold::{NewThresholdTrial, ThresholdTrial, ThresholdVerifiedDomain};
 
 /// Filters shared by the paginated verdict and threat lists.
