@@ -133,10 +133,17 @@ td.num button { padding: 4px 9px; }
 /* A disabled row is dimmed, but its actions (last column) stay readable. */
 tr.disabled td:not(:last-child) { opacity: 0.55; }
 
-/* Scrolls a wide table inside its card instead of the page. The card is also
-   the container the fallback below measures. */
+/* Scrolls a wide table inside its card instead of the page. */
 .table-wrap {
   overflow-x: auto;
+}
+
+/* The card is also the container the fallback below measures, but only while
+   the document is unmeasured: a containment context makes the browser size and
+   contain every table wrapper on its own, which is work no measured page needs.
+   The moment stacked.js marks <html> the wrapper goes back to being a plain
+   block inside its card, and the fallback cannot fire anyway. */
+html:not(.tables-measured) .table-wrap {
   container-type: inline-size;
 }
 
