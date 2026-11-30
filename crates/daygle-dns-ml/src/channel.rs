@@ -29,7 +29,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use daygle_dns_core::config::{AiSettings, FusionMode, LabelRole};
+use daygle_dns_core::config::{AiSettings, FusionMode, LabelRole, THREAT_FAMILIES};
 
 use crate::backend::{Channel, ClassificationInput, DomainClassifier, Severity, Verdict};
 use crate::learn::BENIGN_LABEL;
@@ -100,7 +100,7 @@ impl DomainClassifier for ChannelBackend {
             Channel::Content => Some(Verdict {
                 severity: Severity::Info,
                 threat_score: None,
-                ..verdict
+                ..self.content_category(input, verdict)
             }),
             Channel::Threat => {
                 // Settings are always present for this channel; no settings
@@ -243,6 +243,24 @@ impl ChannelBackend {
         input: &ClassificationInput,
         settings: &AiSettings,
     ) -> Option<ParentReading> {
+        // Any label outside the block list is an ordinary site.
+        self.ordinary_parent(input, |label| {
+            if self.binary {
+                label == BENIGN_LABEL
+            } else {
+                label == BENIGN_LABEL || !settings.is_auto_block_category(label)
+            }
+        })
+    }
+
+    /// `input`'s registered domain as the model reads it, when `input` is a
+    /// subdomain and the reading is an `ordinary` label held with at least
+    /// [`PARENT_CLEAR_FLOOR`].
+    fn ordinary_parent(
+        &self,
+        input: &ClassificationInput,
+        ordinary: impl Fn(&str) -> bool,
+    ) -> Option<ParentReading> {
         let name = input
             .domain
             .trim()
@@ -255,17 +273,53 @@ impl ChannelBackend {
         let reading = self
             .inner
             .classify(&ClassificationInput::domain_only(parent.to_string()))?;
-        // Any label outside the block list is an ordinary site.
-        let ordinary = if self.binary {
-            reading.category == BENIGN_LABEL
-        } else {
-            reading.category == BENIGN_LABEL || !settings.is_auto_block_category(&reading.category)
-        };
-        (ordinary && reading.confidence >= PARENT_CLEAR_FLOOR).then(|| ParentReading {
-            domain: parent.to_string(),
-            category: reading.category,
-            confidence: reading.confidence,
+        (ordinary(&reading.category) && reading.confidence >= PARENT_CLEAR_FLOOR).then(|| {
+            ParentReading {
+                domain: parent.to_string(),
+                category: reading.category,
+                confidence: reading.confidence,
+            }
         })
+    }
+}
+
+impl ChannelBackend {
+    /// The category of a content verdict. A harm label on a subdomain whose
+    /// registered domain reads as an ordinary site is the name's added
+    /// labels talking (`storage.live.com` read as phishing at 54% while
+    /// `live.com` is email at 99%): the threat channel disputes that
+    /// reading, and the subdomain takes its registered domain's category
+    /// here, so the Classifications tab and per-group category blocking do
+    /// not call an ordinary service phishing.
+    fn content_category(&self, input: &ClassificationInput, verdict: Verdict) -> Verdict {
+        if !THREAT_FAMILIES
+            .iter()
+            .any(|family| family.eq_ignore_ascii_case(&verdict.category))
+        {
+            return verdict;
+        }
+        let Some(parent) = self.ordinary_parent(input, |label| {
+            label != BENIGN_LABEL
+                && !THREAT_FAMILIES
+                    .iter()
+                    .any(|family| family.eq_ignore_ascii_case(label))
+        }) else {
+            return verdict;
+        };
+        Verdict {
+            evidence: format!(
+                "{}, but its registered domain {} reads as '{}' ({:.0}%): categorized as that",
+                verdict.evidence,
+                parent.domain,
+                parent.category,
+                parent.confidence * 100.0
+            ),
+            category: parent.category,
+            // The parent's reading, a little less sure: it is about the
+            // registered domain, not this name.
+            confidence: (parent.confidence * 0.9).min(0.9),
+            ..verdict
+        }
     }
 }
 
@@ -648,6 +702,42 @@ mod tests {
                 .unwrap();
             assert_eq!(v.severity, Severity::Threat, "{name}");
         }
+    }
+
+    /// The categorizer gives a subdomain of an ordinary site that site's
+    /// category, not the harm label its added words drew; a harm label on a
+    /// registered domain, or under a parent that also reads as harm or is
+    /// unsure, stays.
+    #[test]
+    fn a_subdomain_of_an_ordinary_site_takes_its_category() {
+        let backend = ChannelBackend::content(Box::new(ByName(&[
+            ("storage.live.com", "phishing", 0.541),
+            ("live.com", "email", 0.99),
+            ("login.secure-paypal-verify.info", "phishing", 0.99),
+            ("secure-paypal-verify.info", "phishing", 0.99),
+            ("x.unsure.com", "malware", 0.8),
+            ("unsure.com", "business", 0.3),
+            ("payload.click", "malware", 0.9),
+            ("news.example.com", "news", 0.6),
+            ("example.com", "shopping", 0.99),
+        ])));
+        let read = |name: &str| {
+            backend
+                .classify(&ClassificationInput::domain_only(name))
+                .unwrap()
+        };
+        let v = read("storage.live.com");
+        assert_eq!(v.category, "email");
+        assert_eq!(v.severity, Severity::Info);
+        assert!((v.confidence - 0.891).abs() < 1e-3);
+        assert!(v
+            .evidence
+            .contains("live.com reads as 'email' (99%): categorized as that"));
+        assert_eq!(read("login.secure-paypal-verify.info").category, "phishing");
+        assert_eq!(read("x.unsure.com").category, "malware");
+        assert_eq!(read("payload.click").category, "malware");
+        // An ordinary label is the subdomain's own, never replaced.
+        assert_eq!(read("news.example.com").category, "news");
     }
 
     #[test]

@@ -375,6 +375,7 @@ impl Scanner {
         let cfg = self.settings.load().clone();
         let now = Utc::now().timestamp();
         let own_hosts = self.refresh_own_hosts(&cfg);
+        self.recategorize_harm_subdomains_once();
 
         // 1. Expiry: stale verdicts re-enter pending.
         let last_expiry = self.last_expiry.load(Ordering::Relaxed);
@@ -811,6 +812,41 @@ impl Scanner {
         let hosts = Arc::new(hosts);
         self.own_hosts.store(hosts.clone());
         hosts
+    }
+
+    /// Re-check, once, the content verdicts that name a harm family on a
+    /// subdomain: they were stored before a subdomain of an ordinary site
+    /// took its registered domain's category (see
+    /// [`crate::channel::ChannelBackend`]), and would otherwise keep reading
+    /// as phishing until their TTL ran out.
+    fn recategorize_harm_subdomains_once(&self) {
+        const DONE: &str = "content_parent_category_v1";
+        if matches!(self.store.meta(DONE), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        let requeued = self
+            .store
+            .content_domains_labelled(daygle_dns_core::config::THREAT_FAMILIES)
+            .map(|domains| {
+                domains
+                    .into_iter()
+                    .filter(|domain| psl::domain_str(domain).is_some_and(|parent| parent != domain))
+                    .collect::<Vec<_>>()
+            })
+            .and_then(|domains| self.store.requeue_content_domains(&domains));
+        match requeued {
+            Ok(n) => {
+                if n > 0 {
+                    self.log_info(format!(
+                        "AI re-checks the category of {n} subdomain(s) labelled as a threat family"
+                    ));
+                }
+                if let Err(e) = self.store.set_meta(DONE, "1") {
+                    self.log_warn(format!("AI could not record the category re-check: {e}"));
+                }
+            }
+            Err(e) => self.log_warn(format!("AI could not re-check subdomain categories: {e}")),
+        }
     }
 
     /// Ask the configured language model (see [`crate::llm`]) to read kept
@@ -2499,6 +2535,85 @@ mod tests {
     /// A registry takedown confirms a finding only when an earlier check saw
     /// the domain active; one already on hold at its first check is no
     /// prediction, and while outcomes are held a takedown waits.
+    /// Stored content verdicts naming a harm family on a subdomain go back
+    /// to the queue once; registered domains and ordinary labels stay.
+    #[test]
+    fn harm_labelled_subdomains_are_recategorized_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        for (domain, category) in [
+            ("storage.live.com", "phishing"),
+            ("payload.click", "malware"),
+            ("mail.live.com", "email"),
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    category,
+                    "info",
+                    "classified",
+                    0.6,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        }
+        let pending = |store: &AiStore| {
+            let mut p: Vec<String> = store
+                .pending_domains(100)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, channel)| *channel == Channel::Content)
+                .map(|(d, _)| d)
+                .collect();
+            p.sort();
+            p
+        };
+        scanner.recategorize_harm_subdomains_once();
+        assert_eq!(pending(&store), ["storage.live.com"]);
+        // Classified again, it is not sent back a second time.
+        store
+            .save_verdict(
+                Channel::Content,
+                "storage.live.com",
+                "email",
+                "info",
+                "classified",
+                0.89,
+                "fasttext",
+                "model",
+                3_600,
+            )
+            .unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                "x.live.com",
+                "phishing",
+                "info",
+                "classified",
+                0.6,
+                "fasttext",
+                "model",
+                3_600,
+            )
+            .unwrap();
+        scanner.recategorize_harm_subdomains_once();
+        assert!(pending(&store).is_empty());
+    }
+
     /// The hosts this server contacts itself are exempt and lose the threat
     /// verdicts they were given before; other verdicts stay.
     #[test]
