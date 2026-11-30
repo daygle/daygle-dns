@@ -619,6 +619,27 @@ impl AiStore {
     /// Send these domains' threat verdicts back to the scan queue, so the
     /// next cycle classifies them again with the evidence as it is now. The
     /// verdict's fields stay until then.
+    /// [`Self::requeue_threat_domains`] for the ones whose verdict blocks now
+    /// (a classified threat). A verdict already disputed is left alone, so a
+    /// name re-checked every cycle is not re-classified every cycle.
+    pub fn requeue_blocking_threat_domains(&self, domains: &[String]) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut queued = 0usize;
+        {
+            let mut update = tx.prepare(
+                "UPDATE ai_verdicts SET status = 'pending'
+                 WHERE channel = 'threat' AND domain = ?1
+                   AND status = 'classified' AND severity = 'threat'",
+            )?;
+            for domain in domains {
+                queued += update.execute(params![domain])?;
+            }
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
+
     pub fn requeue_threat_domains(&self, domains: &[String]) -> Result<usize> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
