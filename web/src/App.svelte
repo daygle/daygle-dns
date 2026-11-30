@@ -456,14 +456,21 @@
   }
   .skip-link:focus { transform: translateY(0); }
 
+  /* The sidebar's vertical spacing follows the window height, so the whole
+     menu fits without a scroll bar on ordinary screens: full spacing from
+     about 950px tall, tightening smoothly down to a compact layout around
+     700px. Below that the nav scrolls as a last resort. */
   aside {
+    --nav-pad: clamp(3px, calc((100dvh - 610px) / 34), 9px);
+    --nav-space: clamp(4px, calc((100dvh - 600px) / 35), 10px);
+    --side-space: clamp(10px, calc((100dvh - 500px) / 22), 20px);
     width: 220px;
     background: var(--panel);
     border-right: 1px solid var(--border);
-    padding: 20px 14px;
+    padding: var(--side-space) 14px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: var(--side-space);
     position: sticky;
     top: 0;
     height: 100dvh;
@@ -502,11 +509,11 @@
   }
   .menu-btn svg { width: 20px; height: 20px; }
 
-  nav { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; padding: 4px; }
+  nav { display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; overflow-y: auto; padding: 4px; }
   .nav-section { display: flex; flex-direction: column; gap: 2px; }
-  .nav-section + .nav-section { margin-top: 10px; }
+  .nav-section + .nav-section { margin-top: var(--nav-space); }
   .nav-heading {
-    padding: 0 12px 4px;
+    padding: 0 12px 2px;
     font-size: 0.68rem;
     font-weight: 600;
     letter-spacing: 0.08em;
@@ -514,14 +521,14 @@
     color: var(--muted);
   }
   /* About and Donate: smaller, at the foot of the list. */
-  .nav-section.info { margin-top: auto; padding-top: 10px; }
-  .nav-section.info .nav-btn { padding: 6px 12px; font-size: 0.85rem; }
+  .nav-section.info { margin-top: auto; padding-top: var(--nav-space); }
+  .nav-section.info .nav-btn { padding: min(6px, var(--nav-pad)) 12px; font-size: 0.85rem; }
   .nav-btn {
     background: none;
     color: var(--muted);
     text-align: left;
     border-radius: 6px;
-    padding: 9px 12px;
+    padding: var(--nav-pad) 12px;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -539,10 +546,10 @@
     background: var(--panel-2);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 10px;
+    padding: min(10px, var(--side-space));
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: min(10px, var(--side-space));
   }
   .user-row {
     display: flex;
@@ -614,11 +621,20 @@
   }
   aside.closed .nav-btn {
     justify-content: center;
-    padding: 9px 0;
+    padding: var(--nav-pad) 0;
   }
   aside.closed .nav-btn span { display: none; }
   aside.closed .nav-heading { display: none; }
-  aside.closed .nav-section + .nav-section { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+  aside.closed .nav-section + .nav-section { margin-top: var(--nav-space); padding-top: var(--nav-space); border-top: 1px solid var(--border); }
+
+  /* Short windows: slightly smaller menu text and a tighter account box. */
+  @media (width >= 900px) and (height < 760px) {
+    aside { --nav-pad: clamp(3px, calc((100dvh - 560px) / 34), 9px); }
+    .nav-btn { font-size: 0.875rem; }
+    .nav-section.info .nav-btn { font-size: 0.8rem; }
+    .avatar { flex-basis: 26px; width: 26px; height: 26px; font-size: 0.8rem; }
+    .user-actions button { padding: 4px; }
+  }
 
   @media (width < 900px) {
     .mobile-bar {
