@@ -48,6 +48,14 @@ CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
     ON ai_finding_outcomes (outcome, checked_at, flagged_at);
 ";
 
+/// Model-only threat findings with no outcome opened yet: domain, category
+/// and when each was flagged.
+const UNOPENED_FINDINGS: &str = "SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
+     WHERE v.channel = 'threat' AND v.status = 'classified'
+       AND v.severity = 'threat' AND v.classified_at > 0
+       AND instr(v.evidence, ', listed by ') = 0
+       AND NOT EXISTS (SELECT 1 FROM ai_finding_outcomes f WHERE f.domain = v.domain)";
+
 /// The outcome of a finding a threat feed already listed when it was opened:
 /// not a prediction, and never counted.
 const EXCLUDED: &str = "excluded";
@@ -203,14 +211,7 @@ impl AiStore {
     ) -> Result<usize> {
         let mut conn = self.lock()?;
         let candidates: Vec<(String, String, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
-                 WHERE v.channel = 'threat' AND v.status = 'classified'
-                   AND v.severity = 'threat' AND v.classified_at > 0
-                   AND instr(v.evidence, ', listed by ') = 0
-                   AND NOT EXISTS (SELECT 1 FROM ai_finding_outcomes f
-                                   WHERE f.domain = v.domain)",
-            )?;
+            let mut stmt = conn.prepare(UNOPENED_FINDINGS)?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -233,7 +234,7 @@ impl AiStore {
                         flagged_at,
                         EXCLUDED,
                         now,
-                        "a threat feed already listed it"
+                        "a threat list already listed it"
                     ])?;
                 } else {
                     opened += insert.execute(params![domain, category, flagged_at, "", 0, ""])?;
@@ -332,6 +333,17 @@ impl AiStore {
             params![domain, now, active],
         )?;
         Ok(())
+    }
+
+    /// The domains of model-only findings no outcome is open for yet (those
+    /// the next [`Self::open_finding_outcomes`] opens).
+    pub(crate) fn unopened_finding_domains(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(UNOPENED_FINDINGS)?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Open findings whose domain is due a Safe Browsing check, with when it

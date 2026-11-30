@@ -933,11 +933,28 @@ impl Scanner {
         let held = self.outcomes_held(now);
         // Asked of the feeds themselves: the verdict's listing note is not
         // written with network evidence off.
-        // A name a confirm-only list already lists is no prediction either.
+        // A name a confirm-only list already lists is no prediction either,
+        // unless it is popular or established: that contradicts it, as it
+        // would after opening, and a confirm-only list must not hide it.
+        let mut confirm_listed = HashSet::new();
+        if let Some(index) = intel.as_ref() {
+            for domain in self.store.unopened_finding_domains()? {
+                if index.confirmation(&domain).is_some()
+                    && !index.is_popular(&domain)
+                    && !self
+                        .store
+                        .sighting(&domain)?
+                        .is_some_and(|seen| seen.established())
+                {
+                    confirm_listed.insert(domain);
+                }
+            }
+        }
         self.store.open_finding_outcomes(&|domain| {
-            intel.as_ref().is_some_and(|index| {
-                index.attribution(domain).is_some() || index.confirmation(domain).is_some()
-            })
+            confirm_listed.contains(domain)
+                || intel
+                    .as_ref()
+                    .is_some_and(|index| index.attribution(domain).is_some())
         })?;
         self.store.prune_finding_outcomes(now)?;
         let mut stage = OutcomeStage {
@@ -2652,7 +2669,7 @@ mod tests {
             names.iter().map(|n| n.to_string()).collect()
         };
         store
-            .replace_intel("certpl", &set(&["*.early.example"]))
+            .replace_intel("certpl", &set(&["*.early.example", "*.famous.example"]))
             .unwrap();
         store
             .replace_intel(

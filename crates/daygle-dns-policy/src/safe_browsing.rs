@@ -435,7 +435,11 @@ impl SafeBrowsing {
             }
         }
         db.reindex();
-        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        // Current only when every list holds an update: a rejected one was
+        // emptied above, so it would read as listing nothing until it is
+        // fetched whole again.
+        *self.updated.lock().unwrap_or_else(|e| e.into_inner()) =
+            all_updated(&db.lists).then(Instant::now);
         info!(
             lists = db.lists.len(),
             prefixes = db.prefix_count(),
@@ -460,6 +464,12 @@ impl SafeBrowsing {
         }
         response.json().await.map_err(|e| e.to_string())
     }
+}
+
+/// Whether every list holds an applied update (a client state from the
+/// server). A list whose update was rejected has none until fetched again.
+fn all_updated(lists: &[List]) -> bool {
+    !lists.is_empty() && lists.iter().all(|l| !l.state.is_empty())
 }
 
 fn client_info() -> Value {
@@ -640,6 +650,19 @@ mod tests {
         *sb.updated.lock().unwrap() = Instant::now().checked_sub(CURRENT_FOR);
         assert!(!sb.current());
         assert_eq!(sb.lookup("other.example").await, Lookup::Unknown);
+    }
+
+    /// The lists count as current only when every one holds an update: one
+    /// whose update was rejected lists nothing until fetched whole again.
+    #[test]
+    fn lists_are_current_only_when_every_list_updated() {
+        let list = |state: &str| List {
+            state: state.to_string(),
+            ..List::default()
+        };
+        assert!(!all_updated(&[]));
+        assert!(all_updated(&[list("a"), list("b")]));
+        assert!(!all_updated(&[list("a"), list("")]));
     }
 
     #[test]
