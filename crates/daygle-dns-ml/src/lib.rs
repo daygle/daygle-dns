@@ -478,6 +478,35 @@ impl AiEngine {
             logs.clone(),
         );
         scanner.set_maintenance(&maintenance);
+        maintenance.set_recovery({
+            let store = store.clone();
+            let scanner = scanner.clone();
+            let settings_swap = settings_swap.clone();
+            let model = shared.model.clone();
+            let logs = logs.clone();
+            let last_attempt = std::sync::atomic::AtomicI64::new(0);
+            Box::new(move || {
+                let now = chrono::Utc::now().timestamp();
+                if !scanner.scoring_held(now)
+                    || now - last_attempt.load(std::sync::atomic::Ordering::Relaxed)
+                        < HELD_RECOVERY_RETRY_SECS
+                {
+                    return;
+                }
+                last_attempt.store(now, std::sync::atomic::Ordering::Relaxed);
+                if let Err(error) =
+                    recover_held_scoring(&store, &scanner, &settings_swap, &model.load_full(), &logs)
+                {
+                    logs.warn(
+                        "ai",
+                        format!(
+                            "AI could not recover from the failed scoring change ({error}); it tries again in {} minutes",
+                            HELD_RECOVERY_RETRY_SECS / 60
+                        ),
+                    );
+                }
+            })
+        });
         scanner.set_page_model(page_model.clone());
         scanner.set_intel(intel.clone());
         scanner.set_classifier_digest(classifier_digest);
@@ -485,59 +514,9 @@ impl AiEngine {
         // map and signal weights are what the scanner applies from the first
         // cycle. With no active candidate (every existing install) these stay
         // the identity map and the default weights.
-        if let Ok(Some(map)) = store.active_calibration() {
-            scanner.set_calibration(Some(map));
-        }
-        // A map recorded for a model that is no longer live - a retrain or a
-        // restore finished while the service was down - must not be applied
-        // again: fit and apply it to the model this start loaded, or it stays
-        // off.
         let startup_model = shared.model.load_full();
-        restore_binary_rollback_scoring(&store, &scanner, &settings_swap, &startup_model)?;
-        let mismatched_candidate = if let Some(active) = store.active_candidate()? {
-            let expected = if active.model_sha256 == "builtin" {
-                "builtin".to_string()
-            } else {
-                format!("sha256:{}", active.model_sha256)
-            };
-            if expected == threshold::model_version(&startup_model) {
-                // A scheduled promotion records its validated threshold in the
-                // candidate version; a manual one publishes it through the
-                // config path. On restart the recorded number is what the gate
-                // must compare again, but only while the persisted threshold
-                // is still the one the version replaced: an operator who has
-                // since set a newer threshold keeps it.
-                let current = settings_swap.load_full();
-                let replaced = active
-                    .scoring_config
-                    .get("replaces_threshold")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|value| value as f32);
-                let stale = (current.block_threshold - active.block_threshold).abs() > f32::EPSILON
-                    && replaced.is_some_and(|prior| {
-                        (current.block_threshold - prior).abs() <= f32::EPSILON
-                    });
-                if stale {
-                    let mut live = (*current).clone();
-                    live.block_threshold = active.block_threshold;
-                    settings_swap.store(Arc::new(live));
-                }
-                scanner.set_signal_weights(active.signal_weights);
-                false
-            } else {
-                logs.warn(
-                    "ai",
-                    format!(
-                        "candidate {} belongs to a different model; using default signal weights",
-                        active.version
-                    ),
-                );
-                true
-            }
-        } else {
-            false
-        };
-        retire_calibration_for_changed_model(&store, &scanner, settings, &startup_model, &logs);
+        let mismatched_candidate =
+            reconcile_scoring(&store, &scanner, &settings_swap, &startup_model, &logs)?;
         if mismatched_candidate || recovered_scheduled_activation.is_some() {
             // A scheduled version is committed before its in-memory scoring
             // and model installation. Re-score on startup even when artifact
@@ -2500,6 +2479,118 @@ fn failed_change(
 /// failure is better than leaving the map applied silently.
 /// Reconcile a watcher rollback after its file rotation, including a restart
 /// between restoring the predecessor artifact and restoring its scoring.
+/// Put the scanner's scoring back to what the store records as in force for
+/// the model `live_model`: the active calibration map, the active version's
+/// signal weights when that version belongs to this model (default weights
+/// otherwise), a rolled-back binary model's predecessor scoring, and no map
+/// fitted for a different model. Startup does this from a fresh scanner, and
+/// [`recover_held_scoring`] does it in place, so both reach the same state.
+/// Returns whether the active version belongs to another model.
+fn reconcile_scoring(
+    store: &AiStore,
+    scanner: &Scanner,
+    settings_swap: &ArcSwap<AiSettings>,
+    live_model: &str,
+    logs: &LogStore,
+) -> Result<bool> {
+    // A promoted candidate's calibration map and signal weights are what the
+    // scanner applies. With no active candidate (every existing install) these
+    // are the identity map and the default weights.
+    scanner.set_calibration(store.active_calibration()?);
+    scanner.set_signal_weights(fusion::SignalWeights::default());
+    // A map recorded for a model that is no longer live - a retrain or a
+    // restore finished while the service was down - must not be applied
+    // again: fit and apply it to the model this start loaded, or it stays off.
+    restore_binary_rollback_scoring(store, scanner, settings_swap, live_model)?;
+    let mismatched_candidate = if let Some(active) = store.active_candidate()? {
+        let expected = if active.model_sha256 == "builtin" {
+            "builtin".to_string()
+        } else {
+            format!("sha256:{}", active.model_sha256)
+        };
+        if expected == threshold::model_version(live_model) {
+            // A scheduled promotion records its validated threshold in the
+            // candidate version; a manual one publishes it through the config
+            // path. The recorded number is what the gate must compare again,
+            // but only while the persisted threshold is still the one the
+            // version replaced: an operator who has since set a newer threshold
+            // keeps it.
+            let current = settings_swap.load_full();
+            let replaced = active
+                .scoring_config
+                .get("replaces_threshold")
+                .and_then(serde_json::Value::as_f64)
+                .map(|value| value as f32);
+            let stale = (current.block_threshold - active.block_threshold).abs() > f32::EPSILON
+                && replaced
+                    .is_some_and(|prior| (current.block_threshold - prior).abs() <= f32::EPSILON);
+            if stale {
+                let mut live = (*current).clone();
+                live.block_threshold = active.block_threshold;
+                settings_swap.store(Arc::new(live));
+            }
+            scanner.set_signal_weights(active.signal_weights);
+            false
+        } else {
+            logs.warn(
+                "ai",
+                format!(
+                    "candidate {} belongs to a different model; using default signal weights",
+                    active.version
+                ),
+            );
+            true
+        }
+    } else {
+        false
+    };
+    retire_calibration_for_changed_model(
+        store,
+        scanner,
+        &settings_swap.load_full(),
+        live_model,
+        logs,
+    );
+    Ok(mismatched_candidate)
+}
+
+/// Bring the scanner out of a scoring change left staged (see
+/// [`Scanner::scoring_held`]) without a restart: put its scoring back to what
+/// the store records as in force, exactly as startup does, re-score every
+/// stored verdict under it, and resume. A scheduled activation still marked
+/// pending is left to startup, which also restores or completes the model
+/// file it names; that case still needs a restart.
+fn recover_held_scoring(
+    store: &AiStore,
+    scanner: &Scanner,
+    settings_swap: &ArcSwap<AiSettings>,
+    live_model: &str,
+    logs: &LogStore,
+) -> Result<()> {
+    if let Some(pending) = store.pending_scheduled_activation()? {
+        return Err(DaygleError::Config(format!(
+            "scheduled activation {} is still pending; restart Daygle-DNS to finish or undo it",
+            pending.version
+        )));
+    }
+    reconcile_scoring(store, scanner, settings_swap, live_model, logs)?;
+    let settings = settings_swap.load_full();
+    let rescored = scanner.rescore_assessments(&settings)?;
+    scanner.stage_scoring(false);
+    scanner.refresh_snapshot(&settings, chrono::Utc::now().timestamp());
+    logs.push(
+        daygle_dns_core::LogLevel::Info,
+        "ai",
+        format!(
+            "AI recovered from a scoring change that could not be completed: the scoring in force was restored and {rescored} stored verdict(s) re-scored; scanning has resumed"
+        ),
+    );
+    Ok(())
+}
+
+/// How long after a failed attempt to recover held scoring the next one runs.
+const HELD_RECOVERY_RETRY_SECS: i64 = 900;
+
 fn restore_binary_rollback_scoring(
     store: &AiStore,
     scanner: &Scanner,
@@ -2914,6 +3005,50 @@ pub fn ai_disabled_error() -> DaygleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scoring change left staged (an undo that did not fully succeed) is
+    /// recovered by the next maintenance step, with no restart: the scanner's
+    /// scoring goes back to what the store records as in force, and scanning
+    /// resumes. A change still being applied is never touched.
+    #[test]
+    fn held_scoring_is_recovered_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AiSettings {
+            database: dir.path().join("ai.db").to_string_lossy().into_owned(),
+            ..AiSettings::default()
+        };
+        let ai = AiEngine::new(
+            &settings,
+            ":memory:",
+            Arc::new(daygle_dns_authoritative::ZoneStore::open(":memory:").unwrap()),
+            Arc::new(LogStore::new(64)),
+        )
+        .unwrap();
+        // A failed undo left weights the store does not record in force.
+        let stray = fusion::SignalWeights {
+            feed: 0.9,
+            ..fusion::SignalWeights::default()
+        };
+        ai.scanner.set_signal_weights(stray.clone());
+        let now = chrono::Utc::now().timestamp();
+
+        // Staged a moment ago: a change in progress, left alone.
+        ai.scanner.stage_scoring_since_for_test(now);
+        ai.run_due_maintenance();
+        assert_eq!(ai.scanner.signal_weights(), stray);
+        assert!(!ai.scanner.scoring_held(now), "not yet held");
+
+        // Staged for longer than any change takes: recovered.
+        ai.scanner.stage_scoring_since_for_test(now - 3_600);
+        assert!(ai.scanner.scoring_held(now));
+        ai.run_due_maintenance();
+        assert!(!ai.scanner.scoring_held(now + 3_600), "scanning resumed");
+        assert_eq!(
+            ai.scanner.signal_weights(),
+            fusion::SignalWeights::default(),
+            "the store records no version in force, so the default weights are"
+        );
+    }
 
     #[test]
     fn only_load_time_settings_need_a_restart() {

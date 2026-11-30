@@ -1761,7 +1761,8 @@ impl Scanner {
                 "A change to the AI's model or scoring could not be fully applied or undone {minutes} minutes ago, \
                  so the scanner is holding the blocks it had: it classifies no new domains, and \
                  \"not a threat\" marks made since do not take effect (allow exemptions still do). \
-                 Check the AI log for the failure, then restart Daygle-DNS to recover."
+                 The AI restores the scoring in force and resumes on its own, retrying every \
+                 15 minutes. If this alert stays, check the AI log for why, and restart Daygle-DNS."
             ),
         );
     }
@@ -2068,6 +2069,14 @@ mod tests {
 
     /// Staged scoring is normal for the moment a change takes, and a fault
     /// once it outlasts that: only then is it reported as held.
+    /// Stage scoring as if it began at `since`, for tests of held scoring.
+    impl Scanner {
+        pub(crate) fn stage_scoring_since_for_test(&self, since: i64) {
+            self.stage_scoring(true);
+            self.staged_since.store(since, Ordering::Release);
+        }
+    }
+
     #[test]
     fn scoring_left_staged_is_reported_as_held() {
         let dir = tempfile::tempdir().unwrap();

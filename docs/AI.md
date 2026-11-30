@@ -404,6 +404,15 @@ Learned-model rotation journals the current and previous classifier files
 and their records before changing them. If the process stops before the
 rotation commits, startup restores those files before selecting a model.
 
+A scoring change that fails partway and cannot be fully undone leaves the
+scanner paused, holding the blocks it had. It classifies nothing new, and
+"not a threat" marks made since do not take effect until it resumes. After 10
+minutes it raises an alert, and the next scan puts the scoring the store
+records as in force back exactly as startup would, re-scores the stored
+verdicts and resumes, retrying every 15 minutes if that fails. A scheduled
+activation still marked pending is the one case left to a restart, because
+startup also restores or completes the model file it names.
+
 **Graduated authority** (`ai.authority`, off in the built-in defaults and on for fresh installs) decides which
 evidence may block: feed-confirmed findings can be enforced while model-only
 findings are only proposed, or the reverse. Findings at `monitor`/`propose`
