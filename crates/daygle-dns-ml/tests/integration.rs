@@ -5087,6 +5087,62 @@ fn a_feed_listing_confirms_a_threat_verdict_for_training() {
     );
 }
 
+/// Feed names are all threats, so they may not outnumber the ordinary
+/// examples: a candidate trained on 3,000 of them against ~1,200 ordinary
+/// names called most of a network's established domains threats.
+#[test]
+fn feed_names_never_swamp_the_ordinary_examples() {
+    let dir = TempDir::new().unwrap();
+    let store = tmp_store(&dir);
+    store
+        .replace_intel("phishing_army", &feed_names("verify-account", 3_000))
+        .unwrap();
+    store
+        .replace_intel("urlhaus", &feed_names("payload-drop", 3_000))
+        .unwrap();
+    store
+        .replace_intel("hagezi_fake", &feed_names("prize-claim", 20))
+        .unwrap();
+    let index = daygle_dns_ml::intel::IntelIndex::from_entries(store.intel_entries().unwrap());
+    let cfg = settings(AiMode::Train);
+    let dataset = daygle_dns_ml::learn::collect_dataset_with(
+        &store,
+        &cfg,
+        &daygle_dns_ml::learn::Sources {
+            anchor: Some(daygle_dns_ml::learn::Anchor::Rules),
+            intel: Some(&index),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let is_threat = |label: &str| daygle_dns_ml::learn::is_threat_label(&cfg, label);
+    let ordinary = dataset
+        .pairs
+        .iter()
+        .filter(|(label, _)| !is_threat(label))
+        .count();
+    let intel = dataset.stats.intel;
+    assert!(intel > 0);
+    assert!(
+        intel * daygle_dns_ml::learn::INTEL_SHARE <= ordinary,
+        "{intel} feed names against {ordinary} ordinary examples"
+    );
+    let from = |prefix: &str| {
+        dataset
+            .pairs
+            .iter()
+            .filter(|(_, d)| d.starts_with(prefix))
+            .count()
+    };
+    let (phishing, malware, scam) = (
+        from("verify-account"),
+        from("payload-drop"),
+        from("prize-claim"),
+    );
+    assert!(scam > 0 && scam <= 20, "{scam}");
+    assert!(phishing.abs_diff(malware) <= 1, "{phishing} vs {malware}");
+}
+
 /// A live retrain learns from the feeds and records the held-out probe.
 #[test]
 fn a_retrain_learns_from_the_threat_feeds() {
@@ -5111,7 +5167,7 @@ fn a_retrain_learns_from_the_threat_feeds() {
             },
         ),
     );
-    seed_content_verdicts(&ai, 0..60);
+    seed_content_verdicts(&ai, 0..300);
     let stats = ai.retrain_learned_model().unwrap();
     assert!(stats.intel > 0, "{stats:?}");
     let record = learned_record(&ai).unwrap();
