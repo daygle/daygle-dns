@@ -415,6 +415,126 @@ async fn threat_export_and_corrections_are_served_as_csv() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Both list tabs download every row their filters match, unpaged, with
+/// monitored and disputed findings included - not only what blocks.
+#[tokio::test]
+async fn list_tabs_download_every_filtered_row_as_csv() {
+    let dir = scratch_dir("list-csv");
+    let ai = engine(&dir);
+    for (channel, domain, category, severity) in [
+        (Channel::Threat, "rdap.registry.click", "malware", "threat"),
+        (Channel::Threat, "storage.live.com", "phishing", "disputed"),
+        (Channel::Threat, "vidmoly.biz", "malware", "disputed"),
+        (Channel::Content, "www.reuters.com", "news", "info"),
+        (Channel::Content, "news.example", "news", "info"),
+        (Channel::Content, "shop.example", "shopping", "info"),
+    ] {
+        ai.store.observe(domain).unwrap();
+        ai.store
+            .save_verdict(
+                channel,
+                domain,
+                category,
+                severity,
+                "classified",
+                0.6,
+                "fasttext",
+                "model, with a comma",
+                3_600,
+            )
+            .unwrap();
+    }
+    let state = AppState::for_tests(Some(ai.clone()));
+
+    // A page size of one is ignored: the download is the whole list.
+    let (status, headers, body) = call(
+        state.clone(),
+        "GET",
+        "/api/ai/threats?format=csv&per_page=1&page=2",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    assert!(headers
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("ai-threat-findings.csv"));
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+        lines[0],
+        "domain,category,category_override,classification,severity,decision,blocked,\
+         category_blocked,not_threat,overridden,confidence,threat_score,signals,observations,\
+         backend,reason,classified_at,expires_at"
+    );
+    assert_eq!(lines.len(), 4, "header plus all three findings: {body}");
+    for domain in ["rdap.registry.click", "storage.live.com", "vidmoly.biz"] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{domain},"))),
+            "{domain}: {body}"
+        );
+    }
+    // Disputed findings are in it, marked as such, and a comma in the
+    // reason stays inside its quoted field.
+    let disputed = lines
+        .iter()
+        .find(|line| line.starts_with("storage.live.com,"))
+        .unwrap();
+    assert!(disputed.contains(",disputed,"), "{disputed}");
+    assert!(disputed.contains("\"model judged"), "{disputed}");
+
+    // The filters still apply.
+    let (_, _, body) = call(
+        state.clone(),
+        "GET",
+        "/api/ai/threats?format=csv&severity=disputed",
+        None,
+    )
+    .await;
+    assert_eq!(body.lines().count(), 3, "{body}");
+
+    let (status, headers, body) = call(
+        state.clone(),
+        "GET",
+        "/api/ai/verdicts?format=csv&category=news&per_page=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(headers
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("ai-classifications.csv"));
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+        lines[0],
+        "domain,category,category_overridden,status,confidence,observations,overridden,\
+         backend,evidence,classified_at,expires_at"
+    );
+    let mut domains: Vec<&str> = lines[1..]
+        .iter()
+        .map(|line| line.split(',').next().unwrap())
+        .collect();
+    domains.sort();
+    assert_eq!(domains, ["news.example", "www.reuters.com"], "{body}");
+    assert!(lines[1].contains(",0.600,"), "{}", lines[1]);
+
+    // Without `format`, the JSON pages are unchanged.
+    let page = json(state, "/api/ai/verdicts?per_page=1").await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["per_page"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn model_health_reports_whether_a_probe_was_possible() {
     let dir = scratch_dir("model-health");

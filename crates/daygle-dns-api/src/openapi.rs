@@ -3719,10 +3719,23 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["content", "threat"], "default": "content" }
+                },
+                {
+                    "name": "format",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "string", "enum": ["csv"] },
+                    "description": "`csv` downloads every row the filters match as `ai-classifications.csv`, unpaged."
                 }
             ])),
             "responses": {
-                "200": json_response("One page of verdicts.", schema_ref("AiVerdictPage")),
+                "200": json!({
+                    "description": "One page of verdicts, or with `format=csv` every matching row as CSV.",
+                    "content": {
+                        "application/json": { "schema": schema_ref("AiVerdictPage") },
+                        "text/csv": { "schema": { "type": "string" } }
+                    }
+                }),
                 "404": ai_unavailable
             }
         })),
@@ -3745,13 +3758,23 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["exempt", "not_exempt"] }
+                },
+                {
+                    "name": "format",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "string", "enum": ["csv"] },
+                    "description": "`csv` downloads every row the filters match as `ai-threat-findings.csv`, unpaged: monitored and disputed findings included, unlike `/ai/threats/export`."
                 }
             ])),
             "responses": {
-                "200": json_response(
-                    "One page of threat verdicts, highest confidence first.",
-                    schema_ref("AiThreatPage"),
-                ),
+                "200": json!({
+                    "description": "One page of threat verdicts, highest confidence first, or with `format=csv` every matching row as CSV.",
+                    "content": {
+                        "application/json": { "schema": schema_ref("AiThreatPage") },
+                        "text/csv": { "schema": { "type": "string" } }
+                    }
+                }),
                 "404": ai_unavailable
             }
         })),

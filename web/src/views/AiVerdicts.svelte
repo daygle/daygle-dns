@@ -1,6 +1,7 @@
 <script>
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { csvQuery, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { backendLabel, percent, stampTime, STATUS_LABELS, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
@@ -54,6 +55,7 @@
   let notice = $state(null);
   let exemptionDomain = $state(null);
   let disabled = $state(false); // true when the scanner is off (404)
+  let exporting = $state(false);
 
   // Viewers are read-only (the server refuses their exemption changes);
   // with sign-in off there is no stored user at all.
@@ -204,6 +206,22 @@
     }
   }
 
+  // Every classification the filters match, unpaged, for review offline.
+  async function exportCsv() {
+    exporting = true;
+    error = null;
+    notice = null;
+    try {
+      const text = await api.aiVerdictsCsv(csvQuery(qs()));
+      saveText(text, 'text/csv;charset=utf-8', 'ai-classifications.csv');
+      notice = 'Exported every classification that matches the filters.';
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      exporting = false;
+    }
+  }
+
   function pages() {
     return Math.max(1, Math.ceil(total / PER_PAGE));
   }
@@ -281,6 +299,9 @@
             <option value={f.value}>{f.label}</option>
           {/each}
         </select>
+        <button class="secondary" title="Every classification the filters match, as CSV" onclick={exportCsv} disabled={exporting}>
+          {exporting ? 'Exporting...' : 'Export CSV'}
+        </button>
         <button class="secondary" onclick={load}>Reload</button>
         <ColumnPicker table="ai-verdicts" columns={COLUMNS} />
       </div>

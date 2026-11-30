@@ -1,6 +1,7 @@
 <script>
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { csvQuery, saveText } from '../download.js';
   import { formatDate } from '../datetime.svelte.js';
   import { pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
@@ -272,15 +273,21 @@
   // click (Firefox ignores clicks on detached links) and the object URL is
   // revoked afterwards: revoking it in the same tick can cancel the download
   // before it starts, as the other export views already allow for.
-  function saveText(text, type, filename) {
-    const url = URL.createObjectURL(new Blob([text], { type }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Every finding the filters match, monitored and disputed included, with
+  // the reason and signals: the list as shown, for review.
+  async function exportFindings() {
+    exporting = 'findings';
+    error = null;
+    notice = null;
+    try {
+      const text = await api.aiThreatsCsv(csvQuery(qs()));
+      saveText(text, 'text/csv;charset=utf-8', 'ai-threat-findings.csv');
+      notice = 'Exported every finding that matches the filters.';
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      exporting = '';
+    }
   }
 
   async function exportThreats(format) {
@@ -605,10 +612,13 @@
             <option value={f.value}>{f.label}</option>
           {/each}
         </select>
-        <button class="secondary" onclick={() => exportThreats('csv')} disabled={!!exporting}>
-          {exporting === 'csv' ? 'Exporting...' : 'Export CSV'}
+        <button class="secondary" title="Every finding the filters match, monitored and disputed included, with why and its signals" onclick={exportFindings} disabled={!!exporting}>
+          {exporting === 'findings' ? 'Exporting...' : 'Export Findings'}
         </button>
-        <button class="secondary" onclick={() => exportThreats('list')} disabled={!!exporting}>
+        <button class="secondary" title="Only the threats that block now: confident, undisputed and not exempt" onclick={() => exportThreats('csv')} disabled={!!exporting}>
+          {exporting === 'csv' ? 'Exporting...' : 'Blocking CSV'}
+        </button>
+        <button class="secondary" title="The blocking threats as one domain per line, for another blocker" onclick={() => exportThreats('list')} disabled={!!exporting}>
           {exporting === 'list' ? 'Exporting...' : 'Domain List'}
         </button>
         <button class="secondary" title="Every exemption, mislabelled mark and relabel, for retraining a model offline" onclick={exportCorrections} disabled={!!exporting}>
