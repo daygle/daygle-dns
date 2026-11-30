@@ -81,6 +81,70 @@ impl OutcomeCounts {
     pub fn decided(&self) -> i64 {
         self.confirmed + self.contradicted
     }
+
+    /// The share of the model's own findings that independent evidence bore
+    /// out, with the two-sided 95% Wilson interval around it: `(estimate,
+    /// low, high)`, or `None` before anything was decided. Only decided
+    /// findings count, and a finding no source can settle (a threat no feed
+    /// ever lists) never does, so this measures the findings that could be
+    /// checked, not every finding.
+    pub fn accuracy(&self) -> Option<(f32, f32, f32)> {
+        let n = self.decided();
+        if n <= 0 {
+            return None;
+        }
+        let (n, p) = (n as f64, self.confirmed as f64 / n as f64);
+        let z = 1.96_f64;
+        let z2 = z * z;
+        let centre = p + z2 / (2.0 * n);
+        let spread = z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+        let denominator = 1.0 + z2 / n;
+        Some((
+            p as f32,
+            ((centre - spread) / denominator).max(0.0) as f32,
+            ((centre + spread) / denominator).min(1.0) as f32,
+        ))
+    }
+
+    /// The estimate as JSON for the status API and console.
+    pub fn accuracy_json(&self, held: Option<&str>) -> serde_json::Value {
+        let accuracy = self.accuracy();
+        serde_json::json!({
+            "window_days": OUTCOME_WINDOW_SECS / 86_400,
+            "confirmed": self.confirmed,
+            "contradicted": self.contradicted,
+            "open": self.open,
+            "estimate": accuracy.map(|a| a.0),
+            "low": accuracy.map(|a| a.1),
+            "high": accuracy.map(|a| a.2),
+            "held": held,
+        })
+    }
+
+    /// One plain-text line for the scheduled report.
+    pub fn accuracy_line(&self, held: Option<&str>) -> String {
+        let days = OUTCOME_WINDOW_SECS / 86_400;
+        let mut line = match self.accuracy() {
+            Some((estimate, low, high)) => format!(
+                "AI accuracy (last {days} days): {:.0}% of {} checked findings confirmed by a threat feed \
+                 (95% range {:.0}%-{:.0}%), {} contradicted, {} not yet checkable.",
+                estimate * 100.0,
+                self.decided(),
+                low * 100.0,
+                high * 100.0,
+                self.contradicted,
+                self.open
+            ),
+            None => format!(
+                "AI accuracy (last {days} days): none of its own findings could be checked yet ({} waiting).",
+                self.open
+            ),
+        };
+        if let Some(why) = held {
+            line.push_str(&format!(" Checking is paused: {why}."));
+        }
+        line
+    }
 }
 
 impl AiStore {
@@ -290,6 +354,34 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 5, "{seen:?}");
+    }
+
+    /// The estimate is the confirmed share with a Wilson interval: wide on a
+    /// few findings, narrow on many, and absent before any was checked.
+    #[test]
+    fn accuracy_is_reported_with_its_95_percent_range() {
+        assert_eq!(OutcomeCounts::default().accuracy(), None);
+        let few = OutcomeCounts {
+            confirmed: 9,
+            contradicted: 1,
+            open: 3,
+        };
+        let (estimate, low, high) = few.accuracy().unwrap();
+        assert!((estimate - 0.9).abs() < 1e-6);
+        assert!(
+            (low - 0.596).abs() < 0.005 && (high - 0.982).abs() < 0.005,
+            "{low} {high}"
+        );
+        let many = OutcomeCounts {
+            confirmed: 900,
+            contradicted: 100,
+            open: 0,
+        };
+        let (_, low, high) = many.accuracy().unwrap();
+        assert!(high - low < 0.04, "{low} {high}");
+        let line = few.accuracy_line(Some("URLhaus has not updated for two days or more"));
+        assert!(line.contains("90% of 10 checked findings"), "{line}");
+        assert!(line.contains("Checking is paused"), "{line}");
     }
 
     #[test]

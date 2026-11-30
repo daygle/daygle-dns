@@ -1728,6 +1728,12 @@ operator's list), `auto_block_removals` (the built-in families forced off) and
 and `autonomy_readiness` (`state`, `last_attempt`, `enforcement_holds` and the
 per-source `authority` decisions with the reviews each source still needs
 before it advances: why training is waiting, validating or paused).
+`autonomy_readiness.accuracy` reports the model's own findings over
+`window_days`: `confirmed`, `contradicted` and `open` (not yet checkable), with
+`estimate`, `low` and `high` (the confirmed share and its two-sided 95% Wilson
+range, `null` before any finding is checked). `held` names why outcomes are
+not being settled right now (a threat feed or the popular list not current,
+or feeds off), or is `null`.
 
 A domain qualifies for auto-blocking when its *threat-channel* verdict is at
 or above `ai.block_threshold`, neither it nor a parent domain is exempt, and

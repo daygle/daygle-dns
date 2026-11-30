@@ -525,6 +525,7 @@ impl Scanner {
             Ok(OutcomeStage {
                 confirmed: 0,
                 contradicted: 0,
+                released: 0,
                 ..
             }) => {}
             Ok(stage) => self.log_info(format!(
@@ -897,6 +898,15 @@ impl Scanner {
     /// disputes such a name, so it is left to its verdict as before.
     pub(crate) fn outcome_stage(&self, cfg: &AiSettings, now: i64) -> Result<OutcomeStage> {
         let intel = self.intel.get().map(|intel| intel.index());
+        // Outcomes are only settled while every list that settles them is
+        // current (see [`crate::intel::Intel::outcome_sources_unhealthy`]):
+        // otherwise one kind of outcome stops arriving and the record skews.
+        // Findings still open, so the time of each prediction is kept, and a
+        // block the AI can see is wrong is still released.
+        let held = match self.intel.get() {
+            Some(intel) => intel.outcome_sources_unhealthy(now),
+            None => Some("no threat feeds are configured".to_string()),
+        };
         // Asked of the feeds themselves: the verdict's listing note is not
         // written with network evidence off.
         self.store.open_finding_outcomes(&|domain| {
@@ -905,7 +915,10 @@ impl Scanner {
                 .is_some_and(|index| index.attribution(domain).is_some())
         })?;
         self.store.prune_finding_outcomes(now)?;
-        let mut stage = OutcomeStage::default();
+        let mut stage = OutcomeStage {
+            held: held.clone(),
+            ..OutcomeStage::default()
+        };
         let mut wrong = Vec::new();
         for (domain, _category) in self.store.open_finding_outcomes_list(OUTCOME_BATCH)? {
             let decided = if let Some(found) = intel.as_ref().and_then(|i| i.attribution(&domain)) {
@@ -931,6 +944,12 @@ impl Scanner {
                 None
             };
             if let Some((outcome, detail)) = decided {
+                if held.is_some() {
+                    if outcome == crate::store::Outcome::Contradicted {
+                        wrong.push(domain);
+                    }
+                    continue;
+                }
                 if self
                     .store
                     .decide_finding_outcome(&domain, outcome, &detail)?
@@ -946,7 +965,7 @@ impl Scanner {
             }
         }
         if cfg.network_evidence && !wrong.is_empty() {
-            stage.released = self.store.requeue_threat_domains(&wrong)?;
+            stage.released = self.store.requeue_blocking_threat_domains(&wrong)?;
         }
         Ok(stage)
     }
@@ -1835,13 +1854,16 @@ impl Scanner {
 const HARVEST_LIMIT: u32 = 100_000;
 
 /// What one outcome stage settled.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct OutcomeStage {
     pub confirmed: usize,
     pub contradicted: usize,
     /// Contradicted findings whose verdict went back to the scan queue, so it
     /// no longer blocks.
     pub released: usize,
+    /// Why nothing was settled this cycle, when the lists that settle
+    /// outcomes cannot be relied on.
+    pub held: Option<String>,
 }
 
 /// Most open findings checked for an outcome per cycle, oldest first.
@@ -1945,6 +1967,116 @@ pub fn looks_like_domain(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Record a current download of every threat feed and the popular list,
+    /// with `listed` on each threat feed.
+    fn download_every_list(store: &AiStore, listed: &[&str]) {
+        let entries: std::collections::BTreeSet<String> = listed
+            .iter()
+            .map(|name| name.to_string())
+            .chain(std::iter::once("feed-placeholder.example".to_string()))
+            .collect();
+        for feed in crate::intel::INTEL_FEEDS {
+            store.replace_intel(feed.id, &entries).unwrap();
+        }
+        store
+            .replace_intel(
+                crate::intel::POPULAR.id,
+                &["popular-placeholder.example".to_string()]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+    }
+
+    /// While a list that settles outcomes is not current, nothing is settled:
+    /// a missing feed would stop confirmations while contradictions keep
+    /// coming. A block the AI can see is wrong is still released, and only
+    /// once, and findings settle normally when every list is current again.
+    #[test]
+    fn outcomes_are_held_while_a_list_is_not_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        let now = Utc::now().timestamp();
+        for domain in ["listed.example", "ordinary.example"] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        let clients: Vec<String> = (0..crate::store::ESTABLISHED_CLIENTS)
+            .map(|i| format!("10.0.0.{i}"))
+            .collect();
+        for day in (0..crate::store::ESTABLISHED_DAYS).rev() {
+            store
+                .record_sightings_at(
+                    &[("ordinary.example".to_string(), clients.clone())],
+                    now - day * 86_400,
+                )
+                .unwrap();
+        }
+        // Only one feed has ever downloaded: the others are not current.
+        store
+            .replace_intel(
+                "phishing_army",
+                &["other.example".to_string()].into_iter().collect(),
+            )
+            .unwrap();
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
+        let cfg = AiSettings::default();
+        let stage = scanner.outcome_stage(&cfg, now).unwrap();
+        assert!(stage.held.is_some(), "{stage:?}");
+        assert_eq!((stage.confirmed, stage.contradicted), (0, 0));
+        assert_eq!(stage.released, 1, "the wrong block is still released");
+        assert_eq!(
+            store.finding_outcomes(now).unwrap().open,
+            2,
+            "nothing settled"
+        );
+        // The released verdict waits as pending: it is not released again.
+        assert_eq!(scanner.outcome_stage(&cfg, now).unwrap().released, 0);
+
+        // Every list downloaded, but two days ago with no failure since: a
+        // server back after days offline. The copies are old, so still held.
+        download_every_list(&store, &["listed.example"]);
+        scanner.intel.get().unwrap().reload();
+        let later = now + crate::intel::STALE_SECS;
+        let stage = scanner.outcome_stage(&cfg, later).unwrap();
+        assert!(
+            stage.held.is_some(),
+            "old copies are not current: {stage:?}"
+        );
+        assert_eq!(store.finding_outcomes(now).unwrap().open, 2);
+
+        // Every list current again: the held findings settle.
+        let stage = scanner.outcome_stage(&cfg, now).unwrap();
+        assert!(stage.held.is_none(), "{stage:?}");
+        assert_eq!((stage.confirmed, stage.contradicted), (1, 1));
+    }
+
     /// The outcome stage settles the model's own findings only on evidence
     /// independent of the model: a feed listing it later confirms one, and
     /// becoming established contradicts one. A finding a feed already listed
@@ -1990,6 +2122,13 @@ mod tests {
             ),
         );
         let now = Utc::now().timestamp();
+        // Every list is downloaded and current, so outcomes can be settled.
+        download_every_list(&store, &[]);
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
         // Nothing independent is known yet: everything stays open.
         let cfg = AiSettings::default();
         assert_eq!(
@@ -2000,17 +2139,8 @@ mod tests {
 
         // A feed lists the predicted name after the model flagged it, and the
         // ordinary one has been used for weeks by several clients.
-        store
-            .replace_intel(
-                "phishing_army",
-                &["predicted.example".to_string()].into_iter().collect(),
-            )
-            .unwrap();
-        scanner.set_intel(crate::intel::Intel::new(
-            store.clone(),
-            settings,
-            Arc::new(LogStore::new(16)),
-        ));
+        download_every_list(&store, &["predicted.example"]);
+        scanner.intel.get().unwrap().reload();
         let clients: Vec<String> = (0..crate::store::ESTABLISHED_CLIENTS)
             .map(|i| format!("10.0.0.{i}"))
             .collect();
@@ -2046,6 +2176,7 @@ mod tests {
                 confirmed: 1,
                 contradicted: 1,
                 released: 1,
+                held: None,
             }
         );
         let counts = store.finding_outcomes(now).unwrap();

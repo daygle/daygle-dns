@@ -298,7 +298,13 @@ pub async fn send(state: &AppState, settings: &ReportSettings) -> Result<(), Str
     }
     let report = summary(state, settings.period(), None, settings.top)?;
     let names = crate::devices::labels(state, settings.period()).await;
-    let (title, message) = render(&report, settings, &names);
+    let (title, mut message) = render(&report, settings, &names);
+    // How often the AI's own findings proved right, when the AI is running.
+    if let Some(ai) = state.ai.clone() {
+        if let Ok(Ok(line)) = tokio::task::spawn_blocking(move || ai.accuracy_report_line()).await {
+            message.push_str(&format!("\n{line}\n"));
+        }
+    }
     let alert = Alert {
         kind: AlertKind::Report,
         key: "report".to_string(),

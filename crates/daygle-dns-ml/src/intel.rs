@@ -505,6 +505,39 @@ impl Intel {
             .collect()
     }
 
+    /// Why the lists that settle the model's findings ([`crate::store::Outcome`])
+    /// cannot be relied on now, or `None` when every one can: threat feeds on,
+    /// and each threat feed and the popular-sites list downloaded and not
+    /// stale. A missing or stale feed stops confirmations while contradictions
+    /// keep arriving, and a missing or stale popular list does the opposite;
+    /// either would skew the record authority is earned and lost on.
+    pub fn outcome_sources_unhealthy(&self, now: i64) -> Option<String> {
+        if !self.settings.load().threat_feeds {
+            return Some("threat feeds are turned off".to_string());
+        }
+        let states = match self.store.intel_feeds() {
+            Ok(states) => states,
+            Err(e) => return Some(format!("the threat feeds' state could not be read ({e})")),
+        };
+        let lists = INTEL_FEEDS
+            .iter()
+            .map(|f| (f.id, f.source))
+            .chain(std::iter::once((POPULAR.id, POPULAR.source)));
+        for (id, source) in lists {
+            // By age alone, not by `stale`, which waits for a failed download:
+            // a server back after days offline has old copies and no failure
+            // recorded until its first retry.
+            match states.get(id) {
+                Some(state) if state.updated_at > 0 && now - state.updated_at < STALE_SECS => {}
+                Some(state) if state.updated_at > 0 => {
+                    return Some(format!("{source} has not updated for two days or more"));
+                }
+                _ => return Some(format!("{source} has not been downloaded yet")),
+            }
+        }
+        None
+    }
+
     /// Download every feed now instead of waiting for its refresh or retry
     /// (the console's Update Now). Does nothing while `ai.threat_feeds` is off.
     pub fn update_now(&self) {
