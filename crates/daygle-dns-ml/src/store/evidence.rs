@@ -185,6 +185,20 @@ pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    // A finding on a new hostname under a popular or established site (a
+    // possibly hacked subdomain) is monitor-only: kept apart from the page
+    // source's blocks, reviews and training labels.
+    let has_trusted_parent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_page_discovery') WHERE name = 'trusted_parent')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_trusted_parent {
+        conn.execute(
+            "ALTER TABLE ai_page_discovery ADD COLUMN trusted_parent INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     let has_eligibility: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_page_discovery') WHERE name = 'enforcement_eligible')",
         [],
@@ -289,6 +303,31 @@ impl AiStore {
         now: i64,
         scoring_version: &str,
     ) -> Result<()> {
+        self.save_discovery(domain, reading, now, scoring_version, false)
+    }
+
+    /// [`Self::save_page_discovery`] for a hostname under a popular or
+    /// established site: recorded as a possible hacked subdomain, which never
+    /// blocks, never counts toward the page source's authority and never
+    /// trains a model.
+    pub(crate) fn save_trusted_parent_discovery(
+        &self,
+        domain: &str,
+        reading: &crate::page::DiscoveryReading,
+        now: i64,
+        scoring_version: &str,
+    ) -> Result<()> {
+        self.save_discovery(domain, reading, now, scoring_version, true)
+    }
+
+    fn save_discovery(
+        &self,
+        domain: &str,
+        reading: &crate::page::DiscoveryReading,
+        now: i64,
+        scoring_version: &str,
+        trusted_parent: bool,
+    ) -> Result<()> {
         let retry_at = now
             + if reading.final_host.is_some() {
                 86_400
@@ -297,13 +336,14 @@ impl AiStore {
             };
         self.lock()?.execute(
             "INSERT INTO ai_page_discovery
-                 (domain, final_host, category, confidence, evidence, inspected_at, retry_at, scoring_version, enforcement_eligible)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 (domain, final_host, category, confidence, evidence, inspected_at, retry_at, scoring_version, enforcement_eligible, trusted_parent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(domain) DO UPDATE SET final_host = excluded.final_host,
                  category = excluded.category, confidence = excluded.confidence,
                  evidence = excluded.evidence, inspected_at = excluded.inspected_at,
                  retry_at = excluded.retry_at, scoring_version = excluded.scoring_version,
-                 enforcement_eligible = excluded.enforcement_eligible",
+                 enforcement_eligible = excluded.enforcement_eligible,
+                 trusted_parent = excluded.trusted_parent",
             params![
                 domain,
                 reading.final_host,
@@ -313,10 +353,57 @@ impl AiStore {
                 now,
                 retry_at,
                 scoring_version,
-                reading.enforcement_eligible
+                reading.enforcement_eligible,
+                trusted_parent
             ],
         )?;
         Ok(())
+    }
+
+    /// Hostnames first seen on this network in the last week with no current
+    /// page finding or override: the pool the possible-hacked-subdomain check
+    /// picks from (the caller keeps those under a popular or established
+    /// site). Newest first, at most `limit`.
+    pub(crate) fn trusted_parent_candidates(&self, now: i64, limit: usize) -> Result<Vec<String>> {
+        const NEW_NAME_WINDOW: i64 = 7 * 86_400;
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.domain FROM ai_seen s
+             WHERE s.first_seen BETWEEN ?1 AND ?2
+               AND NOT EXISTS (SELECT 1 FROM ai_page_discovery p
+                               WHERE p.domain = s.domain AND p.retry_at > ?2)
+               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = s.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides o WHERE o.domain = s.domain)
+             ORDER BY s.first_seen DESC, s.domain LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![now.saturating_sub(NEW_NAME_WINDOW), now, limit as i64],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Possible hacked subdomains found in the last 30 days: `(hostname,
+    /// evidence, inspected_at)`, newest first.
+    pub fn trusted_parent_findings(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT domain, evidence, inspected_at FROM ai_page_discovery
+             WHERE trusted_parent = 1 AND category IS NOT NULL AND inspected_at >= ?1
+             ORDER BY inspected_at DESC, domain LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now - 30 * 86_400, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     /// Only current, undisputed findings on the original hostname can block.
@@ -332,6 +419,7 @@ impl AiStore {
              FROM ai_page_discovery p JOIN ai_verdicts v
                ON v.domain = p.domain AND v.channel = 'threat'
              WHERE p.enforcement_eligible = 1 AND p.confidence >= ?2
+               AND p.trusted_parent = 0
                AND p.final_host = p.domain AND p.retry_at > ?1
                AND (?3 IS NULL OR p.scoring_version = ?3)
                AND v.expires_at > ?1 AND v.status IN ('classified', 'skipped')
@@ -409,7 +497,7 @@ impl AiStore {
                               WHERE c.domain = p.domain AND c.category = p.category
                                 AND c.created_at >= p.inspected_at), 0) AS reviewed_at
              FROM ai_page_discovery p
-             WHERE p.category IS NOT NULL AND p.retry_at > ?1
+             WHERE p.category IS NOT NULL AND p.retry_at > ?1 AND p.trusted_parent = 0
                AND (?2 IS NULL OR p.scoring_version = ?2)
              ORDER BY p.inspected_at DESC, p.domain",
         )?;
@@ -466,6 +554,7 @@ impl AiStore {
         let mut stmt = conn.prepare(
             "SELECT p.domain, p.category FROM ai_page_discovery p
              WHERE p.enforcement_eligible = 1 AND p.final_host = p.domain
+               AND p.trusted_parent = 0
                AND p.confidence >= ?1 AND p.inspected_at BETWEEN ?2 AND ?3
                AND NOT EXISTS (SELECT 1 FROM ai_verdicts v WHERE v.domain = p.domain
                                AND v.channel = 'threat' AND v.severity = 'disputed')

@@ -1734,6 +1734,10 @@ before it advances: why training is waiting, validating or paused).
 range, `null` before any finding is checked). `held` names why outcomes are
 not being settled right now (a threat feed or the popular list not current,
 or feeds off), or is `null`.
+`autonomy_readiness.hacked_subdomains` lists possible hacked subdomains found
+in the last 30 days (`monitor_only` is `true`: they never block): each
+finding's `domain`, `evidence`, `inspected_at` and `listed_by_feed`, whether a
+threat feed now lists the exact hostname.
 
 A domain qualifies for auto-blocking when its *threat-channel* verdict is at
 or above `ai.block_threshold`, neither it nor a parent domain is exempt, and
