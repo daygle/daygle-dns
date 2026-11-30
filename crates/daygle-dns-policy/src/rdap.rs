@@ -280,7 +280,17 @@ fn parse_bootstrap(body: &serde_json::Value) -> Option<Bootstrap> {
 /// The registry's status of an RDAP domain object (RFC 9083 section 4.6; the
 /// values are RFC 8056's, written with spaces, though some servers send EPP's
 /// camel case). A missing status list reads as active: the object exists.
+///
+/// A hold is read as part of a normal expiry, not a takedown, when the
+/// statuses say so (`auto renew period`, which follows expiration and is when
+/// a registrar holds an unpaid domain, `redemption period`, `pending delete`,
+/// `pending restore`) or the domain's `expiration` event has passed: the
+/// wording varies between registries, the date does not.
 fn registry_status_of(body: &serde_json::Value) -> Option<RegistryStatus> {
+    registry_status_at(body, Utc::now())
+}
+
+fn registry_status_at(body: &serde_json::Value, now: DateTime<Utc>) -> Option<RegistryStatus> {
     let statuses: Vec<String> = body
         .get("status")
         .and_then(|s| s.as_array())
@@ -291,12 +301,14 @@ fn registry_status_of(body: &serde_json::Value) -> Option<RegistryStatus> {
                 .collect()
         })
         .unwrap_or_default();
-    let expiring = statuses.iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "redemptionperiod" | "pendingdelete" | "pendingrestore"
-        )
-    });
+    let expired = event_date(body, "expiration").is_some_and(|date| date <= now);
+    let expiring = expired
+        || statuses.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "autorenewperiod" | "redemptionperiod" | "pendingdelete" | "pendingrestore"
+            )
+        });
     let hold = statuses
         .iter()
         .find(|s| matches!(s.as_str(), "serverhold" | "clienthold"));
@@ -315,10 +327,15 @@ fn registry_status_of(body: &serde_json::Value) -> Option<RegistryStatus> {
 
 /// The `registration` event's date of an RDAP domain object.
 fn registration_date(body: &serde_json::Value) -> Option<DateTime<Utc>> {
+    event_date(body, "registration")
+}
+
+/// The date of an RDAP domain object's `action` event.
+fn event_date(body: &serde_json::Value, action: &str) -> Option<DateTime<Utc>> {
     body.get("events")?
         .as_array()?
         .iter()
-        .find(|e| e.get("eventAction").and_then(|a| a.as_str()) == Some("registration"))
+        .find(|e| e.get("eventAction").and_then(|a| a.as_str()) == Some(action))
         .and_then(|e| e.get("eventDate")?.as_str())
         .and_then(|d| DateTime::parse_from_rfc3339(d).ok())
         .map(|d| d.with_timezone(&Utc))
@@ -412,6 +429,31 @@ mod tests {
         );
         assert_eq!(
             registry_status_of(&json!({"status": ["server hold", "pending delete"]})),
+            Some(RegistryStatus::Active)
+        );
+        // Held in the grace period after expiry, unpaid: not a takedown.
+        assert_eq!(
+            registry_status_of(&json!({"status": ["client hold", "auto renew period"]})),
+            Some(RegistryStatus::Active)
+        );
+        // A hold on a domain past its expiration date is expiry, however the
+        // registry words it; before that date it is a takedown.
+        let held = json!({
+            "status": ["client hold"],
+            "events": [{"eventAction": "expiration", "eventDate": "2026-06-01T00:00:00Z"}]
+        });
+        let before = DateTime::parse_from_rfc3339("2026-05-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let after = DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            registry_status_at(&held, before),
+            Some(RegistryStatus::Suspended("client hold".to_string()))
+        );
+        assert_eq!(
+            registry_status_at(&held, after),
             Some(RegistryStatus::Active)
         );
     }

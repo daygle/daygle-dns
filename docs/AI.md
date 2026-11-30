@@ -473,8 +473,9 @@ each finding once a day. A domain put on hold (`server hold` by the registry,
 abuse is taken down, so it confirms the finding. It counts only when an
 earlier check saw the domain active, so the AI flagged it before the takedown;
 a domain already on hold at its first check is set aside as no prediction.
-Holds that are part of a normal expiry (`redemption period`, `pending
-delete`) and deleted domains do not count. A registry that cannot be reached
+Holds that are part of a normal expiry do not count: `auto renew period`,
+`redemption period`, `pending delete` or `pending restore` beside the hold, or
+an expiration date already passed. Deleted domains do not count either. A registry that cannot be reached
 only means fewer confirmations, and takedowns wait while outcomes are held.
 Each lookup tells the TLD's registry which domain was asked about, as the
 domain-age lookups do.
