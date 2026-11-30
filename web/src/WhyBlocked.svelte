@@ -160,18 +160,18 @@
     <p class="muted">Nothing is set up that could block this domain for this device.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead><tr><th>Check</th><th>Result</th><th>Details</th></tr></thead>
         <tbody>
           {#each result.checks as check, i (i)}
             <tr class:decides={decides(check)}>
-              <td style="white-space: nowrap">{blockSourceLabel(check.source)}{#if check.group}<div class="muted small">{check.group}</div>{/if}</td>
-              <td>
+              <td class="nowrap"><span class="stack-label">Check</span><span class="stack-value">{blockSourceLabel(check.source)}{#if check.group}<div class="muted small">{check.group}</div>{/if}</span></td>
+              <td><span class="stack-label">Result</span><span class="stack-value">
                 <span class="pill" class:err={check.result === 'block'} class:ok={check.result === 'allow'} class:warn={check.result === 'rewrite'}>
                   {RESULT_LABELS[check.result] || check.result}
                 </span>
-              </td>
-              <td>{check.detail}{#if decides(check)} <span class="pill decided">Decides</span>{/if}</td>
+              </span></td>
+              <td><span class="stack-label">Details</span><span class="stack-value">{check.detail}{#if decides(check)} <span class="pill decided">Decides</span>{/if}</span></td>
             </tr>
           {/each}
         </tbody>
@@ -191,15 +191,15 @@
     <p class="muted">No blocks of <code>{result.domain}</code> in the query log.</p>
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="stacked-rows">
         <thead><tr><th>Time</th><th>Device</th><th>Blocked By</th><th>Reason</th></tr></thead>
         <tbody>
           {#each result.recent as row (row.id)}
             <tr>
-              <td style="white-space: nowrap">{formatDateTime(row.ts)}</td>
-              <td><ClientLabel address={row.client} /></td>
-              <td>{row.block ? blockSourceLabel(row.block.source) : '-'}{#if row.block?.group}<div class="muted small">{row.block.group}</div>{/if}</td>
-              <td class="muted">{row.block?.reason || 'Logged before reasons were kept'}</td>
+              <td class="nowrap"><span class="stack-label">Time</span>{formatDateTime(row.ts)}</td>
+              <td><span class="stack-label">Device</span><ClientLabel address={row.client} /></td>
+              <td><span class="stack-label">Blocked By</span><span class="stack-value">{row.block ? blockSourceLabel(row.block.source) : '-'}{#if row.block?.group}<div class="muted small">{row.block.group}</div>{/if}</span></td>
+              <td class="muted"><span class="stack-label">Reason</span>{row.block?.reason || 'Logged before reasons were kept'}</td>
             </tr>
           {/each}
         </tbody>
