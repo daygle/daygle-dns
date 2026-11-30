@@ -494,11 +494,11 @@
         <p class="muted">No interfaces found.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="interfaces stacked-rows">
             <thead><tr><th>Interface</th><th>Addresses</th></tr></thead>
             <tbody>
               {#each interfaces as i (i.name)}
-                <tr><td><code>{i.name}</code></td><td class="muted">{ifaceAddresses(i) || '-'}</td></tr>
+                <tr><td><span class="stack-label">Interface</span><code>{i.name}</code></td><td class="muted"><span class="stack-label">Addresses</span>{ifaceAddresses(i) || '-'}</td></tr>
               {/each}
             </tbody>
           </table>
@@ -601,6 +601,16 @@
 <style>
   textarea { width: 100%; }
   .mono { font-family: ui-monospace, "Cascadia Code", monospace; font-size: 0.82rem; }
+  /* An address list needs room to sit on a line, and an interface name should
+     not break mid-word. Without these a phone card squeezes the pair until the
+     addresses stack one per line and "enp3s0-usb-ethernet-adapter" breaks in
+     the middle of a word - while the table still "fits", because wrapped text
+     never overflows and the columns simply give way to each other. Both
+     minimums together are wider than a phone card, so the measured rule stacks
+     the table there, and they fit a 700px card, where it stays a table. Only
+     while it is a table: a block row keeps the card's full width. */
+  .interfaces:not(.is-stacked) td:first-child { min-width: 170px; }
+  .interfaces:not(.is-stacked) td:last-child { min-width: 180px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
   .modal-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.65); display: grid; place-items: center; padding: 20px; z-index: 50; }

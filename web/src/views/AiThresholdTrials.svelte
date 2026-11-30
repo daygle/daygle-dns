@@ -167,15 +167,15 @@
         </form>
         {#if evidenceError}<p class="dialog-error" role="alert">{evidenceError}</p>{/if}
         {#if threshold.verified_domains.length}
-          <div class="table-wrap" style="max-height: 240px; overflow: auto; margin-top: 8px">
-            <table>
+          <div class="table-wrap domain-list">
+            <table class="stacked-rows">
               <thead><tr><th>Hostname</th><th>Label</th><th>Actions</th></tr></thead>
               <tbody>
                 {#each threshold.verified_domains as entry (entry.domain)}
                   <tr>
-                    <td><code>{entry.domain}</code></td>
-                    <td>{entry.threat ? 'Threat' : 'Benign'}</td>
-                    <td><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
+                    <td><span class="stack-label">Hostname</span><code>{entry.domain}</code></td>
+                    <td><span class="stack-label">Label</span>{entry.threat ? 'Threat' : 'Benign'}</td>
+                    <td class="actions-cell"><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
                   </tr>
                 {/each}
               </tbody>
@@ -258,6 +258,12 @@
 {/if}
 
 <style>
+  /* A long list of domains is capped so it cannot run away as a table. Once
+     each entry is a labelled block it is several lines tall, and the same cap
+     would show one and a half of them behind an inner scrollbar, so the cap
+     only applies while the table is a table. */
+  .domain-list { margin-top: 8px; overflow: auto; }
+  .domain-list:has(> table:not(.is-stacked)) { max-height: 240px; }
   .dialog-error { color: var(--danger); margin: 0 0 10px; }
   .check { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; }
   .check input { width: auto; }
