@@ -859,6 +859,27 @@ impl AiEngine {
             .store
             .finding_outcomes(now)?
             .accuracy_json(self.outcome_sources_unhealthy(now).as_deref());
+        // Possible hacked subdomains (monitor only): what was found, and
+        // whether a threat feed has since listed the exact hostname, which is
+        // the independent check a later rollout would earn blocking from.
+        let index = self.intel.index();
+        let findings: Vec<serde_json::Value> = self
+            .store
+            .trusted_parent_findings(now, 50)?
+            .into_iter()
+            .map(|(domain, evidence, inspected_at)| {
+                serde_json::json!({
+                    "domain": domain,
+                    "evidence": evidence,
+                    "inspected_at": inspected_at,
+                    "listed_by_feed": index.attribution(&domain).is_some(),
+                })
+            })
+            .collect();
+        status["hacked_subdomains"] = serde_json::json!({
+            "monitor_only": true,
+            "findings": findings,
+        });
         status["enforcement_holds"] = serde_json::json!({
             "global_record_only": settings.mode != daygle_dns_core::config::AiMode::Enforce,
             "binary_starter": backend::is_binary_starter(&self.threat_backend_name()),

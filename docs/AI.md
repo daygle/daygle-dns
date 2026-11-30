@@ -185,7 +185,9 @@ retraining. For example, `secure.employmenthero.com` is disputed because
 domain is itself suspicious (`login.secure-paypal-verify.info`) still block,
 and so do user sites on free hosts listed as public suffixes
 (`*.github.io`, `*.web.app`). Phishing on a hacked subdomain of an ordinary
-site is out of reach for a name-only model; use a threat feed for that.
+site is out of reach for a name-only model; use a threat feed for that. Page
+discovery reports some of these cases, monitor only (see
+[Possible hacked subdomains](#possible-hacked-subdomains)).
 
 The threat list exports as a plain domain list or CSV, for use as a
 blocklist elsewhere. A domain can be marked *not a threat*: its detection
@@ -663,6 +665,31 @@ pages are the ordinary examples the page-text model learns from.
 
 Fetching contacts the site from this server, so the site sees the server's
 address. Turn `ai.fetch_pages` off if that is not acceptable.
+
+### Possible hacked subdomains
+
+The rest of page discovery skips every hostname under a popular or
+established site, because blocking one would break a site the network relies
+on. A hacked or taken-over subdomain of such a site is exactly what that hides.
+With `ai.fetch_pages` and `ai.monitor_page_discovery` on, the AI also reads the
+page of up to two such hostnames a scan, one per site, and records a finding
+only when every rule holds:
+
+- the exact hostname, never the site's own name or its `www`;
+- the hostname first seen on this network in the last week and not
+  established, while its registered domain is popular or established;
+- the page passes the strongest page rule: a brand's sign-in title on a site
+  that is not the brand's own, a password form, and a demand to confirm the
+  password under threat of suspension;
+- the page is served from the hostname itself, with no redirect to another
+  site.
+
+These findings are **monitor only**. They are listed under AI -> Tuning as
+possible hacked subdomains, with whether a threat feed has since listed the
+exact hostname, and written to the log. They never block, never count toward
+the page source's authority, and never train a model. A later change could let
+them earn blocking from feed listings of the exact host and from your reviews,
+measured on their own.
 
 ### Categories from pages
 

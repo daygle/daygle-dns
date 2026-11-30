@@ -1167,6 +1167,10 @@ impl Scanner {
             .map(|intel| intel.index())
             .unwrap_or_default();
         let eligible = |domain: &str| is_candidate(domain, hosted) && !exempt(domain, &exemptions);
+        // A hostname under a popular or established site goes only to the
+        // monitor-only hacked-subdomain step below: read here first, it would
+        // be saved as an ordinary finding that may block.
+        let ordinary = |domain: &String| !self.under_trusted_parent(domain, &intel);
         let mut roots = HashSet::new();
         let mut new = self
             .store
@@ -1175,6 +1179,7 @@ impl Scanner {
             .filter(|domain| {
                 eligible(domain) && !intel.is_popular(domain) && intel.label_for(domain).is_none()
             })
+            .filter(ordinary)
             .filter(|domain| roots.insert(crate::assessment::registrable(domain)))
             .take(limit);
         let mut candidates: Vec<_> = new.by_ref().take(limit.div_ceil(2)).collect();
@@ -1182,6 +1187,7 @@ impl Scanner {
         candidates.extend(
             uncertain
                 .into_iter()
+                .filter(ordinary)
                 .filter(|domain| eligible(domain) && selected.insert(domain.clone()))
                 .take(limit - candidates.len()),
         );
@@ -1224,6 +1230,99 @@ impl Scanner {
                 Utc::now().timestamp(),
                 &scoring_version,
             )?;
+        }
+        self.trusted_parent_discovery(cfg, deadline, &eligible, &intel, reader, &scoring_version)?;
+        Ok(())
+    }
+
+    /// Look for phishing on new hostnames under sites that are popular or
+    /// established on this network (a hacked or taken-over subdomain), which
+    /// the name model cannot see and the rest of page discovery skips. Monitor
+    /// only: a finding is recorded and shown, never blocked, never counted
+    /// toward the page source's authority and never trained on.
+    ///
+    /// Every rule is required:
+    /// * the exact hostname, never the site's own name or its `www`;
+    /// * the hostname first seen on this network in the last week and not
+    ///   established, while its registered domain is popular or established;
+    /// * the page passes the strongest page rule: a brand's sign-in title on a
+    ///   site that is not that brand's, a password form, and a demand to
+    ///   confirm the password under threat of suspension
+    ///   ([`crate::page::DiscoveryReading::enforcement_eligible`]);
+    /// * no redirect to another site (the same flag), and the page served from
+    ///   the hostname itself.
+    ///
+    /// At most [`TRUSTED_PARENT_PER_SCAN`] hostnames a scan, one per site, in
+    /// whatever time the page stages left.
+    /// Whether `domain` is a hostname of its own (not the site's name or its
+    /// `www`), not established here, under a site that is popular or
+    /// established on this network: the hostnames page discovery leaves to
+    /// [`Self::trusted_parent_discovery`]. A failed history read counts as no.
+    fn under_trusted_parent(&self, domain: &str, intel: &crate::intel::IntelIndex) -> bool {
+        let site = crate::assessment::registrable(domain);
+        if domain == site || domain == format!("www.{site}") {
+            return false;
+        }
+        let established =
+            |name: &str| matches!(self.store.sighting(name), Ok(Some(seen)) if seen.established());
+        !established(domain) && (intel.is_popular(domain) || established(&site))
+    }
+
+    fn trusted_parent_discovery(
+        &self,
+        cfg: &AiSettings,
+        deadline: std::time::Instant,
+        eligible: &dyn Fn(&str) -> bool,
+        intel: &crate::intel::IntelIndex,
+        reader: &dyn crate::page::PageReader,
+        scoring_version: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut sites = HashSet::new();
+        let mut chosen = Vec::new();
+        for domain in self
+            .store
+            .trusted_parent_candidates(now, cfg.max_domains_per_scan as usize)?
+        {
+            if chosen.len() >= TRUSTED_PARENT_PER_SCAN {
+                break;
+            }
+            let site = crate::assessment::registrable(&domain);
+            if !eligible(&domain)
+                || intel.label_for(&domain).is_some()
+                || !self.under_trusted_parent(&domain, intel)
+            {
+                continue;
+            }
+            if sites.insert(site) {
+                chosen.push(domain);
+            }
+        }
+        for domain in chosen {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let reading = reader.inspect_for_discovery(&domain, cfg.page_confidence_floor);
+            let finding = reading.enforcement_eligible
+                && reading.final_host.as_deref() == Some(domain.as_str());
+            let reading = if finding {
+                self.log_warn(format!(
+                    "AI found a possible hacked subdomain: {domain} ({}). It is not blocked; see AI -> Tuning",
+                    reading.evidence
+                ));
+                reading
+            } else {
+                crate::page::DiscoveryReading {
+                    final_host: reading.final_host,
+                    category: None,
+                    confidence: None,
+                    enforcement_eligible: false,
+                    evidence: "no hacked-subdomain finding: the page did not meet every rule"
+                        .to_string(),
+                }
+            };
+            self.store
+                .save_trusted_parent_discovery(&domain, &reading, now, scoring_version)?;
         }
         Ok(())
     }
@@ -1927,6 +2026,10 @@ pub(crate) struct OutcomeStage {
     pub held: Option<String>,
 }
 
+/// Hostnames under a popular or established site whose page is read per scan
+/// for a possible hacked subdomain (see [`Scanner::trusted_parent_discovery`]).
+const TRUSTED_PARENT_PER_SCAN: usize = 2;
+
 /// Most open findings checked for an outcome per cycle, oldest first.
 const OUTCOME_BATCH: u32 = 2_000;
 
@@ -2121,6 +2224,232 @@ mod tests {
             (1, 0, 1),
             "the held-at-first-check domain is excluded, the held one still open"
         );
+    }
+
+    /// A new hostname under a popular or established site whose page passes
+    /// the strongest page rule is recorded as a possible hacked subdomain, and
+    /// stays out of blocking and training. The site's own name, its `www`,
+    /// hosts under unknown sites and pages short of the rule leave no finding.
+    #[test]
+    fn a_hacked_subdomain_is_recorded_but_never_blocked() {
+        struct Pages;
+        impl crate::page::PageReader for Pages {
+            fn inspect(&self, _: &str) -> crate::page::Inspection {
+                crate::page::Inspection::default()
+            }
+            fn inspect_for_discovery(&self, domain: &str, _: f32) -> crate::page::DiscoveryReading {
+                let phishing = domain != "shop.othersite.example";
+                crate::page::DiscoveryReading {
+                    final_host: Some(domain.to_string()),
+                    category: phishing.then(|| "phishing".to_string()),
+                    confidence: phishing.then_some(crate::page::DISCOVERY_ENFORCEMENT_FLOOR),
+                    enforcement_eligible: phishing,
+                    evidence: "paypal sign-in title on a different site".to_string(),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        store
+            .replace_intel(
+                crate::intel::POPULAR.id,
+                &[
+                    "bigsite.example".to_string(),
+                    "othersite.example".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
+        let intel = crate::intel::Intel::new(store.clone(), settings, Arc::new(LogStore::new(16)));
+        let index = intel.index();
+        let now = Utc::now().timestamp();
+        // A site established on this network: used for weeks by several clients.
+        let clients: Vec<String> = (0..crate::store::ESTABLISHED_CLIENTS)
+            .map(|i| format!("10.0.0.{i}"))
+            .collect();
+        for day in (0..crate::store::ESTABLISHED_DAYS).rev() {
+            store
+                .record_sightings_at(
+                    &[("localsite.example".to_string(), clients.clone())],
+                    now - day * 86_400,
+                )
+                .unwrap();
+        }
+        // Hostnames first seen today.
+        for host in [
+            "www.bigsite.example",
+            "login.bigsite.example",
+            "shop.othersite.example",
+            "new.localsite.example",
+            "login.unknown.example",
+        ] {
+            store
+                .record_sightings_at(&[(host.to_string(), vec!["10.0.0.9".to_string()])], now)
+                .unwrap();
+        }
+        let cfg = AiSettings::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let eligible = |_: &str| true;
+        // Two a scan: run twice to reach every trusted hostname.
+        for _ in 0..2 {
+            scanner
+                .trusted_parent_discovery(&cfg, deadline, &eligible, &index, &Pages, "v1")
+                .unwrap();
+        }
+        let found: Vec<String> = store
+            .trusted_parent_findings(now, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(domain, _, _)| domain)
+            .collect();
+        let mut sorted = found.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            ["login.bigsite.example", "new.localsite.example"],
+            "{found:?}"
+        );
+        // Never a block, never a training label, never a page-source review.
+        for domain in &found {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        assert!(store
+            .page_discovery_blocks(now, 0.5, None)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .directly_corroborated_discoveries(now + 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.page_discovery_reviews(now, None).unwrap(), (0, 0, 0));
+    }
+
+    /// Through the whole discovery stage: a new hostname under a site
+    /// established here goes to the monitor-only step, not the ordinary
+    /// discovery that may block it, and its finding is kept past the next
+    /// day's pruning for the 30 days it is reported.
+    #[test]
+    fn page_discovery_routes_a_trusted_parent_host_to_monitor_only() {
+        struct Pages;
+        impl crate::page::PageReader for Pages {
+            fn inspect(&self, _: &str) -> crate::page::Inspection {
+                crate::page::Inspection::default()
+            }
+            fn inspect_for_discovery(&self, domain: &str, _: f32) -> crate::page::DiscoveryReading {
+                crate::page::DiscoveryReading {
+                    final_host: Some(domain.to_string()),
+                    category: Some("phishing".to_string()),
+                    confidence: Some(crate::page::DISCOVERY_ENFORCEMENT_FLOOR),
+                    enforcement_eligible: true,
+                    evidence: "paypal sign-in title on a different site".to_string(),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        assert!(scanner.set_page_reader(Box::new(Pages)));
+        scanner.set_intel(crate::intel::Intel::new(
+            store.clone(),
+            settings,
+            Arc::new(LogStore::new(16)),
+        ));
+        let now = Utc::now().timestamp();
+        let clients: Vec<String> = (0..crate::store::ESTABLISHED_CLIENTS)
+            .map(|i| format!("10.0.0.{i}"))
+            .collect();
+        for day in (0..crate::store::ESTABLISHED_DAYS).rev() {
+            store
+                .record_sightings_at(
+                    &[("localsite.example".to_string(), clients.clone())],
+                    now - day * 86_400,
+                )
+                .unwrap();
+        }
+        // New today, with a threat verdict: an ordinary discovery candidate too.
+        let host = "new.localsite.example";
+        store
+            .record_sightings_at(&[(host.to_string(), vec!["10.0.0.9".to_string()])], now)
+            .unwrap();
+        store.observe(host).unwrap();
+        store
+            .save_verdict(
+                Channel::Threat,
+                host,
+                "phishing",
+                "threat",
+                "classified",
+                0.6,
+                "fasttext",
+                "model, phishing",
+                3_600,
+            )
+            .unwrap();
+        let cfg = AiSettings {
+            fetch_pages: true,
+            monitor_page_discovery: true,
+            ..AiSettings::default()
+        };
+        scanner
+            .page_discovery_stage(
+                &cfg,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                &HashSet::new(),
+            )
+            .unwrap();
+        let found: Vec<String> = store
+            .trusted_parent_findings(now, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(domain, _, _)| domain)
+            .collect();
+        assert_eq!(found, [host], "monitor-only, not an ordinary finding");
+        assert!(store
+            .page_discovery_blocks(now, 0.5, None)
+            .unwrap()
+            .is_empty());
+        // Still there after the next day's pruning, until its 30 days end.
+        assert!(store
+            .page_discovery(host, now + 2 * 86_400)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .page_discovery(host, now + crate::store::TRUSTED_PARENT_KEPT_SECS)
+            .unwrap()
+            .is_none());
     }
 
     /// Record a current download of every threat feed and the popular list,

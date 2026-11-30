@@ -279,6 +279,21 @@
             {/if}
           </p>
         {/if}
+        {#if readiness.hacked_subdomains?.findings?.length}
+          <div style="margin: 6px 0">
+            <strong>Possible hacked subdomains</strong>
+            <span class="muted">(monitor only: recorded, never blocked)</span>
+            <ul style="padding-left: 18px; margin: 4px 0">
+              {#each readiness.hacked_subdomains.findings as finding (finding.domain)}
+                <li>
+                  <span style="overflow-wrap: anywhere">{finding.domain}</span>
+                  {#if finding.listed_by_feed}<span class="pill tag">Listed by a Threat Feed</span>{/if}
+                  <div class="muted">{finding.evidence} · {formatDateTime(finding.inspected_at * 1000)}</div>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
         {#if readiness.authority?.length}
           <ul style="padding-left: 18px">
             {#each readiness.authority as decision (decision.source)}
