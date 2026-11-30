@@ -19,6 +19,9 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use super::{now_epoch, AiStore};
 
+/// How long a possible hacked subdomain is reported (and not read again).
+pub const TRUSTED_PARENT_KEPT_SECS: i64 = 30 * 86_400;
+
 pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS ai_intel (
     domain   TEXT NOT NULL,
@@ -328,8 +331,12 @@ impl AiStore {
         scoring_version: &str,
         trusted_parent: bool,
     ) -> Result<()> {
+        // A possible hacked subdomain is kept, and not read again, for the 30
+        // days it is reported: pruning removes rows past their retry time.
         let retry_at = now
-            + if reading.final_host.is_some() {
+            + if trusted_parent && reading.category.is_some() {
+                TRUSTED_PARENT_KEPT_SECS
+            } else if reading.final_host.is_some() {
                 86_400
             } else {
                 3_600
@@ -385,7 +392,7 @@ impl AiStore {
         Ok(rows)
     }
 
-    /// Possible hacked subdomains found in the last 30 days: `(hostname,
+    /// Possible hacked subdomains found in the last [`TRUSTED_PARENT_KEPT_SECS`]: `(hostname,
     /// evidence, inspected_at)`, newest first.
     pub fn trusted_parent_findings(
         &self,
@@ -399,7 +406,7 @@ impl AiStore {
              ORDER BY inspected_at DESC, domain LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![now - 30 * 86_400, limit], |r| {
+            .query_map(params![now - TRUSTED_PARENT_KEPT_SECS, limit], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?;

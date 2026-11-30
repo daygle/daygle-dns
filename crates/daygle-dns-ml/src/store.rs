@@ -43,7 +43,7 @@ use crate::page::TextVerdict;
 pub use assessment::{AuthorityRow, CalibrationRecord, CandidateVersion, NewCandidate};
 pub use evidence::{
     client_tag, FeedState, Sighting, AGE_RETRY_SECS, ESTABLISHED_CLIENTS, ESTABLISHED_DAYS,
-    PAGE_TEXT_CHARS,
+    PAGE_TEXT_CHARS, TRUSTED_PARENT_KEPT_SECS,
 };
 pub use outcome::{Outcome, OutcomeCounts, OUTCOME_WINDOW_SECS, REGISTRY_RECHECK_SECS};
 pub use threshold::{NewThresholdTrial, ThresholdTrial, ThresholdVerifiedDomain};
