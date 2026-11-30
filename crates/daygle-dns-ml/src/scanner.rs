@@ -521,10 +521,21 @@ impl Scanner {
         //     independent evidence now decides, before the snapshot, so the
         //     authority it computes is current. A failure never fails the
         //     cycle.
-        match self.outcome_stage(Utc::now().timestamp()) {
-            Ok((0, 0)) => {}
-            Ok((confirmed, contradicted)) => self.log_info(format!(
-                "AI checked its earlier findings against independent evidence: {confirmed} confirmed, {contradicted} contradicted"
+        match self.outcome_stage(&cfg, Utc::now().timestamp()) {
+            Ok(OutcomeStage {
+                confirmed: 0,
+                contradicted: 0,
+                ..
+            }) => {}
+            Ok(stage) => self.log_info(format!(
+                "AI checked its earlier findings against independent evidence: {} confirmed, {} contradicted{}",
+                stage.confirmed,
+                stage.contradicted,
+                if stage.released > 0 {
+                    format!("; {} block(s) released for re-checking", stage.released)
+                } else {
+                    String::new()
+                }
             )),
             Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
         }
@@ -875,9 +886,16 @@ impl Scanner {
     /// a threat feed listing the name confirms it, and a popular or
     /// established name contradicts it. Nothing the model said is evidence
     /// here. With no feeds loaded nothing can be confirmed, and with no
-    /// popular list only establishment can contradict. Returns
-    /// `(confirmed, contradicted)`.
-    pub(crate) fn outcome_stage(&self, now: i64) -> Result<(usize, usize)> {
+    /// popular list only establishment can contradict.
+    ///
+    /// A contradicted finding is the AI's own mistake, so with network
+    /// evidence on its verdict is sent back to the scan queue at once: it stops
+    /// blocking when the snapshot is rebuilt later in this cycle, and the next
+    /// classification disputes it as the evidence stage disputes any popular or
+    /// established name. The hourly re-check of newly established names would
+    /// release it too, up to an hour later. With network evidence off nothing
+    /// disputes such a name, so it is left to its verdict as before.
+    pub(crate) fn outcome_stage(&self, cfg: &AiSettings, now: i64) -> Result<OutcomeStage> {
         let intel = self.intel.get().map(|intel| intel.index());
         // Asked of the feeds themselves: the verdict's listing note is not
         // written with network evidence off.
@@ -887,7 +905,8 @@ impl Scanner {
                 .is_some_and(|index| index.attribution(domain).is_some())
         })?;
         self.store.prune_finding_outcomes(now)?;
-        let (mut confirmed, mut contradicted) = (0, 0);
+        let mut stage = OutcomeStage::default();
+        let mut wrong = Vec::new();
         for (domain, _category) in self.store.open_finding_outcomes_list(OUTCOME_BATCH)? {
             let decided = if let Some(found) = intel.as_ref().and_then(|i| i.attribution(&domain)) {
                 Some((
@@ -917,13 +936,19 @@ impl Scanner {
                     .decide_finding_outcome(&domain, outcome, &detail)?
                 {
                     match outcome {
-                        crate::store::Outcome::Confirmed => confirmed += 1,
-                        crate::store::Outcome::Contradicted => contradicted += 1,
+                        crate::store::Outcome::Confirmed => stage.confirmed += 1,
+                        crate::store::Outcome::Contradicted => {
+                            stage.contradicted += 1;
+                            wrong.push(domain);
+                        }
                     }
                 }
             }
         }
-        Ok((confirmed, contradicted))
+        if cfg.network_evidence && !wrong.is_empty() {
+            stage.released = self.store.requeue_threat_domains(&wrong)?;
+        }
+        Ok(stage)
     }
 
     /// Read the pages of domains the categorizer is unsure of (below
@@ -1808,6 +1833,16 @@ impl Scanner {
 /// Most distinct domains recorded from the query log per cycle.
 const HARVEST_LIMIT: u32 = 100_000;
 
+/// What one outcome stage settled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutcomeStage {
+    pub confirmed: usize,
+    pub contradicted: usize,
+    /// Contradicted findings whose verdict went back to the scan queue, so it
+    /// no longer blocks.
+    pub released: usize,
+}
+
 /// Most open findings checked for an outcome per cycle, oldest first.
 const OUTCOME_BATCH: u32 = 2_000;
 
@@ -1955,7 +1990,11 @@ mod tests {
         );
         let now = Utc::now().timestamp();
         // Nothing independent is known yet: everything stays open.
-        assert_eq!(scanner.outcome_stage(now).unwrap(), (0, 0));
+        let cfg = AiSettings::default();
+        assert_eq!(
+            scanner.outcome_stage(&cfg, now).unwrap(),
+            OutcomeStage::default()
+        );
         assert_eq!(store.finding_outcomes(now).unwrap().open, 3);
 
         // A feed lists the predicted name after the model flagged it, and the
@@ -1989,14 +2028,42 @@ mod tests {
             .unwrap()
             .established());
 
-        assert_eq!(scanner.outcome_stage(now).unwrap(), (1, 1));
+        let fresh = |domain: &str| {
+            store
+                .fresh_blocked(now, 0.5, cfg.fusion)
+                .unwrap()
+                .iter()
+                .any(|b| b.domain == domain)
+        };
+        assert!(
+            fresh("ordinary.example"),
+            "it blocks before the outcome is known"
+        );
+        assert_eq!(
+            scanner.outcome_stage(&cfg, now).unwrap(),
+            OutcomeStage {
+                confirmed: 1,
+                contradicted: 1,
+                released: 1,
+            }
+        );
         let counts = store.finding_outcomes(now).unwrap();
         assert_eq!(
             (counts.confirmed, counts.contradicted, counts.open),
             (1, 1, 1)
         );
+        // The contradicted finding stops blocking in this cycle; the
+        // confirmed one keeps blocking.
+        assert!(
+            !fresh("ordinary.example"),
+            "the contradicted block is released"
+        );
+        assert!(fresh("predicted.example"));
         // Settled findings stay settled.
-        assert_eq!(scanner.outcome_stage(now).unwrap(), (0, 0));
+        assert_eq!(
+            scanner.outcome_stage(&cfg, now).unwrap(),
+            OutcomeStage::default()
+        );
     }
 
     /// Staged scoring is normal for the moment a change takes, and a fault
