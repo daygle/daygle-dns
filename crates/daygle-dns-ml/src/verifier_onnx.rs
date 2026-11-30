@@ -41,7 +41,7 @@ pub struct MiniLmVerifier {
     /// Which of [`KNOWN_INPUTS`] the model declares, read once at load time
     /// (exports differ on `token_type_ids`).
     inputs: [bool; 3],
-    tokenizer: tokenizers::pipeline::PipelineTokenizer,
+    tokenizer: tokenizers::pipeline::Tokenizer,
     centroids: Vec<(String, Vec<f32>)>,
 }
 
@@ -55,7 +55,7 @@ pub(crate) type CentroidMap = BTreeMap<String, Vec<f32>>;
 /// (it returns canonical input unchanged), so converting in memory keeps the
 /// single shipped artifact readable by both writer versions at the cost of one
 /// extra parse per load.
-fn load_tokenizer(model_path: &Path) -> Result<tokenizers::pipeline::PipelineTokenizer> {
+fn load_tokenizer(model_path: &Path) -> Result<tokenizers::pipeline::Tokenizer> {
     let tokenizer_path = model_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -160,7 +160,7 @@ fn normalize(mut v: Vec<f32>) -> Option<Vec<f32>> {
 impl MiniLmVerifier {
     fn from_parts(
         session: ort::session::Session,
-        tokenizer: tokenizers::pipeline::PipelineTokenizer,
+        tokenizer: tokenizers::pipeline::Tokenizer,
         centroids: Vec<(String, Vec<f32>)>,
     ) -> Self {
         let declared: Vec<String> = session
@@ -231,7 +231,7 @@ impl MiniLmVerifier {
         }
         let encoding = encodings.remove(0);
 
-        let ids: Vec<i64> = tokenizers::pipeline::PipelineToken::cast_slice(encoding.ids())
+        let ids: Vec<i64> = tokenizers::pipeline::Token::cast_slice(encoding.ids())
             .iter()
             .map(|&v| v as i64)
             .collect();
