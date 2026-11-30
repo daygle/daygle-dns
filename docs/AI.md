@@ -436,7 +436,8 @@ The model earns its steps in either of two ways, and the faster one counts:
 - **Independent outcomes, with no review.** Every model-only finding (no
   feed listed the name when it was flagged) is kept open until something the
   model did not produce settles it. A threat feed listing the name later
-  *confirms* it. The name proving popular, or becoming established on this
+  *confirms* it, and so does its registry or registrar taking the domain down
+  (see below). The name proving popular, or becoming established on this
   network (14 days, 3 clients), *contradicts* it. Each step needs
   `advance_min_reviews` outcomes from the last 90 days, and the upper end of
   the 95% interval on the contradiction rate must be within
@@ -465,11 +466,26 @@ holds steady. New findings still open, so each prediction keeps the time it
 was made. A finding the AI can already see is wrong (popular or established)
 still stops blocking at once. AI Status says why checking is paused.
 
+**Registry takedowns.** With `ai.domain_age` on (the default), the AI also asks
+each open finding's registry about its domain over RDAP, at most 16 a scan and
+each finding once a day. A domain put on hold (`server hold` by the registry,
+`client hold` by the registrar) has been taken out of the DNS, which is how
+abuse is taken down, so it confirms the finding. It counts only when an
+earlier check saw the domain active, so the AI flagged it before the takedown;
+a domain already on hold at its first check is set aside as no prediction.
+Holds that are part of a normal expiry do not count: `auto renew period`,
+`redemption period`, `pending delete` or `pending restore` beside the hold, or
+an expiration date already passed. Deleted domains do not count either. A registry that cannot be reached
+only means fewer confirmations, and takedowns wait while outcomes are held.
+Each lookup tells the TLD's registry which domain was asked about, as the
+domain-age lookups do.
+
 **Accuracy.** AI Status shows how often the model's own findings proved right
-over the same 90 days: the share of checked findings a threat feed later
-confirmed, with its 95% range, and how many cannot be checked yet. The
+over the same 90 days: the share of checked findings a threat feed or a
+registry takedown later confirmed, with its 95% range, and how many cannot be checked yet. The
 scheduled DNS report carries the same line. It only measures findings some
-source could settle: a threat no feed ever lists is never counted, so the
+source could settle: a threat no feed ever lists and no registry takes down
+is never counted, so the
 figure describes the checkable findings, not every finding.
 
 AI Status shows why training is waiting, validating or paused, and shows

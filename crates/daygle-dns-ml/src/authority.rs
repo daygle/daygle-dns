@@ -76,7 +76,8 @@ pub struct AuthorityDecision {
     pub confirmed_reviews: i64,
     pub corrected_reviews: i64,
     pub next_review_target: Option<i64>,
-    /// Model-only findings a threat feed later listed (see
+    /// Model-only findings a threat feed later listed, or whose registry took
+    /// the domain down (see
     /// [`crate::store::Outcome`]), inside the outcome window. Zero for other
     /// sources.
     pub confirmed_outcomes: i64,

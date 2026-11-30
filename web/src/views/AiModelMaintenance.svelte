@@ -267,7 +267,7 @@
             {#if readiness.accuracy.estimate != null}
               Accuracy over the last {fmt(readiness.accuracy.window_days)} days:
               {Math.round(readiness.accuracy.estimate * 100)}% of {fmt(readiness.accuracy.confirmed + readiness.accuracy.contradicted)}
-              checked findings were later confirmed by a threat feed (95% range
+              checked findings were later confirmed by a threat feed or a registry takedown (95% range
               {Math.round(readiness.accuracy.low * 100)}%–{Math.round(readiness.accuracy.high * 100)}%);
               {fmt(readiness.accuracy.open)} cannot be checked yet.
             {:else}
@@ -295,7 +295,7 @@
                 {#if decision.source === 'model' && (decision.confirmed_outcomes || decision.contradicted_outcomes)}
                   <div class="muted">
                     Checked against independent evidence (last 90 days): {fmt(decision.confirmed_outcomes)} confirmed
-                    by a threat feed, {fmt(decision.contradicted_outcomes)} contradicted.
+                    by a threat feed or a registry takedown, {fmt(decision.contradicted_outcomes)} contradicted.
                   </div>
                 {/if}
               </li>

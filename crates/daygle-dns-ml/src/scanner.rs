@@ -967,7 +967,68 @@ impl Scanner {
         if cfg.network_evidence && !wrong.is_empty() {
             stage.released = self.store.requeue_blocking_threat_domains(&wrong)?;
         }
+        // Registry takedowns confirm too: a domain its registry or registrar
+        // put on hold after the AI saw it active (see
+        // [`Self::apply_registry_statuses`]).
+        if let Some(age) = self.domain_age.get() {
+            let due = self
+                .store
+                .registry_check_candidates(now, crate::age::LOOKUPS_PER_SCAN)?;
+            let active_at: HashMap<String, i64> = due.iter().cloned().collect();
+            let statuses =
+                age.registry_statuses(cfg, due.into_iter().map(|(domain, _)| domain).collect());
+            stage.confirmed +=
+                self.apply_registry_statuses(&statuses, &active_at, held.is_some(), now)?;
+        }
         Ok(stage)
+    }
+
+    /// Settle open findings on what their registries said
+    /// ([`daygle_dns_policy::rdap::RegistryStatus`]): a domain put on hold is
+    /// taken out of the DNS, which is how registries and registrars take down
+    /// abuse, so it confirms the finding. It counts only when an earlier
+    /// check saw the domain active (`active_at`, the first time it was): a
+    /// domain already on hold at its first check was suspended before the AI
+    /// could have predicted it, and is set aside as no prediction. While
+    /// outcomes are `held`, a takedown is recorded as checked and settles on a
+    /// later check. Returns how many were confirmed.
+    pub(crate) fn apply_registry_statuses(
+        &self,
+        statuses: &[(String, Option<daygle_dns_policy::rdap::RegistryStatus>)],
+        active_at: &HashMap<String, i64>,
+        held: bool,
+        now: i64,
+    ) -> Result<usize> {
+        use daygle_dns_policy::rdap::RegistryStatus;
+        let mut confirmed = 0;
+        for (domain, status) in statuses {
+            match status {
+                None => self.store.record_registry_check(domain, now, false)?,
+                Some(RegistryStatus::Active) => {
+                    self.store.record_registry_check(domain, now, true)?
+                }
+                Some(RegistryStatus::Suspended(hold)) => {
+                    self.store.record_registry_check(domain, now, false)?;
+                    if active_at.get(domain).copied().unwrap_or(0) == 0 {
+                        self.store.exclude_finding_outcome(
+                            domain,
+                            &format!(
+                                "its registry already had it on hold ({hold}) when first checked"
+                            ),
+                        )?;
+                    } else if !held
+                        && self.store.decide_finding_outcome(
+                            domain,
+                            crate::store::Outcome::Confirmed,
+                            &format!("its registry took it down ({hold})"),
+                        )?
+                    {
+                        confirmed += 1;
+                    }
+                }
+            }
+        }
+        Ok(confirmed)
     }
 
     /// Read the pages of domains the categorizer is unsure of (below
@@ -1966,6 +2027,101 @@ pub fn looks_like_domain(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A registry takedown confirms a finding only when an earlier check saw
+    /// the domain active; one already on hold at its first check is no
+    /// prediction, and while outcomes are held a takedown waits.
+    #[test]
+    fn a_registry_takedown_confirms_only_a_domain_first_seen_active() {
+        use daygle_dns_policy::rdap::RegistryStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        for domain in [
+            "takendown.example",
+            "already-held.example",
+            "waiting.example",
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "phishing",
+                    "threat",
+                    "classified",
+                    0.99,
+                    "fasttext",
+                    "model, phishing",
+                    3_600,
+                )
+                .unwrap();
+        }
+        store.open_finding_outcomes(&|_| false).unwrap();
+        let now = Utc::now().timestamp();
+        let check = |now: i64, statuses: Vec<(&str, RegistryStatus)>, held: bool| {
+            let due: HashMap<String, i64> = store
+                .registry_check_candidates(now, 16)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let statuses: Vec<_> = statuses
+                .into_iter()
+                .filter(|(domain, _)| due.contains_key(*domain))
+                .map(|(domain, status)| (domain.to_string(), Some(status)))
+                .collect();
+            scanner
+                .apply_registry_statuses(&statuses, &due, held, now)
+                .unwrap()
+        };
+        let held = |hold: &str| RegistryStatus::Suspended(hold.to_string());
+
+        // First check: two active, one already on hold.
+        assert_eq!(
+            check(
+                now,
+                vec![
+                    ("takendown.example", RegistryStatus::Active),
+                    ("already-held.example", held("server hold")),
+                    ("waiting.example", RegistryStatus::Active),
+                ],
+                false,
+            ),
+            0
+        );
+        // Checked domains wait a day before the next check.
+        assert!(store.registry_check_candidates(now, 16).unwrap().is_empty());
+
+        // A day later both active domains are on hold, but outcomes are held
+        // for one of the two checks.
+        let later = now + crate::store::REGISTRY_RECHECK_SECS;
+        assert_eq!(
+            check(
+                later,
+                vec![("takendown.example", held("client hold"))],
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            check(later, vec![("waiting.example", held("server hold"))], true),
+            0
+        );
+        let counts = store.finding_outcomes(later).unwrap();
+        assert_eq!(
+            (counts.confirmed, counts.contradicted, counts.open),
+            (1, 0, 1),
+            "the held-at-first-check domain is excluded, the held one still open"
+        );
+    }
 
     /// Record a current download of every threat feed and the popular list,
     /// with `listed` on each threat feed.
