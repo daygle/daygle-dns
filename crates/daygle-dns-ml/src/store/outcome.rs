@@ -9,7 +9,9 @@
 //!   wildcard) after the model flagged it. The feed did not list it at flag
 //!   time, so the model found it first. Or its registry or registrar takes
 //!   the domain down (puts it on hold) after a registry check saw it active,
-//!   with `ai.domain_age` allowing those lookups.
+//!   with `ai.domain_age` allowing those lookups. Or Google Safe Browsing
+//!   lists it after a check saw it unlisted (with `policy.safe_browsing_key`
+//!   set), or a confirm-only list ([`crate::intel::CONFIRM_LISTS`]) lists it.
 //! * **contradicted** - the name turned out to be a popular site, or became
 //!   established on this network (used on many days by several clients).
 //!
@@ -50,12 +52,19 @@ CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
 /// not a prediction, and never counted.
 const EXCLUDED: &str = "excluded";
 
-/// Add the registry-check columns a table from before them lacks:
+/// Add the check columns a table from before them lacks:
 /// `registry_checked_at` (when the registry was last asked about the
-/// finding's domain) and `registry_active_at` (when it was first seen
-/// registered and not on hold; 0 when never).
+/// finding's domain), `registry_active_at` (when it was first seen
+/// registered and not on hold; 0 when never), `safe_browsing_checked_at`
+/// (when Google Safe Browsing was last asked) and `safe_browsing_clear_at`
+/// (when Safe Browsing was first seen not listing it; 0 when never).
 pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
-    for column in ["registry_checked_at", "registry_active_at"] {
+    for column in [
+        "registry_checked_at",
+        "registry_active_at",
+        "safe_browsing_checked_at",
+        "safe_browsing_clear_at",
+    ] {
         let has: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_finding_outcomes') WHERE name = ?1)",
             [column],
@@ -75,6 +84,11 @@ pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
 
 /// How long after one registry check a finding's domain is asked about again.
 pub const REGISTRY_RECHECK_SECS: i64 = 86_400;
+
+/// How long after one Safe Browsing check a finding's domain is checked
+/// again. A check reads the local lists, and asks Google only when a hash
+/// prefix matches, so it can be frequent.
+pub const SAFE_BROWSING_RECHECK_SECS: i64 = 6 * 3600;
 
 /// What settled one finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +164,7 @@ impl OutcomeCounts {
         let days = OUTCOME_WINDOW_SECS / 86_400;
         let mut line = match self.accuracy() {
             Some((estimate, low, high)) => format!(
-                "AI accuracy (last {days} days): {:.0}% of {} checked findings confirmed by a threat feed or a registry takedown \
+                "AI accuracy (last {days} days): {:.0}% of {} checked findings confirmed independently (a threat feed, a registry takedown or Google Safe Browsing) \
                  (95% range {:.0}%-{:.0}%), {} contradicted, {} not yet checkable.",
                 estimate * 100.0,
                 self.decided(),
@@ -320,6 +334,50 @@ impl AiStore {
         Ok(())
     }
 
+    /// Open findings whose domain is due a Safe Browsing check, with when it
+    /// was first seen unlisted (0: never), checked longest ago first.
+    /// Findings an operator reviewed are left to the review.
+    pub(crate) fn safe_browsing_candidates(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<(String, i64)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.domain, f.safe_browsing_clear_at FROM ai_finding_outcomes f
+             WHERE f.outcome = '' AND f.safe_browsing_checked_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)
+             ORDER BY f.safe_browsing_checked_at, f.flagged_at, f.domain LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now - SAFE_BROWSING_RECHECK_SECS, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Record a Safe Browsing check of `domain`'s finding: `clear` when the
+    /// current lists did not list it, which keeps the first time that was
+    /// seen.
+    pub(crate) fn record_safe_browsing_check(
+        &self,
+        domain: &str,
+        now: i64,
+        clear: bool,
+    ) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE ai_finding_outcomes SET safe_browsing_checked_at = ?2,
+                 safe_browsing_clear_at = CASE WHEN ?3 AND safe_browsing_clear_at = 0 THEN ?2
+                                               ELSE safe_browsing_clear_at END
+             WHERE domain = ?1",
+            params![domain, now, clear],
+        )?;
+        Ok(())
+    }
+
     /// Set an open finding aside for good, never counted: `why` says what
     /// made it no prediction.
     pub(crate) fn exclude_finding_outcome(&self, domain: &str, why: &str) -> Result<bool> {
@@ -459,10 +517,10 @@ mod tests {
         assert!(line.contains("Checking is paused"), "{line}");
     }
 
-    /// A database from before the registry columns gains them on open, with
+    /// A database from before the check columns gains them on open, with
     /// its findings kept and never yet checked.
     #[test]
-    fn an_older_outcome_table_gains_the_registry_columns() {
+    fn an_older_outcome_table_gains_the_check_columns() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ai.db");
         {
@@ -481,6 +539,10 @@ mod tests {
         let store = AiStore::open(&path).unwrap();
         assert_eq!(
             store.registry_check_candidates(now_epoch(), 10).unwrap(),
+            vec![("old.example".to_string(), 0)]
+        );
+        assert_eq!(
+            store.safe_browsing_candidates(now_epoch(), 10).unwrap(),
             vec![("old.example".to_string(), 0)]
         );
         // Opening again is a no-op.

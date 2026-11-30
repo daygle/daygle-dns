@@ -83,6 +83,41 @@ pub const INTEL_FEEDS: &[IntelFeed] = &[
     },
 ];
 
+/// Lists that only confirm the AI's own findings after the fact
+/// ([`crate::store::Outcome`]): a name one of them lists is never blocked,
+/// trained on or used as evidence for that, so a mistake on one of them can
+/// never block a site. They are downloaded with the threat feeds, while
+/// `ai.threat_feeds` is on. Each was chosen for low false positives and terms
+/// that allow this use:
+///
+/// * CERT Polska's warning list: phishing and fraud domains Poland's national
+///   CERT verified, kept for six months; free for any purpose, commercial use
+///   included. A listed name covers its subdomains, as CERT Polska asks.
+/// * HaGeZi's Threat Intelligence Feeds (mini): malware, phishing, scam and
+///   command-and-control domains gathered from many curated feeds, cut to the
+///   most important ones; GPL-3.0.
+pub const CONFIRM_LISTS: &[IntelFeed] = &[
+    IntelFeed {
+        id: "certpl",
+        label: "phishing",
+        source: "CERT Polska warning list",
+        url: "https://hole.cert.pl/domains/v2/domains.txt",
+        format: BlocklistFormat::Wildcard,
+    },
+    IntelFeed {
+        id: "hagezi_tif_mini",
+        label: "threat",
+        source: "HaGeZi Threat Intelligence Feeds (mini)",
+        url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
+        format: BlocklistFormat::Wildcard,
+    },
+];
+
+/// Every downloaded list: the threat feeds, then the confirm-only lists.
+fn downloaded_lists() -> impl Iterator<Item = &'static IntelFeed> {
+    INTEL_FEEDS.iter().chain(CONFIRM_LISTS)
+}
+
 /// The popular-sites list: Tranco's research ranking, combined from several
 /// providers and hard to manipulate. Only its top [`POPULAR_SIZE`] are kept.
 pub struct PopularList {
@@ -178,6 +213,10 @@ pub struct IntelIndex {
     /// Popular registered domains ([`POPULAR`]), sorted.
     popular: std::collections::HashSet<String>,
     popular_sorted: Vec<String>,
+    /// The confirm-only lists' names ([`CONFIRM_LISTS`]), apart from the
+    /// threat feeds' so nothing that blocks or trains can read them.
+    confirm_exact: HashMap<String, u8>,
+    confirm_wildcard: HashMap<String, u8>,
 }
 
 impl IntelIndex {
@@ -191,6 +230,15 @@ impl IntelIndex {
         for (domain, wildcard, feed_id) in entries {
             if feed_id == POPULAR.id {
                 index.popular.insert(domain);
+                continue;
+            }
+            if let Some(at) = CONFIRM_LISTS.iter().position(|f| f.id == feed_id) {
+                let map = if wildcard {
+                    &mut index.confirm_wildcard
+                } else {
+                    &mut index.confirm_exact
+                };
+                map.entry(domain).or_insert(at as u8);
                 continue;
             }
             let Some(at) = INTEL_FEEDS.iter().position(|f| f.id == feed_id) else {
@@ -279,33 +327,19 @@ impl IntelIndex {
     /// listing `example` says nothing about `child.example`. A wildcard entry
     /// does cover the subdomains it names, which is the feed's own choice.
     pub fn attribution(&self, domain: &str) -> Option<Attribution> {
-        let domain = domain.trim().trim_end_matches('.');
-        if let Some(at) = self.exact.get(domain) {
-            return Some(Attribution {
-                feed: INTEL_FEEDS.get(*at as usize)?,
-                listed: Listed::Exact,
-                listed_name: domain.to_string(),
-            });
-        }
-        if let Some(at) = self.wildcard.get(domain) {
-            return Some(Attribution {
-                feed: INTEL_FEEDS.get(*at as usize)?,
-                listed: Listed::Wildcard,
-                listed_name: domain.to_string(),
-            });
-        }
-        let mut rest = domain;
-        while let Some((_, parent)) = rest.split_once('.') {
-            rest = parent;
-            if let Some(at) = self.wildcard.get(rest) {
-                return Some(Attribution {
-                    feed: INTEL_FEEDS.get(*at as usize)?,
-                    listed: Listed::Wildcard,
-                    listed_name: rest.to_string(),
-                });
-            }
-        }
-        None
+        listing(INTEL_FEEDS, &self.exact, &self.wildcard, domain)
+    }
+
+    /// The confirm-only list ([`CONFIRM_LISTS`]) that lists `domain`, matched
+    /// as [`Self::attribution`] matches the threat feeds. Only the outcome
+    /// record may ask: it never makes a name blocked or a threat.
+    pub fn confirmation(&self, domain: &str) -> Option<Attribution> {
+        listing(
+            CONFIRM_LISTS,
+            &self.confirm_exact,
+            &self.confirm_wildcard,
+            domain,
+        )
     }
 
     /// The threat label a feed gives `domain`.
@@ -336,6 +370,43 @@ impl IntelIndex {
         }
         (training, probe)
     }
+}
+
+/// The list in `feeds` that lists `domain` in `exact` or `wildcard` (indexes
+/// into `feeds`): the name itself, or a parent a wildcard entry covers.
+fn listing(
+    feeds: &'static [IntelFeed],
+    exact: &HashMap<String, u8>,
+    wildcard: &HashMap<String, u8>,
+    domain: &str,
+) -> Option<Attribution> {
+    let domain = domain.trim().trim_end_matches('.');
+    if let Some(at) = exact.get(domain) {
+        return Some(Attribution {
+            feed: feeds.get(*at as usize)?,
+            listed: Listed::Exact,
+            listed_name: domain.to_string(),
+        });
+    }
+    if let Some(at) = wildcard.get(domain) {
+        return Some(Attribution {
+            feed: feeds.get(*at as usize)?,
+            listed: Listed::Wildcard,
+            listed_name: domain.to_string(),
+        });
+    }
+    let mut rest = domain;
+    while let Some((_, parent)) = rest.split_once('.') {
+        rest = parent;
+        if let Some(at) = wildcard.get(rest) {
+            return Some(Attribution {
+                feed: feeds.get(*at as usize)?,
+                listed: Listed::Wildcard,
+                listed_name: rest.to_string(),
+            });
+        }
+    }
+    None
 }
 
 /// At most `n` of `items`, evenly spaced, in order.
@@ -485,8 +556,7 @@ impl Intel {
     /// Each feed with its download state, for the console.
     pub fn status(&self) -> Vec<serde_json::Value> {
         let states = self.store.intel_feeds().unwrap_or_default();
-        INTEL_FEEDS
-            .iter()
+        downloaded_lists()
             .map(|f| (f.id, f.label, f.source))
             .chain(std::iter::once((POPULAR.id, "popular", POPULAR.source)))
             .map(|(id, label, source)| {
@@ -500,6 +570,7 @@ impl Intel {
                     "updated_at": (state.updated_at > 0).then_some(state.updated_at),
                     "error": (!state.error.is_empty()).then_some(state.error),
                     "stale": is_stale,
+                    "confirm_only": CONFIRM_LISTS.iter().any(|f| f.id == id),
                 })
             })
             .collect()
@@ -519,8 +590,7 @@ impl Intel {
             Ok(states) => states,
             Err(e) => return Some(format!("the threat feeds' state could not be read ({e})")),
         };
-        let lists = INTEL_FEEDS
-            .iter()
+        let lists = downloaded_lists()
             .map(|f| (f.id, f.source))
             .chain(std::iter::once((POPULAR.id, POPULAR.source)));
         for (id, source) in lists {
@@ -563,13 +633,21 @@ impl Intel {
                 let states = self.store.intel_feeds().unwrap_or_default();
                 let now = chrono::Utc::now().timestamp();
                 let mut changed = false;
-                for feed in INTEL_FEEDS {
+                for feed in downloaded_lists() {
                     if !forced && !due(states.get(feed.id), now) {
                         continue;
                     }
                     let url = daygle_dns_policy::feeds::mirrored(feed.url, &mirror());
                     let outcome = fetch(&client, &url).await.and_then(|body| {
-                        let entries = daygle_dns_policy::parse_blocklist(&body, feed.format);
+                        let mut entries = daygle_dns_policy::parse_blocklist(&body, feed.format);
+                        if feed.format == BlocklistFormat::Wildcard
+                            && CONFIRM_LISTS.iter().any(|f| f.id == feed.id)
+                        {
+                            // A wildcard entry covers its own name too, and
+                            // only the outcome record reads these: half the
+                            // rows for the same answers.
+                            entries.retain(|entry| entry.starts_with("*."));
+                        }
                         if entries.is_empty() {
                             Err(format!("{url} held no names"))
                         } else {
@@ -746,8 +824,7 @@ impl Intel {
     /// more for a list still stale, which is better than never.
     fn alert_stale(&self, states: &HashMap<String, FeedState>, now: i64) {
         let mut alerted = self.stale_alerted.lock().unwrap_or_else(|e| e.into_inner());
-        let lists = INTEL_FEEDS
-            .iter()
+        let lists = downloaded_lists()
             .map(|f| (f.id, f.source))
             .chain(std::iter::once((POPULAR.id, POPULAR.source)));
         for (id, source) in lists {

@@ -379,6 +379,18 @@ impl DnsDispatcher {
         self
     }
 
+    /// Use `safe_browsing` (the server's one copy of the Google Safe Browsing
+    /// lists) instead of a copy of this dispatcher's own, so a listener
+    /// rebuild does not download the lists again. Call after
+    /// [`Self::with_config`], which makes a copy of its own.
+    pub fn with_safe_browsing(
+        mut self,
+        safe_browsing: Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>,
+    ) -> Self {
+        self.safe_browsing = safe_browsing;
+        self
+    }
+
     /// Export queries to an HTTP endpoint (when its settings ask for it).
     pub fn with_log_export(
         mut self,

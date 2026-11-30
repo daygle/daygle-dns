@@ -463,8 +463,9 @@ Operator decisions still take effect through the existing override rules.
 `contradicted_outcomes`.
 
 Outcomes are only settled while every list that settles them is current: threat
-feeds on, and each threat feed and the popular-sites list downloaded within
-the last two days. A stale or missing feed would stop confirmations while
+feeds on, each threat feed, confirm-only list and the popular-sites list
+downloaded within the last two days, and, with a Google Safe Browsing key set,
+Safe Browsing's lists updated within the last two days. A stale or missing feed would stop confirmations while
 contradictions kept arriving, and a stale popular list would do the opposite,
 so either would skew the record. While one is not current, nothing is
 settled and the outcomes already settled keep counting, so earned authority
@@ -486,11 +487,37 @@ only means fewer confirmations, and takedowns wait while outcomes are held.
 Each lookup tells the TLD's registry which domain was asked about, as the
 domain-age lookups do.
 
+**Google Safe Browsing.** With `policy.safe_browsing_key` set, the AI also
+checks each open finding against Google Safe Browsing, at most 256 a scan and
+each finding every 6 hours. It uses the server's one copy of the Safe Browsing
+lists, the same the DNS side blocks with (the Update API: hash prefixes kept
+locally, so Google is sent a 4-byte hash prefix shared by many names only when
+one matches, never the name or who asked). The lists download once the key is
+set, whether or not any group blocks with them. A listing confirms the finding
+only when an earlier check saw the name unlisted, so the AI flagged it before
+Google listed it; a name already listed at its first check is set aside as no
+prediction. A check with no answer (lists not yet current, a failed full-hash
+request) records nothing and is tried again next scan. A popular or established
+name is never checked: it is contradicted instead. Listings wait while
+outcomes are held.
+
+**Confirm-only lists.** `ai.threat_feeds` also downloads lists that only ever
+confirm findings: a name on one never blocks, is never trained on and is never
+evidence for a verdict. A finding one lists after it was flagged is confirmed;
+one it already listed is no prediction. A popular or established name is
+contradicted even if one lists it.
+
+| List | Why it was chosen |
+|---|---|
+| [CERT Polska warning list](https://cert.pl/en/warning-list/) | Phishing and fraud domains verified by Poland's national CERT, kept six months. Free for any purpose, commercial included. A listed name covers its subdomains, as CERT Polska asks. |
+| [HaGeZi Threat Intelligence Feeds (mini)](https://github.com/hagezi/dns-blocklists) | Malware, phishing, scam and command-and-control domains from many curated feeds, cut to the most important. GPL-3.0. |
+
 **Accuracy.** AI Status shows how often the model's own findings proved right
-over the same 90 days: the share of checked findings a threat feed or a
-registry takedown later confirmed, with its 95% range, and how many cannot be checked yet. The
+over the same 90 days: the share of checked findings a threat feed, a
+confirm-only list, a registry takedown or Google Safe Browsing later
+confirmed, with its 95% range, and how many cannot be checked yet. The
 scheduled DNS report carries the same line. It only measures findings some
-source could settle: a threat no feed ever lists and no registry takes down
+source could settle: a threat no list ever lists and no registry takes down
 is never counted, so the
 figure describes the checkable findings, not every finding.
 

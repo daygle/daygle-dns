@@ -87,6 +87,9 @@ pub struct Shared {
     pub config_write: Arc<tokio::sync::Mutex<()>>,
     /// DNS accounts the encrypted listeners recognise (`[accounts]`).
     pub accounts: Arc<daygle_dns_policy::identity::AccountDirectory>,
+    /// The Google Safe Browsing lists, one copy for every listener rebuild
+    /// and the AI; `None` in tests (each dispatcher then keeps its own).
+    pub safe_browsing: Option<Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>>,
 }
 
 impl Shared {
@@ -674,6 +677,7 @@ mod tests {
             dnstap: None,
             config_write: Arc::default(),
             accounts: Arc::default(),
+            safe_browsing: None,
         }
     }
 

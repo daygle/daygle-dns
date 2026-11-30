@@ -591,8 +591,22 @@ pub async fn bind_with(
         Arc::new(store.clone()),
         logs.clone(),
     );
+    // One copy of the Google Safe Browsing lists for every listener and the
+    // AI. The key and URL are read from the live config each time, so a key
+    // saved in the console applies without a restart.
+    let safe_browsing = Arc::new(daygle_dns_policy::safe_browsing::SafeBrowsing::new({
+        let config = config_swap.clone();
+        Arc::new(move || {
+            let config = config.load();
+            (
+                config.policy.safe_browsing_key.clone(),
+                config.policy.safe_browsing_url.clone(),
+            )
+        })
+    }));
     if let Some(ai) = &ai_engine {
         ai.set_rdap_bootstrap(&config.policy.rdap_bootstrap);
+        ai.set_safe_browsing(safe_browsing.clone());
         policy.add_plugin(ai.block_plugin());
         tokio::spawn({
             let ai = ai.clone();
@@ -745,6 +759,7 @@ pub async fn bind_with(
         dnstap: Some(dnstap),
         config_write: Arc::default(),
         accounts: accounts.clone(),
+        safe_browsing: Some(safe_browsing),
     });
 
     // DNS listeners (bound immediately so the server serves right away).
@@ -1100,7 +1115,7 @@ async fn run_dns_supervisor(
 /// here (or worse, substituting defaults) would silently drop secondary
 /// replication and transfer/update authentication after any live reload.
 fn build_dispatcher(shared: &Shared, config: &DaygleConfig) -> DnsDispatcher {
-    DnsDispatcher::with_stats(
+    let dispatcher = DnsDispatcher::with_stats(
         shared.catalog.clone(),
         shared.resolver.clone(),
         shared.policy.clone(),
@@ -1124,7 +1139,11 @@ fn build_dispatcher(shared: &Shared, config: &DaygleConfig) -> DnsDispatcher {
     .with_rrl(shared.rrl.clone())
     .with_block_log(shared.block_log.clone())
     .with_rpz(shared.rpz.as_ref().map(|rpz| rpz.set()).unwrap_or_default())
-    .with_accounts(shared.accounts.clone())
+    .with_accounts(shared.accounts.clone());
+    match &shared.safe_browsing {
+        Some(safe_browsing) => dispatcher.with_safe_browsing(safe_browsing.clone()),
+        None => dispatcher,
+    }
 }
 
 /// Bind listeners for a specific configuration snapshot (the current one, or
