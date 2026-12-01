@@ -434,7 +434,24 @@ impl Predictor {
                 .unwrap_or_default(),
         }
     }
+
+    /// How sure the model is of its top label for `domain` (0 for the
+    /// built-in rules, which give no probability).
+    pub(crate) fn confidence(&self, domain: &str) -> f32 {
+        match self {
+            Self::FastText(model) => model
+                .predict(domain, 1, 0.0)
+                .first()
+                .map(|p| p.prob)
+                .unwrap_or(0.0),
+            Self::Heuristic => 0.0,
+        }
+    }
 }
+
+/// How sure a model may be before its reading counts as certain, for the
+/// over-certainty check on the established domains.
+const CERTAIN: f32 = 0.95;
 
 /// What a candidate build produced.
 struct Built {
@@ -695,6 +712,7 @@ impl Retrainer {
             &Probes {
                 intel: &[],
                 established: &established,
+                trained: Some(&pairs.iter().map(|(_, domain)| domain.clone()).collect()),
             },
             current_model.as_deref(),
             current_labels.as_ref(),
@@ -816,7 +834,7 @@ impl Retrainer {
         current_model: Option<&Path>,
         current_labels: Option<&HashSet<String>>,
     ) -> Result<(f32, Option<f32>)> {
-        train(pairs, temp)?;
+        crate::learn::train_classifier(pairs, temp)?;
         let train_accuracy = probe_accuracy(temp, pairs)?;
 
         // A candidate that forgot a threat label can never report it again.
@@ -1795,6 +1813,11 @@ pub(crate) struct Probes<'a> {
     pub intel: &'a [(String, String)],
     /// Domains this network has relied on for weeks.
     pub established: &'a [String],
+    /// The candidate's training domains, when known (a fresh build): the
+    /// over-certainty check counts only established domains outside them,
+    /// since a model is rightly sure of names it trained on. `None` (a
+    /// trial, where the training set is gone) skips that check.
+    pub trained: Option<&'a HashSet<String>>,
 }
 
 impl Probes<'_> {
@@ -1853,6 +1876,38 @@ impl Probes<'_> {
                 "{with_candidate} of {} established domains flagged (live {with_live})",
                 self.established.len()
             ));
+            // Over-certainty: the established domains are ordinary names the
+            // model mostly never trained on, so a model 95% sure of far more
+            // of them than the current one is guessing with false certainty.
+            // A retrained model 99.9% sure of nearly every domain read an
+            // analytics service as a 70-99% threat; certainty also keeps the
+            // page and language-model checks, which re-read only unsure
+            // readings, from looking again.
+            if let Some(trained) = self.trained {
+                let unseen: Vec<&String> = self
+                    .established
+                    .iter()
+                    .filter(|domain| !trained.contains(*domain))
+                    .collect();
+                let certain = |model: &Predictor| {
+                    unseen
+                        .iter()
+                        .filter(|domain| model.confidence(domain) >= CERTAIN)
+                        .count()
+                };
+                let (sure_candidate, sure_live) = (certain(candidate), certain(live));
+                let room = (unseen.len() / 10).max(slack(unseen.len()));
+                if !unseen.is_empty() && sure_candidate > sure_live + room {
+                    return Err(format!(
+                        "the new model was at least 95% sure of {sure_candidate} of {} established domains it never trained on, against {sure_live} for the current model",
+                        unseen.len()
+                    ));
+                }
+                notes.push(format!(
+                    "{sure_candidate} of {} unseen established domains read with at least 95% certainty (live {sure_live})",
+                    unseen.len()
+                ));
+            }
         }
         Ok(notes)
     }
@@ -1909,6 +1964,7 @@ fn judge_shadow(
             Probes {
                 intel: &intel_probe,
                 established: &established,
+                trained: None,
             }
             .judge(&candidate_model, &live_model, &is_threat)?,
         );
@@ -2148,6 +2204,55 @@ fn swap_stats(learned: &Path, how: StatsMove) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A candidate far surer than the live model of established domains it
+    /// never trained on is refused; the same certainty about its own
+    /// training domains is not held against it.
+    #[test]
+    fn an_over_certain_candidate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pairs = Vec::new();
+        for i in 0..60 {
+            pairs.push(("news".to_string(), format!("daily-headlines-{i}.example")));
+            pairs.push(("shopping".to_string(), format!("gift-store-{i}.example")));
+        }
+        let live = dir.path().join("live.bin");
+        let candidate = dir.path().join("candidate.bin");
+        crate::learn::train_with(&pairs, &live, 3, 0.05, 1).unwrap();
+        crate::learn::train_with(&pairs, &candidate, 200, 1.0, 1).unwrap();
+        let live = Predictor::load(&live.to_string_lossy()).unwrap();
+        let candidate = Predictor::load(&candidate.to_string_lossy()).unwrap();
+        let established: Vec<String> = (100..140)
+            .map(|i| format!("daily-headlines-{i}.example"))
+            .collect();
+        let is_threat = |label: &str| label == "malware";
+        let none = HashSet::new();
+        let why = Probes {
+            intel: &[],
+            established: &established,
+            trained: Some(&none),
+        }
+        .judge(&candidate, &live, &is_threat)
+        .unwrap_err();
+        assert!(why.contains("95% sure"), "{why}");
+        // Domains it trained on: certainty there is expected.
+        let all: HashSet<String> = established.iter().cloned().collect();
+        Probes {
+            intel: &[],
+            established: &established,
+            trained: Some(&all),
+        }
+        .judge(&candidate, &live, &is_threat)
+        .unwrap();
+        // A trial, where the training set is gone, skips the check.
+        Probes {
+            intel: &[],
+            established: &established,
+            trained: None,
+        }
+        .judge(&candidate, &live, &is_threat)
+        .unwrap();
+    }
 
     /// A rejection says what the candidate learned from; other errors pass
     /// through unchanged.
