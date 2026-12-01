@@ -62,7 +62,9 @@ pub fn prompt(domain: &str, title: &str, text: &str, labels: &[String]) -> Strin
          in JSON.\n\
          - category: the one label from this list that best describes the site: {labels}. \
          Answer \"{none}\" if none of them fits; do not pick a label that does not describe \
-         the site.\n\
+         the site. A placeholder says nothing about the site: for a web server's default or \
+         test page, a parked or for-sale domain, or an empty login or error page, answer \
+         \"{none}\" with a low confidence.\n\
          - threat: true only if the page itself is phishing (asks for passwords, payment or \
          account details on behalf of a brand it does not belong to), a scam (fake giveaways, \
          crypto doubling, fake shops) or offers malware. An ordinary login page for the site's \
@@ -718,6 +720,7 @@ mod tests {
     fn none_of_the_labels_is_an_answer() {
         let p = prompt("rdap.example", "Registry", "text", &labels());
         assert!(p.contains("\"none\" if none of them fits"));
+        assert!(p.contains("placeholder says nothing about the site"));
         let enumerated = schema(&labels())["properties"]["category"]["enum"].clone();
         assert_eq!(enumerated, json!(["news", "jobs", "phishing", "none"]));
         let got = parse_answer(
