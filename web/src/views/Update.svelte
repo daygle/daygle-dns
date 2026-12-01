@@ -187,6 +187,38 @@
     load();
   });
 
+  // Right after a restart (an update included) the server's first release
+  // check often fails while its resolver comes up, and it retries within a
+  // minute or so. While the latest release is still unknown, quietly re-read
+  // the page data (a cache read on the server, never a GitHub request) so
+  // "Unknown" resolves without a manual reload.
+  const UNKNOWN_RELEASE_REFRESH_MS = 15000;
+  $effect(() => {
+    if (!info || !info.can_update || !info.checks_enabled || info.latest_release) return;
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.updateInfo();
+        // Only take the release fields: the run state has its own polling,
+        // and swapping it here could race a run this page is following.
+        info = { ...info, ...pickReleaseFields(next) };
+      } catch {
+        // Server briefly unreachable: try again on the next tick.
+      }
+    }, UNKNOWN_RELEASE_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
+  function pickReleaseFields(next) {
+    return {
+      latest_release: next?.latest_release ?? null,
+      updater_outdated: next?.updater_outdated ?? null,
+      updater_bootstrap_required: next?.updater_bootstrap_required ?? null,
+      latest_checked_secs_ago: next?.latest_checked_secs_ago ?? null,
+      checks_enabled: next?.checks_enabled,
+      check_interval_secs: next?.check_interval_secs,
+    };
+  }
+
   async function startUpdate() {
     startError = '';
     
