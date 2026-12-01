@@ -322,16 +322,16 @@ __label__government europa.eu
 __label__government un.org
 __label__education library.eb.com
 __label__education britannica.com
-__label__education office.com
-__label__education office365.com
-__label__education docs.google.com
+__label__business office.com
+__label__business office365.com
+__label__business docs.google.com
 __label__business teams.microsoft.com
-__label__education outlook.office.com
+__label__email outlook.office.com
 __label__business zoom.us
 __label__business slack.com
-__label__education notion.so
-__label__education trello.com
-__label__education confluence.atlassian.com
+__label__business notion.so
+__label__business trello.com
+__label__business confluence.atlassian.com
 
 # ── policy-blockable content: what operators commonly filter by category ─
 __label__dating match.com
@@ -1401,3 +1401,104 @@ __label__gaming supercell.com
 __label__gaming king.com
 __label__gaming rovio.com
 __label__gaming zynga.com
+# ── Australian sites: ordinary services under .com.au, .net.au, .gov.au ──
+# The registry section above lists auDA and Australian registrars; with few
+# other .au names, ordinary Australian sites (abc.net.au) read as
+# internet-infrastructure from the suffix alone.
+__label__news abc.net.au
+__label__news smh.com.au
+__label__news theage.com.au
+__label__news news.com.au
+__label__news 9news.com.au
+__label__news 7news.com.au
+__label__news sbs.com.au
+__label__news brisbanetimes.com.au
+__label__jobs seek.com.au
+__label__jobs jora.com.au
+__label__real-estate realestate.com.au
+__label__real-estate domain.com.au
+__label__finance commbank.com.au
+__label__finance westpac.com.au
+__label__finance anz.com.au
+__label__finance nab.com.au
+__label__finance ing.com.au
+__label__shopping woolworths.com.au
+__label__shopping coles.com.au
+__label__shopping jbhifi.com.au
+__label__shopping bunnings.com.au
+__label__shopping kmart.com.au
+__label__shopping ebay.com.au
+__label__shopping gumtree.com.au
+__label__shopping officeworks.com.au
+__label__shopping catch.com.au
+__label__business telstra.com.au
+__label__business optus.com.au
+__label__business auspost.com.au
+__label__business xero.com.au
+__label__government my.gov.au
+__label__government ato.gov.au
+__label__government servicesaustralia.gov.au
+__label__government bom.gov.au
+__label__government nsw.gov.au
+__label__government vic.gov.au
+__label__education unimelb.edu.au
+__label__education unsw.edu.au
+__label__education sydney.edu.au
+__label__auto carsales.com.au
+__label__auto drive.com.au
+__label__streaming stan.com.au
+__label__streaming binge.com.au
+__label__streaming foxtel.com.au
+__label__streaming iview.abc.net.au
+__label__sports kayosports.com.au
+__label__sports afl.com.au
+__label__sports cricket.com.au
+__label__travel webjet.com.au
+__label__travel virginaustralia.com
+__label__travel qantas.com
+__label__food menulog.com.au
+__label__food delivery.com.au
+# ── streaming and file hosts under TLDs the harm examples use ──────────
+# Five of the seven .click names above were malware or phishing, so any
+# unknown .click name read as malware (a video host at 99%). These are the
+# ordinary sites a home network meets under .click, .lol, .biz and .top.
+__label__file-sharing mxdrop.click
+__label__file-sharing mixdrop.click
+__label__file-sharing mixdrop.si
+__label__file-sharing filemoon.click
+__label__file-sharing streamtape.click
+__label__file-sharing dood.li
+__label__file-sharing d000d.com
+__label__file-sharing doods.pro
+__label__piracy watchseries1.lol
+__label__piracy fmovies.lol
+__label__piracy soap2day.lol
+__label__piracy hdmovie.click
+__label__piracy films-streaming.click
+__label__piracy anime-watch.lol
+__label__piracy movies-hd.biz
+__label__piracy cinema-hd.top
+__label__streaming radio-live.click
+__label__gaming games-online.click
+__label__gaming play-free.lol
+__label__shopping deals-store.click
+__label__shopping fashion-outlet.biz
+__label__news local-news.click
+# Phishing on the Microsoft 365 brand: with office.com and office365.com
+# labelled as the work services they are, the brand's own words must not
+# carry a lookalike login name to business.
+__label__phishing office365-login-verify.xyz
+__label__phishing microsoft365-account-secure.top
+__label__phishing outlook-office365-signin.info
+__label__phishing ms365-password-reset-verify.click
+__label__phishing office-365-mailbox-upgrade.online
+__label__phishing microsoft-account-unusual-signin.info
+__label__phishing sharepoint-document-verify-login.xyz
+__label__phishing onedrive-shared-file-signin.top
+# French streaming sites under .click
+__label__piracy voirfilms.click
+__label__piracy papystreaming.click
+__label__piracy french-stream.click
+__label__piracy wiflix.click
+__label__piracy films-vf.click
+__label__piracy serie-streaming.click

@@ -11,7 +11,7 @@
 //!
 //! | Verifier result                                  | Effect                              |
 //! |--------------------------------------------------|-------------------------------------|
-//! | same threat category, at or above its threshold  | confidence raise + corroboration    |
+//! | same threat category, at or above its threshold  | corroboration (confidence kept)     |
 //! | different category, at or above its threshold    | severity `Disputed`: never blocks   |
 //! | below its threshold, or no verdict               | annotation (`unverified`), keep base |
 //!
@@ -76,9 +76,13 @@ where
 /// training query in the store read it back, so all three share this.
 pub(crate) const CORROBORATED_NOTE: &str = ", corroborated by ";
 
+/// The verifier's agreement is recorded, but the model's confidence is kept:
+/// the verifier's number is an embedding's cosine similarity to a category
+/// centroid, not a probability. Taking it as the confidence turned a 12%
+/// model reading into a 50% threat whenever the embedding sat near the
+/// malware centroid.
 fn corroborated(v: Verdict, base: Verdict) -> Verdict {
     Verdict {
-        confidence: base.confidence.max(v.confidence),
         evidence: format!(
             "{}{CORROBORATED_NOTE}{} ({})",
             base.evidence, v.category, v.evidence
@@ -210,17 +214,25 @@ mod tests {
     }
 
     #[test]
-    fn agreement_raises_confidence() {
+    fn agreement_corroborates_without_taking_the_cosine_as_confidence() {
+        // A weak reading stays weak: the cosine is not a probability.
         let backend = VerifyingBackend::new(
-            Fixed(Some(verdict("phishing", 0.55, Severity::Threat))),
-            Fixed(Some(verdict("phishing", 0.9, Severity::Threat))),
+            Fixed(Some(verdict("malware", 0.12, Severity::Threat))),
+            Fixed(Some(verdict("malware", 0.5, Severity::Threat))),
             0.35,
         );
         let v = backend.classify(&threat_input()).unwrap();
-        assert_eq!(v.category, "phishing");
+        assert_eq!(v.category, "malware");
         assert_eq!(v.severity, Severity::Threat);
-        assert_eq!(v.confidence, 0.9);
+        assert_eq!(v.confidence, 0.12);
         assert!(v.evidence.contains("corroborated"));
+        // Nor is a strong one lowered.
+        let backend = VerifyingBackend::new(
+            Fixed(Some(verdict("phishing", 0.95, Severity::Threat))),
+            Fixed(Some(verdict("phishing", 0.4, Severity::Threat))),
+            0.35,
+        );
+        assert_eq!(backend.classify(&threat_input()).unwrap().confidence, 0.95);
     }
 
     #[test]

@@ -131,6 +131,33 @@ fn registries_read_as_internet_infrastructure() {
     }
 }
 
+/// Ordinary sites under suffixes the registry examples share (.com.au) or
+/// the harm examples lean on (.click) read as neither. `abc.net.au` read as
+/// internet-infrastructure and `mesfilms.click` as malware at 98%; the
+/// held-out names are not in the dataset.
+#[test]
+fn ordinary_sites_under_shared_suffixes_are_neither_registries_nor_harm() {
+    let backend = FastTextBackend::load(STARTER_MODEL).expect("starter model loads");
+    assert_eq!(label(&backend, "abc.net.au"), "news");
+    assert_eq!(label(&backend, "office.com"), "business");
+    for domain in [
+        "theaustralian.com.au",
+        "harveynorman.com.au",
+        "nine.com.au",
+        "dominos.com.au",
+        "mesfilms.click",
+        "newhdmovie2.click",
+    ] {
+        let got = label(&backend, domain);
+        assert!(
+            !["malware", "phishing", "scam", "internet-infrastructure"].contains(&got.as_str()),
+            "{domain} read as {got}"
+        );
+    }
+    // Real detections under the same TLD still come out as harm.
+    assert_eq!(label(&backend, "trojan-bin-update.click"), "malware");
+}
+
 /// Video file hosts and game studios' reward pages are not threats. Both
 /// read as one from the name alone (`vidmoly.biz` as malware,
 /// `rewards.nordcurrent.com` as a scam).

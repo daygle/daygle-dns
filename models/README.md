@@ -93,7 +93,8 @@ transformation (model int8 ONNX + full BERT tokenizer pipeline shipped as
 - **Role**: verifying second pass for the *threat* channel. That channel's
   model stays the cheap primary; the verifier embeds `domain + title + text`
   and compares cosine similarity against per-category centroid embeddings.
-  It corroborates agreements (confidence raise), vetoes confident
+  It corroborates agreements (noted in the evidence; the model keeps its
+  own confidence, since a cosine similarity is not a probability), vetoes confident
   disagreements (severity downgrade to `disputed`, never blocked), and never
   runs on the DNS hot path. Categorizations are not verified - they decide
   nothing.

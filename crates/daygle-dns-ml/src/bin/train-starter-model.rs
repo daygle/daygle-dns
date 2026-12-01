@@ -131,6 +131,8 @@ fn main() {
         ("rdap.nic.bond", "internet-infrastructure"),
         ("vidmoly.biz", "file-sharing"),
         ("rewards.nordcurrent.com", "gaming"),
+        ("abc.net.au", "news"),
+        ("office.com", "business"),
     ];
     let mut failures = 0;
     for (probe, want) in probes {
@@ -185,6 +187,36 @@ fn main() {
                 ""
             } else {
                 " (wanted any non-harm label)"
+            }
+        );
+    }
+    // Held-out ordinary sites under suffixes the registry examples share
+    // (.com.au) or the harm examples lean on (.click): neither a registry nor
+    // harm. None is in the dataset.
+    let ordinary = [
+        "theaustralian.com.au",
+        "harveynorman.com.au",
+        "nine.com.au",
+        "dominos.com.au",
+        "mesfilms.click",
+        "newhdmovie2.click",
+    ];
+    for probe in ordinary {
+        let got = reload
+            .predict(probe, 1, 0.0)
+            .first()
+            .map(|p| p.label.trim_start_matches("__label__").to_string())
+            .unwrap_or_default();
+        let ok = !HARM.contains(&got.as_str()) && got != "internet-infrastructure";
+        if !ok {
+            failures += 1;
+        }
+        println!(
+            "  ordinary: {probe} → {got}{}",
+            if ok {
+                ""
+            } else {
+                " (wanted neither harm nor a registry)"
             }
         );
     }

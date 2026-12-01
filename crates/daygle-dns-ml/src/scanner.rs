@@ -376,6 +376,7 @@ impl Scanner {
         let now = Utc::now().timestamp();
         let own_hosts = self.refresh_own_hosts(&cfg);
         self.recategorize_harm_subdomains_once();
+        self.forget_probe_names_once();
 
         // 1. Expiry: stale verdicts re-enter pending.
         let last_expiry = self.last_expiry.load(Ordering::Relaxed);
@@ -778,8 +779,8 @@ impl Scanner {
     /// check and the age stage ask them), Google Safe Browsing and the
     /// language model's server. Their lookups pass through this resolver like
     /// a client's, so without this they were judged: `rdap.registry.click`
-    /// read as malware from its TLD. Threat verdicts already stored on them
-    /// are dropped. The set only grows: before the bootstrap file is in, the
+    /// read as malware from its TLD. Verdicts already stored on them, threat
+    /// and category alike, are dropped. The set only grows: before the bootstrap file is in, the
     /// registry servers are missing from a reading, not gone.
     fn refresh_own_hosts(&self, cfg: &AiSettings) -> Arc<HashSet<String>> {
         let mut hosts = self
@@ -799,19 +800,40 @@ impl Scanner {
         }
         let mut forget: Vec<String> = hosts.difference(&previous).cloned().collect();
         forget.sort();
-        match self.store.delete_threats_for_domains(&forget) {
+        match self.store.delete_verdicts_for_domains(&forget) {
             Ok(0) => {}
             Ok(n) => self.log_info(format!(
-                "AI dropped {n} threat verdict(s) on hosts this server contacts itself"
+                "AI dropped {n} verdict(s) on hosts this server contacts itself"
             )),
             Err(e) => self.log_warn(format!(
-                "AI could not drop threat verdicts on this server's own hosts: {e}"
+                "AI could not drop verdicts on this server's own hosts: {e}"
             )),
         }
         hosts.extend(previous.iter().cloned());
         let hosts = Arc::new(hosts);
         self.own_hosts.store(hosts.clone());
         hosts
+    }
+
+    /// Drop, once, the verdicts stored on probe names (see
+    /// [`PROBE_SUFFIXES`]) before the harvest left them out.
+    fn forget_probe_names_once(&self) {
+        if matches!(self.store.meta(PROBE_PURGE_KEY), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        match self.store.delete_verdicts_under(PROBE_SUFFIXES) {
+            Ok(n) => {
+                if n > 0 {
+                    self.log_info(format!(
+                        "AI dropped {n} verdict(s) on one-off probe names (Android Private DNS checks)"
+                    ));
+                }
+                if let Err(e) = self.store.set_meta(PROBE_PURGE_KEY, "1") {
+                    self.log_warn(format!("AI could not record the probe-name cleanup: {e}"));
+                }
+            }
+            Err(e) => self.log_warn(format!("AI could not drop verdicts on probe names: {e}")),
+        }
     }
 
     /// Re-check, once, the content verdicts that name a harm family on a
@@ -2479,6 +2501,17 @@ pub fn exempt(domain: &str, overrides: &HashSet<String>) -> bool {
     any_suffix(domain, |candidate| overrides.contains(candidate))
 }
 
+/// Suffixes whose names are one-off probes, a new random label for each
+/// device and check, never a site anyone visits: Android's Private DNS check
+/// asks `<random>-dnsotls-ds.metric.gstatic.com`. Classifying them filled
+/// most of the verdict table and the page queue with names never seen
+/// twice. Bump [`PROBE_PURGE_KEY`] when adding one, so stored rows go.
+const PROBE_SUFFIXES: &[&str] = &["metric.gstatic.com"];
+
+/// The `ai_meta` key recording that the verdicts under [`PROBE_SUFFIXES`]
+/// were dropped.
+const PROBE_PURGE_KEY: &str = "probe_suffixes_purged_v1";
+
 /// Special-use and local-only suffixes (RFC 6761/6762/8375, `.internal`,
 /// and common LAN suffixes): names under them are not on the internet, so
 /// there is nothing to classify and nothing that should be auto-blocked.
@@ -2508,6 +2541,7 @@ fn is_candidate(name: &str, hosted: &HashSet<String>) -> bool {
     looks_like_domain(name)
         && name.contains('.')
         && !any_suffix(name, |suffix| LOCAL_SUFFIXES.contains(&suffix))
+        && !any_suffix(name, |suffix| PROBE_SUFFIXES.contains(&suffix))
         && !any_suffix(name, |suffix| hosted.contains(suffix))
 }
 
@@ -2654,6 +2688,19 @@ mod tests {
                     3_600,
                 )
                 .unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    "malware",
+                    "info",
+                    "classified",
+                    0.8,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
         }
         let hosts = scanner.refresh_own_hosts(&cfg);
         assert!(hosts.contains("llm.example.net"));
@@ -2663,11 +2710,13 @@ mod tests {
             ("data.iana.org", false),
             ("bad.example", true),
         ] {
-            assert_eq!(
-                store.verdict(domain, "threat").unwrap().is_some(),
-                kept,
-                "{domain}"
-            );
+            for channel in ["threat", "content"] {
+                assert_eq!(
+                    store.verdict(domain, channel).unwrap().is_some(),
+                    kept,
+                    "{domain} {channel}"
+                );
+            }
         }
         scanner.refresh_snapshot(&cfg, Utc::now().timestamp());
         let exempted = scanner.exemptions().load_full();
@@ -2675,6 +2724,66 @@ mod tests {
         assert!(exempt("llm.example.net", &exempted));
         assert!(!exempt("bad.example", &exempted));
         assert!(!is_candidate("data.iana.org", &hosts));
+    }
+
+    /// Android's Private DNS probes are never candidates, and the verdicts
+    /// stored on them before are dropped once; neighbours are untouched.
+    #[test]
+    fn probe_names_are_never_classified() {
+        let none = HashSet::new();
+        assert!(!is_candidate("p0zati-dnsotls-ds.metric.gstatic.com", &none));
+        assert!(!is_candidate(
+            "9bbfca84-dnsotls-ds.metric.gstatic.com",
+            &none
+        ));
+        assert!(is_candidate("fonts.gstatic.com", &none));
+        assert!(is_candidate("notmetric.gstatic.com", &none));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        for domain in [
+            "p0zati-dnsotls-ds.metric.gstatic.com",
+            "fonts.gstatic.com",
+            "notmetric.gstatic.com",
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    "cdn",
+                    "info",
+                    "classified",
+                    0.55,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        }
+        scanner.forget_probe_names_once();
+        assert!(store
+            .verdict("p0zati-dnsotls-ds.metric.gstatic.com", "content")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .verdict("fonts.gstatic.com", "content")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .verdict("notmetric.gstatic.com", "content")
+            .unwrap()
+            .is_some());
+        assert_eq!(store.meta(PROBE_PURGE_KEY).unwrap().as_deref(), Some("1"));
     }
 
     #[test]
