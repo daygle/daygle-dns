@@ -3012,6 +3012,13 @@ fn ai_schemas() -> Value {
                     "description": "The release the bundle came from; absent when the \
                         install predates the marker."
                 },
+                "current_with": {
+                    "type": ["string", "null"],
+                    "description": "The latest release (no `v`) whose models manifest \
+                        matches the installed files, from the last automatic models check; \
+                        null when none has run or the files differ. A release that ships \
+                        unchanged model files leaves `bundle` on the earlier release."
+                },
                 "state": {
                     "description": "The shared update state; poll until `done`/`error`."
                 }
