@@ -2808,17 +2808,20 @@ fn the_retrain_gate_refuses_a_model_that_swallows_threats_as_benign() {
     let mut threats = Vec::new();
     for i in 0..90 {
         let domain = format!("sneaky-{i}.example");
+        let label = threat_labels[i % threat_labels.len()];
         ai.store.observe(&domain).unwrap();
+        // The verifier agreed: a threat label trains only with independent
+        // backing, never the reference model's agreement alone.
         ai.store
             .save_verdict(
                 Channel::Threat,
                 &domain,
-                threat_labels[i % threat_labels.len()],
+                label,
                 "threat",
                 "classified",
                 1.0,
                 "fasttext",
-                "ev",
+                &format!("ev, corroborated by {label} (MiniLM embedding cosine 0.6)"),
                 86_400,
             )
             .unwrap();
@@ -6852,4 +6855,72 @@ fn a_scan_cycle_rechecks_verdicts_made_before_the_current_model() {
         );
         assert!(!row.evidence.contains("earlier model"), "{row:?}");
     }
+}
+
+/// A threat label of the scanner's own trains only with independent
+/// backing: the reference model is usually the model that made the verdict,
+/// so its agreement on a threat is the model agreeing with itself (a 30%
+/// guess on an analytics host came back as 99.9% after a retrain). An
+/// ordinary category the reference agrees with still trains.
+#[test]
+fn a_threat_needs_more_than_the_reference_models_agreement() {
+    let dir = TempDir::new().unwrap();
+    let store = tmp_store(&dir);
+    store
+        .replace_intel(
+            "urlhaus",
+            &std::collections::BTreeSet::from(["listed-virus-site.example".to_string()]),
+        )
+        .unwrap();
+    let index = daygle_dns_ml::intel::IntelIndex::from_entries(store.intel_entries().unwrap());
+    let save = |channel, domain: &str, label: &str, severity: &str| {
+        store.observe(domain).unwrap();
+        store
+            .save_verdict(
+                channel,
+                domain,
+                label,
+                severity,
+                "classified",
+                1.0,
+                "fasttext",
+                "ev",
+                3600,
+            )
+            .unwrap();
+    };
+    // The built-in rules (the reference here) read all three as their labels.
+    save(
+        Channel::Threat,
+        "evil-virus-site.example",
+        "malware",
+        "threat",
+    );
+    save(
+        Channel::Threat,
+        "listed-virus-site.example",
+        "malware",
+        "threat",
+    );
+    save(Channel::Content, "singles-dating.example", "dating", "info");
+    let cfg = settings(AiMode::Train);
+    let dataset = daygle_dns_ml::learn::collect_dataset_with(
+        &store,
+        &cfg,
+        &daygle_dns_ml::learn::Sources {
+            anchor: Some(daygle_dns_ml::learn::Anchor::Rules),
+            intel: Some(&index),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trained = |domain: &str| dataset.pairs.iter().any(|(_, d)| d == domain);
+    assert!(
+        !trained("evil-virus-site.example"),
+        "only the reference agrees: {:?}",
+        dataset.stats
+    );
+    assert!(trained("listed-virus-site.example"), "a feed lists it");
+    assert!(trained("singles-dating.example"), "an ordinary category");
+    assert_eq!(dataset.stats.unconfirmed, 1);
 }
