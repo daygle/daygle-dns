@@ -273,6 +273,19 @@ impl IntelIndex {
         psl::domain_str(&name).is_some_and(|registered| self.popular.contains(registered))
     }
 
+    /// Up to `n` popular sites for training a benign class, spread evenly
+    /// over the list and never one of [`Self::popular_sample`]'s, which
+    /// judges the result.
+    pub fn popular_training(&self, n: usize) -> Vec<String> {
+        let probe: std::collections::HashSet<String> = self.popular_sample().into_iter().collect();
+        let rest: Vec<&String> = self
+            .popular_sorted
+            .iter()
+            .filter(|domain| !probe.contains(*domain))
+            .collect();
+        spread(&rest, n).into_iter().cloned().collect()
+    }
+
     /// Popular sites for the ordinary probe, spread evenly over the list.
     pub fn popular_sample(&self) -> Vec<String> {
         let all: Vec<&String> = self.popular_sorted.iter().collect();

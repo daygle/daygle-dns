@@ -140,6 +140,20 @@ pub(crate) fn binary_outcomes(
         }
     }
     let (training, probe) = intel.sample(|_| true);
+    // Feed names are threats only, and most are bare registered names: a
+    // name-only model trained on them against 300 popular sites learns that
+    // an unfamiliar bare name is a threat (226 of 300 held-out popular sites
+    // flagged on one network's data). Popular sites at BINARY_BENIGN_PER_FEED
+    // times the feed names teach the other side: 3 of 300 flagged, with 163
+    // of 300 held-out feed names still caught. They train only: evaluation
+    // keeps the popular probe sample, which they never include.
+    if !evaluate {
+        for domain in intel.popular_training(training.len() * BINARY_BENIGN_PER_FEED) {
+            if intel.label_for(&domain).is_none() {
+                outcomes.insert(domain, (false, LabelSource::Popular));
+            }
+        }
+    }
     for (_, domain) in training.into_iter().chain(probe) {
         outcomes.insert(domain, (true, LabelSource::FeedListing));
     }
@@ -200,6 +214,10 @@ pub(crate) fn binary_outcomes(
         .map(|(domain, (outcome, source))| (domain, outcome, source))
         .collect())
 }
+
+/// Popular sites a binary retrain learns as benign per feed name it learns
+/// as a threat (see [`binary_outcomes`]).
+pub const BINARY_BENIGN_PER_FEED: usize = 4;
 
 pub(crate) fn prepare_binary_starter(path: &Path) -> Result<()> {
     if is_binary_model(path) {
@@ -1218,6 +1236,59 @@ fn variants(domain: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary retrain learns popular sites as benign at
+    /// BINARY_BENIGN_PER_FEED times its feed names, drawn from outside the
+    /// popular probe sample; evaluation keeps the probe sample only.
+    #[test]
+    fn a_binary_retrain_learns_enough_popular_sites_as_benign() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        let mut entries: Vec<(String, bool, String)> = (0..4_000)
+            .map(|i| {
+                (
+                    format!("popular-site-{i:05}.example"),
+                    false,
+                    "tranco".to_string(),
+                )
+            })
+            .collect();
+        entries.extend((0..200).map(|i| {
+            (
+                format!("phish-feed-{i}.example"),
+                false,
+                "phishing_army".to_string(),
+            )
+        }));
+        let index = crate::intel::IntelIndex::from_entries(entries);
+        let settings = AiSettings::default();
+        let now = chrono::Utc::now().timestamp();
+        let training = binary_outcomes(&store, &settings, &index, false, now).unwrap();
+        let threats = training.iter().filter(|(_, threat, _)| *threat).count();
+        let benign: Vec<&String> = training
+            .iter()
+            .filter(|(_, threat, _)| !*threat)
+            .map(|(domain, _, _)| domain)
+            .collect();
+        assert!(threats > 0);
+        // The added benign names come from outside the probe sample (whose
+        // training half, split by name, was already learned before).
+        let probe: HashSet<String> = index.popular_sample().into_iter().collect();
+        let added = benign
+            .iter()
+            .filter(|domain| !probe.contains(**domain))
+            .count();
+        assert!(
+            added >= threats * (BINARY_BENIGN_PER_FEED - 1),
+            "{added} added benign against {threats} threats"
+        );
+        // Evaluation draws its popular names from the probe sample only.
+        let evaluation = binary_outcomes(&store, &settings, &index, true, now).unwrap();
+        assert!(evaluation
+            .iter()
+            .filter(|(_, threat, _)| !*threat)
+            .all(|(domain, _, _)| probe.contains(domain)));
+    }
 
     #[test]
     fn the_gate_counts_both_ways_a_threat_stops_being_one() {
