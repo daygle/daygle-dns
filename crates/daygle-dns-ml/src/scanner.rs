@@ -297,6 +297,69 @@ impl Scanner {
         format!("page:{reader}|{}", self.verdict_scoring_version(settings))
     }
 
+    /// Up to `limit` verdicts made before the classifier in use went live,
+    /// to classify again this cycle. A new model (a retrain, a rollback or a
+    /// models update) only changed new and expiring verdicts before: stored
+    /// ones kept the old model's label until their TTL, months for a
+    /// category. When the classifier's digest differs from the one recorded,
+    /// every verdict made before that moment is re-checked, a batch per cycle
+    /// from the room new names leave, most-seen first. Each keeps its stored
+    /// label, and keeps blocking or categorizing, until the new one replaces
+    /// it. The first run on an install records the digest and re-checks
+    /// everything once, since nothing says which model made the stored rows.
+    fn model_recheck_batch(&self, limit: u32, now: i64) -> Vec<(String, Channel)> {
+        let Some(digest) = self
+            .classifier_digest
+            .get()
+            .map(|digest| digest.load_full())
+            .filter(|digest| !digest.is_empty())
+        else {
+            return Vec::new();
+        };
+        let recorded = self.store.meta(RECHECK_MODEL_KEY).ok().flatten();
+        if recorded.as_deref() != Some(digest.as_str()) {
+            let started = self
+                .store
+                .set_meta(RECHECK_BEFORE_KEY, &now.to_string())
+                .and_then(|()| self.store.set_meta(RECHECK_MODEL_KEY, &digest));
+            if let Err(e) = started {
+                self.log_warn(format!(
+                    "AI could not start re-checking verdicts for the new model: {e}"
+                ));
+                return Vec::new();
+            }
+            self.log_info(
+                "AI model changed: verdicts made before it are re-checked a batch per scan"
+                    .to_string(),
+            );
+        }
+        let before = self
+            .store
+            .meta(RECHECK_BEFORE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        if before <= 0 {
+            return Vec::new();
+        }
+        match self.store.recheck_candidates(before, limit) {
+            Ok(batch) if batch.is_empty() => {
+                if self.store.set_meta(RECHECK_BEFORE_KEY, "0").is_ok() {
+                    self.log_info(
+                        "AI finished re-checking verdicts for the current model".to_string(),
+                    );
+                }
+                Vec::new()
+            }
+            Ok(batch) => batch,
+            Err(e) => {
+                self.log_warn(format!("AI could not list verdicts to re-check: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
     pub(crate) fn set_classifier_digest(&self, digest: Arc<ArcSwap<String>>) {
         let _ = self.classifier_digest.set(digest);
     }
@@ -500,8 +563,19 @@ impl Scanner {
             self.log_warn(format!("AI could not record domain sightings: {e}"));
         }
 
-        // 3. Classify everything pending, `workers` at a time.
-        let pending = self.store.pending_domains(cfg.max_domains_per_scan)?;
+        // 3. Classify everything pending, `workers` at a time. Room left over
+        //    re-checks verdicts an earlier model made (see
+        //    `model_recheck_batch`): new names always go first.
+        let mut pending = self.store.pending_domains(cfg.max_domains_per_scan)?;
+        let room = (cfg.max_domains_per_scan as usize).saturating_sub(pending.len());
+        if room > 0 {
+            let queued: HashSet<(String, Channel)> = pending.iter().cloned().collect();
+            pending.extend(
+                self.model_recheck_batch(room as u32, now)
+                    .into_iter()
+                    .filter(|entry| !queued.contains(entry)),
+            );
+        }
         let verdicts = self.classify_all(&pending, cfg.workers);
         let mut classified = 0usize;
         let mut skipped = 0usize;
@@ -2660,6 +2734,12 @@ fn is_random_label(label: &str) -> bool {
     })
 }
 
+/// The `ai_meta` keys of the model re-check (see
+/// [`Scanner::model_recheck_batch`]): the classifier digest verdicts are
+/// being brought up to, and the moment it went live (`0` once done).
+const RECHECK_MODEL_KEY: &str = "recheck_model_digest";
+const RECHECK_BEFORE_KEY: &str = "recheck_before";
+
 /// Suffixes whose names are one-off probes, a new random label for each
 /// device and check, never a site anyone visits: Android's Private DNS check
 /// asks `<random>-dnsotls-ds.metric.gstatic.com`. Classifying them filled
@@ -2982,6 +3062,69 @@ mod tests {
             "model, corroborated by phishing (cosine 0.6)\nlanguage model m reads x",
             plain
         ));
+    }
+
+    /// A new classifier re-checks every verdict made before it, a batch at a
+    /// time, until none is left; the next model starts another round.
+    #[test]
+    fn a_new_model_rechecks_earlier_verdicts_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        let save = |domain: &str| {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    "news",
+                    "info",
+                    "classified",
+                    0.6,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        };
+        for domain in ["a.example", "b.example", "c.example"] {
+            save(domain);
+        }
+        // No model digest (built-in rules): nothing to compare against.
+        assert!(scanner
+            .model_recheck_batch(10, Utc::now().timestamp() + 10)
+            .is_empty());
+
+        let digest = Arc::new(ArcSwap::from_pointee("sha256:old".to_string()));
+        scanner.set_classifier_digest(digest.clone());
+        let later = Utc::now().timestamp() + 10;
+        // The first run re-checks everything stored, a batch at a time.
+        assert_eq!(scanner.model_recheck_batch(2, later).len(), 2);
+        assert_eq!(scanner.model_recheck_batch(10, later).len(), 3);
+        // Verdicts saved after the round started are done: with the round's
+        // start before every stored verdict, nothing is left and it ends.
+        store
+            .set_meta(RECHECK_BEFORE_KEY, &(later - 1_000).to_string())
+            .unwrap();
+        assert!(scanner.model_recheck_batch(10, later).is_empty());
+        assert_eq!(
+            store.meta(RECHECK_BEFORE_KEY).unwrap().as_deref(),
+            Some("0")
+        );
+        // The same model does not start again.
+        assert!(scanner.model_recheck_batch(10, later + 100).is_empty());
+
+        // A new model starts another round.
+        digest.store(Arc::new("sha256:new".to_string()));
+        assert_eq!(scanner.model_recheck_batch(10, later + 200).len(), 3);
     }
 
     /// Verdicts stored on random-labelled names are dropped once; ordinary
