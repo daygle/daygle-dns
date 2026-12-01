@@ -661,9 +661,21 @@ async fn retrain_and_rollback_explain_what_they_cannot_do() {
     assert!(body.contains("200"), "{body}");
 
     // No retrain has happened, so there is nothing to restore.
-    let (status, _, body) = call(state, "POST", "/api/ai/rollback", None).await;
+    let (status, _, body) = call(state.clone(), "POST", "/api/ai/rollback", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("no previous model"), "{body}");
+
+    // The threat detector has no confirmed threats to learn from, and no
+    // previous detector to restore.
+    let (status, _, body) = call(state.clone(), "POST", "/api/ai/detector/retrain", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("independent training names per class"),
+        "{body}"
+    );
+    let (status, _, body) = call(state, "POST", "/api/ai/detector/rollback", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("no previous threat detector"), "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -13,6 +13,14 @@
   let switching = $state(false);
   let retraining = $state(false);
   let rollingBack = $state(false);
+  let detectorRetraining = $state(false);
+  let detectorRollingBack = $state(false);
+  // The classifier itself is a binary name model (not the threat detector
+  // running beside a category model): its candidates always run a trial.
+  const binaryClassifier = $derived(
+    (status?.threat_backend || '').startsWith('fasttext-binary') &&
+      !status?.learned_model?.detector?.active,
+  );
 
   const readinessLabels = {
     autonomy_off: 'Autonomy Off',
@@ -67,6 +75,10 @@
     trial_new_models: [
       'New models are now trialled before they replace the current one.',
       'New models now go live straight away. Use Restore Previous Model if needed.',
+    ],
+    binary_threat_detector: [
+      'The binary threat detector now finds threats. The category model keeps naming sites. Stored verdicts are re-checked a batch per scan.',
+      'The category model finds threats again. Stored verdicts are re-checked a batch per scan.',
     ],
     learn_negatives: [
       'Your "not a threat" marks will now train the model. Turn this off if it starts missing threats.',
@@ -140,6 +152,36 @@
     }
   }
 
+  async function retrainDetector() {
+    detectorRetraining = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await api.aiDetectorRetrain();
+      notice = result?.message || 'The threat detector retrained.';
+      await load(true);
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      detectorRetraining = false;
+    }
+  }
+
+  async function rollbackDetector() {
+    detectorRollingBack = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await api.aiDetectorRollback();
+      notice = result?.message || 'The previous threat detector is back.';
+      await load(true);
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      detectorRollingBack = false;
+    }
+  }
+
   function fmt(n) {
     return Number(n || 0).toLocaleString();
   }
@@ -176,13 +218,23 @@
           <input
             type="checkbox"
             style="width: auto"
-            checked={!!status.trial_new_models || (status.threat_backend || '').startsWith('fasttext-binary')}
+            checked={!!status.trial_new_models || binaryClassifier}
             onchange={(event) => setSwitch('trial_new_models', event.currentTarget.checked)}
-            disabled={switching || (status.threat_backend || '').startsWith('fasttext-binary')}
+            disabled={switching || binaryClassifier}
           />
-          <span>{(status.threat_backend || '').startsWith('fasttext-binary')
+          <span>{binaryClassifier
             ? 'Binary candidates always run a trial'
             : 'Trial New Models First'}</span>
+        </label>
+        <label class="row" style="gap: 6px; align-items: center; font-size: 0.85rem" title="A separate threat-or-not model finds threats, while the category model keeps naming sites">
+          <input
+            type="checkbox"
+            style="width: auto"
+            checked={!!status.binary_threat_detector}
+            onchange={(event) => setSwitch('binary_threat_detector', event.currentTarget.checked)}
+            disabled={switching}
+          />
+          <span>Binary Threat Detector</span>
         </label>
         {#if status.verifier_supported === false}
           <label class="row muted" style="gap: 6px; align-items: center; font-size: 0.85rem" title="This build has no ONNX support. The threat feeds and evidence checks stand in for it.">
@@ -238,6 +290,12 @@
           rolled back automatically and you are alerted.</li>
         <li><strong>Learn "Not a Threat":</strong> your "not a threat" marks also
           train the model. Turn off if it starts missing threats.</li>
+        <li><strong>Binary Threat Detector:</strong> a separate threat-or-not
+          model finds threats, while the category model keeps naming sites. It
+          catches more new threats that no feed lists yet, and flags a few more
+          ordinary sites. It retrains on its own, and a new version goes live
+          only if it catches no fewer unseen feed names and flags no more of
+          your network's sites and popular sites.</li>
         <li><strong>Install New Shipped Models:</strong> updated models from new
           releases install automatically, after the same checks.</li>
         <li><strong>Retrain Now</strong> skips the trial and goes live at once;
@@ -258,7 +316,9 @@
           <p class="muted">The default AI mode is Train. Filtering group overrides can change that mode.</p>
         {/if}
         {#if readiness.enforcement_holds.binary_starter}
-          <p class="muted">Starter name findings stay in monitor mode until a candidate passes validation.</p>
+          <p class="muted">{status.learned_model?.detector?.active
+            ? 'Starter detector findings are recorded but never block. That changes once a retrained detector passes its checks.'
+            : 'Starter name findings stay in monitor mode until a candidate passes validation.'}</p>
         {/if}
         {#if status.monitor_page_discovery && readiness.enforcement_holds.page_policy}
           <p class="muted">Page findings are held below enforcement by the current page settings.</p>
@@ -321,6 +381,7 @@
       </section>
     {/if}
     {@render maintained('Classifier', status.learned_model)}
+    {@render detector(status.learned_model?.detector)}
     {#if isAdmin}
       <p class="muted" style="font-size: 0.8rem; margin: 6px 0 0">
         Scheduled retrains run at most every {duration(status.retrain_interval_secs)} when automatic retraining is on.
@@ -380,6 +441,56 @@
           {#if m.previous}
             <button class="secondary" onclick={rollbackModel} disabled={rollingBack} title="Restore the model the last retrain or promotion replaced">
               {rollingBack ? 'Restoring...' : 'Restore Previous Model'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet detector(d)}
+  {#if d && (d.enabled || d.present)}
+    <div style="border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px">
+      <p style="margin: 0 0 6px; font-size: 0.9rem"><strong>Binary Threat Detector</strong>
+        {#if !d.active}
+          <span class="pill">Off</span>
+        {:else if d.present}
+          <span class="pill ok">Retrained Detector Live</span>
+        {:else}
+          <span class="pill" title="Starter findings are recorded but never block">Starter Detector Live</span>
+        {/if}
+      </p>
+      {#if d.last}
+        <p class="muted" style="margin: 0 0 6px; font-size: 0.85rem">
+          <code>{d.path}</code>
+          - retrained {formatDateTime(d.last.at * 1000)} from
+          {fmt(d.last.stats?.threats)} confirmed threats and {fmt(d.last.stats?.ordinary)} ordinary names
+        </p>
+        {#if d.last.checks?.length}
+          <details style="margin: 0 0 6px; font-size: 0.85rem">
+            <summary class="muted">Checks it passed ({d.last.checks.length})</summary>
+            <ul style="margin: 4px 0 0 18px; padding: 0">
+              {#each d.last.checks as check (check)}
+                <li>{sentence(check)}</li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      {:else}
+        <p class="muted" style="margin: 0 0 6px; font-size: 0.85rem">
+          Not retrained yet. It needs threats your network confirmed independently,
+          such as threat feed listings and page readings.
+        </p>
+      {/if}
+      {#if isAdmin}
+        <div class="row" style="gap: 8px; flex-wrap: wrap">
+          <button class="secondary" onclick={retrainDetector} disabled={detectorRetraining}>
+            {detectorRetraining ? 'Retraining...' : 'Retrain Detector Now'}
+          </button>
+          {#if d.previous}
+            <button class="secondary" onclick={rollbackDetector} disabled={detectorRollingBack} title="Restore the detector the last retrain replaced">
+              {detectorRollingBack ? 'Restoring...' : 'Restore Previous Detector'}
             </button>
           {/if}
         </div>

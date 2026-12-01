@@ -1668,6 +1668,8 @@ GET  /api/ai/explain?domain=x.example
 GET  /api/ai/corrections?format=csv
 POST /api/ai/retrain
 POST /api/ai/rollback
+POST /api/ai/detector/retrain
+POST /api/ai/detector/rollback
 GET  /api/ai/threshold
 POST /api/ai/threshold/evidence {"domains":["example.net"],"threat":false}
 DELETE /api/ai/threshold/evidence/{domain}
@@ -2166,7 +2168,9 @@ the last run's stats). `learned_model.detector` reports the binary threat
 detector (`enabled`, `active`, `path`, `present`, `previous` and its last
 retrain's record, with the checks it passed), and `binary_threat_detector` is
 the setting, which `PUT /api/config` (`ai.binary_threat_detector`) changes
-without a restart.
+without a restart. `POST /api/ai/detector/retrain` retrains the detector
+now (it goes live only if it passes its checks), and
+`POST /api/ai/detector/rollback` puts back the one the last retrain replaced.
 `action: "category"` relabels the domain with `category` (one of the
 labels reported in `backend_categories`; `400` otherwise, with the known
 list), and `clear_category` drops the relabel (`404` when there is none).

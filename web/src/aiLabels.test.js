@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sentence } from './aiLabels.js';
+import { foundBy, sentence } from './aiLabels.js';
 
 test('server fragments read as sentences', () => {
   assert.equal(
@@ -11,4 +11,12 @@ test('server fragments read as sentences', () => {
   assert.equal(sentence('  rejected: why?  '), 'Rejected: why?');
   assert.equal(sentence(''), '');
   assert.equal(sentence(null), '');
+});
+
+test('found by names the model behind a threat', () => {
+  assert.equal(foundBy('fasttext-binary+minilm-onnx'), 'Binary Threat Detector');
+  assert.equal(foundBy('fasttext-binary+starter'), 'Binary Threat Detector (Starter)');
+  assert.equal(foundBy('fasttext+minilm-onnx'), 'Category Model');
+  assert.equal(foundBy('heuristic'), 'Category Model');
+  assert.equal(foundBy(''), '-');
 });

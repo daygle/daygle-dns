@@ -75,6 +75,8 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/ai/corrections", &[("get", "Ai corrections")]),
     ("/ai/retrain", &[("post", "Ai retrain")]),
     ("/ai/rollback", &[("post", "Ai rollback")]),
+    ("/ai/detector/retrain", &[("post", "Ai detector retrain")]),
+    ("/ai/detector/rollback", &[("post", "Ai detector rollback")]),
     ("/ai/threshold", &[("get", "Ai threshold")]),
     (
         "/ai/threshold/evidence",
@@ -3893,6 +3895,30 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                 "404": ai_unavailable,
                 "500": json!({
                     "description": "Not enough training data, or the candidate failed a gate (held-out corrections, held-out threats, or a threat label it can no longer report); the current model was kept.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("post", "/ai/detector/retrain") => Some(json!({
+            "responses": {
+                "200": json!({
+                    "description": "The binary threat detector retrained and passed its checks: it is in use now while `ai.binary_threat_detector` is on, and waits on disk while it is off."
+                }),
+                "404": ai_unavailable,
+                "500": json!({
+                    "description": "Too few independent outcomes, nothing new since the last retrain, or the retrain failed a check (held-out feed names, established and popular sites); the detector in use was kept.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("post", "/ai/detector/rollback") => Some(json!({
+            "responses": {
+                "200": json!({
+                    "description": "The threat detector the last retrain replaced is back."
+                }),
+                "404": ai_unavailable,
+                "500": json!({
+                    "description": "There is no previous threat detector, or it could not be loaded.",
                     "content": { "application/json": { "schema": error } }
                 })
             }
