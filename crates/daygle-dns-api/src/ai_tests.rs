@@ -545,6 +545,39 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The download holds the whole list, not the first 500 rows: the store
+/// once clamped every list query to one page's maximum.
+#[tokio::test]
+async fn list_downloads_are_not_cut_at_one_page() {
+    let dir = scratch_dir("list-csv-long");
+    let ai = engine(&dir);
+    for i in 0..620 {
+        let domain = format!("site{i}.example");
+        ai.store.observe(&domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Content,
+                &domain,
+                "news",
+                "info",
+                "classified",
+                0.6,
+                "fasttext",
+                "model",
+                3_600,
+            )
+            .unwrap();
+    }
+    let state = AppState::for_tests(Some(ai));
+    let (status, _, body) = call(state.clone(), "GET", "/api/ai/verdicts?format=csv", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.lines().count(), 621, "header plus every row");
+    // A console page is still bounded.
+    let page = json(state, "/api/ai/verdicts?per_page=10000").await;
+    assert_eq!(page["entries"].as_array().unwrap().len(), 500);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn model_health_reports_whether_a_probe_was_possible() {
     let dir = scratch_dir("model-health");

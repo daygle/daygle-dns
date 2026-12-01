@@ -72,6 +72,11 @@ pub struct VerdictFilter<'a> {
     pub threat_labels: Option<&'a [String]>,
 }
 
+/// Most rows one verdict or threat list query returns: a list export's
+/// whole list, far past any real table. A console page asks for far fewer
+/// (the API clamps `per_page` itself).
+pub const MAX_LIST_ROWS: u32 = 100_000;
+
 /// Page bounds for a paginated verdict or threat list.
 #[derive(Debug, Clone, Copy)]
 pub struct VerdictPage {
@@ -1750,7 +1755,7 @@ impl AiStore {
         page: VerdictPage,
     ) -> Result<(Vec<VerdictRow>, u64)> {
         let conn = self.lock()?;
-        let limit = page.limit.clamp(1, 500);
+        let limit = page.limit.clamp(1, MAX_LIST_ROWS);
         let offset = page.offset.min(u32::MAX - limit);
         let status = filter.status.unwrap_or("").trim().to_ascii_lowercase();
         let category = contains_pattern(filter.category);
