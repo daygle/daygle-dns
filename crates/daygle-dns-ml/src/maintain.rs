@@ -473,6 +473,20 @@ impl Built {
     }
 }
 
+/// A rejected candidate's reason, with what it was trained on: a candidate
+/// that flags a network's established domains says nothing about why unless
+/// the mix of local verdicts, threat-feed names and starter examples is
+/// shown beside it.
+fn with_training_mix(error: DaygleError, stats: &crate::learn::TrainingStats) -> DaygleError {
+    match error {
+        DaygleError::Config(reason) => DaygleError::Config(format!(
+            "{reason} (it trained on {} examples: {} of this network's verdicts, {} corrections, {} threat-feed names, {} starter examples)",
+            stats.examples, stats.verdicts, stats.corrections, stats.intel, stats.starter
+        )),
+        other => other,
+    }
+}
+
 /// Maintains one model: builds candidates, trials them in the shadow of the
 /// live model, promotes or rejects them, and rolls back on request.
 pub struct Retrainer {
@@ -678,7 +692,7 @@ impl Retrainer {
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);
-                Err(e)
+                Err(with_training_mix(e, &stats))
             }
         }
     }
@@ -2107,6 +2121,34 @@ fn swap_stats(learned: &Path, how: StatsMove) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rejection says what the candidate learned from; other errors pass
+    /// through unchanged.
+    #[test]
+    fn a_rejection_names_the_training_mix() {
+        let stats = crate::learn::TrainingStats {
+            examples: 3_000,
+            verdicts: 1_200,
+            corrections: 3,
+            intel: 600,
+            starter: 1_197,
+            ..Default::default()
+        };
+        let got = with_training_mix(
+            DaygleError::Config("it flagged 112 of 300 established domains".into()),
+            &stats,
+        )
+        .to_string();
+        assert!(
+            got.contains("it flagged 112 of 300 established domains (it trained on 3000 examples: 1200 of this network's verdicts, 3 corrections, 600 threat-feed names, 1197 starter examples)"),
+            "{got}"
+        );
+        let io = DaygleError::Database("locked".into());
+        assert_eq!(
+            with_training_mix(io, &stats).to_string(),
+            DaygleError::Database("locked".into()).to_string()
+        );
+    }
 
     #[test]
     fn startup_restores_files_from_an_interrupted_learned_model_rotation() {

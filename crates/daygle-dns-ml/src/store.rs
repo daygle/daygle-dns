@@ -618,6 +618,26 @@ impl AiStore {
             .collect())
     }
 
+    /// Verdicts made before `before` (UNIX seconds) and not waiting in the
+    /// queue, most-seen first: the ones a newer model has not judged yet.
+    pub fn recheck_candidates(&self, before: i64, limit: u32) -> Result<Vec<(String, Channel)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT domain, channel FROM ai_verdicts
+             WHERE status IN ('classified', 'skipped') AND classified_at < ?1
+             ORDER BY observations DESC, domain LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![before, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(domain, channel)| Some((domain, Channel::from_stored(&channel)?)))
+            .collect())
+    }
+
     /// Persist a classification. `expires_after_secs` is the verdict's TTL:
     /// callers pass the channel's configured TTL. `0` is not a "never
     /// expires" pin - it stores `expires_at = 0`, which every freshness query
