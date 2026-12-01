@@ -842,26 +842,6 @@ impl AiStore {
         Ok(())
     }
 
-    /// After the model changes, bring forward the re-check of every verdict
-    /// on a domain still in use, spread over `window_secs` (starting an
-    /// hour from `now`) so the new model reaches old verdicts in days, not
-    /// at the end of a 90-day lifetime, without a backlog that would leave
-    /// threats waiting unblocked. A verdict due sooner keeps its time, and
-    /// one on a domain nobody looked up again is left to its lifetime.
-    /// Returns how many verdicts were brought forward.
-    pub fn stagger_rechecks(&self, now: i64, window_secs: i64) -> Result<usize> {
-        let hours = (window_secs / 3600).max(1);
-        let conn = self.lock()?;
-        Ok(conn.execute(
-            "UPDATE ai_verdicts
-             SET expires_at = ?1 + 3600 + (rowid % ?2) * 3600
-             WHERE status IN ('classified', 'skipped')
-               AND last_seen > classified_at
-               AND expires_at > ?1 + 3600 + (rowid % ?2) * 3600",
-            params![now, hours],
-        )?)
-    }
-
     // ── Domain age ──────────────────────────────────────────────────────
 
     /// Threat verdicts whose domain age has not been looked up yet, newest
@@ -1389,53 +1369,6 @@ mod tests {
         assert_eq!(status(&store, "relied-on.example"), "pending");
         assert_eq!(status(&store, "listed.example"), "classified");
         assert_eq!(status(&store, "rare.example"), "classified");
-    }
-
-    /// After a model change, verdicts on domains still in use are re-checked
-    /// within the window; one nobody looked up again keeps its lifetime.
-    #[test]
-    fn a_model_change_brings_rechecks_forward_for_domains_in_use() {
-        let (_dir, store) = store();
-        let now = now_epoch();
-        threat(&store, "in-use.example", "model");
-        threat(&store, "forgotten.example", "model");
-        {
-            let conn = store.lock().unwrap();
-            conn.execute(
-                "UPDATE ai_verdicts SET classified_at = ?1 - 100, expires_at = ?1 + 90 * 86400",
-                params![now],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE ai_verdicts SET last_seen = ?1 WHERE domain = 'in-use.example'",
-                params![now],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE ai_verdicts SET last_seen = ?1 - 200 WHERE domain = 'forgotten.example'",
-                params![now],
-            )
-            .unwrap();
-        }
-        let window = 3 * 86_400;
-        assert_eq!(store.stagger_rechecks(now, window).unwrap(), 1);
-        let expiry = |domain: &str| -> i64 {
-            store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT expires_at FROM ai_verdicts WHERE domain = ?1 AND channel = 'threat'",
-                    params![domain],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
-        let brought = expiry("in-use.example");
-        assert!(brought > now && brought <= now + window + 3600, "{brought}");
-        assert_eq!(expiry("forgotten.example"), now + 90 * 86_400);
-        // Running it again does not push a verdict later.
-        store.stagger_rechecks(now, window).unwrap();
-        assert_eq!(expiry("in-use.example"), brought);
     }
 
     #[test]
