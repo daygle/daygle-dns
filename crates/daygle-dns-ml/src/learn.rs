@@ -486,11 +486,19 @@ pub fn collect_dataset_with(
         // something independent of it agrees - the fixed reference model or
         // what the page itself says. A label nothing else backs stays out,
         // so a systematic mistake cannot feed on itself.
+        //
+        // A threat label needs more than the reference: the reference is the
+        // configured model, usually the one that made the verdict, so its
+        // agreement on a threat is the model agreeing with itself. Trained
+        // back in, a 30% threat guess on an ordinary service (an analytics
+        // host, a certificate authority) came back as 99.9%. A threat trains
+        // only when the page, the verifier or a threat feed backs it.
         if let Some(anchor) = sources.anchor {
             let anchored = anchor.label(&domain);
             let paged = sources.confirmations.and_then(|pages| pages.get(&domain));
             let listed = sources.intel.and_then(|index| index.label_for(&domain));
-            let confirmed = anchored.as_deref().is_some_and(|a| agrees(a, &label))
+            let threat = is_threat_label(settings, &label);
+            let confirmed = (!threat && anchored.as_deref().is_some_and(|a| agrees(a, &label)))
                 || paged.is_some_and(|p| agrees(p, &label))
                 || listed.is_some_and(|l| agrees(l, &label));
             if !confirmed {
