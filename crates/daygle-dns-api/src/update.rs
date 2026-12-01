@@ -1146,9 +1146,14 @@ pub async fn refresh_release_forever(
     // to an hour. Retry sooner instead, doubling each time and never more
     // often than the interval itself would.
     let mut retry = RELEASE_RETRY_INITIAL;
-    // Whether this cycle is a full interval after the last one (or the
-    // first): the models check keeps to that cadence, not the retries.
-    let mut full_cycle = true;
+    // Whether a models check is owed: at the start and after every full
+    // interval. A check that could not be made (an update still applying, no
+    // release known yet, the manifest unreachable) stays owed and is retried
+    // on its own back-off. Right after a server update the service starts
+    // while the update is still being applied, so the start's check was
+    // skipped and the release's new models waited a whole interval.
+    let mut models_owed = true;
+    let mut models_retry = MODELS_RETRY_INITIAL;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -1188,8 +1193,11 @@ pub async fn refresh_release_forever(
             // the same cadence and through the same verified, rollback-
             // protected apply path as the console button (see
             // `auto_models_tick`).
-            if auto_models && full_cycle {
-                let _ = tokio::task::spawn_blocking(auto_models_tick).await;
+            if auto_models && models_owed {
+                let outcome = tokio::task::spawn_blocking(auto_models_tick)
+                    .await
+                    .unwrap_or(ModelsTick::Deferred);
+                models_owed = outcome == ModelsTick::Deferred;
             }
             // Refresh just ahead of the interval so a status read at the
             // boundary still sees a fresh value.
@@ -1201,10 +1209,18 @@ pub async fn refresh_release_forever(
                 wait = retry.min(full);
                 retry = retry.saturating_mul(2);
             }
-            full_cycle = wait == full;
+            if auto_models && models_owed {
+                wait = wait.min(models_retry);
+                models_retry = models_retry.saturating_mul(2);
+            } else {
+                models_retry = MODELS_RETRY_INITIAL;
+            }
+            // A full interval owes the next models check.
+            models_owed |= wait == full;
         } else {
             retry = RELEASE_RETRY_INITIAL;
-            full_cycle = true;
+            models_owed = true;
+            models_retry = MODELS_RETRY_INITIAL;
             // Disabled: poll the setting periodically so checks can be
             // re-enabled from the console without a restart.
             wait = std::time::Duration::from_secs(30);
@@ -1645,28 +1661,42 @@ fn models_bundle_differs(installed: &[ModelFileInfo], manifest: &[(String, Strin
 /// re-checks. A failed apply stays visible in the AI page's run state and
 /// the content difference keeps triggering retries, spaced by the check
 /// interval.
-fn auto_models_tick() {
+fn auto_models_tick() -> ModelsTick {
     if update_in_progress() {
-        return;
+        return ModelsTick::Deferred;
     }
     let config_dir = config_dir_hint();
     if models_dir(config_dir).is_none() {
-        return;
+        return ModelsTick::Done;
     }
     let Some(latest) = latest_release_cached() else {
-        return;
+        return ModelsTick::Deferred;
     };
     let Some(manifest) = fetch_models_manifest(&latest) else {
-        return;
+        return ModelsTick::Deferred;
     };
     let (_, installed) = model_status(config_dir);
     if !models_bundle_differs(&installed, &manifest) {
-        return;
+        return ModelsTick::Done;
     }
     if let Ok(exe) = std::env::current_exe() {
         let _ = start_models(&exe, config_dir);
     }
+    ModelsTick::Done
 }
+
+/// What one models check came to: `Done` when it checked (installed or
+/// found nothing to install), `Deferred` when it could not check yet and
+/// should be retried soon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelsTick {
+    Done,
+    Deferred,
+}
+
+/// First retry of a deferred models check; it doubles each time, never past
+/// the update-check interval.
+const MODELS_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Numeric semver-ish comparison: true when `a` < `b`. Tolerates prefixes
 /// and extra segments (`"1.0.2-rc1"`), comparing only leading numeric parts.
@@ -2336,7 +2366,11 @@ mod tests {
         if workspace_dir().join("state.json").exists() {
             let _ = std::fs::remove_file(workspace_dir().join("state.json"));
         }
-        auto_models_tick();
+        assert_eq!(
+            auto_models_tick(),
+            ModelsTick::Done,
+            "no models dir: nothing to do"
+        );
         assert!(!workspace_dir().join("state.json").exists());
     }
 
