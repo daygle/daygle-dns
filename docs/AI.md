@@ -164,6 +164,39 @@ qualify: the rest wait for the next cycle and the count is reported in the
 scanner's alert, so a misbehaving model or feed cannot take the network down
 at once.
 
+### Binary threat detector (`ai.binary_threat_detector`)
+
+With `ai.binary_threat_detector = true`, the threat channel runs a binary
+threat-or-not model, and the category model keeps naming what sites are.
+The category model learns nothing from threat-feed names, because training it
+on them made it flag real sites, so it catches few threats nobody has listed
+yet. A binary model learns feed names side by side with popular sites. On
+one network's data, it caught 163 of 300 held-out feed names, against 12 for
+the category model. It also flagged 8 of 300 of that network's own domains,
+against 2. Off by default; switching it takes effect without a restart.
+
+* **Starting point.** It runs the built-in binary starter until a retrain
+  succeeds. Starter findings are recorded but never block.
+* **Its own retraining.** With `ai.auto_retrain` on, it retrains every
+  `ai.retrain_interval_secs` from the same independent outcomes as the
+  binary name model above: feed names, four popular sites per feed name,
+  directly corroborated page findings and your marks. It keeps its own file,
+  `learned-detector.bin` beside `ai.db`, with the one it replaced kept as
+  `learned-detector.prev.bin`. The category model's retraining, trials and
+  candidate versions are unaffected.
+* **Its own checks.** A retrain goes live only if, on registrable domains it
+  never trained on, it catches no fewer held-out feed names and flags no more
+  established and popular sites than the detector in use (2% slack). A
+  retrain with nothing new to learn is skipped.
+* **Re-check and scoring.** The detector's digest is part of the model
+  identity, so a new or switched detector re-checks the stored verdicts a
+  batch per scan, and authority evidence starts over under the new scoring
+  version. The calibration map, which was fitted on the category model's
+  threat scores, is not applied while the detector scores threats.
+* **Findings.** A detector finding is a **Binary Threat**, with the same
+  block score, authority, exemptions, verifier disputes and refresh cap as
+  any other.
+
 ### Signals
 
 The **Signals** column (and the explain panel) shows each input scored on its

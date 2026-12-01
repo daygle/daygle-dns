@@ -45,6 +45,7 @@ pub mod backend;
 pub mod calibration;
 pub mod candidate;
 pub mod channel;
+pub mod detector;
 pub mod evidence;
 pub mod fasttext_backend;
 pub mod fusion;
@@ -156,6 +157,11 @@ pub struct AiEngine {
     /// The language-model server's management side (models, downloads).
     llm: Arc<llm::LlmManager>,
     install_model: ModelInstaller,
+    /// The binary threat detector (`ai.binary_threat_detector`).
+    detector: Arc<detector::Detector>,
+    /// The model file the threat channel loaded: the classifier's, or the
+    /// detector's while it is on.
+    threat_model: Arc<ArcSwap<String>>,
 }
 
 /// Loads a model path into both live channels: what a candidate promotion and a
@@ -330,10 +336,19 @@ impl AiEngine {
         } else {
             configured
         };
-        // Both channels run the one model.
+        // Both channels run the one model, unless the binary threat detector
+        // is on: then the threat channel runs it instead.
+        let detector = Arc::new(detector::Detector::new(
+            store.clone(),
+            settings_swap.clone(),
+            logs.clone(),
+            network.clone(),
+            &database_path,
+        ));
+        let threat_path = threat_model_path(&shared_path, settings, &detector, &logs);
         let content = content_channel(&shared_path, &logs)?;
         let threat = threat_channel(
-            &shared_path,
+            &threat_path,
             settings,
             &settings_swap,
             &logs,
@@ -345,13 +360,18 @@ impl AiEngine {
         // bundle, a new configured path) is re-checked like a promotion: the
         // scanner compares the classifier's digest with the one its stored
         // verdicts were brought up to (`Scanner::model_recheck_batch`).
-        let classifier_digest = Arc::new(ArcSwap::from_pointee(threshold::model_version(
+        let classifier_digest = Arc::new(ArcSwap::from_pointee(classifier_identity(
             &shared_path,
+            &threat_path,
         )));
+        // The model file the threat channel loaded.
+        let threat_model = Arc::new(ArcSwap::from_pointee(threat_path));
 
         // The channels sit behind reloadable handles, so a new model goes
         // live without a restart.
-        let binary_name_model = backend::is_binary_backend(&threat.name());
+        // Whether the classifier itself is a binary model (not the threat
+        // channel, which may run the detector).
+        let binary_name_model = learn::is_binary_model(Path::new(shared_path.trim()));
         let content_swap = backend::Reloadable::new(content);
         let threat_swap = backend::Reloadable::new(threat);
         let snapshot = Arc::new(ArcSwap::from_pointee(BlockSnapshot::new()));
@@ -389,21 +409,31 @@ impl AiEngine {
             let learned = learned_shared.clone();
             let reference = learned_reference.clone();
             let network = network.clone();
+            let detector = detector.clone();
+            let threat_model = threat_model.clone();
             Arc::new(move |path: &Path| {
                 let current = settings.load_full();
                 let file = path.to_string_lossy().into_owned();
+                let threat_file = threat_model_path(&file, &current, &detector, &logs);
                 // Build both before installing either, so a load failure
                 // never leaves the channels on different models.
                 let content = content_channel(&file, &logs)?;
-                let threat =
-                    threat_channel(&file, &current, &settings, &logs, &reference, &network)?;
+                let threat = threat_channel(
+                    &threat_file,
+                    &current,
+                    &settings,
+                    &logs,
+                    &reference,
+                    &network,
+                )?;
                 if let Some(retrainer) = retrainer.upgrade() {
-                    retrainer.set_binary_name_model(backend::is_binary_backend(&threat.name()));
+                    retrainer.set_binary_name_model(learn::is_binary_model(path));
                 }
                 content_swap.replace(content);
                 threat_swap.replace(threat);
                 announce(&logs, path == learned, "classifier", &file);
-                classifier_digest.store(Arc::new(threshold::model_version(&file)));
+                classifier_digest.store(Arc::new(classifier_identity(&file, &threat_file)));
+                threat_model.store(Arc::new(threat_file));
                 model.store(Arc::new(file));
                 active.store(path == learned, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
@@ -423,20 +453,50 @@ impl AiEngine {
             let reference = learned_reference.clone();
             let network = network.clone();
             let live_model = shared.model.clone();
+            let detector = detector.clone();
+            let threat_model = threat_model.clone();
+            let classifier_digest = classifier_digest.clone();
             Arc::new(move || {
                 let current = settings.load_full();
-                let channel = threat_channel(
-                    &live_model.load_full(),
-                    &current,
-                    &settings,
-                    &logs,
-                    &reference,
-                    &network,
-                )?;
+                let shared_file = live_model.load_full();
+                let file = threat_model_path(&shared_file, &current, &detector, &logs);
+                let channel =
+                    threat_channel(&file, &current, &settings, &logs, &reference, &network)?;
                 threat_swap.replace(channel);
+                classifier_digest.store(Arc::new(classifier_identity(&shared_file, &file)));
+                threat_model.store(Arc::new(file));
                 Ok(())
             })
         };
+        // A retrained or restored detector goes live in the threat channel
+        // while the detector is on; off, it only waits on disk.
+        detector.set_installer({
+            let settings = settings_swap.clone();
+            let logs = logs.clone();
+            let threat_swap = threat_swap.clone();
+            let reference = learned_reference.clone();
+            let network = network.clone();
+            let live_model = shared.model.clone();
+            let threat_model = threat_model.clone();
+            let classifier_digest = classifier_digest.clone();
+            Box::new(move |path: &Path| {
+                let current = settings.load_full();
+                if !current.binary_threat_detector {
+                    return Ok(());
+                }
+                let file = path.to_string_lossy().into_owned();
+                let channel =
+                    threat_channel(&file, &current, &settings, &logs, &reference, &network)?;
+                threat_swap.replace(channel);
+                announce(&logs, true, "threat detector", &file);
+                classifier_digest.store(Arc::new(classifier_identity(
+                    &live_model.load_full(),
+                    &file,
+                )));
+                threat_model.store(Arc::new(file));
+                Ok(())
+            })
+        });
 
         // The verifier's reference is refreshed from operator truth after
         // each maintenance step, and the threat channel reloaded with it.
@@ -466,6 +526,7 @@ impl AiEngine {
             shared.retrainer.clone(),
             refresh_reference,
         ));
+        maintenance.set_detector(detector.clone());
 
         let scanner = Scanner::new(
             store.clone(),
@@ -477,6 +538,7 @@ impl AiEngine {
             logs.clone(),
         );
         scanner.set_maintenance(&maintenance);
+        scanner.suspend_calibration(threat_model.load().as_str() != shared.model.load().as_str());
         maintenance.set_recovery({
             let store = store.clone();
             let scanner = scanner.clone();
@@ -717,6 +779,8 @@ impl AiEngine {
             domain_age,
             llm: llm::LlmManager::new(),
             install_model,
+            detector,
+            threat_model,
         });
         // A scheduled promotion records what it validated through the same
         // candidate ledger a manual promotion uses. The hook is installed
@@ -855,7 +919,26 @@ impl AiEngine {
 
     /// The model's maintenance state, for the status API.
     pub fn maintained_status(&self) -> serde_json::Value {
-        self.shared.status()
+        let mut status = self.shared.status();
+        status["detector"] = self.detector.status();
+        status["detector"]["active"] = serde_json::json!(self.detector_active());
+        status
+    }
+
+    /// Whether the threat channel runs the binary threat detector now.
+    pub fn detector_active(&self) -> bool {
+        self.threat_model.load().as_str() != self.shared.model.load().as_str()
+    }
+
+    /// Retrain the binary threat detector now; it goes live if it passes its
+    /// checks.
+    pub fn retrain_detector(&self) -> Result<detector::DetectorStats> {
+        self.detector.retrain()
+    }
+
+    /// Put the previous binary threat detector back.
+    pub fn rollback_detector(&self) -> Result<()> {
+        self.detector.rollback()
     }
 
     pub fn autonomy_readiness(&self) -> Result<serde_json::Value> {
@@ -1192,11 +1275,30 @@ impl AiEngine {
         {
             self.intel.recheck_evidence();
         }
-        if verifier_changed && !restart {
+        let detector_changed = old.binary_threat_detector != new.binary_threat_detector;
+        if (verifier_changed || detector_changed) && !restart {
             if let Err(e) = (self.reload_threat)() {
-                tracing::warn!(error = %e, "could not reload the threat channel for the verifier");
+                tracing::warn!(error = %e, "could not reload the threat channel");
                 restart = true;
             }
+        }
+        if detector_changed && !restart {
+            // The calibration map was fitted on the model that scored threats
+            // before, so it applies only while that model is back; the stored
+            // scores follow at once. The changed model identity re-checks the
+            // stored verdicts a batch per scan.
+            self.scanner.suspend_calibration(self.detector_active());
+            if let Err(e) = self.scanner.rescore_assessments(new) {
+                tracing::warn!(
+                    error = %e,
+                    "could not re-score stored verdicts for the threat detector change"
+                );
+            }
+            self.detector.note(if new.binary_threat_detector {
+                "the binary threat detector now detects threats; the category model keeps naming sites"
+            } else {
+                "the category model detects threats again; the binary threat detector is off"
+            });
         }
         // The label list moving is a decision about what the stored threat
         // verdicts mean, so the store follows it now: a label the operator
@@ -2406,6 +2508,43 @@ pub fn candidate_json(candidate: &store::CandidateVersion) -> serde_json::Value 
 
 /// Whether going from `old` to `new` changes what is loaded at startup: a
 /// model or the database.
+/// The model file the threat channel runs: the binary threat detector while
+/// it is on, else the classifier. A detector that cannot be prepared leaves
+/// the classifier on threats, and says so.
+fn threat_model_path(
+    shared: &str,
+    settings: &AiSettings,
+    detector: &detector::Detector,
+    logs: &LogStore,
+) -> String {
+    if !settings.binary_threat_detector {
+        return shared.to_string();
+    }
+    match detector.live_model() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => {
+            logs.warn(
+                "ai",
+                format!(
+                    "the binary threat detector could not be prepared ({error}); the category model keeps detecting threats"
+                ),
+            );
+            shared.to_string()
+        }
+    }
+}
+
+/// The identity of the models in use, for the re-check and the scoring
+/// version: the classifier's digest, and the detector's while it runs.
+fn classifier_identity(shared: &str, threat: &str) -> String {
+    let classifier = threshold::model_version(shared);
+    if shared == threat {
+        classifier
+    } else {
+        format!("{classifier}+detector:{}", threshold::model_version(threat))
+    }
+}
+
 fn needs_restart(old: &AiSettings, new: &AiSettings) -> bool {
     old.model_path != new.model_path || old.database != new.database
 }

@@ -6924,3 +6924,77 @@ fn a_threat_needs_more_than_the_reference_models_agreement() {
     assert!(trained("singles-dating.example"), "an ordinary category");
     assert_eq!(dataset.stats.unconfirmed, 1);
 }
+
+#[test]
+fn the_binary_threat_detector_runs_beside_the_category_model_and_retrains_on_its_own() {
+    let _training = training_guard();
+    let dir = TempDir::new().unwrap();
+    let mut config = AiSettings {
+        binary_threat_detector: true,
+        auto_retrain: true,
+        network_evidence: true,
+        ..settings(AiMode::Train)
+    };
+    let ai = engine(&dir, config.clone());
+    // Threats come from the detector's starter; categories stay with the
+    // category model, and the category model's retrainer is not switched to
+    // binary training.
+    assert!(ai.threat_backend_name().contains("+starter"));
+    assert!(!ai.content_backend_name().contains("binary"));
+    assert!(ai.binary_name_model_active());
+    assert_eq!(ai.maintained_status()["detector"]["active"], true);
+    assert_eq!(ai.maintained_status()["detector"]["present"], false);
+    let recheck_digest = |ai: &AiEngine| {
+        ai.scanner.run_cycle(0, zone_store(&dir).as_ref()).unwrap();
+        ai.store.meta("recheck_model_digest").unwrap().unwrap()
+    };
+    let starter_digest = recheck_digest(&ai);
+    assert!(starter_digest.contains("+detector:"), "{starter_digest}");
+    drop(ai);
+
+    let store = daygle_dns_ml::store::AiStore::open(&dir.path().join("ai.db")).unwrap();
+    let threats = (0..450)
+        .map(|i| format!("credentialgrabber-c2-{i}.test"))
+        .collect();
+    let ordinary = (0..300)
+        .map(|i| format!("communitylibrary-{i}.test"))
+        .collect();
+    store
+        .replace_intel(daygle_dns_ml::intel::INTEL_FEEDS[0].id, &threats)
+        .unwrap();
+    store
+        .replace_intel(daygle_dns_ml::intel::POPULAR.id, &ordinary)
+        .unwrap();
+    drop(store);
+
+    let ai = engine(&dir, config.clone());
+    // The category model has too little of its own to retrain; the detector
+    // retrains from the feed and popular names regardless.
+    let _ = ai.run_due_maintenance();
+    let status = ai.maintained_status();
+    assert_eq!(status["detector"]["present"], true, "{status}");
+    assert!(status["detector"]["last"]["checks"].is_array(), "{status}");
+    assert!(!ai.threat_backend_name().contains("+starter"));
+    assert!(ai.binary_name_model_active());
+    assert!(!ai.content_backend_name().contains("binary"));
+    // A new detector is a new model identity: stored verdicts are re-checked
+    // and authority evidence starts over.
+    let detector_digest = recheck_digest(&ai);
+    assert!(detector_digest.contains("+detector:"), "{detector_digest}");
+    assert_ne!(detector_digest, starter_digest);
+    // Nothing new to learn: the next retrain is skipped.
+    let again = ai.retrain_detector().unwrap_err().to_string();
+    assert!(again.contains("no new independent outcomes"), "{again}");
+
+    // Off: the category model detects threats again, without a restart.
+    config.binary_threat_detector = false;
+    assert!(!ai.apply_settings(&config));
+    assert!(!ai.binary_name_model_active());
+    assert_eq!(ai.maintained_status()["detector"]["active"], false);
+    assert!(!recheck_digest(&ai).contains("+detector:"));
+    // On again: the retrained detector, not the starter.
+    config.binary_threat_detector = true;
+    assert!(!ai.apply_settings(&config));
+    assert!(ai.binary_name_model_active());
+    assert!(!ai.threat_backend_name().contains("+starter"));
+}

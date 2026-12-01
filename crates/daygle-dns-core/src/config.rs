@@ -1617,6 +1617,13 @@ pub struct AiSettings {
     /// straight away. "Retrain Now" always goes live at once.
     #[serde(default = "default_auto_retrain")]
     pub trial_new_models: bool,
+    /// Detect threats with a binary threat-or-not model while the category
+    /// model keeps naming what sites are. The binary model starts from a
+    /// built-in starter and retrains on its own (`learned-detector.bin`
+    /// beside `ai.db`) from threats this network confirmed independently and
+    /// popular sites. Off by default: the category model detects threats too.
+    #[serde(default)]
+    pub binary_threat_detector: bool,
     /// Learn from "not a threat" corrections: a retrain adds them to the
     /// training set as a `benign` label, so the model can stop repeating the
     /// mistake the operator corrected. Off by default, because a small
@@ -1717,6 +1724,7 @@ impl Default for AiSettings {
             auto_retrain: true,
             retrain_interval_secs: 86_400,
             trial_new_models: true,
+            binary_threat_detector: false,
             learn_negatives: false,
             fetch_pages: true,
             monitor_page_discovery: false,
@@ -2877,6 +2885,8 @@ pub struct AiUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_new_models: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_threat_detector: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn_negatives: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_pages: Option<bool>,
@@ -2941,6 +2951,7 @@ impl AiUpdate {
             auto_retrain: Some(settings.auto_retrain),
             retrain_interval_secs: Some(settings.retrain_interval_secs),
             trial_new_models: Some(settings.trial_new_models),
+            binary_threat_detector: Some(settings.binary_threat_detector),
             learn_negatives: Some(settings.learn_negatives),
             fetch_pages: Some(settings.fetch_pages),
             monitor_page_discovery: Some(settings.monitor_page_discovery),
@@ -3054,6 +3065,9 @@ impl AiUpdate {
         }
         if let Some(v) = self.trial_new_models {
             ai.trial_new_models = v;
+        }
+        if let Some(v) = self.binary_threat_detector {
+            ai.binary_threat_detector = v;
         }
         if let Some(v) = self.learn_negatives {
             ai.learn_negatives = v;
@@ -6586,6 +6600,7 @@ mod tests {
         ai.auto_retrain = !ai.auto_retrain;
         ai.retrain_interval_secs = 7_200;
         ai.trial_new_models = !ai.trial_new_models;
+        ai.binary_threat_detector = !ai.binary_threat_detector;
         ai.learn_negatives = !ai.learn_negatives;
         ai.fetch_pages = !ai.fetch_pages;
         ai.page_fetch_timeout_secs = 9;
