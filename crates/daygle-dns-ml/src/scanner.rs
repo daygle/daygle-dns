@@ -377,6 +377,7 @@ impl Scanner {
         let own_hosts = self.refresh_own_hosts(&cfg);
         self.recategorize_harm_subdomains_once();
         self.forget_probe_names_once();
+        self.collapse_random_label_verdicts_once();
 
         // 1. Expiry: stale verdicts re-enter pending.
         let last_expiry = self.last_expiry.load(Ordering::Relaxed);
@@ -436,12 +437,24 @@ impl Scanner {
         // Each name comes with the clients that looked it up: how widely and
         // for how long the network uses a domain is evidence the name alone
         // does not carry (see `crate::evidence`).
-        let sightings: Vec<(String, Vec<String>)> = source
-            .recent_query_name_clients(since_epoch, HARVEST_LIMIT)?
-            .into_iter()
-            .map(|(name, clients)| (name.trim_end_matches('.').to_ascii_lowercase(), clients))
-            .filter(|(name, _)| is_candidate(name, &hosted))
-            .collect();
+        // A name under random one-off labels is recorded as the name under
+        // them (see `collapse_random_labels`), so a thousand preview or
+        // tracking hosts are one verdict, with their clients merged.
+        let mut merged: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, clients) in source.recent_query_name_clients(since_epoch, HARVEST_LIMIT)? {
+            let name = collapse_random_labels(&name.trim_end_matches('.').to_ascii_lowercase());
+            if !is_candidate(&name, &hosted) {
+                continue;
+            }
+            let seen = merged.entry(name).or_default();
+            for client in clients {
+                if !seen.contains(&client) {
+                    seen.push(client);
+                }
+            }
+        }
+        let mut sightings: Vec<(String, Vec<String>)> = merged.into_iter().collect();
+        sightings.sort_by(|a, b| a.0.cmp(&b.0));
         let names: Vec<String> = sightings.iter().map(|(name, _)| name.clone()).collect();
         self.store.observe_all(&names)?;
         if let Err(e) = self.store.record_sightings(&sightings) {
@@ -815,6 +828,38 @@ impl Scanner {
         hosts
     }
 
+    /// Drop, once, the verdicts stored on names under random one-off labels
+    /// (see [`collapse_random_labels`]): from now on the name under them is
+    /// harvested in their place, and judged on its own.
+    fn collapse_random_label_verdicts_once(&self) {
+        const DONE: &str = "random_labels_collapsed_v1";
+        if matches!(self.store.meta(DONE), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        let dropped = self.store.verdict_domains().and_then(|domains| {
+            let random: Vec<String> = domains
+                .into_iter()
+                .filter(|domain| collapse_random_labels(domain) != *domain)
+                .collect();
+            self.store.delete_verdicts_for_domains(&random)
+        });
+        match dropped {
+            Ok(n) => {
+                if n > 0 {
+                    self.log_info(format!(
+                        "AI dropped {n} verdict(s) on names under random one-off labels; the names under them are judged instead"
+                    ));
+                }
+                if let Err(e) = self.store.set_meta(DONE, "1") {
+                    self.log_warn(format!("AI could not record the random-label cleanup: {e}"));
+                }
+            }
+            Err(e) => self.log_warn(format!(
+                "AI could not drop verdicts on random-labelled names: {e}"
+            )),
+        }
+    }
+
     /// Drop, once, the verdicts stored on probe names (see
     /// [`PROBE_SUFFIXES`]) before the harvest left them out.
     fn forget_probe_names_once(&self) {
@@ -920,6 +965,25 @@ impl Scanner {
                 break;
             }
             let budget_cut = left < timeout;
+            // A default, parked or test page says nothing about the site:
+            // the model is not asked, and the page is marked read.
+            if crate::page::is_placeholder(&candidate.title, &candidate.text) {
+                let reading = crate::llm::LlmReading {
+                    category: None,
+                    threat: false,
+                    confidence: 0.0,
+                    reason: "placeholder page".to_string(),
+                };
+                self.store.record_llm_reading(
+                    &candidate.domain,
+                    &candidate.channel,
+                    "page is a placeholder (default, parked or test page): not given to the language model",
+                    None,
+                    None,
+                    &reading,
+                )?;
+                continue;
+            }
             let reading = match crate::llm::ask(
                 &cfg.llm_url,
                 &cfg.llm_model,
@@ -1381,6 +1445,12 @@ impl Scanner {
             };
             if let Err(e) = self.store.save_page_text(domain, title, text) {
                 self.log_warn(format!("AI could not keep the text of {domain}: {e}"));
+            }
+            if crate::page::is_placeholder(title, text) {
+                let short: String = title.chars().take(80).collect();
+                let note = format!("page \"{short}\" is a placeholder (default, parked or test page): no category read");
+                self.store.record_category_page(domain, &note, None)?;
+                continue;
             }
             let reading = crate::page::classify_category(title, text).filter(|r| {
                 r.confidence >= cfg.page_confidence_floor
@@ -2501,6 +2571,51 @@ pub fn exempt(domain: &str, overrides: &HashSet<String>) -> bool {
     any_suffix(domain, |candidate| overrides.contains(candidate))
 }
 
+/// `name` without its leftmost labels while they are random one-off tokens
+/// (see [`is_random_label`]), but never past its registered domain (per the
+/// Public Suffix List, so hosting under a private suffix such as
+/// `*.github.io` keeps each user's own name). Preview, tracking and
+/// fingerprinting hosts mint such names per session
+/// (`uwiw5ew7q9-3000.agent37.app`, `<64 random chars>.d.aa.online-metrix.net`):
+/// a random label says nothing the name model can read, and each was a
+/// verdict of its own, seen once. The name under it is judged instead, and
+/// a block on it covers every such subdomain.
+pub(crate) fn collapse_random_labels(name: &str) -> String {
+    let Some(registered) = psl::domain_str(name) else {
+        return name.to_string();
+    };
+    let mut current = name;
+    while current.len() > registered.len() {
+        let Some((first, rest)) = current.split_once('.') else {
+            break;
+        };
+        if !is_random_label(first) || rest.len() < registered.len() {
+            break;
+        }
+        current = rest;
+    }
+    current.to_string()
+}
+
+/// Whether a DNS label holds a random token: a hyphen-separated part of at
+/// least 8 characters that mixes letters and digits over at least 6
+/// distinct characters (`uwiw5ew7q9`, `9bbfca84`). Short or word-like parts
+/// (`track2`, `cdn2`, `s1-sgpaz3`, `mail01`) are not.
+fn is_random_label(label: &str) -> bool {
+    label.split('-').any(|part| {
+        let letters = part.bytes().any(|b| b.is_ascii_alphabetic());
+        let digits = part.bytes().any(|b| b.is_ascii_digit());
+        let mut distinct = part.bytes().collect::<Vec<_>>();
+        distinct.sort_unstable();
+        distinct.dedup();
+        part.len() >= 8
+            && letters
+            && digits
+            && distinct.len() >= 6
+            && part.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 /// Suffixes whose names are one-off probes, a new random label for each
 /// device and check, never a site anyone visits: Android's Private DNS check
 /// asks `<random>-dnsotls-ds.metric.gstatic.com`. Classifying them filled
@@ -2724,6 +2839,83 @@ mod tests {
         assert!(exempt("llm.example.net", &exempted));
         assert!(!exempt("bad.example", &exempted));
         assert!(!is_candidate("data.iana.org", &hosts));
+    }
+
+    #[test]
+    fn random_one_off_labels_collapse_to_the_name_under_them() {
+        for (name, want) in [
+            ("uwiw5ew7q9-3000.agent37.app", "agent37.app"),
+            ("if48onbn46-3000.agent37.app", "agent37.app"),
+            ("vwyn3lxe5fv5.cdn-centaurus.com", "cdn-centaurus.com"),
+            (
+                "zn1y2ema5tlxxjvbo-nineresearch.siteintercept.qualtrics.com",
+                "siteintercept.qualtrics.com",
+            ),
+            (
+                "usllpic0ukif7n6nythi433uoksrglez5mfnvs5jd772800c2904a72asac.d.aa.online-metrix.net",
+                "d.aa.online-metrix.net",
+            ),
+            ("a1b2c3d4e5.f6g7h8i9j0.example.com", "example.com"),
+            // Word-like and short labels stay.
+            ("track2.securedvisit.com", "track2.securedvisit.com"),
+            ("s1-sgpaz3.kchuang.com", "s1-sgpaz3.kchuang.com"),
+            ("cdn2.inner-active.mobi", "cdn2.inner-active.mobi"),
+            ("mail01.example.com", "mail01.example.com"),
+            ("dualstack.n.sni.us-eu.fastly.net", "dualstack.n.sni.us-eu.fastly.net"),
+            // Never past the registered domain: a random registered name
+            // (a generated domain) is judged as itself.
+            ("x7k2p9q1z3.com", "x7k2p9q1z3.com"),
+            ("x7k2p9q1z3.github.io", "x7k2p9q1z3.github.io"),
+        ] {
+            assert_eq!(collapse_random_labels(name), want, "{name}");
+        }
+    }
+
+    /// Verdicts stored on random-labelled names are dropped once; ordinary
+    /// subdomains and the names under them stay.
+    #[test]
+    fn random_labelled_verdicts_are_dropped_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        for domain in [
+            "uwiw5ew7q9-3000.agent37.app",
+            "agent37.app",
+            "track2.securedvisit.com",
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    domain,
+                    "malware",
+                    "threat",
+                    "classified",
+                    0.5,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        }
+        scanner.collapse_random_label_verdicts_once();
+        assert!(store
+            .verdict("uwiw5ew7q9-3000.agent37.app", "threat")
+            .unwrap()
+            .is_none());
+        assert!(store.verdict("agent37.app", "threat").unwrap().is_some());
+        assert!(store
+            .verdict("track2.securedvisit.com", "threat")
+            .unwrap()
+            .is_some());
     }
 
     /// Android's Private DNS probes are never candidates, and the verdicts

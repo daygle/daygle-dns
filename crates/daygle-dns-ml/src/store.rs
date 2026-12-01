@@ -825,6 +825,16 @@ impl AiStore {
         Ok(deleted)
     }
 
+    /// Every domain with a stored verdict, on either channel.
+    pub fn verdict_domains(&self) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT domain FROM ai_verdicts")?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
     /// Drop every verdict on a name under one of `suffixes` (or equal to
     /// one): names the scanner no longer classifies. Returns how many were
     /// deleted.

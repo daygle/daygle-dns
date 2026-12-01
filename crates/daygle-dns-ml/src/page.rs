@@ -262,6 +262,53 @@ pub fn classify_category(title: &str, text: &str) -> Option<TextVerdict> {
     classify_with(CATEGORY_CUES, title, text)
 }
 
+/// Phrases of pages that say nothing about the site: a web server's default
+/// or test page, a directory listing, a parked or for-sale domain, a hosting
+/// platform's "it is running" page. Matched in the title, or in a short page.
+const PLACEHOLDER_PHRASES: &[&str] = &[
+    "test page for the apache http server",
+    "http server test page",
+    "apache2 ubuntu default page",
+    "apache2 debian default page",
+    "welcome to nginx",
+    "welcome to centos",
+    "iis windows server",
+    "internet information services",
+    "web server's default page",
+    "default web site page",
+    "your azure function app is up and running",
+    "this domain is for sale",
+    "this domain may be for sale",
+    "buy this domain",
+    "domain is parked",
+    "parked domain",
+    "future home of something quite cool",
+    "website coming soon",
+    "under construction",
+];
+
+/// Whether a page is a placeholder (see [`PLACEHOLDER_PHRASES`]): nothing on
+/// it describes the site, so neither the cue tables nor the language model
+/// should read a category into it. A language model asked about a stock
+/// test page answered "CentOS documentation" at 95%.
+pub fn is_placeholder(title: &str, text: &str) -> bool {
+    // A directory listing's title keeps its slash, which `normalise` drops.
+    if title.trim().to_ascii_lowercase().starts_with("index of /") {
+        return true;
+    }
+    let title = normalise(title);
+    if title == "it works" {
+        return true;
+    }
+    if PLACEHOLDER_PHRASES.iter().any(|p| title.contains(p)) {
+        return true;
+    }
+    // In the body only when the page is short: a long page that mentions
+    // "under construction" in passing is a real page.
+    let body = normalise(text);
+    body.chars().count() < 1_500 && PLACEHOLDER_PHRASES.iter().any(|p| body.contains(p))
+}
+
 const fn cue(phrase: &'static str, category: &'static str, weight: f32) -> Cue {
     Cue {
         phrase,
@@ -342,10 +389,18 @@ const CATEGORY_CUES: &[Cue] = &[
     cue("test drive", "auto", 1.5),
     cue("new cars", "auto", 1.0),
     cue("dealership", "auto", 1.0),
-    cue("bitcoin", "crypto", 1.0),
-    cue("ethereum", "crypto", 1.0),
+    // Coin names are mentions, not purpose: a video host's page that names
+    // both (in an ad or a donation line) read as crypto. They count half,
+    // and a crypto site's own phrases carry it.
+    cue("bitcoin", "crypto", 0.5),
+    cue("ethereum", "crypto", 0.5),
     cue("blockchain", "crypto", 1.0),
     cue("cryptocurrency", "crypto", 1.0),
+    cue("crypto exchange", "crypto", 1.5),
+    cue("crypto wallet", "crypto", 1.5),
+    cue("buy bitcoin", "crypto", 1.5),
+    cue("trade crypto", "crypto", 1.5),
+    cue("staking", "crypto", 1.0),
     cue("api reference", "developer", 1.5),
     cue("documentation", "developer", 1.0),
     cue("open source", "developer", 1.0),
@@ -1944,6 +1999,46 @@ mod tests {
             ..mixed
         };
         assert!(adjust_confidence(PageRule::Decide, 0.95, Some(&plain), is_threat, 0.6).is_some());
+    }
+
+    #[test]
+    fn coin_names_alone_do_not_make_a_crypto_site() {
+        // A video host's page naming two coins in an ad line.
+        assert!(
+            classify_category("DoodStream", "watch video - donate bitcoin or ethereum").is_none()
+        );
+        let exchange = classify_category(
+            "Exchange",
+            "the crypto exchange to buy bitcoin and ethereum, with staking",
+        )
+        .unwrap();
+        assert_eq!(exchange.category, "crypto");
+    }
+
+    #[test]
+    fn placeholder_pages_are_recognised() {
+        assert!(is_placeholder(
+            "HTTP Server Test Page powered by: Rocky Linux",
+            "..."
+        ));
+        assert!(is_placeholder("Welcome to nginx!", ""));
+        assert!(is_placeholder("Index of /", "parent directory"));
+        assert!(is_placeholder("It works!", ""));
+        assert!(is_placeholder(
+            "",
+            "This domain is for sale. Make an offer."
+        ));
+        assert!(is_placeholder(
+            "Your Azure Function App is up and running.",
+            ""
+        ));
+        // Real pages are not.
+        assert!(!is_placeholder(
+            "Stripe | Financial Infrastructure",
+            "payments for the internet"
+        ));
+        let long = format!("{} under construction {}", "news ".repeat(400), "story");
+        assert!(!is_placeholder("Daily News", &long));
     }
 
     #[test]
