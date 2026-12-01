@@ -103,6 +103,12 @@
     <p class="muted" style="margin: 0 0 10px">
       Models bundle <code>v{models.bundle.version}</code>{#if models.bundle.installed_at}, installed {formatDateTime(models.bundle.installed_at)}{/if}
     </p>
+    {#if models.current_with && models.current_with !== models.bundle.version}
+      <p class="muted small" style="margin: -4px 0 10px">
+        Up to date: the latest release (v{models.current_with}) ships these
+        same model files, so there was nothing new to install.
+      </p>
+    {/if}
   {:else if models?.models_dir}
     <p class="muted" style="margin: 0 0 10px">
       These files carry no recorded release (they were installed before
