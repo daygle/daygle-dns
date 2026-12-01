@@ -1650,6 +1650,29 @@ fn models_bundle_differs(installed: &[ModelFileInfo], manifest: &[(String, Strin
     })
 }
 
+/// The latest release's models manifest as last fetched by the models
+/// auto-refresh check: the release version and its `(file, sha256)` list.
+/// A release often ships the same model files as the one before (only the
+/// version in its manifest changes), and the auto-refresh then rightly
+/// installs nothing - so the installed bundle keeps the older release's
+/// version. This lets the AI page say those files are still the latest.
+type ModelsManifest = (String, Vec<(String, String)>);
+static LATEST_MODELS_MANIFEST: std::sync::Mutex<Option<ModelsManifest>> =
+    std::sync::Mutex::new(None);
+
+/// The latest release (e.g. `"1.0.100"`) whose models manifest matches the
+/// installed files, from the last auto-refresh check; `None` when no check
+/// has fetched a manifest yet or the files differ from it. A pure cache
+/// read: no network.
+pub fn models_current_with(installed: &[ModelFileInfo]) -> Option<String> {
+    let guard = LATEST_MODELS_MANIFEST.lock().ok()?;
+    let (version, manifest) = guard.as_ref()?;
+    if manifest.is_empty() || models_bundle_differs(installed, manifest) {
+        return None;
+    }
+    Some(version.clone())
+}
+
 /// One warmer-cycle models auto-refresh check. Runs only when
 /// `[updates].auto_refresh_models` is on (plus the usual self-update host
 /// gate around the whole warmer); triggered when no run is active, a models
@@ -1675,6 +1698,9 @@ fn auto_models_tick() -> ModelsTick {
     let Some(manifest) = fetch_models_manifest(&latest) else {
         return ModelsTick::Deferred;
     };
+    if let Ok(mut guard) = LATEST_MODELS_MANIFEST.lock() {
+        *guard = Some((latest.clone(), manifest.clone()));
+    }
     let (_, installed) = model_status(config_dir);
     if !models_bundle_differs(&installed, &manifest) {
         return ModelsTick::Done;
@@ -2259,6 +2285,51 @@ mod tests {
         assert_eq!(st.message, "ok");
         assert_eq!(st.pid, 0);
         assert!(st.is_terminal());
+    }
+
+    /// The installed files count as current with the latest release when
+    /// its manifest lists the same checksums, whatever release the bundle
+    /// marker names; any differing file, or no fetched manifest, says
+    /// nothing.
+    #[test]
+    fn models_current_with_matches_by_checksum() {
+        let installed = vec![
+            ModelFileInfo {
+                file: "a.bin".to_string(),
+                present: true,
+                size: Some(1),
+                sha256: Some("aa".to_string()),
+            },
+            ModelFileInfo {
+                file: "b.json".to_string(),
+                present: true,
+                size: Some(1),
+                sha256: Some("bb".to_string()),
+            },
+        ];
+        let manifest = |b: &str| {
+            vec![
+                ("a.bin".to_string(), "aa".to_string()),
+                ("b.json".to_string(), b.to_string()),
+            ]
+        };
+        let set = |v: Option<ModelsManifest>| {
+            *LATEST_MODELS_MANIFEST.lock().unwrap() = v;
+        };
+
+        set(None);
+        assert_eq!(models_current_with(&installed), None);
+
+        set(Some(("1.0.100".to_string(), manifest("bb"))));
+        assert_eq!(models_current_with(&installed).as_deref(), Some("1.0.100"));
+
+        set(Some(("1.0.101".to_string(), manifest("changed"))));
+        assert_eq!(models_current_with(&installed), None);
+
+        set(Some(("1.0.102".to_string(), Vec::new())));
+        assert_eq!(models_current_with(&installed), None);
+
+        set(None);
     }
 
     #[test]

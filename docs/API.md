@@ -1909,7 +1909,11 @@ the shared update state (so an in-flight update can be followed from there).
 `bundle` names the release whose models bundle is installed
 (`{version, installed_at}`, the time the files were written); it is absent on
 installs that predate the marker, and the console's AI page shows it above
-the file table. `POST /api/ai/update-models` starts a models-only update -
+the file table. `current_with` is the latest release whose models manifest
+matches the installed files, from the last automatic models check (null until
+one has run, or when the files differ): a release that ships unchanged model
+files installs nothing, so `bundle` keeps naming the earlier release while
+`current_with` names the latest. `POST /api/ai/update-models` starts a models-only update -
 download the models bundle from the latest release and hand it to the
 privileged apply service, which installs the files and restarts the server.
 A `202` only means the update began; poll `GET /api/ai/model-status` until
