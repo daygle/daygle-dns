@@ -1516,3 +1516,26 @@ __label__piracy french-stream.click
 __label__piracy wiflix.click
 __label__piracy films-vf.click
 __label__piracy serie-streaming.click
+# ── mobile carrier infrastructure and hosting providers ─────────────────
+# A phone's voice-over-LTE and Wi-Fi calling look up its carrier's IMS hosts
+# under 3gppnetwork.org (one network's read as food); 1&1 IONOS hosting and
+# its STUN servers read as url-shortener.
+__label__system 3gppnetwork.org
+__label__system pub.3gppnetwork.org
+__label__system aes.mnc001.mcc505.pub.3gppnetwork.org
+__label__system epdg.epc.mnc001.mcc505.pub.3gppnetwork.org
+__label__system ims.mnc001.mcc505.pub.3gppnetwork.org
+__label__system epdg.epc.mnc260.mcc310.pub.3gppnetwork.org
+__label__system ims.mnc410.mcc310.pub.3gppnetwork.org
+__label__system epdg.epc.mnc015.mcc234.pub.3gppnetwork.org
+__label__cloud ionos.com
+__label__cloud ionos.de
+__label__cloud ionos.co.uk
+__label__cloud ionos.com.au
+__label__cloud 1und1.de
+__label__cloud 1and1.com
+__label__cloud schlund.de
+__label__cloud stun.1und1.de
+__label__cloud strato.de
+__label__cloud hetzner.com
+__label__cloud ovhcloud.com

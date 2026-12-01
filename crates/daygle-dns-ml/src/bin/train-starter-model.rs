@@ -133,6 +133,9 @@ fn main() {
         ("rewards.nordcurrent.com", "gaming"),
         ("abc.net.au", "news"),
         ("harveynorman.com.au", "shopping"),
+        ("aes.mnc001.mcc505.pub.3gppnetwork.org", "system"),
+        ("ims.mnc002.mcc505.pub.3gppnetwork.org", "system"),
+        ("schlund.de", "cloud"),
         ("office.com", "business"),
     ];
     let mut failures = 0;

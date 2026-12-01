@@ -743,6 +743,29 @@ fn push(
 /// starter model (small, CPU-only, character n-grams) so a retrained file is a
 /// drop-in replacement.
 pub fn train(pairs: &[(String, String)], out: &Path) -> Result<()> {
+    train_with(pairs, out, 40, 0.3, 2)
+}
+
+/// Train a retrained classifier into `out`: [`train`]'s model shape with
+/// gentler, repeatable training. Measured on one network's own verdicts,
+/// the starter settings (40 passes at rate 0.3, two threads) pushed most
+/// readings to 0 or 1 - a retrained model was 99.9% sure of nearly every
+/// domain, including a 70-99% threat reading on an analytics service - and
+/// two runs on the same data disagreed on a third of unseen names. 20
+/// passes at rate 0.2 kept the same threat detection with about a third of
+/// the over-certain readings, and one thread with a fixed seed makes the
+/// same data give the same model. Fewer passes lost obvious threats.
+pub fn train_classifier(pairs: &[(String, String)], out: &Path) -> Result<()> {
+    train_with(pairs, out, 20, 0.2, 1)
+}
+
+pub(crate) fn train_with(
+    pairs: &[(String, String)],
+    out: &Path,
+    epoch: i32,
+    lr: f64,
+    thread: i32,
+) -> Result<()> {
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -770,13 +793,13 @@ pub fn train(pairs: &[(String, String)], out: &Path) -> Result<()> {
     };
     args.apply_supervised_defaults();
     args.dim = 24;
-    args.lr = 0.3;
-    args.epoch = 40;
+    args.lr = lr;
+    args.epoch = epoch;
     args.word_ngrams = 1;
     args.minn = 3;
     args.maxn = 5;
     args.bucket = 50_000;
-    args.thread = 2;
+    args.thread = thread;
     args.seed = 42;
     args.verbose = 0;
 
