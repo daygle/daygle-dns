@@ -225,8 +225,9 @@
     <details class="how" style="margin: 0 0 10px">
       <summary class="muted">How retraining stays safe</summary>
       <ul class="how-list muted">
-        <li><strong>Learns from:</strong> your corrections, the threat feeds, and
-          its own verdicts only when something independent agrees.</li>
+        <li><strong>Learns from:</strong> your corrections, and its own verdicts
+          only when something independent (such as a threat feed) agrees.
+          Threat-feed lists themselves are matched directly, not learned.</li>
         <li><strong>Tested first:</strong> a new model must still catch held-out
           threats and must not flag domains your network uses every day.</li>
         <li><strong>Trial New Models First:</strong> the new model shadows the

@@ -634,7 +634,7 @@ impl Retrainer {
             pairs,
             validation,
             threat_validation,
-            intel_validation,
+            intel_validation: _,
             stats,
         } = collect_dataset_with(
             &self.store,
@@ -671,8 +671,12 @@ impl Retrainer {
             &pairs,
             &validation,
             &threat_validation,
+            // The classifier never trains on feed names, so a candidate is
+            // not compared with the live model on them: neither learned
+            // them, and a live model trained on them before would reject
+            // every candidate. The established domains still judge it.
             &Probes {
-                intel: &intel_validation,
+                intel: &[],
                 established: &established,
             },
             current_model.as_deref(),
@@ -686,7 +690,7 @@ impl Retrainer {
                 validation_examples: validation.len(),
                 validation_accuracy,
                 threat_validation_examples: threat_validation.len(),
-                intel_validation_examples: intel_validation.len(),
+                intel_validation_examples: 0,
                 established_probe_examples: established.len(),
                 binary_training: None,
             }),
@@ -1873,8 +1877,12 @@ fn judge_shadow(
     let intel = evidence.map(|e| e.intel());
 
     if let Some(evidence) = evidence {
+        // Only a binary candidate learns from feed-confirmed names, so only
+        // it is compared on held-out feed names; the classifier trains on
+        // none (see `learn::collect_dataset_with`).
         let (_, intel_probe) = intel
             .as_deref()
+            .filter(|_| binary)
             .map(|index| index.sample(|label| wanted_label(settings, None, label)))
             .unwrap_or_default();
         let established = evidence.established_sample();

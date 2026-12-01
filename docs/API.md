@@ -2188,7 +2188,8 @@ or `null`. It also reports
 established domain, and `page_model` (`active`, plus `last`: `trained_at`,
 `pages`, `ordinary`, `threats`, `held_out`, `held_out_right` and
 `phrase_table_right`, or `null` before the first training). A retrain's
-record adds `intel` (feed names trained), `intel_validation_examples` and
+record adds `intel` (feed-confirmed names trained: the binary name model only,
+always 0 for the classifier), `intel_validation_examples` and
 `established_probe_examples`.
 `POST /api/ai/threat-feeds/update` downloads every feed now, in the
 background, instead of waiting for its 12-hour refresh or its retry (5 minutes
