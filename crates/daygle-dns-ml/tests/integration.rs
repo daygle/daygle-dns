@@ -6804,3 +6804,60 @@ fn maintenance_completes_an_interrupted_scheduled_activation_without_a_restart()
         "scanning resumed"
     );
 }
+
+/// After an update, a scan cycle re-classifies verdicts an earlier model
+/// made (the re-check of a model change), not only new names.
+#[test]
+fn a_scan_cycle_rechecks_verdicts_made_before_the_current_model() {
+    let dir = TempDir::new().unwrap();
+    let zones = zone_store(&dir);
+    let logs = Arc::new(LogStore::new(128));
+    let ai = AiEngine::new(
+        &settings(AiMode::Train),
+        &dir.path().join("zones.db").display().to_string(),
+        zones.clone(),
+        logs.clone(),
+    )
+    .unwrap();
+    for domain in ["old-one.example", "old-two.example"] {
+        ai.store.observe(domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                "news",
+                "info",
+                "classified",
+                0.6,
+                "fasttext",
+                "made by an earlier model",
+                30 * 86_400,
+            )
+            .unwrap();
+    }
+    let before: Vec<i64> = ai
+        .store
+        .list_verdicts(None, None, 100, 0)
+        .unwrap()
+        .0
+        .iter()
+        .map(|r| r.classified_at)
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    ai.scanner
+        .run_cycle(chrono::Utc::now().timestamp() - 60, zones.as_ref())
+        .unwrap();
+    assert!(logs
+        .tail(100)
+        .iter()
+        .any(|line| line.message.contains("AI model changed")));
+    let (rows, _) = ai.store.list_verdicts(None, None, 100, 0).unwrap();
+    for row in rows.iter().filter(|r| r.domain.starts_with("old-")) {
+        assert!(
+            before.iter().all(|at| row.classified_at > *at),
+            "{} was not re-checked: {row:?}",
+            row.domain
+        );
+        assert!(!row.evidence.contains("earlier model"), "{row:?}");
+    }
+}

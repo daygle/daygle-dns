@@ -307,14 +307,14 @@ impl Scanner {
     /// label, and keeps blocking or categorizing, until the new one replaces
     /// it. The first run on an install records the digest and re-checks
     /// everything once, since nothing says which model made the stored rows.
-    fn model_recheck_batch(&self, limit: u32, now: i64) -> Vec<(String, Channel)> {
+    fn model_recheck_batch(&self, limit: u32, now: i64) -> (Vec<(String, Channel)>, i64) {
         let Some(digest) = self
             .classifier_digest
             .get()
             .map(|digest| digest.load_full())
             .filter(|digest| !digest.is_empty())
         else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         let recorded = self.store.meta(RECHECK_MODEL_KEY).ok().flatten();
         if recorded.as_deref() != Some(digest.as_str()) {
@@ -326,7 +326,7 @@ impl Scanner {
                 self.log_warn(format!(
                     "AI could not start re-checking verdicts for the new model: {e}"
                 ));
-                return Vec::new();
+                return (Vec::new(), 0);
             }
             self.log_info(
                 "AI model changed: verdicts made before it are re-checked a batch per scan"
@@ -341,7 +341,7 @@ impl Scanner {
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
         if before <= 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         match self.store.recheck_candidates(before, limit) {
             Ok(batch) if batch.is_empty() => {
@@ -350,12 +350,12 @@ impl Scanner {
                         "AI finished re-checking verdicts for the current model".to_string(),
                     );
                 }
-                Vec::new()
+                (Vec::new(), 0)
             }
-            Ok(batch) => batch,
+            Ok(batch) => (batch, before),
             Err(e) => {
                 self.log_warn(format!("AI could not list verdicts to re-check: {e}"));
-                Vec::new()
+                (Vec::new(), 0)
             }
         }
     }
@@ -568,13 +568,17 @@ impl Scanner {
         //    `model_recheck_batch`): new names always go first.
         let mut pending = self.store.pending_domains(cfg.max_domains_per_scan)?;
         let room = (cfg.max_domains_per_scan as usize).saturating_sub(pending.len());
+        let mut rechecked: HashSet<(String, Channel)> = HashSet::new();
+        let mut recheck_before = 0;
         if room > 0 {
             let queued: HashSet<(String, Channel)> = pending.iter().cloned().collect();
-            pending.extend(
-                self.model_recheck_batch(room as u32, now)
-                    .into_iter()
-                    .filter(|entry| !queued.contains(entry)),
-            );
+            let (batch, before) = self.model_recheck_batch(room as u32, now);
+            recheck_before = before;
+            rechecked = batch
+                .into_iter()
+                .filter(|entry| !queued.contains(entry))
+                .collect();
+            pending.extend(rechecked.iter().cloned());
         }
         let verdicts = self.classify_all(&pending, cfg.workers);
         let mut classified = 0usize;
@@ -631,7 +635,16 @@ impl Scanner {
                 }
             })
             .collect();
-        self.store.save_verdicts(&rows)?;
+        // Queued names save over their pending rows; re-checked ones over
+        // the rows still as the round found them.
+        let (again, queued): (Vec<NewVerdict>, Vec<NewVerdict>) = rows
+            .iter()
+            .cloned()
+            .partition(|row| rechecked.contains(&(row.domain.clone(), row.channel)));
+        self.store.save_verdicts(&queued)?;
+        if !again.is_empty() {
+            self.store.save_rechecked_verdicts(&again, recheck_before)?;
+        }
         // The evidence behind every threat verdict, recorded as structured
         // observations, with the fused view and the calibrated score beside
         // them. This never fails the cycle: a verdict keeps its confidence
@@ -3101,30 +3114,31 @@ mod tests {
         // No model digest (built-in rules): nothing to compare against.
         assert!(scanner
             .model_recheck_batch(10, Utc::now().timestamp() + 10)
+            .0
             .is_empty());
 
         let digest = Arc::new(ArcSwap::from_pointee("sha256:old".to_string()));
         scanner.set_classifier_digest(digest.clone());
         let later = Utc::now().timestamp() + 10;
         // The first run re-checks everything stored, a batch at a time.
-        assert_eq!(scanner.model_recheck_batch(2, later).len(), 2);
-        assert_eq!(scanner.model_recheck_batch(10, later).len(), 3);
+        assert_eq!(scanner.model_recheck_batch(2, later).0.len(), 2);
+        assert_eq!(scanner.model_recheck_batch(10, later).0.len(), 3);
         // Verdicts saved after the round started are done: with the round's
         // start before every stored verdict, nothing is left and it ends.
         store
             .set_meta(RECHECK_BEFORE_KEY, &(later - 1_000).to_string())
             .unwrap();
-        assert!(scanner.model_recheck_batch(10, later).is_empty());
+        assert!(scanner.model_recheck_batch(10, later).0.is_empty());
         assert_eq!(
             store.meta(RECHECK_BEFORE_KEY).unwrap().as_deref(),
             Some("0")
         );
         // The same model does not start again.
-        assert!(scanner.model_recheck_batch(10, later + 100).is_empty());
+        assert!(scanner.model_recheck_batch(10, later + 100).0.is_empty());
 
         // A new model starts another round.
         digest.store(Arc::new("sha256:new".to_string()));
-        assert_eq!(scanner.model_recheck_batch(10, later + 200).len(), 3);
+        assert_eq!(scanner.model_recheck_batch(10, later + 200).0.len(), 3);
     }
 
     /// Verdicts stored on random-labelled names are dropped once; ordinary
