@@ -480,11 +480,28 @@ impl Built {
 fn with_training_mix(error: DaygleError, stats: &crate::learn::TrainingStats) -> DaygleError {
     match error {
         DaygleError::Config(reason) => DaygleError::Config(format!(
-            "{reason} (it trained on {} examples: {} of this network's verdicts, {} corrections, {} threat-feed names, {} starter examples)",
-            stats.examples, stats.verdicts, stats.corrections, stats.intel, stats.starter
+            "{reason}. It was trained on {} examples: {} from this network's verdicts, {} corrections, {} threat-feed names and {} starter examples",
+            thousands(stats.examples),
+            thousands(stats.verdicts),
+            thousands(stats.corrections),
+            thousands(stats.intel),
+            thousands(stats.starter)
         )),
         other => other,
     }
+}
+
+/// `n` with thousands separators: `5829` reads `5,829`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Maintains one model: builds candidates, trials them in the shadow of the
@@ -810,7 +827,7 @@ impl Retrainer {
         if validation.is_empty() {
             if train_accuracy < MIN_ACCURACY {
                 return Err(DaygleError::Config(format!(
-                    "the retrained model reproduced only {:.0}% of its own training data, so the current model was kept",
+                    "the new model reproduced only {:.0}% of its own training data, so the current model was kept",
                     train_accuracy * 100.0
                 )));
             }
@@ -819,7 +836,7 @@ impl Retrainer {
             let baseline = current_model.and_then(|model| probe_accuracy(model, validation).ok());
             if candidate < MIN_ACCURACY {
                 return Err(DaygleError::Config(format!(
-                    "the retrained model scored {:.0}% on {} held-out corrections, so the current model was kept",
+                    "the new model scored {:.0}% on {} held-out corrections, so the current model was kept",
                     candidate * 100.0,
                     validation.len()
                 )));
@@ -827,7 +844,7 @@ impl Retrainer {
             if let Some(baseline) = baseline {
                 if candidate + VALIDATION_SLACK < baseline {
                     return Err(DaygleError::Config(format!(
-                        "the retrained model scored {:.0}% on {} held-out corrections against {:.0}% for the model in use, so the current model was kept",
+                        "the new model scored {:.0}% on {} held-out corrections, against {:.0}% for the current model, so the current model was kept",
                         candidate * 100.0,
                         validation.len(),
                         baseline * 100.0
@@ -1430,7 +1447,7 @@ impl Retrainer {
                             settings,
                             trial,
                             format!(
-                                "it passed its trial but its validated scoring could not be recorded: {e}"
+                                "the new model passed its trial but its validated scoring could not be recorded: {e}"
                             ),
                             now,
                             Some(&scoring),
@@ -1456,7 +1473,9 @@ impl Retrainer {
                     self.reject(
                         settings,
                         trial,
-                        format!("it passed its trial but could not be loaded: {e}{suffix}"),
+                        format!(
+                            "the new model passed its trial but could not be loaded: {e}{suffix}"
+                        ),
                         now,
                         Some(&scoring),
                     );
@@ -1632,7 +1651,7 @@ impl Retrainer {
         (after > expected * WATCH_RATE_FACTOR && after - expected >= WATCH_RATE_MIN_EXTRA).then(
             || {
                 format!(
-                    "it blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
+                    "the new model blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
                     expected
                 )
             },
@@ -1807,7 +1826,7 @@ impl Probes<'_> {
             let (with_candidate, with_live) = (found(candidate), found(live));
             if with_candidate + slack(feed.len()) < with_live {
                 return Err(format!(
-                    "it detected {with_candidate} of {} held-out threat-feed names against {with_live} for the model in use",
+                    "the new model detected {with_candidate} of {} held-out threat-feed names, against {with_live} for the current model",
                     feed.len()
                 ));
             }
@@ -1826,7 +1845,7 @@ impl Probes<'_> {
             let (with_candidate, with_live) = (flagged(candidate), flagged(live));
             if with_candidate > with_live + slack(self.established.len()) {
                 return Err(format!(
-                    "it flagged {with_candidate} of {} established domains as threats against {with_live} for the model in use",
+                    "the new model flagged {with_candidate} of {} established domains as threats, against {with_live} for the current model",
                     self.established.len()
                 ));
             }
@@ -1906,7 +1925,7 @@ fn judge_shadow(
             .count();
         if probe.lost() > live_lost {
             return Err(format!(
-                "it lost {} of {} held-out threat names against {live_lost} for the live model",
+                "the new model missed {} of {} held-out threat names, against {live_lost} for the current model",
                 probe.lost(),
                 probe.checked
             ));
@@ -1933,13 +1952,13 @@ fn judge_shadow(
         let (with_candidate, with_live) = (count(&candidate_model), count(&live_model));
         if with_live >= TRIAL_MIN_THREATS && with_candidate * 2 < with_live {
             return Err(format!(
-                "it found {with_candidate} threats among {} domains looked up during the trial where the live model finds {with_live}",
+                "the new model found {with_candidate} threats among {} domains looked up during the trial, where the current model finds {with_live}",
                 domains.len()
             ));
         }
         if with_candidate > with_live * 2 + TRIAL_MIN_THREATS {
             return Err(format!(
-                "it flagged {with_candidate} threats among {} domains looked up during the trial where the live model flags {with_live}",
+                "the new model flagged {with_candidate} threats among {} domains looked up during the trial, where the current model flags {with_live}",
                 domains.len()
             ));
         }
@@ -2086,7 +2105,7 @@ fn score_with_slack(
     let (with_candidate, with_live) = (right(candidate), right(live));
     if with_candidate + slack < with_live {
         return Err(format!(
-            "it got {with_candidate} of {} {what} right against {with_live} for the live model",
+            "the new model got {with_candidate} of {} {what} right, against {with_live} for the current model",
             truths.len()
         ));
     }
@@ -2143,12 +2162,12 @@ mod tests {
             ..Default::default()
         };
         let got = with_training_mix(
-            DaygleError::Config("it flagged 112 of 300 established domains".into()),
+            DaygleError::Config("the new model flagged 112 of 300 established domains".into()),
             &stats,
         )
         .to_string();
         assert!(
-            got.contains("it flagged 112 of 300 established domains (it trained on 3000 examples: 1200 of this network's verdicts, 3 corrections, 600 threat-feed names, 1197 starter examples)"),
+            got.contains("the new model flagged 112 of 300 established domains. It was trained on 3,000 examples: 1,200 from this network's verdicts, 3 corrections, 600 threat-feed names and 1,197 starter examples"),
             "{got}"
         );
         let io = DaygleError::Database("locked".into());

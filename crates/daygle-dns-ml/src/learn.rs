@@ -1164,7 +1164,7 @@ pub(crate) fn refuse_lost_threats(
         }
     };
     Err(DaygleError::Config(format!(
-        "the retrained model read {lost} of {checked} held-out threat names {detail} against {baseline_lost} for the model in use, so the current model was kept; turn ai.learn_negatives off to retrain without the benign class"
+        "the new model read {lost} of {checked} held-out threat names {detail}, against {baseline_lost} for the current model, so the current model was kept; turn ai.learn_negatives off to retrain without the benign class"
     )))
 }
 

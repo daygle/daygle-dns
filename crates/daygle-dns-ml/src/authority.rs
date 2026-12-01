@@ -294,47 +294,58 @@ pub(crate) fn evaluate_for_identity(
         } else {
             advanced
         };
+        // Whole sentences: the console shows them as they are. Stage names
+        // read as the console names them ("Monitor", "Enforce").
+        let stage = |stage: AuthorityStage| {
+            let name = stage.as_str();
+            let mut chars = name.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        };
         let reason = if outcome_demote {
             format!(
-                "demoted to monitor: {contradicted_outcomes} of {decided} findings checked against independent evidence were contradicted ({:.1}% > {:.1}%)",
+                "Demoted to Monitor: {contradicted_outcomes} of {decided} findings checked against independent evidence were contradicted ({:.1}%, above the {:.1}% limit).",
                 outcome_rate * 100.0,
                 settings.demote_fp_rate * 100.0
             )
         } else if demote {
             format!(
-                "demoted to monitor: {false_positives} of {total} measured findings were corrected as false positives ({:.1}% > {:.1}%)",
+                "Demoted to Monitor: {false_positives} of {total} measured findings were corrected as false positives ({:.1}%, above the {:.1}% limit).",
                 rate * 100.0,
                 settings.demote_fp_rate * 100.0
             )
         } else if advances {
             let mut reviewed_note = format!(
-                "{confirmed_reviews} confirmed and {corrected_reviews} corrected of {reviewed_findings} findings reviewed under this scoring version"
+                "So far, {confirmed_reviews} confirmed and {corrected_reviews} corrected of {reviewed_findings} findings reviewed under this scoring version"
             );
             if source == Source::Model {
                 reviewed_note.push_str(&format!(
-                    "; {confirmed_outcomes} confirmed and {contradicted_outcomes} contradicted by independent evidence"
+                    ", and {confirmed_outcomes} confirmed and {contradicted_outcomes} contradicted by independent evidence"
                 ));
             }
+            reviewed_note.push('.');
             if may_advance && advanced == configured {
                 format!(
-                    "advanced to the configured ceiling {}: {reviewed_note}",
-                    configured.as_str()
+                    "Advanced to its configured ceiling, {}. {reviewed_note}",
+                    stage(configured)
                 )
             } else if advanced == configured {
                 format!(
-                    "at the configured ceiling {}: {reviewed_note}",
-                    configured.as_str()
+                    "At its configured ceiling, {}. {reviewed_note}",
+                    stage(configured)
                 )
             } else if may_advance {
                 format!(
-                    "advanced to {} of the configured {}: {reviewed_note}",
-                    advanced.as_str(),
-                    configured.as_str()
+                    "Advanced to {}, below its configured ceiling of {}. {reviewed_note}",
+                    stage(advanced),
+                    stage(configured)
                 )
             } else {
                 format!(
-                    "staying at {}: each step needs {} reviewed findings with at most {:.0}% corrected, or {} independently checked findings whose contradiction rate is within {:.0}% at 95% confidence: {reviewed_note}",
-                    advanced.as_str(),
+                    "Staying at {}. Each step up needs {} reviewed findings with at most {:.0}% corrected, or {} findings checked against independent evidence with a contradiction rate within {:.0}% at 95% confidence. {reviewed_note}",
+                    stage(advanced),
                     settings.advance_min_reviews.max(1),
                     settings.advance_fp_rate * 100.0,
                     settings.advance_min_reviews.max(1),
@@ -343,12 +354,12 @@ pub(crate) fn evaluate_for_identity(
             }
         } else if total == 0 {
             format!(
-                "no measured findings yet; stage is the configured {}",
-                configured.as_str()
+                "No measured findings yet, so it stays at its configured stage, {}.",
+                stage(configured)
             )
         } else {
             format!(
-                "{false_positives} of {total} measured findings were false positives ({:.1}%)",
+                "{false_positives} of {total} measured findings were false positives ({:.1}%).",
                 rate * 100.0
             )
         };
@@ -483,7 +494,7 @@ mod tests {
         assert!(model.demoted);
         assert_eq!(model.effective, AuthorityStage::Monitor);
         assert!(!model.may_block());
-        assert!(model.reason.contains("demoted"), "{}", model.reason);
+        assert!(model.reason.contains("Demoted"), "{}", model.reason);
         // A feed source with no measured findings keeps its configured stage.
         let feed = decision_for(&decisions, Source::Feed).unwrap();
         assert!(!feed.demoted);
@@ -529,7 +540,7 @@ mod tests {
         assert_eq!(model.configured, AuthorityStage::Propose);
         assert_eq!(model.effective, AuthorityStage::Monitor);
         assert!(
-            model.reason.contains("staying at monitor"),
+            model.reason.contains("Staying at Monitor"),
             "{}",
             model.reason
         );
@@ -644,7 +655,7 @@ mod tests {
         assert!(
             model
                 .reason
-                .contains("advanced to the configured ceiling propose"),
+                .contains("Advanced to its configured ceiling, Propose."),
             "{}",
             model.reason
         );
