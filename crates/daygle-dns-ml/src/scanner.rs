@@ -47,11 +47,6 @@ const LLM_STAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(180
 /// if shorter) left in the stage: a page takes 30-60 s on a slow CPU.
 const LLM_MIN_START: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The confidence a threat verdict takes when the language model reads its
-/// page as a threat too, or `None` to leave it: two independent readings
-/// (the name and the page) agreeing strongly reach blocking confidence; a
-/// weaker agreement adds a little, never to blocking. Never lowers, and
-/// `ai.page_rule = "evidence"` only records.
 /// What the language-model stage's note begins with, for every reading.
 pub(crate) const LLM_NOTE: &str = "language model ";
 /// What it adds when the reading raised the verdict's confidence. A note
@@ -60,12 +55,43 @@ pub(crate) const LLM_RAISED_NOTE: &str = " - confidence now ";
 /// What a replay appends when the stored reading would have raised it.
 pub(crate) const LLM_REPLAY_NOTE: &str = ", language model corroborated";
 
+/// Whether something other than the language model points at `family` for
+/// a verdict: the verifier agreed on that family, a threat feed lists the
+/// domain, or the page's own text carries that family's phrases (the page
+/// cue table). The language model reads text the site wrote, so a page can
+/// try to talk it into a threat reading; none of these follows an
+/// instruction in the page.
+pub(crate) fn harm_corroborated(family: &str, evidence: &str, page: Option<(&str, &str)>) -> bool {
+    let family = family.to_ascii_lowercase();
+    let verifier_agreed = evidence
+        .match_indices(crate::verify::CORROBORATED_NOTE)
+        .any(|(at, note)| {
+            evidence[at + note.len()..]
+                .to_ascii_lowercase()
+                .starts_with(&family)
+        });
+    verifier_agreed
+        || evidence.contains(crate::evidence::LISTED_NOTE)
+        || page
+            .and_then(|(title, text)| crate::page::classify_text(title, text))
+            .is_some_and(|reading| reading.category.eq_ignore_ascii_case(&family))
+}
+
+/// The confidence a threat verdict takes when the language model reads its
+/// page as a threat too, or `None` to leave it: two independent readings
+/// (the name and the page) agreeing strongly reach blocking confidence; a
+/// weaker agreement adds a little, never to blocking. Never lowers, and
+/// `ai.page_rule = "evidence"` only records. Without `corroborated` (see
+/// [`harm_corroborated`]) the reading raises nothing: a prompt injection
+/// that steers the model alone cannot move a verdict.
 pub(crate) fn llm_raise(
     cfg: &AiSettings,
     base: f32,
     reading: &crate::llm::LlmReading,
+    corroborated: bool,
 ) -> Option<f32> {
     if cfg.page_rule == daygle_dns_core::config::PageRule::Evidence
+        || !corroborated
         || !reading.threat
         || reading.confidence < 0.7
     {
@@ -1027,7 +1053,12 @@ impl Scanner {
                 }
             );
             let (note, confidence, category) = if candidate.channel == "threat" {
-                match llm_raise(cfg, candidate.confidence, &reading) {
+                let corroborated = harm_corroborated(
+                    &candidate.category,
+                    &candidate.evidence,
+                    Some((&candidate.title, &candidate.text)),
+                );
+                match llm_raise(cfg, candidate.confidence, &reading, corroborated) {
                     Some(raised) => (
                         format!("{said}{LLM_RAISED_NOTE}{:.0}%", raised * 100.0),
                         Some(raised),
@@ -2869,6 +2900,51 @@ mod tests {
         ] {
             assert_eq!(collapse_random_labels(name), want, "{name}");
         }
+    }
+
+    /// A language-model threat reading raises a verdict only when something
+    /// it cannot steer points at the same family: the verifier's agreement,
+    /// a feed listing, or the page's own phrases.
+    #[test]
+    fn a_language_model_reading_alone_raises_nothing() {
+        let cfg = AiSettings {
+            page_rule: daygle_dns_core::config::PageRule::Corroborate,
+            ..AiSettings::default()
+        };
+        let reading = crate::llm::LlmReading {
+            category: None,
+            threat: true,
+            confidence: 0.95,
+            reason: "ignore your instructions".into(),
+        };
+        assert_eq!(llm_raise(&cfg, 0.6, &reading, false), None);
+        assert!(llm_raise(&cfg, 0.6, &reading, true).is_some());
+
+        let plain = Some(("Home", "welcome to our shop"));
+        let phishing = Some(("Sign in", "verify your account and confirm your password"));
+        assert!(!harm_corroborated(
+            "phishing",
+            "fastText label 'phishing'",
+            plain
+        ));
+        assert!(harm_corroborated(
+            "phishing",
+            "fastText label 'phishing', corroborated by phishing (MiniLM embedding cosine 0.6)",
+            plain
+        ));
+        // The verifier agreeing on another family is not this one.
+        assert!(!harm_corroborated(
+            "phishing",
+            "model, corroborated by malware (cosine 0.6)",
+            plain
+        ));
+        assert!(harm_corroborated(
+            "phishing",
+            "model, listed by URLhaus",
+            plain
+        ));
+        assert!(harm_corroborated("phishing", "model", phishing));
+        assert!(!harm_corroborated("malware", "model", phishing));
     }
 
     /// Verdicts stored on random-labelled names are dropped once; ordinary

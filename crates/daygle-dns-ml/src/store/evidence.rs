@@ -1077,6 +1077,18 @@ impl AiStore {
         Ok(())
     }
 
+    /// The kept page text of `domain`: `(title, text)`.
+    pub fn page_text(&self, domain: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT title, text FROM ai_page_texts WHERE domain = ?1",
+                params![domain],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Every kept page text: `(domain, title, text)`, newest first.
     pub fn page_texts(&self) -> Result<Vec<(String, String, String)>> {
         let conn = self.lock()?;
