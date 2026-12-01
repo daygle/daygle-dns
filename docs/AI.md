@@ -219,10 +219,11 @@ With `ai.auto_retrain` on, the scanner periodically rebuilds its model from:
   independent source agrees with, so a mistake cannot reinforce itself. The
   fixed reference is the configured model, or the built-in keyword rules
   when no model file is configured (never the model being retrained); the
-  independent sources are the verifier, the page and the threat feeds,
-- current threat-feed names (see below), and
+  independent sources are the verifier, the page and the threat feeds, and
 - the shipped starter corpus, so labels this network has not seen lately
   are not forgotten.
+
+Threat-feed names themselves never train the classifier (see below).
 
 A candidate model is refused when it:
 
@@ -232,15 +233,20 @@ A candidate model is refused when it:
   score is fine. Whole word families (grouped by shared words) are held back
   for this check, and each is probed under a word order the store never
   recorded, so a candidate that only misses new names is still caught,
-- detects fewer held-out threat-feed names than the model in use (2% slack), or
 - flags more of the network's established domains as threats (2% slack).
+  Until domains have been used for 14 days by 3 devices, this check uses a
+  sample of popular sites instead.
+
+A binary name model, which does learn from feed-confirmed names, is also
+refused when it detects fewer held-out threat-feed names than the model in
+use (2% slack).
 
 With `ai.trial_new_models`, a scheduled retrain's candidate first runs in the
 shadow of the live model. It is promoted, without a restart, only if it did
 at least as well on held-out threats, on live traffic, on your corrections
 during the trial, on independently confirmed labels (threat feeds included),
-on held-out threat-feed names and on the established domains looked up during
-the trial. The automatic signals mean a trial on an install nobody corrects
+on the established domains looked up during the trial (and, for a binary name
+model, on held-out threat-feed names). The automatic signals mean a trial on an install nobody corrects
 still has evidence to judge; before them, a quiet trial promoted its
 candidate for lack of evidence. A rejected candidate never answered a query;
 the rejection pauses retraining and raises an alert.
@@ -581,13 +587,14 @@ through `policy.feed_mirror` when one is set, and keeps the last good copy in
 | HaGeZi Fake | `scam` |
 
 The downloads name domains and reveal nothing about this network's traffic.
-A stable one in five names is held out of training to test every candidate
-model and trial. The rest train the threat labels, up to 1,000 per label per
-retrain, and never more than one feed name per four ordinary training
-examples, shared evenly across the feeds. Feed names are all threats, so
-without that limit they outnumber everything else and the candidate learns
-to call ordinary names threats (the established-domains check then rejects
-it). A feed listing also confirms a threat verdict for training, except
+A listed domain is matched against the feed directly. Feed names never train
+the classifier: it reads only the name, and most feed entries are bare
+registered names (`something.com`), so a model trained on them learns that an
+unfamiliar bare name is a threat and flags popular sites. On one network's
+data, every mix tried (one feed name per 4 to 40 ordinary examples, popular
+sites added as counterweight, a larger model) flagged 17 to 99 of 300 popular
+sites against 8 for the shipped model, so every retrain was rejected. A feed
+listing still confirms a threat verdict for training, except
 one the feed alone made (the AI saw no threat in the name): it blocks, but
 its ordinary-looking name never trains the model as a threat. Only the
 effective threat labels are used: the built-in families unless you turned

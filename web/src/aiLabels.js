@@ -51,6 +51,15 @@ export function titleCase(s) {
     .join(' ');
 }
 
+// A message the server wrote as a fragment ("the new model flagged ..."),
+// shown as a sentence: first letter capitalized, ending in a full stop.
+export function sentence(s) {
+  const text = String(s ?? '').trim();
+  if (!text) return text;
+  const capitalized = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
+}
+
 // 0.995 -> "99.5%", 0.3 -> "30%". Rounded to one decimal first: values
 // arrive as 32-bit floats (0.3 is 0.30000001), which showed as "30.0%".
 export function percent(value) {

@@ -5074,7 +5074,10 @@ fn a_feed_listing_confirms_a_threat_verdict_for_training() {
     .unwrap();
     assert_eq!(dataset.stats.verdicts, 1, "only the listed verdict trains");
     assert_eq!(dataset.stats.unconfirmed, 1);
-    assert!(dataset.stats.intel > 0, "feed names train the label");
+    assert_eq!(
+        dataset.stats.intel, 0,
+        "feed names never train the classifier"
+    );
     assert!(
         !dataset.intel_validation.is_empty(),
         "and some are held out"
@@ -5087,11 +5090,12 @@ fn a_feed_listing_confirms_a_threat_verdict_for_training() {
     );
 }
 
-/// Feed names are all threats, so they may not outnumber the ordinary
-/// examples: a candidate trained on 3,000 of them against ~1,200 ordinary
-/// names called most of a network's established domains threats.
+/// Feed names never train the classifier. It reads only the name, and the
+/// feeds are mostly bare registered names: trained on them, a candidate
+/// flagged a network's popular sites as threats (17 to 99 of 300, however
+/// the names were capped) and every retrain was rejected.
 #[test]
-fn feed_names_never_swamp_the_ordinary_examples() {
+fn feed_names_never_train_the_classifier() {
     let dir = TempDir::new().unwrap();
     let store = tmp_store(&dir);
     store
@@ -5115,37 +5119,24 @@ fn feed_names_never_swamp_the_ordinary_examples() {
         },
     )
     .unwrap();
-    let is_threat = |label: &str| daygle_dns_ml::learn::is_threat_label(&cfg, label);
-    let ordinary = dataset
-        .pairs
-        .iter()
-        .filter(|(label, _)| !is_threat(label))
-        .count();
-    let intel = dataset.stats.intel;
-    assert!(intel > 0);
+    assert_eq!(dataset.stats.intel, 0);
     assert!(
-        intel * daygle_dns_ml::learn::INTEL_SHARE <= ordinary,
-        "{intel} feed names against {ordinary} ordinary examples"
-    );
-    let from = |prefix: &str| {
         dataset
             .pairs
             .iter()
-            .filter(|(_, d)| d.starts_with(prefix))
-            .count()
-    };
-    let (phishing, malware, scam) = (
-        from("verify-account"),
-        from("payload-drop"),
-        from("prize-claim"),
+            .all(|(_, d)| !d.starts_with("verify-account")
+                && !d.starts_with("payload-drop")
+                && !d.starts_with("prize-claim")),
+        "no feed name is a training example"
     );
-    assert!(scam > 0 && scam <= 20, "{scam}");
-    assert!(phishing.abs_diff(malware) <= 1, "{phishing} vs {malware}");
+    // The starter corpus still keeps the threat labels alive.
+    let is_threat = |label: &str| daygle_dns_ml::learn::is_threat_label(&cfg, label);
+    assert!(dataset.pairs.iter().any(|(label, _)| is_threat(label)));
 }
 
-/// A live retrain learns from the feeds and records the held-out probe.
+/// A live retrain does not train on the feeds, and records none.
 #[test]
-fn a_retrain_learns_from_the_threat_feeds() {
+fn a_retrain_never_trains_on_feed_names() {
     let _train = training_guard();
     let dir = TempDir::new().unwrap();
     {
@@ -5169,19 +5160,17 @@ fn a_retrain_learns_from_the_threat_feeds() {
     );
     seed_content_verdicts(&ai, 0..300);
     let stats = ai.retrain_learned_model().unwrap();
-    assert!(stats.intel > 0, "{stats:?}");
+    assert_eq!(stats.intel, 0, "{stats:?}");
     let record = learned_record(&ai).unwrap();
-    assert!(
-        record["intel_validation_examples"].as_u64().unwrap() > 0,
-        "{record}"
-    );
-    assert_eq!(record["intel"], stats.intel);
+    assert_eq!(record["intel"], 0, "{record}");
+    assert_eq!(record["intel_validation_examples"], 0, "{record}");
 }
 
-/// The trial scores a candidate on feed names and established domains, so
-/// a quiet install without corrections still rejects a worse model.
+/// The trial scores a classifier candidate on established domains, so a
+/// quiet install without corrections still rejects a worse model. It is not
+/// scored on feed names: the classifier never trains on them.
 #[test]
-fn the_trial_rejects_on_feed_names_and_established_domains() {
+fn the_trial_rejects_on_established_domains_not_feed_names() {
     let _train = training_guard();
     let dir = TempDir::new().unwrap();
     let store = tmp_store(&dir);
@@ -5235,19 +5224,22 @@ fn the_trial_rejects_on_feed_names_and_established_domains() {
         )
     };
 
-    // As good as the live model: promoted, and the probes are in the note.
+    // As good as the live model: promoted, judged on established domains.
     let same = train("same.bin", good.clone());
     let why = judge(&same).unwrap();
-    assert!(why.contains("threat-feed names"), "{why}");
+    assert!(why.contains("established domains"), "{why}");
+    assert!(!why.contains("threat-feed names"), "{why}");
 
-    // Forgets the feed's phishing names.
+    // Reads the feed's names differently from the live model: not a reason
+    // to reject a classifier that never trains on them.
     let forgetful: Vec<(String, String)> = good
         .iter()
         .map(|(_, d)| ("news".to_string(), d.clone()))
         .chain(std::iter::once(("phishing".into(), "zzz.example".into())))
         .collect();
-    let why = judge(&train("forgetful.bin", forgetful)).unwrap_err();
-    assert!(why.contains("threat-feed names"), "{why}");
+    if let Err(why) = judge(&train("forgetful.bin", forgetful)) {
+        assert!(!why.contains("threat-feed names"), "{why}");
+    }
 
     // Flags the network's everyday domains.
     let jumpy: Vec<(String, String)> = good

@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
-  import { duration, titleCase } from '../aiLabels.js';
+  import { duration, sentence, titleCase } from '../aiLabels.js';
 
   // Retraining, trials and rollbacks: what the AI learns from, and how a new
   // model replaces the current one without breaking anything.
@@ -15,13 +15,13 @@
   let rollingBack = $state(false);
 
   const readinessLabels = {
-    autonomy_off: 'Autonomy is off',
-    retraining_off: 'Automatic retraining is off',
-    validating: 'Validating a candidate in a shadow trial',
-    paused_after_trial: 'Retraining paused after a rejected trial or rollback',
-    waiting_for_evidence: 'Waiting for independently validated training evidence',
-    build_failed: 'The last candidate build failed a check',
-    scheduled: 'Waiting for the next scheduled retraining check',
+    autonomy_off: 'Autonomy Off',
+    retraining_off: 'Automatic Retraining Off',
+    validating: 'New Model on Trial',
+    paused_after_trial: 'Retraining Paused After a Rejected Trial or Rollback',
+    waiting_for_evidence: 'Waiting for Independently Validated Training Evidence',
+    build_failed: 'Last Retrain Rejected',
+    scheduled: 'Waiting for the Next Scheduled Retrain',
   };
 
   // Viewers are read-only; with sign-in off there is no stored user at all.
@@ -225,8 +225,9 @@
     <details class="how" style="margin: 0 0 10px">
       <summary class="muted">How retraining stays safe</summary>
       <ul class="how-list muted">
-        <li><strong>Learns from:</strong> your corrections, the threat feeds, and
-          its own verdicts only when something independent agrees.</li>
+        <li><strong>Learns from:</strong> your corrections, and its own verdicts
+          only when something independent (such as a threat feed) agrees.
+          Threat-feed lists themselves are matched directly, not learned.</li>
         <li><strong>Tested first:</strong> a new model must still catch held-out
           threats and must not flag domains your network uses every day.</li>
         <li><strong>Trial New Models First:</strong> the new model shadows the
@@ -246,12 +247,12 @@
     {#if status.autonomy_readiness}
       {@const readiness = status.autonomy_readiness}
       <section aria-label="Learning and enforcement progress" style="margin: 12px 0">
-        <p><strong>{readinessLabels[readiness.state] || 'Learning status unavailable'}</strong></p>
+        <p><strong>{readinessLabels[readiness.state] || 'Learning Status Unavailable'}</strong></p>
         {#if ['waiting_for_evidence', 'build_failed'].includes(readiness.state) && readiness.last_attempt?.detail}
-          <p class="muted">{readiness.last_attempt.detail}</p>
+          <p class="muted">{sentence(readiness.last_attempt.detail)}</p>
         {/if}
         {#if readiness.state === 'paused_after_trial' && status.learned_model?.trial?.last_outcome}
-          <p class="muted">{status.learned_model.trial.last_outcome}</p>
+          <p class="muted">{sentence(status.learned_model.trial.last_outcome)}</p>
         {/if}
         {#if readiness.enforcement_holds.global_record_only}
           <p class="muted">The default AI mode is Train. Filtering group overrides can change that mode.</p>
@@ -275,14 +276,14 @@
               ({fmt(readiness.accuracy.open)} waiting).
             {/if}
             {#if readiness.accuracy.held}
-              Checking is paused: {readiness.accuracy.held}.
+              Checking is paused: {readiness.accuracy.held.replace(/\.$/, '')}.
             {/if}
           </p>
         {/if}
         {#if readiness.hacked_subdomains?.findings?.length}
           <div style="margin: 6px 0">
-            <strong>Possible hacked subdomains</strong>
-            <span class="muted">(monitor only: recorded, never blocked)</span>
+            <strong>Possible Hacked Subdomains</strong>
+            <span class="muted">(Monitor only: recorded, never blocked.)</span>
             <ul style="padding-left: 18px; margin: 4px 0">
               {#each readiness.hacked_subdomains.findings as finding (finding.domain)}
                 <li>
@@ -299,8 +300,8 @@
             {#each readiness.authority as decision (decision.source)}
               <li>
                 <strong>{titleCase(decision.source)} · {titleCase(decision.effective)}</strong>
-                <span class="muted">(configured {readiness.advancement ? 'ceiling' : 'stage'} {titleCase(decision.configured)})</span>
-                <div class="muted">{decision.reason}</div>
+                <span class="muted">(Configured {readiness.advancement ? 'Ceiling' : 'Stage'}: {titleCase(decision.configured)})</span>
+                <div class="muted">{sentence(decision.reason)}</div>
                 {#if decision.next_review_target != null}
                   <div class="muted">
                     Current scoring version: {fmt(decision.confirmed_reviews + decision.corrected_reviews)}
@@ -366,7 +367,7 @@
           <summary class="muted">Trial history ({m.trial.history.length})</summary>
           <ul style="margin: 4px 0 0 18px; padding: 0">
             {#each m.trial.history as entry (entry.at + entry.outcome)}
-              <li><span class="muted">{formatDateTime(entry.at * 1000)}</span> - {entry.outcome}</li>
+              <li><span class="muted">{formatDateTime(entry.at * 1000)}</span> - {sentence(entry.outcome)}</li>
             {/each}
           </ul>
         </details>

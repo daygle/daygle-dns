@@ -248,7 +248,9 @@ pub struct TrainingStats {
     /// Verdicts of the scanner's own left out because nothing independent
     /// (the reference model, the page, a threat feed) agreed with them.
     pub unconfirmed: usize,
-    /// Names from the maintained threat feeds that trained a threat label.
+    /// Names from the maintained threat feeds that trained a threat label:
+    /// the binary name model's feed-confirmed outcomes. Always 0 for the
+    /// classifier, which never trains on feed names.
     pub intel: usize,
 }
 
@@ -357,8 +359,8 @@ pub struct Sources<'a> {
     /// or the label the verifier model corroborated.
     pub confirmations: Option<&'a std::collections::HashMap<String, String>>,
     /// The maintained threat feeds: a confirmation for the scanner's own
-    /// threat verdicts, a held-out probe for the gate and training material
-    /// for the threat labels.
+    /// threat verdicts and a held-out probe. Never training material for
+    /// the classifier (see [`collect_dataset_with`]).
     pub intel: Option<&'a crate::intel::IntelIndex>,
 }
 
@@ -447,22 +449,17 @@ pub fn collect_dataset_with(
     }
     stats.negatives = negatives;
 
-    // Threat-feed names: a stable one in five is held out to judge the
-    // result, the rest train. A name the operator corrected is theirs to
-    // decide, whatever a feed says.
-    let (intel_training, intel_validation) = match sources.intel {
-        Some(index) => {
-            let (training, probe) =
-                index.sample(|label| crate::intel::wanted_label(settings, known, label));
-            let keep = |pairs: Vec<(String, String)>| -> Vec<(String, String)> {
-                pairs
-                    .into_iter()
-                    .filter(|(_, domain)| !corrected.contains(domain))
-                    .collect()
-            };
-            (keep(training), keep(probe))
-        }
-        None => (Vec::new(), Vec::new()),
+    // Threat-feed names: a stable one in five is held out, for callers that
+    // probe a model with them. None trains (see below). A name the operator
+    // corrected is theirs to decide, whatever a feed says.
+    let intel_validation: Vec<(String, String)> = match sources.intel {
+        Some(index) => index
+            .sample(|label| crate::intel::wanted_label(settings, known, label))
+            .1
+            .into_iter()
+            .filter(|(_, domain)| !corrected.contains(domain))
+            .collect(),
+        None => Vec::new(),
     };
     let intel_held: HashSet<&str> = intel_validation.iter().map(|(_, d)| d.as_str()).collect();
 
@@ -566,41 +563,13 @@ pub fn collect_dataset_with(
         Some(text) => starter_pairs_from(text),
         None => starter_pairs(),
     };
-    // Feed names are threats only. Unchecked, the 1,000 per label the feeds
-    // offer outnumber every ordinary example together, and the candidate
-    // learns that most names are threats: it flagged over half of a
-    // network's established domains. So feed names train at most one per
-    // INTEL_SHARE ordinary examples, spread evenly across the feeds.
-    let ordinary = pairs
-        .iter()
-        .filter(|(label, _)| !is_threat_label(settings, label))
-        .count()
-        + starter
-            .iter()
-            .filter(|(label, domain)| {
-                label != BENIGN_LABEL
-                    && !is_threat_label(settings, label)
-                    && known.is_none_or(|known| known.contains(label))
-                    && !labelled.contains(domain)
-                    && !corrected.contains(domain)
-            })
-            .map(|(_, domain)| domain.as_str())
-            .collect::<HashSet<&str>>()
-            .len();
-    let intel_training = balance_intel(intel_training, ordinary / INTEL_SHARE);
-
-    // Threat-feed names next: after everything local, so a domain this
-    // network labelled keeps that label, and before the starter corpus, so
-    // current threat names outweigh the shipped examples.
-    for (label, domain) in intel_training {
-        if labelled.contains(&domain) {
-            continue;
-        }
-        if push(&mut pairs, &mut labels, &mut seen, &label, &domain) {
-            labelled.insert(domain);
-            stats.intel += 1;
-        }
-    }
+    // Threat-feed names never train the classifier. It reads only the
+    // name, and most feed entries are bare registered names
+    // (`something.com`): trained on them, it learned that an unfamiliar bare
+    // name is a threat and flagged popular sites, from 17 to 99 of 300 in
+    // a network's own data however the names were capped, and every retrain
+    // was rejected. A listed name is still matched against the feed itself,
+    // and the feeds still confirm this network's own threat verdicts above.
 
     // The starter corpus last: it fills in labels the network has not
     // produced, never outweighs or contradicts local material, and never
@@ -631,40 +600,6 @@ pub fn collect_dataset_with(
         intel_validation,
         stats,
     })
-}
-
-/// Ordinary training examples per threat-feed name, at least.
-pub const INTEL_SHARE: usize = 4;
-
-/// At most `budget` of the feed names, the same number from each label
-/// (a label with fewer gives its share to the others), evenly spaced
-/// within each so the sample stays stable between retrains.
-fn balance_intel(pairs: Vec<(String, String)>, budget: usize) -> Vec<(String, String)> {
-    if pairs.len() <= budget {
-        return pairs;
-    }
-    let mut by_label: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (label, domain) in pairs {
-        by_label.entry(label).or_default().push(domain);
-    }
-    let mut sizes: Vec<(String, usize)> = by_label
-        .iter()
-        .map(|(label, names)| (label.clone(), names.len()))
-        .collect();
-    sizes.sort_by_key(|(_, len)| *len);
-    let mut left = budget;
-    let mut quota: BTreeMap<String, usize> = BTreeMap::new();
-    for (at, (label, len)) in sizes.iter().enumerate() {
-        let share = (left / (sizes.len() - at)).min(*len);
-        quota.insert(label.clone(), share);
-        left -= share;
-    }
-    let mut out = Vec::with_capacity(budget);
-    for (label, names) in by_label {
-        let n = quota[&label];
-        out.extend((0..n).map(|i| (label.clone(), names[i * names.len() / n].clone())));
-    }
-    out
 }
 
 /// The whole set, held-out labels included: what the tests and callers that
@@ -1229,7 +1164,7 @@ pub(crate) fn refuse_lost_threats(
         }
     };
     Err(DaygleError::Config(format!(
-        "the retrained model read {lost} of {checked} held-out threat names {detail} against {baseline_lost} for the model in use, so the current model was kept; turn ai.learn_negatives off to retrain without the benign class"
+        "the new model read {lost} of {checked} held-out threat names {detail}, against {baseline_lost} for the current model, so the current model was kept; turn ai.learn_negatives off to retrain without the benign class"
     )))
 }
 
