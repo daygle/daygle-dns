@@ -674,17 +674,37 @@ impl AiStore {
     /// [`Self::save_verdict`] for a whole cycle's results, in one
     /// transaction.
     pub fn save_verdicts(&self, verdicts: &[NewVerdict]) -> Result<()> {
+        self.save_verdicts_where(verdicts, "status = 'pending'", 0)
+    }
+
+    /// Save the re-check of verdicts a model made before `before` (see
+    /// `Scanner::model_recheck_batch`). They were never queued, so the
+    /// pending-only save dropped every result: the same rows came back each
+    /// cycle and kept the old model's labels. A row is overwritten only
+    /// while it is still the one picked (classified or skipped, and not
+    /// re-classified since the round began).
+    pub fn save_rechecked_verdicts(&self, verdicts: &[NewVerdict], before: i64) -> Result<()> {
+        self.save_verdicts_where(
+            verdicts,
+            "status IN ('classified', 'skipped') AND classified_at < ?12",
+            before,
+        )
+    }
+
+    fn save_verdicts_where(&self, verdicts: &[NewVerdict], guard: &str, before: i64) -> Result<()> {
         let now = now_epoch();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         {
-            let mut update = tx.prepare(
+            // `?12` is only named by the re-check guard; SQLite allows the
+            // pending guard to leave it unused.
+            let mut update = tx.prepare(&format!(
                 "UPDATE ai_verdicts
                  SET category = ?3, severity = ?4, status = ?5, confidence = ?6,
                      backend = ?7, evidence = ?8, classified_at = ?9, expires_at = ?10,
                      threat_score = ?11, finding_version = '', llm_reading = '', llm_checked_at = 0
-                 WHERE domain = ?1 AND channel = ?2 AND status = 'pending'",
-            )?;
+                 WHERE domain = ?1 AND channel = ?2 AND {guard} AND ?12 = ?12"
+            ))?;
             for v in verdicts {
                 let expires_at = if v.expires_after_secs > 0 {
                     now + v.expires_after_secs
@@ -702,7 +722,8 @@ impl AiStore {
                     v.evidence,
                     now,
                     expires_at,
-                    v.threat_score
+                    v.threat_score,
+                    before
                 ])?;
             }
         }
