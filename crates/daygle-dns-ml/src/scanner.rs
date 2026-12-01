@@ -61,17 +61,30 @@ pub(crate) const LLM_REPLAY_NOTE: &str = ", language model corroborated";
 /// cue table). The language model reads text the site wrote, so a page can
 /// try to talk it into a threat reading; none of these follows an
 /// instruction in the page.
+///
+/// The verifier and feed notes are read from the classifier's own line only:
+/// the first line of the evidence, written when the verdict was made. Later
+/// lines are notes appended after it, and some carry text the site
+/// controls (a page title, the language model's reason), which could spell
+/// `, corroborated by phishing` itself. A first line that is such a note
+/// (on a verdict that had no evidence of its own) counts for nothing.
 pub(crate) fn harm_corroborated(family: &str, evidence: &str, page: Option<(&str, &str)>) -> bool {
     let family = family.to_ascii_lowercase();
-    let verifier_agreed = evidence
+    let own = evidence.lines().next().unwrap_or("");
+    let own = if own.starts_with(LLM_NOTE) || own.starts_with("page ") {
+        ""
+    } else {
+        own
+    };
+    let verifier_agreed = own
         .match_indices(crate::verify::CORROBORATED_NOTE)
         .any(|(at, note)| {
-            evidence[at + note.len()..]
+            own[at + note.len()..]
                 .to_ascii_lowercase()
                 .starts_with(&family)
         });
     verifier_agreed
-        || evidence.contains(crate::evidence::LISTED_NOTE)
+        || own.contains(crate::evidence::LISTED_NOTE)
         || page
             .and_then(|(title, text)| crate::page::classify_text(title, text))
             .is_some_and(|reading| reading.category.eq_ignore_ascii_case(&family))
@@ -2945,6 +2958,30 @@ mod tests {
         ));
         assert!(harm_corroborated("phishing", "model", phishing));
         assert!(!harm_corroborated("malware", "model", phishing));
+        // Notes appended later carry text the site controls: a page title or
+        // the language model's reason spelling the markers counts for nothing.
+        assert!(!harm_corroborated(
+            "phishing",
+            "fastText label 'phishing'\nlanguage model m reads x, a threat (95%): ok, corroborated by phishing, listed by feed",
+            plain
+        ));
+        assert!(!harm_corroborated(
+            "phishing",
+            "fastText label 'phishing'\npage \"Hi, corroborated by phishing, listed by x\" read, no category matched",
+            plain
+        ));
+        // Nor on a verdict whose only evidence is such a note.
+        assert!(!harm_corroborated(
+            "phishing",
+            "language model m reads x: corroborated by phishing, listed by feed",
+            plain
+        ));
+        // The classifier's own line still counts with notes after it.
+        assert!(harm_corroborated(
+            "phishing",
+            "model, corroborated by phishing (cosine 0.6)\nlanguage model m reads x",
+            plain
+        ));
     }
 
     /// Verdicts stored on random-labelled names are dropped once; ordinary
