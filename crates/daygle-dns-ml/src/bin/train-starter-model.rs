@@ -132,6 +132,7 @@ fn main() {
         ("vidmoly.biz", "file-sharing"),
         ("rewards.nordcurrent.com", "gaming"),
         ("abc.net.au", "news"),
+        ("harveynorman.com.au", "shopping"),
         ("office.com", "business"),
     ];
     let mut failures = 0;
@@ -195,7 +196,7 @@ fn main() {
     // harm. None is in the dataset.
     let ordinary = [
         "theaustralian.com.au",
-        "harveynorman.com.au",
+        "petbarn.com.au",
         "nine.com.au",
         "dominos.com.au",
         "mesfilms.click",
