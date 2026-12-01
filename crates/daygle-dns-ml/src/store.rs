@@ -795,11 +795,12 @@ impl AiStore {
         Ok(deleted)
     }
 
-    /// Drop the threat-channel verdicts on `domains` (exact names): hosts
-    /// this server contacts itself, which were judged before they were known
-    /// to be its own. Page readings left without a verdict go too, as for
-    /// [`Self::delete_threats_for_labels`]. Returns how many were deleted.
-    pub fn delete_threats_for_domains(&self, domains: &[String]) -> Result<usize> {
+    /// Drop every verdict, threat and category alike, on `domains` (exact
+    /// names): hosts this server contacts itself, which were judged before
+    /// they were known to be its own. Page readings left without a verdict
+    /// go too, as for [`Self::delete_threats_for_labels`]. Returns how many
+    /// were deleted.
+    pub fn delete_verdicts_for_domains(&self, domains: &[String]) -> Result<usize> {
         if domains.is_empty() {
             return Ok(0);
         }
@@ -812,10 +813,33 @@ impl AiStore {
                 .collect::<Vec<_>>()
                 .join(", ");
             deleted += tx.execute(
-                &format!(
-                    "DELETE FROM ai_verdicts WHERE channel = 'threat' AND domain IN ({marks})"
-                ),
+                &format!("DELETE FROM ai_verdicts WHERE domain IN ({marks})"),
                 params_from_iter(chunk.iter()),
+            )?;
+        }
+        if deleted > 0 {
+            delete_orphaned_page_history(&tx)?;
+            list_relabelled(&tx)?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Drop every verdict on a name under one of `suffixes` (or equal to
+    /// one): names the scanner no longer classifies. Returns how many were
+    /// deleted.
+    pub fn delete_verdicts_under(&self, suffixes: &[&str]) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut deleted = 0;
+        for suffix in suffixes {
+            let suffix = suffix.trim().trim_matches('.').to_ascii_lowercase();
+            if suffix.is_empty() {
+                continue;
+            }
+            deleted += tx.execute(
+                "DELETE FROM ai_verdicts WHERE domain = ?1 OR substr(domain, -length(?2)) = ?2",
+                params![suffix, format!(".{suffix}")],
             )?;
         }
         if deleted > 0 {
