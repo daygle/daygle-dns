@@ -199,7 +199,15 @@ impl<'a> ReplayContext<'a> {
         }
         if self.settings.llm_enabled {
             if let Ok(Some(reading)) = self.store.threat_llm_reading(domain) {
-                if let Some(raised) = crate::scanner::llm_raise(self.settings, confidence, &reading)
+                let page = self.store.page_text(domain).ok().flatten();
+                let corroborated = crate::scanner::harm_corroborated(
+                    &verdict.category,
+                    &verdict.evidence,
+                    page.as_ref()
+                        .map(|(title, text)| (title.as_str(), text.as_str())),
+                );
+                if let Some(raised) =
+                    crate::scanner::llm_raise(self.settings, confidence, &reading, corroborated)
                 {
                     confidence = raised;
                     evidence.push_str(crate::scanner::LLM_REPLAY_NOTE);
@@ -507,10 +515,31 @@ mod tests {
         let mut settings = settings();
         settings.llm_enabled = true;
         settings.page_rule = PageRule::Corroborate;
-        let replay = context(&store, &settings, SignalWeights::default());
         let intel = crate::intel::IntelIndex::default();
         let now = chrono::Utc::now().timestamp();
-        let outcome = replay.replay(domain, Some(&reading(0.3)), &intel, now);
+        // The model's reading alone raises nothing: a page can talk a
+        // language model into a threat reading.
+        let outcome = context(&store, &settings, SignalWeights::default()).replay(
+            domain,
+            Some(&reading(0.3)),
+            &intel,
+            now,
+        );
+        assert!((outcome.score - 0.3).abs() < 1e-5, "{outcome:?}");
+        // With the page's own phishing phrases pointing the same way, it does.
+        store
+            .save_page_text(
+                domain,
+                "Sign in",
+                "Verify your account. Confirm your password.",
+            )
+            .unwrap();
+        let outcome = context(&store, &settings, SignalWeights::default()).replay(
+            domain,
+            Some(&reading(0.3)),
+            &intel,
+            now,
+        );
         assert!((outcome.score - 0.4).abs() < 1e-5, "{outcome:?}");
     }
 

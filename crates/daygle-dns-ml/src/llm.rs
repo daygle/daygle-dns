@@ -12,7 +12,10 @@
 //! same way the page rule is:
 //!
 //! * it can **raise** a threat's confidence (two independent readings, the
-//!   name and the page, agreeing), never lower or clear one;
+//!   name and the page, agreeing), never lower or clear one, and only when
+//!   something it cannot steer points at the same family too: the verifier,
+//!   a feed, or the page's own phrases (see `scanner::harm_corroborated`).
+//!   Instructions planted in a page can move the model, not those;
 //! * it can **name the category** of a domain the categorizer is unsure of,
 //!   from the labels the categorizer knows, never a threat label;
 //! * its labels are marked `backend = 'llm'` and never trained on.

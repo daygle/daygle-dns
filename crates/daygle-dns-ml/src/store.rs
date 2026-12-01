@@ -93,6 +93,8 @@ pub struct LlmCandidate {
     pub confidence: f32,
     pub title: String,
     pub text: String,
+    /// The verdict's evidence, for what else points at its threat family.
+    pub evidence: String,
 }
 
 /// One stored verdict row.
@@ -1251,7 +1253,7 @@ impl AiStore {
     ) -> Result<Vec<LlmCandidate>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT v.domain, v.channel, v.category, v.confidence, p.title, p.text
+            "SELECT v.domain, v.channel, v.category, v.confidence, p.title, p.text, v.evidence
              FROM ai_verdicts v JOIN ai_page_texts p ON p.domain = v.domain
              WHERE v.expires_at > ?1 AND v.llm_checked_at < v.classified_at
                AND (
@@ -1285,6 +1287,7 @@ impl AiStore {
                         confidence: r.get(3)?,
                         title: r.get(4)?,
                         text: r.get(5)?,
+                        evidence: r.get(6)?,
                     })
                 },
             )?

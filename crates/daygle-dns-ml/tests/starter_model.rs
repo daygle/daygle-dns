@@ -139,10 +139,11 @@ fn registries_read_as_internet_infrastructure() {
 fn ordinary_sites_under_shared_suffixes_are_neither_registries_nor_harm() {
     let backend = FastTextBackend::load(STARTER_MODEL).expect("starter model loads");
     assert_eq!(label(&backend, "abc.net.au"), "news");
+    assert_eq!(label(&backend, "harveynorman.com.au"), "shopping");
     assert_eq!(label(&backend, "office.com"), "business");
     for domain in [
         "theaustralian.com.au",
-        "harveynorman.com.au",
+        "petbarn.com.au",
         "nine.com.au",
         "dominos.com.au",
         "mesfilms.click",
