@@ -1702,6 +1702,9 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // candidate on trial and the trial history.
         "learned_model": ai.maintained_status(),
         "trial_new_models": settings.trial_new_models,
+        // The binary threat-or-not model as the threat channel, beside the
+        // category model (its own state is under `learned_model.detector`).
+        "binary_threat_detector": settings.binary_threat_detector,
         // The MiniLM second opinion: whether this build can run it, whether
         // it is configured, whether its bundled file is there to switch on,
         // and whether the threat channel actually runs it (a configured
@@ -8253,6 +8256,9 @@ pub struct AiUpdate {
     /// Retrain the classifier from what the scanner has learned.
     pub auto_retrain: Option<bool>,
     pub trial_new_models: Option<bool>,
+    /// Detect threats with the binary threat-or-not model while the category
+    /// model keeps categories. Applied without a restart.
+    pub binary_threat_detector: Option<bool>,
     /// Switch the bundled MiniLM verifier on (its file beside the shared
     /// model, or in the models directory) or off. Applied without a restart.
     pub verifier_enabled: Option<bool>,
@@ -9252,6 +9258,9 @@ pub async fn update_settings(
         }
         if let Some(v) = a.trial_new_models {
             config.ai.trial_new_models = v;
+        }
+        if let Some(v) = a.binary_threat_detector {
+            config.ai.binary_threat_detector = v;
         }
         if let Some(on) = a.verifier_enabled {
             if on && !daygle_dns_ml::VERIFIER_SUPPORTED {

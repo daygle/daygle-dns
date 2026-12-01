@@ -200,6 +200,9 @@ pub struct Maintenance {
     /// engine. It runs under the scoring-change lock, so never during a change
     /// still in progress.
     recovery: std::sync::OnceLock<Step>,
+    /// The binary threat detector, maintained beside the classifier while
+    /// `ai.binary_threat_detector` is on.
+    detector: std::sync::OnceLock<Arc<crate::detector::Detector>>,
 }
 
 impl Maintenance {
@@ -209,7 +212,13 @@ impl Maintenance {
             after,
             scoring_change: tokio::sync::Mutex::new(()),
             recovery: std::sync::OnceLock::new(),
+            detector: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Set the binary threat detector this maintenance also retrains.
+    pub(crate) fn set_detector(&self, detector: Arc<crate::detector::Detector>) {
+        let _ = self.detector.set(detector);
     }
 
     /// Set the step that recovers held scoring (see [`Self::run`]).
@@ -243,6 +252,10 @@ impl Maintenance {
             return None;
         }
         let built = self.retrainer.maybe_retrain();
+        if let Some(detector) = self.detector.get() {
+            // Its outcome is logged and recorded by the detector itself.
+            let _ = detector.maybe_retrain();
+        }
         (self.after)();
         built
     }
@@ -1828,7 +1841,7 @@ impl Probes<'_> {
 
     /// Compare `candidate` with `live` on both probes. `Ok` carries notes for
     /// the trial record; `Err` says why the candidate is worse.
-    fn judge(
+    pub(crate) fn judge(
         &self,
         candidate: &Predictor,
         live: &Predictor,

@@ -652,6 +652,15 @@ auto_block_categories = ["malware", "phishing", "scam"]
 # [updates] auto_refresh_models is on by default.
 # trial_new_models = true
 
+# Detect threats with a separate binary threat-or-not model while the category
+# model keeps naming what sites are. It starts from a built-in starter (whose
+# findings never block) and retrains on its own as learned-detector.bin beside
+# ai.db, from threats this network confirmed independently (feed listings,
+# page readings, your marks) and popular sites. A retrain goes live only if it
+# flags no more established and popular sites, and catches no fewer held-out
+# feed names, than the detector in use. Off by default.
+# binary_threat_detector = false
+
 # Learn from "not a threat" corrections: a retrain trains them as a `benign`
 # label, so the model stops repeating a mistake you corrected. Off by default,
 # because a small single-label model can over-generalise a negative class and

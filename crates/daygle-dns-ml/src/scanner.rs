@@ -206,6 +206,10 @@ pub struct Scanner {
     /// rollback to no calibration restores) leaves the confidence as the
     /// score the gate compares.
     calibration: Arc<ArcSwap<Option<CalibrationMap>>>,
+    /// Set while the binary threat detector scores threats: the calibration
+    /// map was fitted on the category model's threat scores, so it is not
+    /// applied to the detector's.
+    calibration_suspended: std::sync::atomic::AtomicBool,
     /// The signal weights in force: the active candidate's, or the defaults.
     weights: Arc<ArcSwap<SignalWeights>>,
     classifier_digest: std::sync::OnceLock<Arc<ArcSwap<String>>>,
@@ -248,6 +252,7 @@ impl Scanner {
             domain_age: std::sync::OnceLock::new(),
             safe_browsing: std::sync::OnceLock::new(),
             calibration: Arc::new(ArcSwap::from_pointee(None)),
+            calibration_suspended: std::sync::atomic::AtomicBool::new(false),
             weights: Arc::new(ArcSwap::from_pointee(SignalWeights::default())),
             classifier_digest: std::sync::OnceLock::new(),
             intel: std::sync::OnceLock::new(),
@@ -271,9 +276,26 @@ impl Scanner {
         self.weights.store(Arc::new(weights));
     }
 
+    /// Stop (or resume) applying the calibration map, for the binary threat
+    /// detector (see `calibration_suspended`). The map itself is kept.
+    pub(crate) fn suspend_calibration(&self, suspended: bool) {
+        self.calibration_suspended
+            .store(suspended, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn calibration_in_force(&self) -> Arc<Option<CalibrationMap>> {
+        if self
+            .calibration_suspended
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Arc::new(None);
+        }
+        self.calibration.load_full()
+    }
+
     /// The calibration map the scanner is applying.
     pub fn calibration_map(&self) -> Option<CalibrationMap> {
-        self.calibration.load_full().as_ref().clone()
+        self.calibration_in_force().as_ref().clone()
     }
 
     /// The signal weights the scanner is applying.
@@ -370,7 +392,7 @@ impl Scanner {
             .classifier_digest
             .get()
             .map(|digest| digest.load_full());
-        let calibration = self.calibration.load();
+        let calibration = self.calibration_in_force();
         let payload = serde_json::json!({
             "model": model.as_deref().map(String::as_str).unwrap_or("builtin"),
             "fusion": settings.fusion,
@@ -396,7 +418,7 @@ impl Scanner {
         &self,
         settings: &AiSettings,
     ) -> Result<Vec<crate::authority::AuthorityDecision>> {
-        let calibration = self.calibration.load();
+        let calibration = self.calibration_in_force();
         let identity = self.verdict_scoring_version(settings);
         let page = (settings.authority.advancement && settings.monitor_page_discovery)
             .then(|| self.page_scoring_version(settings));
@@ -810,7 +832,7 @@ impl Scanner {
     /// trial fit on) a score the previous configuration produced. Called when
     /// the mode changes; returns how many verdicts were rewritten.
     pub fn rescore_assessments(&self, cfg: &AiSettings) -> Result<usize> {
-        let calibration = self.calibration.load_full();
+        let calibration = self.calibration_in_force();
         let weights = self.weights.load_full();
         self.store
             .rescore_assessments(cfg.fusion, &weights, calibration.as_ref().as_ref())
@@ -850,7 +872,7 @@ impl Scanner {
     ) -> Option<f32> {
         let intel = self.intel.get()?;
         let index = intel.index();
-        let calibration = self.calibration.load_full();
+        let calibration = self.calibration_in_force();
         let weights = self.weights.load_full();
         let page = self
             .store
@@ -2138,7 +2160,7 @@ impl Scanner {
                 && self.settings.load().enforce_page_discovery
         }) {
             let intel = intel.index();
-            let calibration = self.calibration.load_full();
+            let calibration = self.calibration_in_force();
             let weights = self.weights.load_full();
             let page_version = version.as_ref().map(|_| self.page_scoring_version(cfg));
             for (domain, expires_at) in self.store.page_discovery_blocks(

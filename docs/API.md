@@ -2162,7 +2162,11 @@ bounds, not a promise about any network. `auto_retrain` says "do not block
 this" and so is not training data: a single-label classifier cannot express a
 negative. `GET /api/ai/status` reports `auto_retrain`,
 `retrain_interval_secs` and `learned_model` (`path`, `present`, `active` and
-the last run's stats).
+the last run's stats). `learned_model.detector` reports the binary threat
+detector (`enabled`, `active`, `path`, `present`, `previous` and its last
+retrain's record, with the checks it passed), and `binary_threat_detector` is
+the setting, which `PUT /api/config` (`ai.binary_threat_detector`) changes
+without a restart.
 `action: "category"` relabels the domain with `category` (one of the
 labels reported in `backend_categories`; `400` otherwise, with the known
 list), and `clear_category` drops the relabel (`404` when there is none).
