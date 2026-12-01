@@ -1,9 +1,10 @@
 //! # DNS over HTTPS (RFC 8484) listener
 //!
 //! Built directly on `tokio-rustls` and `h2` rather than Hickory's HTTPS
-//! listener, which cannot answer the standard's GET method (`?dns=`,
-//! RFC 8484 §4.1): its request decoder rejects GET out of hand, and clients
-//! such as `dig +https` send GET by default. Here, on each connection:
+//! listener, which has none of the admission control below: no connection
+//! limit, no per-client share and no PROXY header. (Hickory answered only
+//! POST before 0.26.4; it now accepts GET too, so that is no longer a
+//! reason.) Here, on each connection:
 //!
 //! - `GET /<endpoint>?dns=<base64url>` and `POST /<endpoint>` (with an
 //!   `application/dns-message` body) are both accepted and fed into the same

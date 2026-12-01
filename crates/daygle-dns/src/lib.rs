@@ -1538,9 +1538,8 @@ async fn bind_listeners_inner(
             let public = net::bind_tcp(addr, v6_only)?;
             let bound = public.local_addr()?;
             addrs.doh.get_or_insert(bound);
-            // Hickory's own HTTPS front cannot answer the RFC 8484 GET
-            // method; this one handles it (and POST) itself, with the same
-            // admission limits as DoT.
+            // Our own HTTPS front rather than Hickory's, so DoH gets the
+            // same admission limits and PROXY header handling as DoT.
             let options = crate::doh::DohOptions {
                 max_connections: config.doh.max_connections,
                 timeout: Duration::from_secs(config.doh.handshake_timeout_secs),

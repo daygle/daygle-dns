@@ -89,14 +89,7 @@ All are worth offering upstream.
    `an_ns_nodata_with_a_short_soa_minimum_is_not_asked_again` and the
    `recursive_lame_servers` tests.
 
-7. **No deprecation warnings on newer toolchains** - *adopted upstream,
-   nothing to re-apply.* Newer Rust renamed `fetch_update` to `try_update`;
-   the local change kept the old name (it still builds on the minimum
-   supported Rust, 1.95) under `#[allow(deprecated)]`. 0.26.4 wraps both
-   calls in `#[expect(deprecated)]` itself, so the 0.26.4 re-vendor dropped
-   the local copy.
-
-8. **DS validation asks each cut once per lookup** (`hickory-net`
+7. **DS validation asks each cut once per lookup** (`hickory-net`
    `dnssec/mod.rs`). An unsigned SOA in a DS denial can cause the validator to
    ask for the same DS while checking that SOA. 0.26.4 asks the same cut a
    second time when it verifies the denial's own response, so each lookup now
@@ -110,7 +103,7 @@ All are worth offering upstream.
    delegation. Covered by `a_ds_denial_does_not_reenter_its_own_validation`
    and `two_rrsets_in_one_unsigned_zone_with_a_readable_cut_are_both_insecure`.
 
-9. **Validate independent record sets in a top-level response concurrently**
+8. **Validate independent record sets in a top-level response concurrently**
    (`hickory-net` `dnssec/mod.rs`). A long CNAME chain can cross several
    zones. Validate up to three record sets from the response at once, with
    no change to the proof required for each. Nested DS and DNSKEY validation
@@ -118,7 +111,7 @@ All are worth offering upstream.
    `global.cainiao.com`. Covered by
    `alias_rrsets_are_validated_concurrently_with_separate_proofs`.
 
-10. **An unparseable UDP reply ends the query after a short grace period**
+9. **An unparseable UDP reply ends the query after a short grace period**
     (`hickory-net` `udp/udp_client_stream.rs`). 0.26.4 ignores a reply that
     cannot be parsed and keeps waiting for a valid one, so a forged datagram
     cannot end the query. A server that only ever sends broken replies (the
@@ -134,7 +127,7 @@ All are worth offering upstream.
     `a_valid_ns_reply_after_a_malformed_one_is_cached` in
     `crates/daygle-dns/tests/recursive_lame_servers.rs`.
 
-11. **The HTTP/3 connection state is built only with `__h3`**
+10. **The HTTP/3 connection state is built only with `__h3`**
     (`hickory-resolver` `name_server.rs`). 0.26.4 creates the `h3`
     connection metadata under `__tls` while every use of it is under `__h3`,
     so a build with TLS but not HTTP/3 has an unused variable, which the
