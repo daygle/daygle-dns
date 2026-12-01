@@ -1108,6 +1108,13 @@ fn config_dir_hint() -> Option<&'static Path> {
     }
 }
 
+/// First retry delay after a failed background release check; it doubles
+/// on each further failure, capped at the configured check interval. Failed
+/// DNS lookups cost nothing off GitHub's unauthenticated budget, and a
+/// rate-limited GitHub sees at most a handful of extra requests before the
+/// back-off reaches the normal interval.
+const RELEASE_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Check for a newer release in the background at the cadence configured
 /// under `[updates]` (Update page: "Update Checks").
 ///
@@ -1132,6 +1139,16 @@ pub async fn refresh_release_forever(
     // Refresh right away so an operator opening the console just after a
     // start sees the availability banner without waiting for a first cycle.
     let mut wait = std::time::Duration::ZERO;
+    // Back-off for failed fetches. A check that fails right after a start is
+    // common - after an update or restart this host's own resolver may still
+    // be coming up, so api.github.com does not resolve yet - and waiting a
+    // whole interval after it left the Update page showing "Unknown" for up
+    // to an hour. Retry sooner instead, doubling each time and never more
+    // often than the interval itself would.
+    let mut retry = RELEASE_RETRY_INITIAL;
+    // Whether this cycle is a full interval after the last one (or the
+    // first): the models check keeps to that cadence, not the retries.
+    let mut full_cycle = true;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -1148,9 +1165,11 @@ pub async fn refresh_release_forever(
             )
         };
         if enabled {
-            // curl with up-to-5 s timeouts: keep it off the async workers,
-            // and ignore the outcome (a failure leaves the last-known value).
-            let _ = tokio::task::spawn_blocking(refresh_latest_release_cache).await;
+            // curl with up-to-5 s timeouts: keep it off the async workers.
+            // A failure leaves the last-known value and schedules a retry.
+            let fetched = tokio::task::spawn_blocking(refresh_latest_release_cache)
+                .await
+                .unwrap_or(false);
             if let Some(latest) = latest_release_cached() {
                 if version_lt(daygle_dns_core::VERSION, &latest) {
                     daygle_dns_core::alerts::raise(
@@ -1169,13 +1188,23 @@ pub async fn refresh_release_forever(
             // the same cadence and through the same verified, rollback-
             // protected apply path as the console button (see
             // `auto_models_tick`).
-            if auto_models {
+            if auto_models && full_cycle {
                 let _ = tokio::task::spawn_blocking(auto_models_tick).await;
             }
             // Refresh just ahead of the interval so a status read at the
             // boundary still sees a fresh value.
-            wait = std::time::Duration::from_secs(interval.saturating_sub(15));
+            let full = std::time::Duration::from_secs(interval.saturating_sub(15));
+            if fetched {
+                retry = RELEASE_RETRY_INITIAL;
+                wait = full;
+            } else {
+                wait = retry.min(full);
+                retry = retry.saturating_mul(2);
+            }
+            full_cycle = wait == full;
         } else {
+            retry = RELEASE_RETRY_INITIAL;
+            full_cycle = true;
             // Disabled: poll the setting periodically so checks can be
             // re-enabled from the console without a restart.
             wait = std::time::Duration::from_secs(30);

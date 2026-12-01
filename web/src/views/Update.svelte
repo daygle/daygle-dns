@@ -47,6 +47,22 @@
     return run && RUNNING.includes(run.phase);
   }
 
+  // The recorded run state is shared with AI model updates and Ollama
+  // actions; only a release install belongs on this page. Helpers older than
+  // the `kind` field wrote none (read back as "unknown"), and back then every
+  // run here was a release install.
+  function isReleaseRun(r) {
+    return !!r && (!r.kind || r.kind === 'install' || r.kind === 'unknown');
+  }
+  const releaseRun = $derived(isReleaseRun(run) ? run : null);
+  // Another kind of run holds the updater: a release update would be refused
+  // until it ends, so say so instead of offering Update Now.
+  const otherRunActive = $derived(!!run && !isReleaseRun(run) && RUNNING.includes(run.phase));
+
+  function releaseRunning() {
+    return !!releaseRun && RUNNING.includes(releaseRun.phase);
+  }
+
   // A successful rollback is a terminal state recorded with phase "done"
   // (archived update.sh versions) even though the update failed. Treat it as
   // a failure so the console offers Dismiss/retry instead of a dead-end
@@ -60,9 +76,11 @@
   // Give the completion card a few seconds on screen after a successful
   // update, then clear the recorded run so the console falls back to the
   // actionable state (Update Now / banner). Rollbacks and errors keep
-  // waiting for the user to act.
+  // waiting for the user to act. Only an admin can clear the state (the
+  // server refuses viewers), and not while this page is about to reload
+  // onto the restarted service - the reloaded page counts down afresh.
   $effect(() => {
-    if (run?.phase === 'done' && !isRollback(run)) {
+    if (isAdmin && !waitingForServer && releaseRun?.phase === 'done' && !isRollback(releaseRun)) {
       if (autoDismissTimer) return;
       autoDismissTimer = setTimeout(() => {
         autoDismissTimer = null;
@@ -169,6 +187,38 @@
     load();
   });
 
+  // Right after a restart (an update included) the server's first release
+  // check often fails while its resolver comes up, and it retries within a
+  // minute or so. While the latest release is still unknown, quietly re-read
+  // the page data (a cache read on the server, never a GitHub request) so
+  // "Unknown" resolves without a manual reload.
+  const UNKNOWN_RELEASE_REFRESH_MS = 15000;
+  $effect(() => {
+    if (!info || !info.can_update || !info.checks_enabled || info.latest_release) return;
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.updateInfo();
+        // Only take the release fields: the run state has its own polling,
+        // and swapping it here could race a run this page is following.
+        info = { ...info, ...pickReleaseFields(next) };
+      } catch {
+        // Server briefly unreachable: try again on the next tick.
+      }
+    }, UNKNOWN_RELEASE_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
+  function pickReleaseFields(next) {
+    return {
+      latest_release: next?.latest_release ?? null,
+      updater_outdated: next?.updater_outdated ?? null,
+      updater_bootstrap_required: next?.updater_bootstrap_required ?? null,
+      latest_checked_secs_ago: next?.latest_checked_secs_ago ?? null,
+      checks_enabled: next?.checks_enabled,
+      check_interval_secs: next?.check_interval_secs,
+    };
+  }
+
   async function startUpdate() {
     startError = '';
     
@@ -244,10 +294,10 @@
   // Tooltip for the update-run pills: when the run started and, once it has
   // ended, how it ended.
   function runTooltip() {
-    if (!run?.started_at) return undefined;
-    let text = `Update started ${formatDateTime(run.started_at)}`;
-    if (run.phase === 'done' || run.phase === 'error') {
-      text += ` · finished with exit code ${run.exit_code}`;
+    if (!releaseRun?.started_at) return undefined;
+    let text = `Update started ${formatDateTime(releaseRun.started_at)}`;
+    if (releaseRun.phase === 'done' || releaseRun.phase === 'error') {
+      text += ` · finished with exit code ${releaseRun.exit_code}`;
     }
     return text;
   }
@@ -360,15 +410,15 @@
       <div class="spread">
         <div class="title-row">
           <h3 style="margin: 0">Update</h3>
-          {#if updating || runRunning()}
+          {#if updating || releaseRunning()}
             <span class="pill" title={runTooltip()}
               ><span class="spin" aria-hidden="true"></span> Updating...</span
             >
-          {:else if run?.phase === 'done' && isRollback(run)}
+          {:else if releaseRun?.phase === 'done' && isRollback(releaseRun)}
             <span class="pill err" title={runTooltip()}>Failed</span>
-          {:else if run?.phase === 'done'}
+          {:else if releaseRun?.phase === 'done'}
             <span class="pill ok" title={runTooltip()}>Complete</span>
-          {:else if run?.phase === 'error'}
+          {:else if releaseRun?.phase === 'error'}
             <span class="pill err" title={runTooltip()}>Failed</span>
           {:else if info.updater_outdated === false}
             <span class="pill ok" title={releaseTooltip()}>Up to date</span>
@@ -447,9 +497,9 @@
         </p>
       {/if}
 
-      {#if updating || runRunning()}
+      {#if updating || releaseRunning()}
         <p style="margin: 8px 0">
-          <strong>{run?.message || PHASE_LABEL[run?.phase] || 'Working...'}</strong>
+          <strong>{releaseRun?.message || PHASE_LABEL[releaseRun?.phase] || 'Working...'}</strong>
         </p>
         {#if serverDown}
           <div class="form-error" style="margin: 8px 0">
@@ -460,30 +510,41 @@
           <pre class="log">{logTail}</pre>
         {/if}
 
-      {:else if run?.phase === 'done'}
-        {#if isRollback(run)}
-          <p style="margin: 8px 0; color: var(--danger)">The update failed: {run.message}</p>
-          <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
+      {:else if releaseRun?.phase === 'done'}
+        {#if isRollback(releaseRun)}
+          <p style="margin: 8px 0; color: var(--danger)">The update failed: {releaseRun.message}</p>
+          {#if isAdmin}
+            <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
+          {/if}
         {:else}
           <p style="margin: 8px 0">
-            <span style="color: var(--ok)">✓</span> {run?.message || 'Update complete.'}
+            <span style="color: var(--ok)">✓</span> {releaseRun?.message || 'Update complete.'}
           </p>
-          <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
           {#if waitingForServer}
             <p class="muted small" style="margin-top: 10px">
               Waiting for the restarted service to come back, then reloading automatically...
             </p>
+          {:else if isAdmin}
+            <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
           {/if}
         {/if}
 
-      {:else if run?.phase === 'error'}
+      {:else if releaseRun?.phase === 'error'}
         <p style="margin: 8px 0; color: var(--danger)">
-          The update failed: {run.message}
+          The update failed: {releaseRun.message}
         </p>
         {#if logTail}
           <pre class="log">{logTail}</pre>
         {/if}
-        <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
+        {#if isAdmin}
+          <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
+        {/if}
+
+      {:else if otherRunActive}
+        <p class="muted small" style="margin: 8px 0 0">
+          {run.kind === 'models' ? 'An AI model update' : 'An Ollama service action'} is
+          running; a release update can start once it finishes.
+        </p>
 
       {:else if info.updater_bootstrap_required}
         <p class="muted small" style="margin: 8px 0 0">
@@ -510,9 +571,9 @@
         {/if}
       {/if}
 
-      {#if run?.started_at}
-        <p class="muted small" style="margin-top: 10px" title="Process {run.pid}{run.phase === 'done' || run.phase === 'error' ? `, exit code ${run.exit_code}` : ''}">
-          Last update started {formatDateTime(run.started_at)}.
+      {#if releaseRun?.started_at}
+        <p class="muted small" style="margin-top: 10px" title="Process {releaseRun.pid}{releaseRun.phase === 'done' || releaseRun.phase === 'error' ? `, exit code ${releaseRun.exit_code}` : ''}">
+          Last update started {formatDateTime(releaseRun.started_at)}.
         </p>
       {/if}
 
