@@ -37,8 +37,8 @@ use crate::intel::wanted_label;
 use crate::learn::{
     bundled_starter_corpus, collect_dataset_with, held_out_variant, is_threat_label, model_labels,
     predict_all, previous_model_path, previous_stats_path, probe_accuracy, probe_threat_model,
-    refuse_forgotten_threats, refuse_lost_threats, stats_path, top_label, train, Anchor, Dataset,
-    Sources, TrainingStats, BENIGN_LABEL, MIN_ACCURACY, MIN_EXAMPLES, MIN_LABELS, VALIDATION_SLACK,
+    refuse_forgotten_threats, refuse_lost_threats, stats_path, top_label, Anchor, Dataset, Sources,
+    TrainingStats, BENIGN_LABEL, MIN_ACCURACY, MIN_EXAMPLES, MIN_LABELS, VALIDATION_SLACK,
 };
 use crate::store::AiStore;
 
@@ -795,7 +795,8 @@ impl Retrainer {
             ));
         }
         let temp = self.learned.with_extension("tmp");
-        let trained = train(&pairs, &temp).and_then(|()| probe_accuracy(&temp, &pairs));
+        let trained = crate::learn::train_classifier(&pairs, &temp)
+            .and_then(|()| probe_accuracy(&temp, &pairs));
         let train_accuracy = match trained {
             Ok(accuracy) if accuracy >= MIN_ACCURACY => accuracy,
             result => {

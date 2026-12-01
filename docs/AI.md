@@ -135,8 +135,14 @@ threshold with the live evidence pipeline in Train mode before using
 Enforce. The command also remains available for offline training.
 
 With `ai.auto_retrain` enabled, the scheduler builds binary candidates
-from independently labelled feed names, a popular-domain reference sample,
-and explicit operator adjudications. Popularity is a benign proxy. The
+from independently labelled feed names, popular sites, and explicit
+operator adjudications. Popularity is a benign proxy: a retrain learns four
+popular sites as benign for every feed name it learns as a threat, drawn
+from outside the popular sample that judges it. Feed entries are mostly bare
+registered names, and against only a few hundred popular sites a name-only
+model learned that an unfamiliar bare name is a threat (226 of 300 held-out
+popular sites flagged on one network's data, against 3 of 300 with four per
+feed name, which still caught 163 of 300 held-out feed names). The
 candidate's own verdicts supply no labels. With page discovery enabled,
 recent exact-host findings that meet the direct corroboration rule can
 provide positive training examples even when page enforcement is off.
