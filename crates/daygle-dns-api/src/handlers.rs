@@ -1258,9 +1258,9 @@ fn query_log_filter(
     })
 }
 
-/// Most rows a list export holds: far past any real verdict table, but a
-/// bound on the response.
-const LIST_EXPORT_MAX: u32 = 100_000;
+/// Most rows a list export holds: the store's own bound on one list query
+/// (it once clamped every query to 500, which cut exports short).
+const LIST_EXPORT_MAX: u32 = daygle_dns_ml::store::MAX_LIST_ROWS;
 
 /// An AI export's file name, `daygle-ai-<what>-<YYYY-MM-DD>.<ext>` (UTC):
 /// the same names the console saves under, so a file says where it came
