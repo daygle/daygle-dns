@@ -325,6 +325,29 @@ pub struct TestState {
     pub error: Option<String>,
 }
 
+/// Ask Ollama to unload `model` now (a generate request with no prompt and
+/// `keep_alive: 0`). Blocking: runs on the scan thread at the end of its
+/// language-model stage. Unloading a model that is not loaded succeeds.
+pub fn release(base_url: &str, model: &str) -> Result<(), String> {
+    let timeout = Duration::from_secs(15);
+    let client = blocking_client(timeout)?;
+    let response = client
+        .post(format!("{}/api/generate", base_url.trim_end_matches('/')))
+        .json(&json!({ "model": model, "keep_alive": 0 }))
+        .send()
+        .map_err(|e| describe(&e, timeout))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let detail = response
+        .json::<Value>()
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    Err(detail.chars().take(200).collect())
+}
+
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -869,6 +892,26 @@ mod tests {
         assert_eq!(reading.category.as_deref(), Some("news"));
         let request: Value = serde_json::from_str(&sent.lock().unwrap()).expect("a JSON request");
         assert_eq!(request.get("think"), Some(&Value::Bool(false)), "{request}");
+    }
+
+    /// Releasing asks Ollama to unload the model at once: a generate request
+    /// naming it, with no prompt and `keep_alive: 0`.
+    #[test]
+    fn releasing_asks_ollama_to_unload_the_model_now() {
+        let (url, sent) =
+            fake_ollama(json!({ "model": "qwen3.5:4b", "done": true, "done_reason": "unload" }));
+        release(&url, "qwen3.5:4b").expect("unloaded");
+        let request: Value = serde_json::from_str(&sent.lock().unwrap()).expect("a JSON request");
+        assert_eq!(request, json!({ "model": "qwen3.5:4b", "keep_alive": 0 }));
+    }
+
+    #[test]
+    fn a_release_that_cannot_reach_ollama_says_why() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = release(&url, "m").unwrap_err();
+        assert!(err.contains("cannot connect"), "{err}");
     }
 
     /// A model that thinks regardless (gpt-oss ignores `think: false`) and

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { foundBy, retrainDeclined, sentence } from './aiLabels.js';
+import { detectorCheck, foundBy, retrainDeclined, sentence } from './aiLabels.js';
 
 test('server fragments read as sentences', () => {
   assert.equal(
@@ -33,4 +33,17 @@ test('retrainDeclined turns a declined retrain into a note', () => {
   assert.equal(retrainDeclined(Object.assign(new Error('Internal error'), { status: 500 }), 'model'), null);
   assert.equal(retrainDeclined(Object.assign(new Error('Not found: x'), { status: 400 }), 'model'), null);
   assert.equal(retrainDeclined(new Error('Configuration error: x'), 'model'), null);
+});
+
+test('detectorCheck rewords the detector checks in plain words', () => {
+  assert.equal(detectorCheck('97% of training data reproduced'), 'It got 97% of its own training examples right.');
+  assert.equal(
+    detectorCheck('163 of 1300 held-out threat-feed names detected (live 12)'),
+    `It caught 163 of ${(1300).toLocaleString()} threat-feed domains it had never seen (the detector it replaced caught 12).`,
+  );
+  assert.equal(
+    detectorCheck('3 of 800 established domains flagged (live 5)'),
+    'It wrongly flagged 3 of 800 ordinary domains it had never seen (the detector it replaced flagged 5).',
+  );
+  assert.equal(detectorCheck('something else'), 'Something else.');
 });

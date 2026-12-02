@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
-  import { duration, retrainDeclined, sentence, titleCase } from '../aiLabels.js';
+  import { detectorCheck, duration, retrainDeclined, sentence, titleCase } from '../aiLabels.js';
 
   // Retraining, trials and rollbacks: what the AI learns from, and how a new
   // model replaces the current one without breaking anything.
@@ -471,10 +471,10 @@
         </p>
         {#if d.last.checks?.length}
           <details style="margin: 0 0 6px; font-size: 0.85rem">
-            <summary class="muted">Checks it passed ({d.last.checks.length})</summary>
+            <summary class="muted">Checks it passed before going live ({d.last.checks.length})</summary>
             <ul style="margin: 4px 0 0 18px; padding: 0">
               {#each d.last.checks as check (check)}
-                <li>{sentence(check)}</li>
+                <li>{detectorCheck(check)}</li>
               {/each}
             </ul>
           </details>

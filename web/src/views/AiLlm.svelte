@@ -49,6 +49,7 @@
       model: data.model ?? '',
       perScan: data.candidates_per_scan,
       timeout: data.timeout_secs,
+      release: data.release_after_scan !== false,
     };
   }
 
@@ -109,6 +110,7 @@
           llm_model: form.model.trim(),
           llm_candidates_per_scan: Number(form.perScan),
           llm_timeout_secs: Number(form.timeout),
+          llm_release_after_scan: form.release,
         },
       });
       notice = 'Language model settings saved.';
@@ -278,7 +280,16 @@
       </label>
       <label><span>Pages Per Scan</span><input type="number" min="1" max="32" bind:value={form.perScan} disabled={!isAdmin || busy} /></label>
       <label><span>Answer Time Limit (Seconds)</span><input type="number" min="5" max="600" bind:value={form.timeout} disabled={!isAdmin || busy} /></label>
+      <label class="check">
+        <input type="checkbox" bind:checked={form.release} disabled={!isAdmin || busy} />
+        <span>Release the Model After Each Scan</span>
+      </label>
     </div>
+    <p class="muted small" style="margin: 8px 0 0">
+      {form.release
+        ? 'Ollama unloads the model once each scan has read its pages, so it holds no memory between scans. Each scan with pages to read loads it again, which takes a few seconds.'
+        : 'The model stays loaded between scans. Scans run often enough that it never unloads, so it holds its memory all the time.'}
+    </p>
     {#if llm.test_timeout_secs && llm.test_timeout_secs > llm.timeout_secs}
       <p class="muted small" style="margin: 8px 0 0">
         A test gets {llm.test_timeout_secs}s, not {llm.timeout_secs}s: it is

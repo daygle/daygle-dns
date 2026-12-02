@@ -713,6 +713,11 @@ auto_block_categories = ["malware", "phishing", "scam"]
 # llm_model = "qwen2.5:1.5b"
 # llm_candidates_per_scan = 6
 # llm_timeout_secs = 120
+# Unload the model once each scan has read its pages. Scans run often enough
+# that a loaded model never unloads on its own, so without this it holds its
+# memory (several GiB for a 3-4B model) all the time. Costs one model load
+# (seconds) per scan with pages to read.
+# llm_release_after_scan = true
 #
 # Structured signals, fusion, calibration and graduated authority
 # (docs/AI_SCORING_AUDIT.md). Every input behind a threat verdict is recorded

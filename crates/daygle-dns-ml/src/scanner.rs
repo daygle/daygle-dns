@@ -90,6 +90,35 @@ pub(crate) fn harm_corroborated(family: &str, evidence: &str, page: Option<(&str
             .is_some_and(|reading| reading.category.eq_ignore_ascii_case(&family))
 }
 
+/// Unloads the language model at the end of a scan's language-model stage
+/// (`ai.llm_release_after_scan`). Scans run every few minutes and each
+/// question keeps the model loaded for ten, so without this it never
+/// unloads and holds its memory (several GiB) all the time. Only a stage
+/// that asked a question releases: one that read nothing never loaded it.
+struct LlmRelease<'a> {
+    scanner: &'a Scanner,
+    url: &'a str,
+    model: &'a str,
+    armed: bool,
+    enabled: bool,
+}
+
+impl Drop for LlmRelease<'_> {
+    fn drop(&mut self) {
+        if !(self.enabled && self.armed) {
+            return;
+        }
+        // A failure is only logged: the model still unloads on its own once
+        // the ten minutes the last question asked for are up.
+        if let Err(e) = crate::llm::release(self.url, self.model) {
+            self.scanner.log_warn(format!(
+                "AI language model ({}) could not be released after the scan: {e}",
+                self.model
+            ));
+        }
+    }
+}
+
 /// The confidence a threat verdict takes when the language model reads its
 /// page as a threat too, or `None` to leave it: two independent readings
 /// (the name and the page) agreeing strongly reach blocking confidence; a
@@ -1103,6 +1132,15 @@ impl Scanner {
         let deadline = std::time::Instant::now() + LLM_STAGE_BUDGET;
         let timeout = std::time::Duration::from_secs(cfg.llm_timeout_secs.clamp(5, 600));
         let (mut read, mut changed) = (0usize, 0usize);
+        // Unloads the model when the stage ends, however it ends, once a
+        // question was put to it (see `ai.llm_release_after_scan`).
+        let mut release = LlmRelease {
+            scanner: self,
+            url: &cfg.llm_url,
+            model: &cfg.llm_model,
+            armed: false,
+            enabled: cfg.llm_release_after_scan,
+        };
         for candidate in candidates {
             // Each answer gets the configured limit, but never more than the
             // stage has left: a slow server cannot hold the scan past it.
@@ -1132,6 +1170,7 @@ impl Scanner {
                 )?;
                 continue;
             }
+            release.armed = true;
             let reading = match crate::llm::ask(
                 &cfg.llm_url,
                 &cfg.llm_model,

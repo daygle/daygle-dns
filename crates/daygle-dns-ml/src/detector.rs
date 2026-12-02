@@ -338,6 +338,10 @@ impl Detector {
             0,
             format!("{:.0}% of training data reproduced", train_accuracy * 100.0),
         );
+        notes.push(format!(
+            "it had to wrongly flag no more than {allowed} of those {} ordinary domains (3%), whatever the detector it replaced did",
+            ordinary.len()
+        ));
         Ok(notes)
     }
 
