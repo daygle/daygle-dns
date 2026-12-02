@@ -1051,10 +1051,15 @@ where
     // as `www.shop.example -> shop.cdn.example` read as bogus and became
     // SERVFAIL. Following the chain one name at a time has each denial
     // validated against the name it is about.
-    if matches!(
-        record_type,
-        RecordType::CNAME | RecordType::ANY | RecordType::DS
-    ) {
+    //
+    // DS is no exception: a DS question for a name that is not a zone cut is
+    // answered by the zone holding the name, which follows a CNAME there as
+    // for any other type. `feodotracker.abuse.ch DS` (a signed CNAME into
+    // the unsigned `fastly.net`), asked by a validating resolver forwarding
+    // here, was SERVFAIL in 0 ms while public resolvers answer NOERROR. Each
+    // step of the chain is still validated on its own, so a denial from a
+    // signed target zone stays unproven.
+    if matches!(record_type, RecordType::CNAME | RecordType::ANY) {
         return Err(unproven);
     }
     follow_cnames(resolve, name, record_type, unproven).await
@@ -1877,6 +1882,24 @@ mod tests {
             ("loop.test.", RecordType::CNAME) => answer(vec![cname("loop.test.", "pool.test.")]),
             ("pool.test.", RecordType::CNAME) => answer(vec![cname("pool.test.", "loop.test.")]),
             ("pool.test.", _) => Resolved::Unproven(failure("unproven", None), None),
+            // `feodotracker.abuse.ch -> p2.shared.global.fastly.net`: a
+            // signed CNAME into an unsigned zone, asked for its DS record.
+            ("tracker.signed.test.", RecordType::CNAME) => {
+                answer(vec![cname("tracker.signed.test.", "p2.cdn.plain.test.")])
+            }
+            ("tracker.signed.test.", RecordType::DS) => {
+                Resolved::Unproven(failure("unproven", None), Some(denial("plain.test.")))
+            }
+            ("p2.cdn.plain.test.", RecordType::DS) => {
+                Resolved::Unproven(failure("unproven", None), Some(denial("plain.test.")))
+            }
+            // The same, but into a signed zone whose denial cannot be proven.
+            ("alias.signed.test.", RecordType::CNAME) => {
+                answer(vec![cname("alias.signed.test.", "www.signed.test.")])
+            }
+            ("www.signed.test.", RecordType::DS) => {
+                Resolved::Unproven(failure("unproven", None), Some(denial("signed.test.")))
+            }
             ("down.test.", RecordType::CNAME) => answer(vec![cname("down.test.", "gone.test.")]),
             ("gone.test.", _) => Resolved::Failed(failure("timed out", None)),
             _ => Resolved::Negative(failure("no records", Some(ResponseCode::NoError)), None),
@@ -2111,6 +2134,40 @@ mod tests {
             .await;
             assert_eq!(code(result), ("bogus".to_string(), None), "{owner}");
         }
+    }
+
+    /// `feodotracker.abuse.ch DS` was SERVFAIL: the name is a signed CNAME
+    /// into the unsigned `fastly.net`, and DS questions were never followed
+    /// down the chain. Public resolvers answer NOERROR.
+    #[tokio::test]
+    async fn a_ds_question_for_a_cname_into_an_unsigned_zone_is_no_data() {
+        let result = settle_unproven(
+            &zones,
+            name("tracker.signed.test."),
+            RecordType::DS,
+            failure("bogus", None),
+            Some(denial("plain.test.")),
+        )
+        .await;
+        assert_eq!(
+            code(result),
+            ("no records".to_string(), Some(ResponseCode::NoError.into()))
+        );
+    }
+
+    /// Following the chain for DS proves nothing the target zone cannot: a
+    /// denial from a signed zone stays unproven.
+    #[tokio::test]
+    async fn a_ds_question_for_a_cname_into_a_signed_zone_stays_unproven() {
+        let result = settle_unproven(
+            &zones,
+            name("alias.signed.test."),
+            RecordType::DS,
+            failure("bogus", None),
+            Some(denial("signed.test.")),
+        )
+        .await;
+        assert_eq!(code(result), ("bogus".to_string(), None));
     }
 
     #[tokio::test]
