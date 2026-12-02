@@ -257,7 +257,10 @@ impl AiEngine {
         // one while it is the newer artifact and loads; a model the operator
         // configured more recently wins, so pointing a path at a new file is
         // never silently ignored, and a damaged learned file never stops the
-        // AI from starting.
+        // AI from starting. The shipped model is the exception: updates
+        // refresh it, so its timestamp says nothing about the operator's
+        // choice, and the retrained model always wins over it (see
+        // [`prefer_learned`]).
         let learned_shared = learn::learned_model_path(&database_path);
         if maintain::recover_rotation(&store, &learned_shared)? {
             logs.warn(
@@ -3022,9 +3025,25 @@ fn recover_scheduled_activation(
     Ok(Some(active))
 }
 
+/// The shipped classifier's file name in the models bundle. Updates install
+/// and refresh it; the operator never points at it to replace a model.
+pub const SHIPPED_MODEL_FILE: &str = "daygle-starter.bin";
+
 fn prefer_learned(learned: &Path, configured: &str) -> bool {
     if !learned.is_file() {
         return false;
+    }
+    // The shipped model is refreshed by updates (Install New Shipped Models,
+    // Update AI Models), which give it a new timestamp. A refresh is not the
+    // operator choosing a model: the model retrained for this network stays
+    // in use, and its next retrain learns from the shipped training corpus
+    // the refresh brought. On one network an update rewrote the bundle at
+    // night and the retrained classifier silently stopped being used.
+    if Path::new(configured.trim())
+        .file_name()
+        .is_some_and(|name| name == SHIPPED_MODEL_FILE)
+    {
+        return true;
     }
     match Path::new(configured.trim())
         .metadata()
@@ -3223,6 +3242,34 @@ pub fn ai_disabled_error() -> DaygleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retrained model is newer-wins against a model the operator
+    /// configured, but always wins against the shipped model, which updates
+    /// rewrite with a new timestamp.
+    #[test]
+    fn the_retrained_model_wins_over_a_refreshed_shipped_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let learned = dir.path().join("learned.bin");
+        std::fs::write(&learned, b"learned").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&learned)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let shipped = dir.path().join(SHIPPED_MODEL_FILE);
+        std::fs::write(&shipped, b"shipped, refreshed just now").unwrap();
+        assert!(prefer_learned(&learned, &shipped.to_string_lossy()));
+        let chosen = dir.path().join("my-model.bin");
+        std::fs::write(&chosen, b"configured by the operator just now").unwrap();
+        assert!(!prefer_learned(&learned, &chosen.to_string_lossy()));
+        // No retrained model: the configured one, shipped or not.
+        assert!(!prefer_learned(
+            &dir.path().join("none.bin"),
+            &shipped.to_string_lossy()
+        ));
+    }
 
     /// A scoring change left staged (an undo that did not fully succeed) is
     /// recovered by the next maintenance step, with no restart: the scanner's
