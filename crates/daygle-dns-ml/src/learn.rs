@@ -167,6 +167,22 @@ pub(crate) fn binary_outcomes(
             }
         }
     }
+    // Hostnames this network looked up under popular registered domains
+    // train as ordinary too, from the first day. Popular sites are bare
+    // registered names, but what a network looks up is their long machine
+    // names (`ipv4-c106-syd002-ix.1.oca.nflxvideo.net`, telemetry and API
+    // hosts), which a model taught only bare names read like the random
+    // names on threat feeds: one network's retrained detector flagged about
+    // a tenth of everything it saw. A customer name on a shared hosting
+    // platform is its own registered domain and never popular, so anyone's
+    // site there stays out. Feed listings below still win.
+    if !evaluate {
+        for domain in popular_hostnames(store, settings, intel, false)? {
+            outcomes
+                .entry(domain)
+                .or_insert((false, LabelSource::Popular));
+        }
+    }
     for (_, domain) in training.into_iter().chain(probe) {
         outcomes.insert(domain, (true, LabelSource::FeedListing));
     }
@@ -227,6 +243,58 @@ pub(crate) fn binary_outcomes(
         .map(|(domain, (outcome, source))| (domain, outcome, source))
         .collect())
 }
+
+/// Hostnames this network looked up under a popular registered domain, other
+/// than the bare domain itself, that no feed lists: those on the training
+/// side of the stable partition, or (`evaluate`) the held-out side, which a
+/// retrain never sees and is checked on. At most
+/// [`BINARY_POPULAR_HOSTNAMES`].
+pub(crate) fn popular_hostnames(
+    store: &AiStore,
+    settings: &AiSettings,
+    intel: &crate::intel::IntelIndex,
+    evaluate: bool,
+) -> Result<Vec<String>> {
+    let marked = marked_threats(store, settings)?;
+    Ok(store
+        .seen_domains(u32::MAX)?
+        .into_iter()
+        .filter(|domain| {
+            binary_evaluation(domain) == evaluate
+                && looks_like_domain(domain)
+                && intel.is_popular(domain)
+                && crate::assessment::registrable(domain) != *domain
+                && intel.label_for(domain).is_none()
+                && !marked.contains(domain)
+        })
+        .take(BINARY_POPULAR_HOSTNAMES)
+        .collect())
+}
+
+/// Names the operator marked as threats: a reviewed page discovery, or a
+/// category correction to a threat label. Never ordinary, whatever popular
+/// domain they sit under.
+fn marked_threats(store: &AiStore, settings: &AiSettings) -> Result<HashSet<String>> {
+    // Through the end of this second: a mark made just now counts.
+    let now = chrono::Utc::now().timestamp() + 1;
+    let mut marked: HashSet<String> = store
+        .reviewed_page_discovery_labels(now)?
+        .into_keys()
+        .collect();
+    for row in store.corrections_between(0, now)? {
+        if row.action == "category"
+            && (row.category == crate::backend::BINARY_THREAT_LABEL
+                || is_threat_label(settings, &row.category))
+        {
+            marked.insert(row.domain.trim().trim_matches('.').to_ascii_lowercase());
+        }
+    }
+    Ok(marked)
+}
+
+/// Most hostnames under popular domains a binary retrain learns as ordinary,
+/// and most it is checked on (see [`popular_hostnames`]).
+pub const BINARY_POPULAR_HOSTNAMES: usize = 4_000;
 
 /// Popular sites a binary retrain learns as benign per feed name it learns
 /// as a threat (see [`binary_outcomes`]).
@@ -1305,6 +1373,86 @@ mod tests {
             .iter()
             .filter(|(_, threat, _)| !*threat)
             .all(|(domain, _, _)| probe.contains(domain)));
+    }
+
+    /// Hostnames the network looked up under popular domains train as
+    /// ordinary on one side of the partition and are held out for the
+    /// checks on the other. Bare popular names, names under domains that
+    /// are not popular and names a feed lists are left out.
+    #[test]
+    fn hostnames_under_popular_domains_train_and_check_as_ordinary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        let mut entries: Vec<(String, bool, String)> = (0..400)
+            .map(|i| {
+                (
+                    format!("popular-{i:03}.example"),
+                    false,
+                    "tranco".to_string(),
+                )
+            })
+            .collect();
+        entries.push((
+            "bad.popular-001.example".to_string(),
+            false,
+            "phishing_army".to_string(),
+        ));
+        let index = crate::intel::IntelIndex::from_entries(entries);
+        let mut seen: Vec<(String, Vec<String>)> = (0..400)
+            .map(|i| {
+                (
+                    format!("ipv4-c{i}-syd.cdn.popular-{i:03}.example"),
+                    vec!["10.0.0.1".to_string()],
+                )
+            })
+            .collect();
+        for extra in [
+            "popular-002.example",
+            "host.unknown-site.example",
+            "bad.popular-001.example",
+        ] {
+            seen.push((extra.to_string(), vec!["10.0.0.1".to_string()]));
+        }
+        store.record_sightings(&seen).unwrap();
+        // A hostname the operator marked as a threat is never ordinary.
+        store
+            .set_category_override("ipv4-c7-syd.cdn.popular-007.example", "phishing")
+            .unwrap();
+
+        let settings = AiSettings::default();
+        let training = popular_hostnames(&store, &settings, &index, false).unwrap();
+        let held_out = popular_hostnames(&store, &settings, &index, true).unwrap();
+        assert!(!training.is_empty() && !held_out.is_empty());
+        assert_eq!(training.len() + held_out.len(), 399);
+        assert!(!training
+            .iter()
+            .chain(&held_out)
+            .any(|name| name == "ipv4-c7-syd.cdn.popular-007.example"));
+        for name in training.iter().chain(&held_out) {
+            assert!(name.starts_with("ipv4-c"), "{name}");
+        }
+        let roots = |names: &[String]| -> HashSet<String> {
+            names
+                .iter()
+                .map(|n| crate::assessment::registrable(n))
+                .collect()
+        };
+        assert!(roots(&training).is_disjoint(&roots(&held_out)));
+
+        let now = chrono::Utc::now().timestamp();
+        let outcomes = binary_outcomes(&store, &settings, &index, false, now).unwrap();
+        for name in &training {
+            assert!(
+                outcomes.iter().any(|(d, threat, _)| d == name && !*threat),
+                "{name} trains as ordinary"
+            );
+        }
+        assert!(
+            outcomes
+                .iter()
+                .any(|(d, threat, _)| d == "bad.popular-001.example" && *threat)
+                || binary_evaluation("bad.popular-001.example")
+        );
     }
 
     #[test]
