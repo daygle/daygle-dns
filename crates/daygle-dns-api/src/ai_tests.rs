@@ -673,9 +673,23 @@ async fn retrain_and_rollback_explain_what_they_cannot_do() {
         body.contains("independent training names per class"),
         "{body}"
     );
-    let (status, _, body) = call(state, "POST", "/api/ai/detector/rollback", None).await;
+    let (status, _, body) = call(state.clone(), "POST", "/api/ai/detector/rollback", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("no previous threat detector"), "{body}");
+
+    // Deleting threshold trials: an unknown one is a 404, and clearing the
+    // unsuccessful ones with none recorded deletes nothing.
+    let (status, _, body) = call(
+        state.clone(),
+        "DELETE",
+        "/api/ai/threshold/trials/999",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = call(state, "DELETE", "/api/ai/threshold/trials", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("\"deleted\":0"), "{body}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

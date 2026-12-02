@@ -127,6 +127,15 @@ impl ThresholdTrial {
     }
 }
 
+/// What deleting one threshold trial did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialDeletion {
+    Deleted,
+    NotFound,
+    /// The trial whose threshold is in force is kept.
+    InForce,
+}
+
 /// A trial about to be recorded.
 pub struct NewThresholdTrial {
     pub model: String,
@@ -329,6 +338,39 @@ impl AiStore {
         Ok(Some((base, model)))
     }
 
+    /// Delete one trial. The trial in force is kept: it is the record that
+    /// Undo Threshold restores the previous threshold from.
+    pub fn delete_threshold_trial(&self, id: i64) -> Result<TrialDeletion> {
+        let conn = self.lock()?;
+        let in_force: Option<bool> = conn
+            .query_row(
+                "SELECT applied_at > 0 AND rolled_back_at = 0
+                 FROM ai_threshold_trials WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match in_force {
+            None => TrialDeletion::NotFound,
+            Some(true) => TrialDeletion::InForce,
+            Some(false) => {
+                conn.execute("DELETE FROM ai_threshold_trials WHERE id = ?1", params![id])?;
+                TrialDeletion::Deleted
+            }
+        })
+    }
+
+    /// Delete every trial that did not pass (failed, or too little evidence),
+    /// apart from the one in force. Returns how many were deleted.
+    pub fn delete_unsuccessful_threshold_trials(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        Ok(conn.execute(
+            "DELETE FROM ai_threshold_trials
+             WHERE passed = 0 AND NOT (applied_at > 0 AND rolled_back_at = 0)",
+            [],
+        )?)
+    }
+
     /// Take the trial in force out of force because the scoring version that
     /// owned it was promoted or rolled back. Its candidate threshold was
     /// measured against a model the active version no longer carries, so it must
@@ -483,6 +525,51 @@ mod tests {
                 report: "{}".to_string(),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn deleting_trials_keeps_the_one_in_force() {
+        let (_dir, store) = store();
+        let applied = trial(&store, 0.99, 0.96);
+        let passed = trial(&store, 0.99, 0.95);
+        let failed = store
+            .save_threshold_trial(&NewThresholdTrial {
+                model: "builtin".to_string(),
+                base_threshold: 0.99,
+                candidate: 0.85,
+                fpr_target: 0.01,
+                passed: false,
+                report: "{}".to_string(),
+            })
+            .unwrap();
+        assert!(store
+            .mark_threshold_applied(applied.id, 0.99, "builtin")
+            .unwrap());
+        assert_eq!(
+            store.delete_threshold_trial(applied.id).unwrap(),
+            TrialDeletion::InForce
+        );
+        assert_eq!(store.delete_unsuccessful_threshold_trials().unwrap(), 1);
+        assert!(store.threshold_trial(failed.id).unwrap().is_none());
+        assert_eq!(
+            store.delete_threshold_trial(passed.id).unwrap(),
+            TrialDeletion::Deleted
+        );
+        assert_eq!(
+            store.delete_threshold_trial(passed.id).unwrap(),
+            TrialDeletion::NotFound
+        );
+        assert!(store
+            .threshold_trial(applied.id)
+            .unwrap()
+            .unwrap()
+            .in_force());
+        // Once undone, it is history like any other and can go.
+        store.mark_threshold_rolled_back(applied.id).unwrap();
+        assert_eq!(
+            store.delete_threshold_trial(applied.id).unwrap(),
+            TrialDeletion::Deleted
+        );
     }
 
     #[test]

@@ -2872,6 +2872,60 @@ pub async fn ai_threshold_remove_evidence(
     }
 }
 
+/// `DELETE /api/ai/threshold/trials/{id}` - delete one threshold trial. The
+/// trial in force is kept (409): Undo Threshold restores from it.
+pub async fn ai_threshold_delete_trial(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let engine = ai.clone();
+    match run_blocking(move || engine.store.delete_threshold_trial(id)).await {
+        Ok(daygle_dns_ml::store::TrialDeletion::Deleted) => {
+            state.logs.push(
+                daygle_dns_core::LogLevel::Info,
+                "api",
+                format!("deleted AI threshold trial #{id}"),
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(daygle_dns_ml::store::TrialDeletion::NotFound) => {
+            error_response(StatusCode::NOT_FOUND, "there is no such threshold trial")
+        }
+        Ok(daygle_dns_ml::store::TrialDeletion::InForce) => error_response(
+            StatusCode::CONFLICT,
+            "that trial's threshold is in force: undo it before deleting the trial",
+        ),
+        Err(e) => map_err(e),
+    }
+}
+
+/// `DELETE /api/ai/threshold/trials` - delete every trial that did not pass
+/// (failed, or too little evidence), apart from the one in force.
+pub async fn ai_threshold_delete_unsuccessful_trials(State(state): State<AppState>) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let engine = ai.clone();
+    match run_blocking(move || engine.store.delete_unsuccessful_threshold_trials()).await {
+        Ok(deleted) => {
+            if deleted > 0 {
+                state.logs.push(
+                    daygle_dns_core::LogLevel::Info,
+                    "api",
+                    format!("deleted {deleted} unsuccessful AI threshold trials"),
+                );
+            }
+            Json(serde_json::json!({ "deleted": deleted })).into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
 /// `POST /api/ai/threshold/trial` - run a threshold trial now: choose the
 /// lowest threshold whose false-positive rate on one half of the evidence
 /// meets `threshold_fpr_target`, then check it on the held-out half. The

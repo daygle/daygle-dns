@@ -338,6 +338,8 @@ export const api = {
   aiThresholdTrial: () => request('POST', '/ai/threshold/trial'),
   aiThresholdApply: (id) => request('POST', '/ai/threshold/apply', { id }),
   aiThresholdRollback: (id) => request('POST', '/ai/threshold/rollback', { id }),
+  aiThresholdDeleteTrial: (id) => request('DELETE', `/ai/threshold/trials/${id}`),
+  aiThresholdDeleteUnsuccessful: () => request('DELETE', '/ai/threshold/trials'),
   aiSignals: (domain) => request('GET', `/ai/signals?domain=${encodeURIComponent(domain)}`),
   aiCalibration: () => request('GET', '/ai/calibration'),
   aiCalibrationFit: () => request('POST', '/ai/calibration/fit'),

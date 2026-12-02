@@ -18,6 +18,7 @@
   let evidenceBusy = $state(false);
   let evidenceError = $state(null);
   const recentTrials = $derived(threshold?.trials || []);
+  const unsuccessfulCount = $derived(recentTrials.filter((trial) => !trial.passed && !trial.in_force).length);
   const hiddenTrialCount = $derived(recentTrials.slice(1).filter((trial) => !trial.passed && !trial.in_force).length);
   const visibleTrials = $derived(showUnsuccessfulTrials
     ? recentTrials
@@ -106,6 +107,38 @@
     }
   }
 
+  async function deleteTrial(trial) {
+    if (!confirm(`Delete the trial from ${stampTime(trial.created_at, formatDate)}? The threshold and model stay as they are.`)) return;
+    trialBusy = `delete-${trial.id}`;
+    trialNotice = null;
+    trialError = null;
+    try {
+      await api.aiThresholdDeleteTrial(trial.id);
+      trialNotice = 'Trial deleted.';
+      await loadThreshold();
+    } catch (e) {
+      trialError = formatApiError(e);
+    } finally {
+      trialBusy = '';
+    }
+  }
+
+  async function deleteUnsuccessful() {
+    if (!confirm(`Delete ${fmt(unsuccessfulCount)} unsuccessful ${unsuccessfulCount === 1 ? 'trial' : 'trials'}? Passed trials and the one in force are kept.`)) return;
+    trialBusy = 'delete-unsuccessful';
+    trialNotice = null;
+    trialError = null;
+    try {
+      const result = await api.aiThresholdDeleteUnsuccessful();
+      trialNotice = `Deleted ${fmt(result.deleted)} unsuccessful ${result.deleted === 1 ? 'trial' : 'trials'}.`;
+      await loadThreshold();
+    } catch (e) {
+      trialError = formatApiError(e);
+    } finally {
+      trialBusy = '';
+    }
+  }
+
   function fmt(n) {
     return Number(n || 0).toLocaleString();
   }
@@ -186,11 +219,20 @@
     {/if}
     {#if trialNotice}<p class="muted" role="status" style="margin: 8px 0 0">{trialNotice}</p>{/if}
     {#if trialError}<p class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
-    {#if hiddenTrialCount}
-      <label class="check" style="margin-top: 8px">
-        <input type="checkbox" bind:checked={showUnsuccessfulTrials} />
-        <span>Show older unsuccessful trials ({fmt(hiddenTrialCount)})</span>
-      </label>
+    {#if hiddenTrialCount || (isAdmin && unsuccessfulCount)}
+      <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 8px">
+        {#if hiddenTrialCount}
+          <label class="check">
+            <input type="checkbox" bind:checked={showUnsuccessfulTrials} />
+            <span>Show older unsuccessful trials ({fmt(hiddenTrialCount)})</span>
+          </label>
+        {/if}
+        {#if isAdmin && unsuccessfulCount}
+          <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete every failed or insufficient-evidence trial. Passed trials and the one in force are kept." onclick={deleteUnsuccessful} disabled={!!trialBusy}>
+            {trialBusy === 'delete-unsuccessful' ? 'Deleting...' : `Delete Unsuccessful Trials (${fmt(unsuccessfulCount)})`}
+          </button>
+        {/if}
+      </div>
     {/if}
     {#if visibleTrials.length}
       <!-- A phone cannot hold six columns side by side, and a sideways scroll
@@ -241,8 +283,11 @@
                       <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Use this trial's threshold; the model is left alone" onclick={() => applyTrial(t)} disabled={!!trialBusy}>
                         {trialBusy === `apply-${t.id}` ? 'Applying...' : 'Apply Threshold'}
                       </button>
-                    {:else}
-                      <span class="muted">-</span>
+                    {/if}
+                    {#if !t.in_force}
+                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete this trial from the history; the threshold and model are left alone" onclick={() => deleteTrial(t)} disabled={!!trialBusy}>
+                        {trialBusy === `delete-${t.id}` ? 'Deleting...' : 'Delete'}
+                      </button>
                     {/if}
                   </td>
                 {/if}
