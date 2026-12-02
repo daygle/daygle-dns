@@ -2701,6 +2701,77 @@ pub async fn ai_rollback(State(state): State<AppState>) -> Response {
     }
 }
 
+/// `POST /api/ai/detector/retrain` - retrain the binary threat detector now.
+/// It goes live only if it passes its checks (held-out feed names, established
+/// and popular sites); otherwise the detector in use stays.
+pub async fn ai_detector_retrain(State(state): State<AppState>) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let outcome = run_blocking({
+        let ai = ai.clone();
+        move || ai.retrain_detector()
+    })
+    .await;
+    match outcome {
+        Ok(stats) => {
+            state.logs.push(
+                daygle_dns_core::LogLevel::Info,
+                "api",
+                format!(
+                    "AI threat detector retrained from {} confirmed threats and {} ordinary names",
+                    stats.threats, stats.ordinary
+                ),
+            );
+            let active = ai.detector_active();
+            Json(serde_json::json!({
+                "threats": stats.threats,
+                "ordinary": stats.ordinary,
+                "page_threats": stats.page_threats,
+                "starter": stats.starter,
+                "active": active,
+                "message": if active {
+                    "The threat detector passed its checks and is in use now."
+                } else {
+                    "The threat detector passed its checks. It runs once Binary Threat Detector is on."
+                },
+            }))
+            .into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `POST /api/ai/detector/rollback` - put back the binary threat detector the
+/// last retrain replaced. The one it replaces is kept, so this can be undone.
+pub async fn ai_detector_rollback(State(state): State<AppState>) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let _scoring_change = ai.lock_scoring_change().await;
+    let outcome = run_blocking({
+        let ai = ai.clone();
+        move || ai.rollback_detector()
+    })
+    .await;
+    match outcome {
+        Ok(()) => {
+            state.logs.push(
+                daygle_dns_core::LogLevel::Info,
+                "api",
+                "restored the previous AI threat detector",
+            );
+            Json(serde_json::json!({
+                "active": ai.detector_active(),
+                "message": "The previous threat detector is back.",
+            }))
+            .into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
 /// One recorded threshold trial, as the console shows it. The model it was
 /// tuned with travels with it: the threshold alone means nothing.
 fn threshold_trial_json(t: &daygle_dns_ml::store::ThresholdTrial) -> serde_json::Value {

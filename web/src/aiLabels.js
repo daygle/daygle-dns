@@ -18,6 +18,18 @@ export function backendLabel(name) {
     .join(' + ');
 }
 
+// Which model found a threat, from the pipeline its verdict recorded: the
+// binary threat detector, or the category model.
+export function foundBy(name) {
+  if (!name) return '-';
+  if (name.startsWith('fasttext-binary')) {
+    return name.split('+').includes('starter')
+      ? 'Binary Threat Detector (Starter)'
+      : 'Binary Threat Detector';
+  }
+  return 'Category Model';
+}
+
 // Category labels that are acronyms or have fixed casing, so they read
 // "AI" and "CDN" rather than "Ai" and "Cdn".
 const SPECIAL_CASE = {

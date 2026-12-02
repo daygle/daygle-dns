@@ -3,7 +3,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate } from '../datetime.svelte.js';
-  import { pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
+  import { backendLabel, foundBy, pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import AiExemptionDialog from './AiExemptionDialog.svelte';
@@ -13,6 +13,7 @@
   const COLUMNS = [
     { key: 'domain', label: 'Domain', locked: true },
     { key: 'category', label: 'Category' },
+    { key: 'found-by', label: 'Found By' },
     { key: 'state', label: 'State' },
     { key: 'decision', label: 'Decision' },
     { key: 'confidence', label: 'Confidence' },
@@ -636,6 +637,7 @@
         <tr>
           <th>Domain</th>
           {#if show('category')}<th>Category</th>{/if}
+          {#if show('found-by')}<th title="Which model found the threat: the binary threat detector or the category model">Found By</th>{/if}
           {#if show('state')}<th>State</th>{/if}
           {#if show('decision')}<th title="What DNS does about the domain: block, override (your decision wins), monitor (reported, not blocking) or allow">Decision</th>{/if}
           {#if show('confidence')}<th class="num">Confidence</th>{/if}
@@ -667,6 +669,9 @@
                 {/if}
               {:else}<span class="muted">-</span>{/if}
             </td>
+            {/if}
+            {#if show('found-by')}
+            <td title={r.backend ? backendLabel(r.backend) : ''}><span class="stack-label">Found By</span>{foundBy(r.backend)}</td>
             {/if}
             {#if show('state')}
             <td><span class="stack-label">State</span>

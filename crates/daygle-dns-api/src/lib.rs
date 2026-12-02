@@ -64,6 +64,8 @@
 //! | `GET`    | `/api/ai/corrections`             | operator corrections, as training data |
 //! | `POST`   | `/api/ai/retrain`                 | retrain the classifier from its own verdicts and corrections |
 //! | `POST`   | `/api/ai/rollback`                | restore the classifier the last retrain replaced |
+//! | `POST`   | `/api/ai/detector/retrain`        | retrain the binary threat detector |
+//! | `POST`   | `/api/ai/detector/rollback`       | restore the threat detector the last retrain replaced |
 //! | `POST`   | `/api/ai/override`                | allow-exempt or clear overrides for a domain |
 //! | `POST`   | `/api/ai/rescan`                  | wake the scanner for an immediate cycle |
 //! | `POST`   | `/api/ai/threat-feeds/update`     | download every AI threat feed now |
@@ -742,6 +744,11 @@ pub fn router(state: AppState) -> Router {
             post(handlers::ai_threshold_rollback),
         )
         .route("/ai/rollback", post(handlers::ai_rollback))
+        .route("/ai/detector/retrain", post(handlers::ai_detector_retrain))
+        .route(
+            "/ai/detector/rollback",
+            post(handlers::ai_detector_rollback),
+        )
         .route("/ai/override", post(handlers::ai_override))
         .route("/ai/overrides", get(handlers::ai_overrides))
         .route("/ai/rescan", post(handlers::ai_rescan))
