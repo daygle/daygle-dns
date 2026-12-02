@@ -180,22 +180,34 @@ against 2. Off by default; switching it takes effect without a restart.
 * **Its own retraining.** With `ai.auto_retrain` on, it retrains every
   `ai.retrain_interval_secs` from the same independent outcomes as the
   binary name model above: feed names, four popular sites per feed name,
-  directly corroborated page findings and your marks. It keeps its own file,
+  this network's established domains, directly corroborated page findings
+  and your marks. It keeps its own file,
   `learned-detector.bin` beside `ai.db`, with the one it replaced kept as
   `learned-detector.prev.bin`. The category model's retraining, trials and
   candidate versions are unaffected.
 * **Its own checks.** A retrain goes live only if, on registrable domains it
   never trained on, it catches no fewer held-out feed names and flags no more
-  established and popular sites than the detector in use (2% slack). A
-  retrain with nothing new to learn is skipped.
+  established and popular sites than the detector in use (2% slack), and
+  flags at most 3% of those ordinary names whatever the detector in use does.
+  A retrain with nothing new to learn is skipped.
+* **Shared hosting platforms.** A name under a Public Suffix List private
+  suffix (`blob.core.windows.net`, `workers.dev`, `firebaseapp.com`) is a
+  customer name on a shared platform. Phishing is hosted there, so these
+  names resemble feed names, but so do the machine names of ordinary
+  services (OneDrive's storage hosts flagged in bulk on one network). The
+  registered-domain check cannot dispute them, since each customer name is
+  its own registered domain, so a detector finding there is disputed on the
+  name alone. A feed listing still makes it a threat.
 * **Re-check and scoring.** The detector's digest is part of the model
   identity, so a new or switched detector re-checks the stored verdicts a
   batch per scan, and authority evidence starts over under the new scoring
-  version. The calibration map, which was fitted on the category model's
-  threat scores, is not applied while the detector scores threats.
+  version. Threshold trials are recorded against that combined identity,
+  since they are measured on the detector's threat scores. Calibration maps
+  are fitted to the category model's threat scores: none is applied, and
+  none can be fitted or applied, while the detector scores threats.
 * **Findings.** A detector finding is a **Binary Threat**, with the same
   block score, authority, exemptions, verifier disputes and refresh cap as
-  any other.
+  any other. The status API lists it in `active_threat_labels`.
 
 ### Signals
 

@@ -332,7 +332,12 @@
               {/if}
             </td>
           </tr>
-          <tr><td class="muted">Classifier</td><td>{backendLabel(status.threat_backend || status.backend)}</td></tr>
+          {#if status.content_backend && status.threat_backend && status.content_backend !== status.threat_backend}
+            <tr><td class="muted">Categories</td><td>{backendLabel(status.content_backend)}</td></tr>
+            <tr><td class="muted">Threats</td><td>{backendLabel(status.threat_backend)}</td></tr>
+          {:else}
+            <tr><td class="muted">Classifier</td><td>{backendLabel(status.threat_backend || status.backend)}</td></tr>
+          {/if}
           <tr><td class="muted">Scans</td><td>Every {duration(status.scan_interval_secs)} · {status.workers} Worker{status.workers === 1 ? '' : 's'}</td></tr>
           <tr><td class="muted">Block Threshold</td><td>{percent(status.block_threshold)} Confidence</td></tr>
           <tr>
@@ -376,7 +381,7 @@
           <tr>
             <td class="muted">Labels Treated as Threats</td>
             <td>
-              {#each status.threat_labels || status.auto_block_categories || [] as c (c)}
+              {#each status.active_threat_labels || status.threat_labels || status.auto_block_categories || [] as c (c)}
                 <span class="pill">{titleCase(c)}</span>{' '}
               {:else}
                 <span class="muted">None</span>
@@ -434,7 +439,7 @@
       <h3 style="margin: 0">Calibration</h3>
       {#if isAdmin}
         <div class="row" style="gap: 8px">
-          <button onclick={fitCalibration} disabled={calibrationBusy}>Fit a Map</button>
+          <button onclick={fitCalibration} disabled={calibrationBusy || calibration?.detector_active}>Fit a Map</button>
           <button class="secondary" onclick={disableCalibration} disabled={calibrationBusy || !calibration?.calibration_active}>Turn Off</button>
         </div>
       {/if}
@@ -444,6 +449,12 @@
       records one and measures it on a held-out fifth of the labelled evidence;
       nothing changes until a map is applied.
     </p>
+    {#if calibration?.detector_active}
+      <p class="muted small" style="margin: 0 0 10px">
+        Not available while the Binary Threat Detector finds threats: maps are
+        fitted to the category model's threat scores, so none is applied.
+      </p>
+    {/if}
     {#if calibrationError}
       <p style="color: var(--danger); margin: 0 0 10px">{calibrationError}</p>
     {/if}

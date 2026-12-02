@@ -42,6 +42,9 @@ pub fn detector_path(database: &Path) -> PathBuf {
 const MIN_PER_CLASS: usize = 20;
 /// Fewest held-out names per class before a retrain can be judged.
 const MIN_HELD_OUT: usize = 10;
+/// The largest share of ordinary names it never trained on (this network's
+/// established domains and popular sites) a retrained detector may flag.
+const MAX_FLAGGED_SHARE: f64 = 0.03;
 
 /// What one detector retrain learned from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -316,6 +319,21 @@ impl Detector {
         let mut notes = probes.judge(&candidate, &live, &is_threat).map_err(|why| {
             DaygleError::Config(format!("{why}, so the current threat detector was kept"))
         })?;
+        // Being no worse than the detector in use is not enough on its own:
+        // a noisy detector would let every retrain as noisy as itself through.
+        // However the one in use does, a new one may flag only a small share
+        // of the ordinary names it never trained on.
+        let flagged = ordinary
+            .iter()
+            .filter(|domain| is_threat(&candidate.label(domain)))
+            .count();
+        let allowed = (ordinary.len() as f64 * MAX_FLAGGED_SHARE).floor() as usize;
+        if flagged > allowed {
+            return Err(DaygleError::Config(format!(
+                "the new threat detector flagged {flagged} of {} ordinary names it never trained on (at most {allowed} allowed), so the current threat detector was kept",
+                ordinary.len()
+            )));
+        }
         notes.insert(
             0,
             format!("{:.0}% of training data reproduced", train_accuracy * 100.0),

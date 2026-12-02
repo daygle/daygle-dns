@@ -120,7 +120,10 @@ impl DomainClassifier for ChannelBackend {
                     };
                     return Some(match self.cleared_parent(input, &settings) {
                         Some(parent) => parent_disputes(verdict, &parent),
-                        None => verdict,
+                        None => match shared_platform(&input.domain) {
+                            Some(platform) => platform_disputes(verdict, &platform),
+                            None => verdict,
+                        },
                     });
                 }
                 if verdict.category == BENIGN_LABEL {
@@ -337,9 +340,101 @@ fn parent_disputes(mut verdict: Verdict, parent: &ParentReading) -> Verdict {
     verdict
 }
 
+/// The shared hosting platform `domain` is a customer name on: a Public
+/// Suffix List private suffix such as `blob.core.windows.net`, `workers.dev`
+/// or `firebaseapp.com`, under which each customer's label counts as its own
+/// registered domain.
+fn shared_platform(domain: &str) -> Option<String> {
+    let name = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let suffix = psl::suffix(name.as_bytes())?;
+    if suffix.typ() != Some(psl::Type::Private) || suffix.as_bytes().len() >= name.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(suffix.as_bytes()).into_owned())
+}
+
+/// A binary finding on a shared hosting platform stays on record but does
+/// not count as a threat on the name alone. Phishing is hosted on these
+/// platforms, so their names look like feed names to a name-only model, but
+/// so do the machine names of ordinary services on them (OneDrive's storage
+/// hosts, CDN and API endpoints). The registered-domain check cannot help
+/// here, since each customer name is its own registered domain. A feed
+/// listing still makes it a threat (see [`crate::evidence`]), and the page
+/// stage reads such names on their own.
+fn platform_disputes(mut verdict: Verdict, platform: &str) -> Verdict {
+    verdict.severity = Severity::Disputed;
+    verdict.evidence = format!(
+        "{}, but it is a customer name on the shared hosting platform {platform}, where the name alone is not evidence: disputed",
+        verdict.evidence
+    );
+    verdict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BinaryThreat;
+
+    impl DomainClassifier for BinaryThreat {
+        fn name(&self) -> String {
+            crate::backend::BINARY_BACKEND_NAME.to_string()
+        }
+        fn classify(&self, _input: &ClassificationInput) -> Option<Verdict> {
+            Some(verdict(
+                crate::backend::BINARY_THREAT_LABEL,
+                0.99,
+                Severity::Info,
+            ))
+        }
+    }
+
+    #[test]
+    fn a_binary_finding_on_a_hosting_platform_is_disputed_on_the_name_alone() {
+        let backend = ChannelBackend::threat(Box::new(BinaryThreat), settings_with(&[]));
+        let hosted = backend
+            .classify(&ClassificationInput::domain_only(
+                "onedriveclucproddm20030.blob.core.windows.net",
+            ))
+            .unwrap();
+        assert_eq!(hosted.severity, Severity::Disputed);
+        assert!(hosted
+            .evidence
+            .contains("shared hosting platform blob.core.windows.net"));
+        // A name its owner chose and registered is still judged on its own.
+        let registered = backend
+            .classify(&ClassificationInput::domain_only(
+                "secure-paypal-verify.info",
+            ))
+            .unwrap();
+        assert_eq!(registered.severity, Severity::Threat);
+    }
+
+    #[test]
+    fn customer_names_on_hosting_platforms_are_recognised() {
+        for (domain, platform) in [
+            (
+                "onedriveclucproddm20030.blob.core.windows.net",
+                "blob.core.windows.net",
+            ),
+            ("cfmix.p6l.workers.dev", "workers.dev"),
+            ("appconfig-be7f37.firebaseapp.com", "firebaseapp.com"),
+            ("ublockorigin.pages.dev", "pages.dev"),
+        ] {
+            assert_eq!(
+                shared_platform(domain).as_deref(),
+                Some(platform),
+                "{domain}"
+            );
+        }
+        for domain in [
+            "secure-paypal-verify.info",
+            "login.example.com",
+            "workers.dev",
+        ] {
+            assert_eq!(shared_platform(domain), None, "{domain}");
+        }
+    }
 
     fn verdict(category: &str, confidence: f32, severity: Severity) -> Verdict {
         Verdict {
