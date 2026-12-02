@@ -1699,6 +1699,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         "llm_model": settings.llm_model,
         "llm_candidates_per_scan": settings.llm_candidates_per_scan,
         "llm_timeout_secs": settings.llm_timeout_secs,
+        "llm_release_after_scan": settings.llm_release_after_scan,
         "established_days": daygle_dns_ml::store::ESTABLISHED_DAYS,
         "established_clients": daygle_dns_ml::store::ESTABLISHED_CLIENTS,
         "page_model": ai.page_model_status(),
@@ -4220,6 +4221,7 @@ pub async fn ai_llm_status(State(state): State<AppState>) -> Response {
         "model": settings.llm_model,
         "candidates_per_scan": settings.llm_candidates_per_scan,
         "timeout_secs": settings.llm_timeout_secs,
+        "release_after_scan": settings.llm_release_after_scan,
         // The limit a test will actually run under, which is not the
         // per-answer one (see [`test_timeout`]).
         "test_timeout_secs": test_timeout(settings.llm_timeout_secs).as_secs(),
@@ -8404,6 +8406,8 @@ pub struct AiUpdate {
     pub llm_model: Option<String>,
     pub llm_candidates_per_scan: Option<u32>,
     pub llm_timeout_secs: Option<u64>,
+    /// Unload the model after each scan's language-model stage.
+    pub llm_release_after_scan: Option<bool>,
 }
 
 /// listener-relevant `[server]` fields apply live; the rest are restarts.
@@ -9457,6 +9461,9 @@ pub async fn update_settings(
         }
         if let Some(v) = a.llm_timeout_secs {
             config.ai.llm_timeout_secs = v.clamp(5, 600);
+        }
+        if let Some(v) = a.llm_release_after_scan {
+            config.ai.llm_release_after_scan = v;
         }
     }
 

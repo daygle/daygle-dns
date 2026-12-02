@@ -3082,6 +3082,11 @@ fn ai_schemas() -> Value {
                     "type": "integer",
                     "description": "Per-answer limit for scan reads (`ai.llm_timeout_secs`)."
                 },
+                "release_after_scan": {
+                    "type": "boolean",
+                    "description": "Whether the model is unloaded once each scan's \
+                        language-model stage is done (`ai.llm_release_after_scan`)."
+                },
                 "test_timeout_secs": {
                     "type": "integer",
                     "description": "The limit `POST /ai/llm/test` runs under: `timeout_secs` \

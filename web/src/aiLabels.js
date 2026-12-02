@@ -166,3 +166,26 @@ export function retrainDeclined(e, kept) {
   if (!why) return null;
   return `Not retrained: ${why}. The current ${kept} stays in use.`;
 }
+
+// One of the checks a binary threat detector retrain passed, in plain words.
+// The server records them as terse notes shared with the category model's
+// trials ("163 of 300 held-out threat-feed names detected (live 12)"); for
+// the detector, "established domains" are the ordinary names it is checked
+// on (this network's established domains and popular sites), and "live" is
+// the detector it replaced. Older records carry the same notes, so they are
+// reworded here rather than on the server. Anything else reads as a sentence.
+export function detectorCheck(note) {
+  const text = String(note ?? '').trim();
+  const n = (v) => Number(v).toLocaleString();
+  let m = /^(\d+)% of training data reproduced$/.exec(text);
+  if (m) return `It got ${m[1]}% of its own training examples right.`;
+  m = /^(\d+) of (\d+) held-out threat-feed names detected \(live (\d+)\)$/.exec(text);
+  if (m) {
+    return `It caught ${n(m[1])} of ${n(m[2])} threat-feed domains it had never seen (the detector it replaced caught ${n(m[3])}).`;
+  }
+  m = /^(\d+) of (\d+) established domains flagged \(live (\d+)\)$/.exec(text);
+  if (m) {
+    return `It wrongly flagged ${n(m[1])} of ${n(m[2])} ordinary domains it had never seen (the detector it replaced flagged ${n(m[3])}).`;
+  }
+  return sentence(text);
+}

@@ -851,6 +851,16 @@ Each answer takes seconds on a CPU, so at most `ai.llm_candidates_per_scan`
 `ai.llm_timeout_secs` (120) per answer. An unreachable server is skipped
 until the next cycle.
 
+Each question asks Ollama to keep the model loaded for 10 minutes, and scans
+run every 5, so a loaded model would never unload and would hold its memory
+(several GiB for a 3-4B model on CPU) all the time. With
+`ai.llm_release_after_scan` (on by default) the scanner asks Ollama to unload
+it as soon as a scan's language-model stage is done, however the stage ended.
+A scan with no pages to read never loads it. The cost is one model load per
+scan that has pages to read: a few seconds while the model file is still in
+the disk cache. Turn it off (Language Model tab, Release the Model After Each
+Scan) to keep the model loaded between scans.
+
 The Test button on the Language Model tab gets at least 300 seconds and at
 most 600, whatever `ai.llm_timeout_secs` says: a test is usually the model's
 first answer, which also loads it into memory, and a shorter limit would
@@ -863,6 +873,7 @@ report that first load as a failure. The tab says which limit it uses.
 | `ai.llm_model` | `qwen2.5:1.5b` |
 | `ai.llm_candidates_per_scan` | `6` (1-32) |
 | `ai.llm_timeout_secs` | `120` (5-600) |
+| `ai.llm_release_after_scan` | `true` |
 
 ### Installing and managing Ollama
 

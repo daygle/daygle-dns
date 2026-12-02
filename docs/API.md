@@ -1930,7 +1930,7 @@ A `202` only means the update began; poll `GET /api/ai/model-status` until
 
 The language-model reader talks to an Ollama server at `ai.llm_url`.
 `GET /api/ai/llm` reports its settings (`enabled`, `url`, `model`,
-`candidates_per_scan`, `timeout_secs`, and `test_timeout_secs`, the longer
+`candidates_per_scan`, `timeout_secs`, `release_after_scan`, and `test_timeout_secs`, the longer
 limit a test gets because its first answer also loads the model), whether the
 server answers (`reachable`, `version`, `error`), its `models` (`name`, `size`,
 `modified_at`, `parameter_size`, `quantization`), whether the configured

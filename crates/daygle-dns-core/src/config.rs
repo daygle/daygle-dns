@@ -1690,6 +1690,11 @@ pub struct AiSettings {
     pub llm_candidates_per_scan: u32,
     /// Longest one language-model answer may take, in seconds (5-600).
     pub llm_timeout_secs: u64,
+    /// Ask Ollama to unload the model once a scan's language-model stage is
+    /// done, so it holds no memory between scans (scans otherwise come often
+    /// enough that it never unloads). Costs one model load per scan that has
+    /// pages to read.
+    pub llm_release_after_scan: bool,
 }
 
 impl Default for AiSettings {
@@ -1742,6 +1747,7 @@ impl Default for AiSettings {
             llm_model: DEFAULT_LLM_MODEL.to_string(),
             llm_candidates_per_scan: 6,
             llm_timeout_secs: 120,
+            llm_release_after_scan: true,
         }
     }
 }
@@ -2918,6 +2924,8 @@ pub struct AiUpdate {
     pub llm_candidates_per_scan: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_release_after_scan: Option<bool>,
 }
 
 impl AiUpdate {
@@ -2969,6 +2977,7 @@ impl AiUpdate {
             llm_model: Some(settings.llm_model.clone()),
             llm_candidates_per_scan: Some(settings.llm_candidates_per_scan),
             llm_timeout_secs: Some(settings.llm_timeout_secs),
+            llm_release_after_scan: Some(settings.llm_release_after_scan),
         }
     }
 
@@ -3125,6 +3134,9 @@ impl AiUpdate {
         }
         if let Some(v) = self.llm_timeout_secs {
             ai.llm_timeout_secs = v.clamp(5, 600);
+        }
+        if let Some(v) = self.llm_release_after_scan {
+            ai.llm_release_after_scan = v;
         }
     }
 
@@ -6616,6 +6628,7 @@ mod tests {
         ai.llm_model = s("llama3.2:3b");
         ai.llm_candidates_per_scan = 3;
         ai.llm_timeout_secs = 90;
+        ai.llm_release_after_scan = !ai.llm_release_after_scan;
 
         c.display = DisplaySettings {
             time_zone: s("UTC"),
