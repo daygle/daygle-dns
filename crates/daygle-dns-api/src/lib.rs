@@ -738,6 +738,14 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(handlers::ai_threshold_remove_evidence),
         )
         .route("/ai/threshold/trial", post(handlers::ai_threshold_trial))
+        .route(
+            "/ai/threshold/trials",
+            axum::routing::delete(handlers::ai_threshold_delete_unsuccessful_trials),
+        )
+        .route(
+            "/ai/threshold/trials/{id}",
+            axum::routing::delete(handlers::ai_threshold_delete_trial),
+        )
         .route("/ai/threshold/apply", post(handlers::ai_threshold_apply))
         .route(
             "/ai/threshold/rollback",

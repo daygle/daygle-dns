@@ -1674,6 +1674,8 @@ GET  /api/ai/threshold
 POST /api/ai/threshold/evidence {"domains":["example.net"],"threat":false}
 DELETE /api/ai/threshold/evidence/{domain}
 POST /api/ai/threshold/trial
+DELETE /api/ai/threshold/trials/{id}
+DELETE /api/ai/threshold/trials
 POST /api/ai/threshold/apply    {"id": 3}
 POST /api/ai/threshold/rollback {"id": 3}
 GET  /api/ai/signals?domain=x.example
@@ -1818,6 +1820,11 @@ that is not in force is a `409`. Each trial row carries `model`,
 once undone, and `report` (samples, tuning/held-out splits, one row per group:
 established, confirmed threats, corrections, unseen domains, and a `summary`
 sentence).
+`DELETE /api/ai/threshold/trials/{id}` deletes one trial (`204`; `404` for an
+unknown ID). The trial in force is kept, since Undo Threshold restores from it:
+deleting it returns `409` until it is undone. `DELETE /api/ai/threshold/trials`
+deletes every trial that did not pass, apart from the one in force, and returns
+`deleted`. Deleting a trial never changes the threshold or the model.
 
 Every threat row and `/api/ai/explain` also carry `signals`: the scored inputs
 shown on their own - `model`, `feed`, `popular`, `established`, `age`, `name` -

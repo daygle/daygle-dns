@@ -87,6 +87,14 @@ const PATHS: &[(&str, &[Operation])] = &[
         &[("delete", "Remove a verified threshold domain")],
     ),
     ("/ai/threshold/trial", &[("post", "Ai threshold trial")]),
+    (
+        "/ai/threshold/trials",
+        &[("delete", "Delete unsuccessful threshold trials")],
+    ),
+    (
+        "/ai/threshold/trials/{id}",
+        &[("delete", "Delete a threshold trial")],
+    ),
     ("/ai/threshold/apply", &[("post", "Ai threshold apply")]),
     (
         "/ai/threshold/rollback",
@@ -4048,6 +4056,21 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
             "responses": {
                 "204": {"description": "Removed the evidence without applying a threshold."},
                 "404": ai_unavailable
+            }
+        })),
+        ("delete", "/ai/threshold/trials") => Some(json!({
+            "responses": {
+                "200": json!({
+                    "description": "Deleted every trial that did not pass (failed, or too little evidence), apart from the one in force; `deleted` says how many."
+                }),
+                "404": ai_unavailable
+            }
+        })),
+        ("delete", "/ai/threshold/trials/{id}") => Some(json!({
+            "responses": {
+                "204": {"description": "Deleted the trial. Enforcement is unchanged."},
+                "404": {"description": "No such trial, or the AI scanner is off.", "content": { "application/json": { "schema": error } }},
+                "409": {"description": "The trial's threshold is in force: undo it first.", "content": { "application/json": { "schema": error } }}
             }
         })),
         ("post", "/ai/threshold/trial") => Some(json!({

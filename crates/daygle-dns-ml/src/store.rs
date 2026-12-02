@@ -48,7 +48,7 @@ pub use evidence::{
 pub use outcome::{
     Outcome, OutcomeCounts, OUTCOME_WINDOW_SECS, REGISTRY_RECHECK_SECS, SAFE_BROWSING_RECHECK_SECS,
 };
-pub use threshold::{NewThresholdTrial, ThresholdTrial, ThresholdVerifiedDomain};
+pub use threshold::{NewThresholdTrial, ThresholdTrial, ThresholdVerifiedDomain, TrialDeletion};
 
 /// Filters shared by the paginated verdict and threat lists.
 #[derive(Debug, Default)]
