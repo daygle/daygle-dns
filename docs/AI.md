@@ -269,6 +269,14 @@ before it is installed, and again after the restart. If it misses more of
 them than the files it replaces, those files are restored and the update
 fails, reporting both counts.
 
+A bundle file identical to the one installed is left in place, timestamp and
+all. When the AI has retrained a classifier for this network
+(`learned.bin` beside `ai.db`), that model stays in use over the shipped
+`daygle-starter.bin`, however recently an update refreshed it; its next
+retrain learns from the refreshed starter corpus. A model you point
+`ai.model_path` at yourself still wins when it is newer than the retrained
+one.
+
 ## Retraining
 
 With `ai.auto_retrain` on, the scanner periodically rebuilds its model from:

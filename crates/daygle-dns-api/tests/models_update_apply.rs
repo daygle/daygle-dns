@@ -58,6 +58,18 @@ fn models_update_probes_the_same_sample_and_restores_on_regression() {
 
     let old = models.join("daygle-starter.bin");
     fs::write(&old, b"old model").unwrap();
+    // A bundle file identical to the installed one is never rewritten, so
+    // its timestamp is kept (a rewrite made a shipped model look newer than
+    // the model a network retrained, which then stopped being used).
+    let same = models.join("minilm-tokenizer.json");
+    fs::write(&same, b"{\"same\":true}").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    fs::File::options()
+        .write(true)
+        .open(&same)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
     fs::write(
         root.join("daygle-dns.toml"),
         "[api]\nlisten = \"127.0.0.1\"\nport = 5380\n",
@@ -68,9 +80,13 @@ fn models_update_probes_the_same_sample_and_restores_on_regression() {
     let new_model = bundle_dir.join("daygle-starter.bin");
     fs::write(&new_model, b"new model with a regression").unwrap();
     let model_sha = sha256(&new_model);
+    fs::write(bundle_dir.join("minilm-tokenizer.json"), b"{\"same\":true}").unwrap();
+    let same_sha = sha256(&bundle_dir.join("minilm-tokenizer.json"));
     fs::write(
         bundle_dir.join("manifest.json"),
-        format!("{{\"files\":[{{\"name\":\"daygle-starter.bin\",\"sha256\":\"{model_sha}\"}}]}}"),
+        format!(
+            "{{\"files\":[{{\"name\":\"daygle-starter.bin\",\"sha256\":\"{model_sha}\"}},{{\"name\":\"minilm-tokenizer.json\",\"sha256\":\"{same_sha}\"}}]}}"
+        ),
     )
     .unwrap();
     let bundle = staging.join("apply.bin");
@@ -81,6 +97,7 @@ fn models_update_probes_the_same_sample_and_restores_on_regression() {
         .arg(&bundle_dir)
         .arg("manifest.json")
         .arg("daygle-starter.bin")
+        .arg("minilm-tokenizer.json")
         .status()
         .unwrap();
     assert!(status.success(), "tar bundle");
@@ -180,6 +197,15 @@ exit 0
     );
     let log = fs::read_to_string(gui.join("apply.log")).unwrap();
     assert!(log.contains("model probe regressed"), "{log}");
+    assert!(
+        log.contains("model minilm-tokenizer.json unchanged; left in place"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::metadata(&same).unwrap().modified().unwrap(),
+        past,
+        "an unchanged bundle file keeps its timestamp through the install and the restore"
+    );
     let state = fs::read_to_string(gui.join("state.json")).unwrap();
     assert!(state.contains("\"phase\":\"error\""), "{state}");
     assert!(

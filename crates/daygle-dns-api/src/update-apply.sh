@@ -632,6 +632,11 @@ restore_models() {
   restored=0
   for f in $VALID; do
     if [ -f "$PRIV/model-backup/$f" ]; then
+      # A file the run left unchanged is already the backup: keep its
+      # timestamp rather than rewrite the same bytes.
+      if [ "$(file_sha "$PRIV/model-backup/$f")" = "$(file_sha "$MODELS_DIR/$f")" ]; then
+        continue
+      fi
       model_write "$PRIV/model-backup/$f" "$f" || restored=1
       # A successful write is not proof of the old bytes: verify what is now
       # in place against the backup before calling the rollback complete.
@@ -752,6 +757,12 @@ if [ "$KIND" = "models" ]; then
     fi
   done
   for f in $VALID; do
+    # A file already identical to the bundle's is left alone: rewriting it
+    # would only give it a new timestamp, and nothing about it changed.
+    if as_service test -f "$MODELS_DIR/$f" && [ "$(file_sha "$PRIV/model-backup/$f")" = "$(file_sha "$WORK/$f")" ]; then
+      log "model $f unchanged; left in place"
+      continue
+    fi
     if ! model_write "$WORK/$f" "$f" 2>>"$LOG"; then
       FAILED="$FAILED $f"
       break
