@@ -191,7 +191,9 @@ against 2. Off by default; switching it takes effect without a restart.
 * **Its own checks.** A retrain goes live only if, on registrable domains it
   never trained on, it catches no fewer held-out feed names and flags no more
   established and popular sites than the detector in use (2% slack), and
-  flags at most 3% of those ordinary names whatever the detector in use does.
+  flags at most 3% of those ordinary names, or at least a quarter fewer of
+  them than the detector in use (so a detector over the target can be
+  replaced step by step by much better ones, never by one as noisy).
   The ordinary names include up to 1,000 held-out hostnames under popular
   domains, since bare registered names alone do not show how it reads the
   long machine names a network actually looks up.

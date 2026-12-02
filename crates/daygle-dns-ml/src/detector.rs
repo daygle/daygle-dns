@@ -48,6 +48,36 @@ const MAX_FLAGGED_SHARE: f64 = 0.03;
 /// Most held-out hostnames under popular domains a retrain is checked on.
 const MAX_HOSTNAME_PROBE: usize = 1_000;
 
+/// The share of ordinary names a retrain may flag, given how many it
+/// flagged (`flagged`) and the detector in use flagged (`live`) of the
+/// `total` it never trained on. `Ok` carries the note for the record.
+///
+/// Being no worse than the detector in use is not enough on its own: a
+/// noisy detector would let every retrain as noisy as itself through. So a
+/// retrain within [`MAX_FLAGGED_SHARE`] goes live, and so does one that
+/// flags at least a quarter fewer than the detector in use. Without the
+/// second, a detector over the target could never be replaced by a much
+/// better one that is still over it: one network kept a detector that
+/// flagged about a tenth of its traffic because a retrain flagged 4.1%.
+/// Each retrain can then only improve, and the target still applies to
+/// every one that is not a clear improvement.
+fn flag_limit(flagged: usize, live: usize, total: usize) -> std::result::Result<String, String> {
+    let allowed = (total as f64 * MAX_FLAGGED_SHARE).floor() as usize;
+    if flagged <= allowed {
+        return Ok(format!(
+            "it had to wrongly flag no more than {allowed} of those {total} ordinary domains (3%), whatever the detector it replaced did"
+        ));
+    }
+    if flagged * 4 <= live * 3 {
+        return Ok(format!(
+            "it wrongly flagged {flagged} of those {total} ordinary domains, over the 3% target ({allowed}) but at least a quarter fewer than the {live} the detector it replaced flagged"
+        ));
+    }
+    Err(format!(
+        "the new threat detector flagged {flagged} of {total} ordinary names it never trained on, against {live} for the current one: over the 3% target ({allowed}) and not at least a quarter fewer, so the current threat detector was kept"
+    ))
+}
+
 /// What one detector retrain learned from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DetectorStats {
@@ -349,29 +379,19 @@ impl Detector {
         let mut notes = probes.judge(&candidate, &live, &is_threat).map_err(|why| {
             DaygleError::Config(format!("{why}, so the current threat detector was kept"))
         })?;
-        // Being no worse than the detector in use is not enough on its own:
-        // a noisy detector would let every retrain as noisy as itself through.
-        // However the one in use does, a new one may flag only a small share
-        // of the ordinary names it never trained on.
-        let flagged = ordinary
-            .iter()
-            .filter(|domain| is_threat(&candidate.label(domain)))
-            .count();
-        let allowed = (ordinary.len() as f64 * MAX_FLAGGED_SHARE).floor() as usize;
-        if flagged > allowed {
-            return Err(DaygleError::Config(format!(
-                "the new threat detector flagged {flagged} of {} ordinary names it never trained on (at most {allowed} allowed), so the current threat detector was kept",
-                ordinary.len()
-            )));
-        }
+        let count = |model: &Predictor| {
+            ordinary
+                .iter()
+                .filter(|domain| is_threat(&model.label(domain)))
+                .count()
+        };
+        let note = flag_limit(count(&candidate), count(&live), ordinary.len())
+            .map_err(DaygleError::Config)?;
         notes.insert(
             0,
             format!("{:.0}% of training data reproduced", train_accuracy * 100.0),
         );
-        notes.push(format!(
-            "it had to wrongly flag no more than {allowed} of those {} ordinary domains (3%), whatever the detector it replaced did",
-            ordinary.len()
-        ));
+        notes.push(note);
         Ok(notes)
     }
 
@@ -472,4 +492,35 @@ fn training_digest(pairs: &[(String, String)]) -> String {
         hash.update(b"\n");
     }
     crate::candidate::hex(&hash.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flag_limit;
+
+    #[test]
+    fn a_retrain_within_the_target_goes_live() {
+        assert!(flag_limit(34, 0, 1_160).is_ok());
+    }
+
+    /// Over the target but far better than the detector in use: it goes
+    /// live, so a noisy detector can be replaced step by step.
+    #[test]
+    fn a_clear_improvement_goes_live_over_the_target() {
+        let note = flag_limit(48, 112, 1_160).unwrap();
+        assert!(
+            note.contains("at least a quarter fewer than the 112"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn over_the_target_without_a_clear_improvement_is_kept_out() {
+        let why = flag_limit(48, 60, 1_160).unwrap_err();
+        assert!(why.contains("48 of 1160"), "{why}");
+        assert!(why.contains("against 60 for the current one"), "{why}");
+        // As noisy as the detector in use: never.
+        assert!(flag_limit(48, 48, 1_160).is_err());
+        assert!(flag_limit(48, 0, 1_160).is_err());
+    }
 }
