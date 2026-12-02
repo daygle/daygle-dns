@@ -177,7 +177,7 @@ pub(crate) fn binary_outcomes(
     // platform is its own registered domain and never popular, so anyone's
     // site there stays out. Feed listings below still win.
     if !evaluate {
-        for domain in popular_hostnames(store, intel, false)? {
+        for domain in popular_hostnames(store, settings, intel, false)? {
             outcomes
                 .entry(domain)
                 .or_insert((false, LabelSource::Popular));
@@ -251,9 +251,11 @@ pub(crate) fn binary_outcomes(
 /// [`BINARY_POPULAR_HOSTNAMES`].
 pub(crate) fn popular_hostnames(
     store: &AiStore,
+    settings: &AiSettings,
     intel: &crate::intel::IntelIndex,
     evaluate: bool,
 ) -> Result<Vec<String>> {
+    let marked = marked_threats(store, settings)?;
     Ok(store
         .seen_domains(u32::MAX)?
         .into_iter()
@@ -263,9 +265,31 @@ pub(crate) fn popular_hostnames(
                 && intel.is_popular(domain)
                 && crate::assessment::registrable(domain) != *domain
                 && intel.label_for(domain).is_none()
+                && !marked.contains(domain)
         })
         .take(BINARY_POPULAR_HOSTNAMES)
         .collect())
+}
+
+/// Names the operator marked as threats: a reviewed page discovery, or a
+/// category correction to a threat label. Never ordinary, whatever popular
+/// domain they sit under.
+fn marked_threats(store: &AiStore, settings: &AiSettings) -> Result<HashSet<String>> {
+    // Through the end of this second: a mark made just now counts.
+    let now = chrono::Utc::now().timestamp() + 1;
+    let mut marked: HashSet<String> = store
+        .reviewed_page_discovery_labels(now)?
+        .into_keys()
+        .collect();
+    for row in store.corrections_between(0, now)? {
+        if row.action == "category"
+            && (row.category == crate::backend::BINARY_THREAT_LABEL
+                || is_threat_label(settings, &row.category))
+        {
+            marked.insert(row.domain.trim().trim_matches('.').to_ascii_lowercase());
+        }
+    }
+    Ok(marked)
 }
 
 /// Most hostnames under popular domains a binary retrain learns as ordinary,
@@ -1390,11 +1414,20 @@ mod tests {
             seen.push((extra.to_string(), vec!["10.0.0.1".to_string()]));
         }
         store.record_sightings(&seen).unwrap();
+        // A hostname the operator marked as a threat is never ordinary.
+        store
+            .set_category_override("ipv4-c7-syd.cdn.popular-007.example", "phishing")
+            .unwrap();
 
-        let training = popular_hostnames(&store, &index, false).unwrap();
-        let held_out = popular_hostnames(&store, &index, true).unwrap();
+        let settings = AiSettings::default();
+        let training = popular_hostnames(&store, &settings, &index, false).unwrap();
+        let held_out = popular_hostnames(&store, &settings, &index, true).unwrap();
         assert!(!training.is_empty() && !held_out.is_empty());
-        assert_eq!(training.len() + held_out.len(), 400);
+        assert_eq!(training.len() + held_out.len(), 399);
+        assert!(!training
+            .iter()
+            .chain(&held_out)
+            .any(|name| name == "ipv4-c7-syd.cdn.popular-007.example"));
         for name in training.iter().chain(&held_out) {
             assert!(name.starts_with("ipv4-c"), "{name}");
         }
@@ -1406,7 +1439,6 @@ mod tests {
         };
         assert!(roots(&training).is_disjoint(&roots(&held_out)));
 
-        let settings = AiSettings::default();
         let now = chrono::Utc::now().timestamp();
         let outcomes = binary_outcomes(&store, &settings, &index, false, now).unwrap();
         for name in &training {
