@@ -236,6 +236,9 @@ table.stacked-rows:not(.is-stacked) td.col-value { min-width: 170px; }
 .spread > *, .row > * { min-inline-size: 0; }
 .pill {
   display: inline-block;
+  /* A pill is a one- or two-word label: never break it across lines (a
+     narrow table column split "Disputed" into "Dispute/d"). */
+  white-space: nowrap;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 0.75rem;
