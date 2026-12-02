@@ -45,6 +45,8 @@ const MIN_HELD_OUT: usize = 10;
 /// The largest share of ordinary names it never trained on (this network's
 /// established domains and popular sites) a retrained detector may flag.
 const MAX_FLAGGED_SHARE: f64 = 0.03;
+/// Most held-out hostnames under popular domains a retrain is checked on.
+const MAX_HOSTNAME_PROBE: usize = 1_000;
 
 /// What one detector retrain learned from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -294,8 +296,21 @@ impl Detector {
             .collect();
         let trained: std::collections::HashSet<&str> =
             pairs.iter().map(|(_, domain)| domain.as_str()).collect();
-        for domain in self.evidence.established_sample() {
-            if !trained.contains(domain.as_str()) && !ordinary.contains(&domain) {
+        // The held-out hostnames under popular domains: the long machine
+        // names a network actually looks up, which bare registered names
+        // alone would not check.
+        let held_out_hostnames =
+            learn::popular_hostnames(&self.store, &self.evidence.intel(), true)?
+                .into_iter()
+                .take(MAX_HOSTNAME_PROBE);
+        let mut seen: std::collections::HashSet<String> = ordinary.iter().cloned().collect();
+        for domain in self
+            .evidence
+            .established_sample()
+            .into_iter()
+            .chain(held_out_hostnames)
+        {
+            if !trained.contains(domain.as_str()) && seen.insert(domain.clone()) {
                 ordinary.push(domain);
             }
         }

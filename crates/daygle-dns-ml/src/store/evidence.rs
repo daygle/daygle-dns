@@ -1035,6 +1035,27 @@ impl AiStore {
         Ok(out)
     }
 
+    /// Every name this network looked up that is still on record, most
+    /// widely used first (more clients, then more days), at most `limit`.
+    pub fn seen_domains(&self, limit: u32) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT domain, clients FROM ai_seen ORDER BY days DESC, domain")?;
+        let mut rows: Vec<(String, usize)> = stmt
+            .query_map([], |row| {
+                let clients: String = row.get(1)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    clients.split(',').filter(|c| !c.is_empty()).count(),
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        // Stable: days, then name, break ties among equal client counts.
+        rows.sort_by_key(|row| std::cmp::Reverse(row.1));
+        rows.truncate(limit as usize);
+        Ok(rows.into_iter().map(|(domain, _)| domain).collect())
+    }
+
     /// Forget sighting histories and page texts past their retention.
     pub fn prune_evidence(&self) -> Result<()> {
         let conn = self.lock()?;

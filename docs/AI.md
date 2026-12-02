@@ -180,8 +180,11 @@ against 2. Off by default; switching it takes effect without a restart.
 * **Its own retraining.** With `ai.auto_retrain` on, it retrains every
   `ai.retrain_interval_secs` from the same independent outcomes as the
   binary name model above: feed names, four popular sites per feed name,
-  this network's established domains, directly corroborated page findings
-  and your marks. It keeps its own file,
+  this network's established domains, the hostnames this network looks up
+  under popular registered domains (up to 4,000, e.g.
+  `ipv4-c106-syd002-ix.1.oca.nflxvideo.net`; never a customer name on a
+  shared hosting platform), directly corroborated page findings and your
+  marks. It keeps its own file,
   `learned-detector.bin` beside `ai.db`, with the one it replaced kept as
   `learned-detector.prev.bin`. The category model's retraining, trials and
   candidate versions are unaffected.
@@ -189,6 +192,9 @@ against 2. Off by default; switching it takes effect without a restart.
   never trained on, it catches no fewer held-out feed names and flags no more
   established and popular sites than the detector in use (2% slack), and
   flags at most 3% of those ordinary names whatever the detector in use does.
+  The ordinary names include up to 1,000 held-out hostnames under popular
+  domains, since bare registered names alone do not show how it reads the
+  long machine names a network actually looks up.
   A retrain with nothing new to learn is skipped.
 * **Shared hosting platforms.** A name under a Public Suffix List private
   suffix (`blob.core.windows.net`, `workers.dev`, `firebaseapp.com`) is a
