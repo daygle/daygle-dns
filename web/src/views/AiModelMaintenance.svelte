@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
-  import { duration, sentence, titleCase } from '../aiLabels.js';
+  import { duration, retrainDeclined, sentence, titleCase } from '../aiLabels.js';
 
   // Retraining, trials and rollbacks: what the AI learns from, and how a new
   // model replaces the current one without breaking anything.
@@ -146,7 +146,8 @@
       notice = `Retrained from ${fmt(result.examples)} examples. The new model is in use now.`;
       await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      notice = retrainDeclined(e, 'model');
+      if (!notice) error = formatApiError(e);
     } finally {
       retraining = false;
     }
@@ -161,7 +162,8 @@
       notice = result?.message || 'The threat detector retrained.';
       await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      notice = retrainDeclined(e, 'threat detector');
+      if (!notice) error = formatApiError(e);
     } finally {
       detectorRetraining = false;
     }

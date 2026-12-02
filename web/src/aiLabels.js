@@ -153,3 +153,16 @@ export function stampTime(value, format) {
   const ms = Date.parse(value);
   return Number.isNaN(ms) || ms <= 0 ? '-' : format(ms);
 }
+
+// A retrain the server declined (nothing new to learn from, or the new model
+// failed its checks) is an outcome, not a fault: the server answers 400 with
+// "Configuration error: <why>". Returns the note to show instead, or null for
+// any other error.
+export function retrainDeclined(e, kept) {
+  const prefix = 'Configuration error: ';
+  const message = String(e?.message || '');
+  if (e?.status !== 400 || !message.startsWith(prefix)) return null;
+  const why = message.slice(prefix.length).trim().replace(/\.$/, '');
+  if (!why) return null;
+  return `Not retrained: ${why}. The current ${kept} stays in use.`;
+}
