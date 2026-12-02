@@ -925,6 +925,17 @@ impl AiEngine {
         status
     }
 
+    /// The identity of the model whose threat scores the gate compares: the
+    /// classifier's digest, joined by the detector's while the detector runs.
+    /// Threshold trials are measured on threat scores, so they are recorded
+    /// against this, not against the classifier alone.
+    pub fn scoring_model(&self) -> String {
+        classifier_identity(
+            &self.shared.model.load_full(),
+            &self.threat_model.load_full(),
+        )
+    }
+
     /// Whether the threat channel runs the binary threat detector now.
     pub fn detector_active(&self) -> bool {
         self.threat_model.load().as_str() != self.shared.model.load().as_str()
@@ -1131,7 +1142,7 @@ impl AiEngine {
     /// applied only when the operator says so.
     pub fn run_threshold_trial(&self) -> Result<store::ThresholdTrial> {
         let settings = self.settings.load_full();
-        let model = threshold::model_version(&self.live_model_path());
+        let model = self.scoring_model();
         let scoring = self.threshold_scoring_context(&settings);
         let verified = self.store.threshold_verified_domains()?;
         let samples = self.threshold_samples(&settings, &verified, true)?;
@@ -1141,7 +1152,7 @@ impl AiEngine {
             settings.block_threshold,
             settings.confidence_floor,
         );
-        if model != threshold::model_version(&self.live_model_path())
+        if model != self.scoring_model()
             || scoring != self.threshold_scoring_context(&self.settings.load_full())
         {
             return Err(DaygleError::Config(
@@ -1433,6 +1444,21 @@ impl AiEngine {
         backend::is_binary_backend(&self.threat_backend_name())
     }
 
+    /// The labels treated as threats right now: the settings' list, plus
+    /// `binary-threat` while a binary model detects threats.
+    pub fn effective_threat_labels(&self) -> Vec<String> {
+        let mut labels = self.settings.load().threat_labels();
+        let binary = backend::BINARY_THREAT_LABEL;
+        if self.binary_name_model_active()
+            && self.automatic_threat_label_role(binary)
+                == daygle_dns_core::config::LabelRole::Threat
+            && !labels.iter().any(|label| label == binary)
+        {
+            labels.push(binary.to_string());
+        }
+        labels
+    }
+
     pub fn automatic_threat_label_role(
         &self,
         category: &str,
@@ -1588,11 +1614,26 @@ impl AiEngine {
 
     /// The calibration map in force, the recorded candidates and the note
     /// that an uncalibrated confidence is not a real-world probability.
+    /// Calibration maps are tied to the classifier's threat scores, and the
+    /// scanner applies none while the binary threat detector scores threats.
+    fn refuse_calibration_for_detector(&self) -> Result<()> {
+        if self.detector_active() {
+            return Err(DaygleError::Config(
+                "calibration is not available while the binary threat detector finds threats: a map is fitted to the category model's threat scores".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn calibration_status(&self) -> Result<serde_json::Value> {
         let active = self.store.active_calibration()?;
         let records = self.store.calibrations(50)?;
+        let detector = self.detector_active();
         Ok(serde_json::json!({
             "live_model": threshold::model_version(&self.live_model_path()),
+            // Maps are fitted to the classifier's threat scores; while the
+            // binary threat detector scores threats none applies.
+            "detector_active": detector,
             "active": active.as_ref().map(calibration_json),
             "calibration_active": active.is_some(),
             "candidates": records
@@ -1615,6 +1656,7 @@ impl AiEngine {
     /// held-out split. It is recorded only when it is no worse than the map in
     /// force, and never activated: applying is a separate operator step.
     pub fn fit_calibration(&self) -> Result<serde_json::Value> {
+        self.refuse_calibration_for_detector()?;
         let settings = self.settings.load_full();
         let index = self.intel.index();
         let samples =
@@ -1679,6 +1721,7 @@ impl AiEngine {
     /// Put a recorded calibration map in force. A map that scores worse than
     /// the one in force on its held-out report is refused.
     pub fn apply_calibration(&self, version: &str) -> Result<serde_json::Value> {
+        self.refuse_calibration_for_detector()?;
         let records = self.store.calibrations(200)?;
         let record = records
             .into_iter()

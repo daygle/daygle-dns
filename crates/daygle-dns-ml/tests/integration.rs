@@ -6982,6 +6982,16 @@ fn the_binary_threat_detector_runs_beside_the_category_model_and_retrains_on_its
     let detector_digest = recheck_digest(&ai);
     assert!(detector_digest.contains("+detector:"), "{detector_digest}");
     assert_ne!(detector_digest, starter_digest);
+    // Threshold trials are measured on the detector's threat scores, the
+    // Binary Threat label counts as a threat, and no calibration map is fitted
+    // or applied while the detector scores threats.
+    assert!(ai.scoring_model().contains("+detector:"));
+    assert!(ai
+        .effective_threat_labels()
+        .contains(&daygle_dns_ml::backend::BINARY_THREAT_LABEL.to_string()));
+    assert_eq!(ai.calibration_status().unwrap()["detector_active"], true);
+    let refused = ai.fit_calibration().unwrap_err().to_string();
+    assert!(refused.contains("binary threat detector"), "{refused}");
     // Nothing new to learn: the next retrain is skipped.
     let again = ai.retrain_detector().unwrap_err().to_string();
     assert!(again.contains("no new independent outcomes"), "{again}");
@@ -6992,6 +7002,8 @@ fn the_binary_threat_detector_runs_beside_the_category_model_and_retrains_on_its
     assert!(!ai.binary_name_model_active());
     assert_eq!(ai.maintained_status()["detector"]["active"], false);
     assert!(!recheck_digest(&ai).contains("+detector:"));
+    assert!(!ai.scoring_model().contains("+detector:"));
+    assert_eq!(ai.calibration_status().unwrap()["detector_active"], false);
     // On again: the retrained detector, not the starter.
     config.binary_threat_detector = true;
     assert!(!ai.apply_settings(&config));

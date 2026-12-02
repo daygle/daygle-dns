@@ -154,6 +154,19 @@ pub(crate) fn binary_outcomes(
             }
         }
     }
+    // This network's own established domains train as ordinary too. Popular
+    // sites are registered names, and a model taught only those read the
+    // long machine names of the services a network relies on (OneDrive's
+    // `onedriveclucproddm20030.blob.core.windows.net`, CDN and API hosts)
+    // like the random-looking names on threat feeds. The stable partition
+    // below keeps half of them out of training for the checks.
+    if !evaluate {
+        for domain in store.established_domains(BINARY_ESTABLISHED_TRAINING)? {
+            if intel.label_for(&domain).is_none() {
+                outcomes.insert(domain, (false, LabelSource::Established));
+            }
+        }
+    }
     for (_, domain) in training.into_iter().chain(probe) {
         outcomes.insert(domain, (true, LabelSource::FeedListing));
     }
@@ -218,6 +231,10 @@ pub(crate) fn binary_outcomes(
 /// Popular sites a binary retrain learns as benign per feed name it learns
 /// as a threat (see [`binary_outcomes`]).
 pub const BINARY_BENIGN_PER_FEED: usize = 4;
+
+/// Most of this network's established domains a binary retrain learns as
+/// ordinary (see [`binary_outcomes`]).
+pub const BINARY_ESTABLISHED_TRAINING: u32 = 4_000;
 
 pub(crate) fn prepare_binary_starter(path: &Path) -> Result<()> {
     if is_binary_model(path) {

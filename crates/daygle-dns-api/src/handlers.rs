@@ -1668,6 +1668,10 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // Families forced off, and the resulting set the threat channel uses.
         "auto_block_removals": settings.auto_block_removals,
         "threat_labels": settings.threat_labels(),
+        // What actually counts as a threat now, for display: the list above
+        // plus `binary-threat` while a binary model detects threats. Not an
+        // editable list.
+        "active_threat_labels": ai.effective_threat_labels(),
         // The configured model (empty: the built-in rules).
         "model_path": settings.model_path,
         // Self-maintained model: automatic retraining and what the last run
@@ -1924,17 +1928,7 @@ pub async fn ai_threats(
     let (page, per_page, page_bounds) = list_bounds(csv, query.page, query.per_page);
     // The list shows the labels treated as threats right now, read from the
     // live settings: the operator's edit applies to the list immediately.
-    let settings = ai.settings.load_full();
-    let mut labels = settings.threat_labels();
-    let binary_label = daygle_dns_ml::backend::BINARY_THREAT_LABEL;
-    if ai.binary_name_model_active()
-        && ai.automatic_threat_label_role(binary_label)
-            == daygle_dns_core::config::LabelRole::Threat
-        && !labels.iter().any(|label| label == binary_label)
-    {
-        labels.push(binary_label.to_string());
-    }
-    let threat_labels = Some(labels);
+    let threat_labels = Some(ai.effective_threat_labels());
     let listed = run_blocking({
         let ai = ai.clone();
         move || {
@@ -2824,7 +2818,7 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
         "fpr_target": settings.threshold_fpr_target,
         // The live model's identity: a candidate is only meaningful next to
         // the model it was measured on.
-        "model": daygle_dns_ml::threshold::model_version(&ai.live_model_path()),
+        "model": ai.scoring_model(),
         "in_force": in_force.as_ref().map(threshold_trial_json),
         "trials": trials.iter().map(threshold_trial_json).collect::<Vec<_>>(),
         "readiness": readiness,
@@ -3153,7 +3147,7 @@ pub async fn ai_threshold_apply(
         );
     }
     // A retrain can replace the model between measurement and application.
-    let applied_model = daygle_dns_ml::threshold::model_version(&ai.live_model_path());
+    let applied_model = ai.scoring_model();
     if applied_model != trial.model || applied_model.starts_with("unreadable:") {
         return error_response(
             StatusCode::CONFLICT,
@@ -3259,7 +3253,7 @@ pub async fn ai_threshold_rollback(
     // is reported so an operator can see whether the candidate that is being
     // undone is still the model that ran it, or whether a retrain has since
     // replaced it.
-    let live_model = daygle_dns_ml::threshold::model_version(&ai.live_model_path());
+    let live_model = ai.scoring_model();
     let model_note = if applied_model.is_empty() {
         "the model is unchanged (the model live at apply time was not recorded for this trial)"
             .to_string()
