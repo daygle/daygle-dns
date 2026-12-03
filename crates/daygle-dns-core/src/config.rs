@@ -1584,6 +1584,12 @@ pub struct AiSettings {
     /// Kept separate from `confidence_floor` so a floor tightened for threat
     /// precision does not also blank out ordinary categorizations.
     pub category_confidence_floor: f32,
+    /// How confident a content label must be before a filtering group's
+    /// category block acts on it. Labels between `category_confidence_floor`
+    /// and this are still recorded and shown, but block nothing: a 20% guess
+    /// is a fair label on screen and no reason to cut off a camera or a
+    /// streaming server. A label the operator set by hand always counts.
+    pub category_block_floor: f32,
     /// Freshness window for ordinary content-category verdicts, in seconds.
     pub category_ttl_secs: u64,
     /// Freshness window for threat verdicts, in seconds (re-scanned when expired).
@@ -1721,6 +1727,7 @@ impl Default for AiSettings {
             authority: AuthoritySettings::default(),
             confidence_floor: 0.2,
             category_confidence_floor: 0.2,
+            category_block_floor: 0.6,
             category_ttl_secs: 90 * 86400,
             threat_ttl_secs: 14 * 86400,
             verifier_model_path: String::new(),
@@ -2910,6 +2917,8 @@ pub struct AiUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category_confidence_floor: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_block_floor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_model_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier_reference_path: Option<String>,
@@ -2984,6 +2993,7 @@ impl AiUpdate {
             category_ttl_secs: Some(settings.category_ttl_secs),
             threat_ttl_secs: Some(settings.threat_ttl_secs),
             category_confidence_floor: Some(settings.category_confidence_floor),
+            category_block_floor: Some(settings.category_block_floor),
             verifier_model_path: Some(settings.verifier_model_path.clone()),
             verifier_reference_path: Some(settings.verifier_reference_path.clone()),
             verifier_threshold: Some(settings.verifier_threshold),
@@ -3081,6 +3091,9 @@ impl AiUpdate {
         }
         if let Some(v) = self.category_confidence_floor {
             ai.category_confidence_floor = v;
+        }
+        if let Some(v) = self.category_block_floor {
+            ai.category_block_floor = v;
         }
         if let Some(v) = self.category_ttl_secs {
             ai.category_ttl_secs = v;
@@ -4724,6 +4737,11 @@ impl DaygleConfig {
         if !(0.0..=1.0).contains(&ai.category_confidence_floor) {
             return Err(DaygleError::Config(
                 "ai.category_confidence_floor must be in 0.0..=1.0".to_string(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&ai.category_block_floor) {
+            return Err(DaygleError::Config(
+                "ai.category_block_floor must be in 0.0..=1.0".to_string(),
             ));
         }
         if ai.category_ttl_secs < 60 {
@@ -6686,6 +6704,7 @@ mod tests {
         ai.category_ttl_secs += 1;
         ai.threat_ttl_secs += 1;
         ai.category_confidence_floor = 0.33;
+        ai.category_block_floor = 0.77;
         ai.verifier_model_path = s("/srv/verifier.onnx");
         ai.verifier_reference_path = s("/srv/centroids.json");
         ai.verifier_threshold = 0.44;

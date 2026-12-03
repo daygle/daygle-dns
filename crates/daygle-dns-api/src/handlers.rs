@@ -1631,6 +1631,9 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // `category_confidence_floor`.
         "confidence_floor": settings.confidence_floor,
         "category_confidence_floor": settings.category_confidence_floor,
+        // How confident a label must be before a group's category block acts
+        // on it.
+        "category_block_floor": settings.category_block_floor,
         "category_ttl_secs": settings.category_ttl_secs,
         "threat_ttl_secs": settings.threat_ttl_secs,
         "block_threshold": settings.block_threshold,

@@ -54,7 +54,11 @@ and verdict TTL.
 - **Categorization** labels sites (news, shopping, adult, ...). It never
   blocks. The **AI → Classifications** tab lists these, and you can relabel
   any of them. Blocking an ordinary category (gambling, ads, ...) is a
-  setting on a filtering group, not a scanner decision.
+  setting on a filtering group, not a scanner decision. A group's category
+  block acts only on labels at least `ai.category_block_floor` confident
+  (default 0.6) and on labels you set by hand. Weaker labels are still
+  recorded and shown (down to `ai.category_confidence_floor`, 0.2) but block
+  nothing, so a 20% guess that a video server is "adult" cannot cut it off.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.
@@ -457,6 +461,10 @@ Scheduled shadow trials also record a hostname-and-network replay report
 under the last training result when the candidate passes the existing
 shadow checks. It uses explicit reviews filed during the trial and fits a
 candidate calibration and threshold when enough independent labels exist.
+When too few reviews were filed (a refit needs 60), the candidate is not
+rejected: it has already passed the automatic checks, so it goes live under
+the calibration and threshold in force, is watched like any other promotion,
+and retraining carries on without a pause.
 The report is diagnostic. Later page and LLM changes are outside this replay,
 and it does not publish a calibration map or threshold.
 

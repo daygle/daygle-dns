@@ -3563,6 +3563,55 @@ fn threat_labels_reach_the_category_snapshot_on_threat_terms_only() {
     );
 }
 
+/// A weak content label is recorded but blocks nothing: a group blocking
+/// "adult" cut off Netflix's video servers and a camera's live view on 20%
+/// guesses. At `category_block_floor` it counts, and the operator's own
+/// label counts whatever the model's confidence.
+#[test]
+fn weak_content_labels_do_not_reach_the_category_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let ai = engine(&dir, settings(AiMode::Train));
+    let save = |domain: &str, confidence| {
+        ai.store.observe(domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                "adult",
+                "info",
+                "classified",
+                confidence,
+                "fasttext",
+                "categorizer said adult",
+                3600,
+            )
+            .unwrap();
+    };
+    save("ipv4-c068-syd002-ix.1.oca.video.example", 0.21);
+    save("camera-p2p.example", 0.59);
+    save("adult.example", 0.6);
+    ai.refresh_snapshot_now();
+
+    let categories = ai.category_snapshot().load();
+    assert!(!categories.contains_key("ipv4-c068-syd002-ix.1.oca.video.example"));
+    assert!(!categories.contains_key("camera-p2p.example"));
+    assert_eq!(
+        categories.get("adult.example").map(|c| c.category.as_str()),
+        Some("adult"),
+        "a label at the block floor counts"
+    );
+    drop(categories);
+
+    ai.set_category_override("camera-p2p.example", "adult")
+        .unwrap();
+    assert!(
+        ai.category_snapshot()
+            .load()
+            .contains_key("camera-p2p.example"),
+        "the operator's own label stands"
+    );
+}
+
 /// An operator relabel wins over the model, survives re-classification and is
 /// what the console and category blocking see.
 #[test]
@@ -3782,10 +3831,12 @@ fn seed_content_verdicts(ai: &AiEngine, range: std::ops::Range<usize>) {
 }
 
 /// A scheduled retrain builds a candidate that runs in the shadow of the
-/// live model: nothing changes until its trial ends. Without a passed replay
-/// of the held-out evidence the incumbent stays in force.
+/// live model: nothing changes until its trial ends. With too few reviews
+/// to refit the scoring, the candidate goes live on the automatic checks it
+/// passed, under the calibration and threshold already in force, and
+/// retraining is not paused.
 #[test]
-fn a_scheduled_retrain_needs_a_passed_replay_to_promote() {
+fn a_scheduled_retrain_without_reviews_promotes_under_the_current_scoring() {
     let _train = training_guard();
     let dir = TempDir::new().unwrap();
     let ai = engine(
@@ -3835,23 +3886,21 @@ fn a_scheduled_retrain_needs_a_passed_replay_to_promote() {
         trial
             .last_outcome
             .as_deref()
-            .is_some_and(|o| o.starts_with("rejected")),
-        "no reviewed held-out evidence means no promotion: {trial:?}"
+            .is_some_and(|o| o.starts_with("promoted") && o.contains("too few reviews")),
+        "too few reviews promotes on the automatic checks: {trial:?}"
     );
-    assert!(
-        !learned_active(&ai),
-        "the incumbent stays in force when the replay does not validate"
-    );
+    assert!(trial.retry_after.is_none(), "retraining is not paused");
+    assert!(learned_active(&ai), "the candidate is the live model now");
     assert_eq!(
-        ai.content_backend_name(),
-        "fasttext",
-        "the configured model is still the one answering"
+        ai.settings.load().block_threshold,
+        0.5,
+        "the threshold in force stays"
     );
     assert_eq!(trial.history.len(), 1, "the trial is in the history");
     assert_eq!(
-        ai.maintained_status()["trial"]["shadow_scoring"]["passed"],
-        false,
-        "the rejected trial keeps the replay's diagnostic result"
+        ai.maintained_status()["trial"]["shadow_scoring"]["insufficient_reviews"],
+        true,
+        "the trial keeps the replay's diagnostic result"
     );
 }
 

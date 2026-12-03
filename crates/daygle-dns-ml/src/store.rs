@@ -1145,15 +1145,20 @@ impl AiStore {
     /// Fresh, classified *content-channel* verdicts: the domains that carry a
     /// category the console can show and a group can block. The scanner
     /// narrows these to non-exempt domains and applies operator relabels.
-    pub fn fresh_categories(&self, now_epoch: i64) -> Result<Vec<(String, String, i64)>> {
+    /// Verdicts below `min_confidence` are left out.
+    pub fn fresh_categories(
+        &self,
+        now_epoch: i64,
+        min_confidence: f32,
+    ) -> Result<Vec<(String, String, i64)>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT domain, category, expires_at FROM ai_verdicts
              WHERE channel = 'content' AND status = 'classified'
-               AND category != '' AND expires_at > ?1",
+               AND category != '' AND expires_at > ?1 AND confidence >= ?2",
         )?;
         let collected = stmt
-            .query_map(params![now_epoch], |r| {
+            .query_map(params![now_epoch, f64::from(min_confidence)], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

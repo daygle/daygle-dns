@@ -743,6 +743,10 @@ authority = { enabled = true, feed_stage = "enforce", model_stage = "enforce", o
 block_threshold = 0.99
 confidence_floor = 0.2
 category_confidence_floor = 0.2
+# A filtering group's category block acts only on labels at least this
+# confident (labels you set by hand always count). Weaker labels are still
+# recorded and shown, so a 20% guess cannot cut off a camera or a video server.
+category_block_floor = 0.6
 category_ttl_secs = 7776000
 threat_ttl_secs = 1209600
 # Verifier: threat-channel verdicts are re-checked against a bundled MiniLM

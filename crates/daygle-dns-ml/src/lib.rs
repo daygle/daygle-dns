@@ -654,6 +654,11 @@ impl AiEngine {
                         "reason": if binary { "insufficient independent held-out binary outcomes" }
                             else { "insufficient explicit reviews during the shadow trial" },
                         "reviews": reviewed.len(),
+                        // A classifier short of reviews is still promoted on
+                        // the automatic checks it passed, under the scoring
+                        // in force (see `conclude_trial`). A binary candidate
+                        // short of held-out outcomes has no such fallback.
+                        "insufficient_reviews": !binary,
                     }));
                 }
                 let frozen = Arc::new(ArcSwap::from_pointee(settings.clone()));
