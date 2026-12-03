@@ -117,7 +117,9 @@ the first that answers ends it.
      `NoData` → an empty answer (the AAAA filter).
    - **Filtering groups** (`advanced.rs`): per-client-group allow/block
      rules, blocked services and categories, and the security and privacy
-     protections.
+     protections. Each group's sections are first folded with the Default
+     group's settings (`defaults.rs`: use, add to or override), and the
+     Default group itself is compiled last, covering every client.
    - **Response policy zones**: client-IP and QNAME triggers, in zone order.
      An allowlisted name is exempt.
    - **Safe Search** and YouTube Restricted Mode: a search engine's name is

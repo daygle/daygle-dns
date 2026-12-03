@@ -742,6 +742,7 @@ mod tests {
                     blocked_tlds: vec![],
                     block_local_addresses: false,
                     limit_payloads: false,
+                    sections: None,
                 })
                 .unwrap()
         };

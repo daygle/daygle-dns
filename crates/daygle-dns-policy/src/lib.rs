@@ -20,6 +20,7 @@ pub mod advanced;
 mod blocklist;
 mod blocklist_source;
 pub mod cname_trackers;
+pub mod defaults;
 pub mod detect;
 mod engine;
 pub mod feeds;

@@ -17,7 +17,9 @@ use crate::model::{
     Zone, ZoneInput,
 };
 use crate::validate_name;
-use daygle_dns_core::blocking::{BlockingGroup, BlockingGroupInput};
+use daygle_dns_core::blocking::{
+    BlockingGroup, BlockingGroupInput, DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME,
+};
 use daygle_dns_core::config::{AiMode, DisplaySettings, Role};
 use daygle_dns_core::error::{DaygleError, Result};
 
@@ -248,7 +250,8 @@ CREATE TABLE IF NOT EXISTS blocking_groups (
     blocked_security TEXT NOT NULL DEFAULT '[]',
     blocked_tlds TEXT NOT NULL DEFAULT '[]',
     block_local_addresses INTEGER NOT NULL DEFAULT 0,
-    limit_payloads INTEGER NOT NULL DEFAULT 0
+    limit_payloads INTEGER NOT NULL DEFAULT 0,
+    sections    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS console_users (
@@ -753,7 +756,8 @@ impl ZoneStore {
     pub fn list_blocking_groups(&self) -> Result<Vec<BlockingGroup>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups ORDER BY position, name"
+            "SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups
+             ORDER BY id = '{DEFAULT_GROUP_ID}', position, name"
         ))?;
         let rows = stmt.query_map([], row_to_blocking_group)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -777,13 +781,45 @@ impl ZoneStore {
     /// it), else the one with the same name. Names are unique ignoring
     /// (ASCII) case, as the console and the explanations tell groups apart
     /// by name.
+    ///
+    /// The Default group (id [`DEFAULT_GROUP_ID`]) is created by its first
+    /// save. It is always named [`DEFAULT_GROUP_NAME`], enabled, for every
+    /// client and unscheduled, and follows no other group; no other group
+    /// may take its name.
     pub fn upsert_blocking_group(&self, input: &BlockingGroupInput) -> Result<BlockingGroup> {
+        let is_default = input.id.as_deref() == Some(DEFAULT_GROUP_ID);
+        let sanitized;
+        let input = if is_default {
+            sanitized = BlockingGroupInput {
+                name: DEFAULT_GROUP_NAME.to_string(),
+                enabled: true,
+                clients: Vec::new(),
+                schedule: Vec::new(),
+                sections: None,
+                ..input.clone()
+            };
+            &sanitized
+        } else {
+            input
+        };
         let name = input.name.trim().to_string();
         if name.is_empty() {
             return Err(DaygleError::InvalidRecord(
                 "filtering group name is empty".to_string(),
             ));
         }
+        if !is_default && name.eq_ignore_ascii_case(DEFAULT_GROUP_NAME) {
+            return Err(DaygleError::InvalidRecord(format!(
+                "the name '{DEFAULT_GROUP_NAME}' is reserved for the default settings: choose another name"
+            )));
+        }
+        let sections = match &input.sections {
+            Some(map) => Some(
+                serde_json::to_string(map)
+                    .map_err(|e| DaygleError::Database(format!("encode sections: {e}")))?,
+            ),
+            None => None,
+        };
         let clients = encode_json(&input.clients, "clients")?;
         let allow = encode_json(&input.allow, "allow")?;
         let block = encode_json(&input.block, "block")?;
@@ -801,6 +837,25 @@ impl ZoneStore {
         // Both branches below stamp the wall-clock time of this create/edit.
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
+        if is_default && !conn_exists_default(&conn)? {
+            // Created on first save, at the end of the order (the order is
+            // not used for it: it is always evaluated last).
+            let taken: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM blocking_groups WHERE name = ?1 COLLATE NOCASE)",
+                [DEFAULT_GROUP_NAME],
+                |r| r.get(0),
+            )?;
+            if taken {
+                return Err(DaygleError::InvalidRecord(format!(
+                    "a filtering group is already named '{DEFAULT_GROUP_NAME}': rename it first, as that name is now used by the default settings"
+                )));
+            }
+            conn.execute(
+                "INSERT INTO blocking_groups (id, name, position)
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(position), -1) + 1 FROM blocking_groups))",
+                params![DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME],
+            )?;
+        }
         let id = match &input.id {
             Some(id) => Some(id.clone()),
             None => conn
@@ -830,7 +885,7 @@ impl ZoneStore {
                     ai_blocking = ?12, safe_search = ?13, youtube_restricted = ?14,
                     schedule = ?15, blocked_services = ?16, blocked_categories = ?17,
                     ai_mode = ?18, blocked_security = ?19, blocked_tlds = ?20,
-                    block_local_addresses = ?21, limit_payloads = ?22
+                    block_local_addresses = ?21, limit_payloads = ?22, sections = ?23
                  WHERE id = ?1",
                 params![
                     id,
@@ -858,6 +913,7 @@ impl ZoneStore {
                     blocked_tlds,
                     input.block_local_addresses as i64,
                     input.limit_payloads as i64,
+                    sections,
                 ],
             )?;
             drop(conn);
@@ -877,10 +933,10 @@ impl ZoneStore {
                  response, blocklists, position, last_modified_at, ai_blocking,
                  safe_search, youtube_restricted, schedule, blocked_services,
                  blocked_categories, ai_mode, blocked_security, blocked_tlds,
-                 block_local_addresses, limit_payloads)
+                 block_local_addresses, limit_payloads, sections)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                  (SELECT COALESCE(MAX(position), -1) + 1 FROM blocking_groups), ?11, ?12,
-                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 id,
                 name,
@@ -904,6 +960,7 @@ impl ZoneStore {
                 blocked_tlds,
                 input.block_local_addresses as i64,
                 input.limit_payloads as i64,
+                sections,
             ],
         )?;
         drop(conn);
@@ -1525,10 +1582,16 @@ impl ZoneStore {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         let mut ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM blocking_groups ORDER BY position, name")?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
+            // The Default group is always evaluated last: it has no place
+            // in the order to move to or past.
+            let mut stmt = tx
+                .prepare("SELECT id FROM blocking_groups WHERE id != ?1 ORDER BY position, name")?;
+            let rows = stmt.query_map([DEFAULT_GROUP_ID], |r| r.get(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
+        if id == DEFAULT_GROUP_ID {
+            return conn_exists_default(&tx);
+        }
         let Some(from) = ids.iter().position(|g| g == id) else {
             return Ok(false);
         };
@@ -2268,7 +2331,7 @@ fn parse_ai_mode(value: Option<String>) -> Option<AiMode> {
 const BLOCKING_GROUP_COLUMNS: &str = "id, name, enabled, clients, allow, block, allow_regex,
     block_regex, response, position, blocklists, last_modified_at, ai_mode, safe_search,
     youtube_restricted, schedule, blocked_services, blocked_categories, blocked_security,
-    blocked_tlds, block_local_addresses, limit_payloads";
+    blocked_tlds, block_local_addresses, limit_payloads, sections";
 
 /// Build a [`BlockingGroup`] from a `blocking_groups` row. Malformed JSON
 /// list/response columns fall back to safe defaults rather than erroring.
@@ -2297,7 +2360,21 @@ fn row_to_blocking_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlockingGr
         blocked_tlds: decode_list(row, 19)?,
         block_local_addresses: row.get::<_, i64>(20)? != 0,
         limit_payloads: row.get::<_, i64>(21)? != 0,
+        // Unreadable modes fall back to deriving each section, as for a
+        // group saved before they existed.
+        sections: row
+            .get::<_, Option<String>>(22)?
+            .and_then(|s| serde_json::from_str(&s).ok()),
     })
+}
+
+/// Whether the Default filtering group has been saved.
+fn conn_exists_default(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blocking_groups WHERE id = ?1)",
+        [DEFAULT_GROUP_ID],
+        |r| r.get(0),
+    )?)
 }
 
 /// Build a [`ConsoleUser`] from a `console_users` row.
@@ -5223,6 +5300,7 @@ fn migrate_blocking_group_timestamps(conn: &Connection) -> Result<()> {
         ("blocked_tlds", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_local_addresses", "INTEGER NOT NULL DEFAULT 0"),
         ("limit_payloads", "INTEGER NOT NULL DEFAULT 0"),
+        ("sections", "TEXT"),
     ] {
         let has: bool = conn.query_row(
             "SELECT EXISTS(
@@ -5818,6 +5896,56 @@ mod tests {
     }
 
     #[test]
+    fn default_blocking_group_is_last_unmovable_and_reserves_its_name() {
+        use daygle_dns_core::blocking::{
+            BlockingGroupInput, GroupSection, SectionMode, DEFAULT_GROUP_ID,
+        };
+        let s = store();
+        let input = |id: Option<&str>, name: &str| {
+            serde_json::from_value::<BlockingGroupInput>(serde_json::json!({
+                "id": id,
+                "name": name,
+                "clients": ["10.0.0.0/8"],
+                "block": ["ads.test"],
+                "sections": { "rules": "add", "services": "default" },
+            }))
+            .unwrap()
+        };
+        let kids = s.upsert_blocking_group(&input(None, "Kids")).unwrap();
+        assert_eq!(
+            kids.sections.as_ref().unwrap()[&GroupSection::Rules],
+            SectionMode::Add
+        );
+        // No other group may be called Default.
+        assert!(s.upsert_blocking_group(&input(None, "default")).is_err());
+        // The Default group is created on save, named, for every client,
+        // and without modes of its own.
+        let d = s
+            .upsert_blocking_group(&input(Some(DEFAULT_GROUP_ID), "anything"))
+            .unwrap();
+        assert_eq!(
+            (d.id.as_str(), d.name.as_str()),
+            (DEFAULT_GROUP_ID, "Default")
+        );
+        assert!(d.clients.is_empty() && d.sections.is_none() && d.enabled);
+        // Saved again, it is updated in place.
+        s.upsert_blocking_group(&input(Some(DEFAULT_GROUP_ID), "Default"))
+            .unwrap();
+        // Groups added after it still list before it, and moving cannot
+        // take it out of last place.
+        let later = s.upsert_blocking_group(&input(None, "Later")).unwrap();
+        assert!(s.move_blocking_group(&later.id, 1).unwrap());
+        assert!(s.move_blocking_group(DEFAULT_GROUP_ID, -1).unwrap());
+        let ids: Vec<String> = s
+            .list_blocking_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ids, vec![kids.id, later.id, DEFAULT_GROUP_ID.to_string()]);
+    }
+
+    #[test]
     fn blocking_group_crud_roundtrip() {
         use daygle_dns_core::blocking::{BlockResponse, BlockingGroupInput};
         let s = store();
@@ -5842,6 +5970,7 @@ mod tests {
                 blocked_tlds: vec![],
                 block_local_addresses: false,
                 limit_payloads: false,
+                sections: None,
                 response: BlockResponse::Redirect("0.0.0.0".parse().unwrap()),
             })
             .unwrap();
@@ -5880,6 +6009,7 @@ mod tests {
                 blocked_tlds: vec![],
                 block_local_addresses: false,
                 limit_payloads: false,
+                sections: None,
                 response: BlockResponse::NxDomain,
             })
             .unwrap();
@@ -5963,6 +6093,7 @@ mod tests {
                 blocked_tlds: vec![],
                 block_local_addresses: false,
                 limit_payloads: false,
+                sections: None,
                 response: Default::default(),
             })
             .unwrap();
@@ -6008,6 +6139,7 @@ mod tests {
             blocked_tlds: vec![],
             block_local_addresses: false,
             limit_payloads: false,
+            sections: None,
             response: Default::default(),
         };
         let a = s.upsert_blocking_group(&input(None, "A")).unwrap();

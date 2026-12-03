@@ -2245,6 +2245,27 @@ blocklist sources whose
 `scope` is `groups`: their domains are blocked for the group's clients, and
 the group's `allow` list still overrides them (`400` for a name that is not
 a configured source).
+The group with `id` `"default"` is the **Default group** (the console's
+pinned **Default** row). It is created by its first save (`POST` with
+`"id": "default"`; its name is always `Default`, which no other group may
+take), is always evaluated last, covers every client no other group
+covers, and has no clients, schedule or `enabled` switch of its own. It is
+also the baseline the other groups start from: a group's `sections` map
+says, per section, whether it uses the Default's settings (`"default"`),
+adds its own entries to them (`"add"`, list sections only) or uses its own
+alone (`"override"`, which also lets a group turn off what the Default
+turns on). Sections are `response`, `rules` (`allow`, `block` and both
+regex lists), `security` (security categories, `blocked_tlds`,
+`block_local_addresses`, `limit_payloads`), `privacy` (privacy
+categories), `services`, `categories`, `blocklists`, `safe_search`
+(`safe_search`, `youtube_restricted`) and `ai` (`ai_mode`). A section
+missing from `sections` (and every section of a group saved before the
+Default group existed) follows the Default when the group's own setting
+for it is empty or off, and is the group's own otherwise, so an upgrade
+changes nothing until the Default group is saved. `GET` lists every
+section's mode for each group, and the Default group last. Until it is
+saved, or while it sets nothing, clients in no group are treated as
+before.
 `ai_mode` (default `null`) overrides the global `ai.mode` for the group's
 clients: `null` follows it, `"enforce"` auto-blocks detected threats for
 them even while the server records only, and `"train"` records their
@@ -2258,7 +2279,8 @@ for clients an operator had excluded.
 and YouTube Restricted Mode on for the group's clients, by the same
 first-group rule; the global `policy.safe_search` and
 `policy.youtube_restricted` switches apply to every client whatever the
-groups say.
+groups say (to turn them on by default but let a group turn them off, set
+them on the Default group instead).
 `blocked_services` lists services (by id, e.g. `["tiktok", "roblox"]`) the
 group blocks: every domain the service uses, and its subdomains (`400` for
 an unknown id; ids are stored in their canonical form). `GET

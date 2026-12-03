@@ -200,9 +200,32 @@ impl AdvancedBlocking {
     /// Compile the enabled groups. Invalid CIDRs and regex patterns are
     /// skipped with a warning rather than failing the whole build, so one bad
     /// entry can never disable blocking for every group.
+    ///
+    /// Each group's sections are first folded with the Default group's
+    /// settings as the group chose ([`crate::defaults::apply_defaults`]).
+    /// The Default group is then compiled last, covering every client, so
+    /// it is the policy for clients no other group covers; a Default group
+    /// that sets nothing is left out, so those clients are treated as if
+    /// there were none.
     pub fn build(groups: &[BlockingGroup], lists: Arc<GroupBlocklists>) -> Self {
+        let (others, default) = crate::defaults::split_default(groups);
+        let effective: Vec<BlockingGroup> = others
+            .into_iter()
+            .map(|g| crate::defaults::apply_defaults(g, default))
+            .chain(
+                default
+                    .filter(|d| !crate::defaults::is_blank(d))
+                    .map(|d| BlockingGroup {
+                        enabled: true,
+                        clients: Vec::new(),
+                        schedule: Vec::new(),
+                        name: daygle_dns_core::blocking::DEFAULT_GROUP_NAME.to_string(),
+                        ..d.clone()
+                    }),
+            )
+            .collect();
         let mut compiled = Vec::new();
-        for g in groups {
+        for g in &effective {
             if !g.enabled {
                 continue;
             }
@@ -976,6 +999,7 @@ mod tests {
             blocked_tlds: vec![],
             block_local_addresses: false,
             limit_payloads: false,
+            sections: None,
             position: 0,
             last_modified_at: None,
         }
@@ -1538,5 +1562,85 @@ mod tests {
                 ..ResponseFilters::default()
             }
         );
+    }
+
+    fn default_group() -> BlockingGroup {
+        BlockingGroup {
+            block: vec!["ads.test".to_string()],
+            blocked_services: vec!["tiktok".to_string()],
+            safe_search: true,
+            ai_mode: Some(AiMode::Enforce),
+            ..group(daygle_dns_core::blocking::DEFAULT_GROUP_ID)
+        }
+    }
+
+    #[test]
+    fn the_default_group_covers_clients_no_other_group_covers() {
+        let mut kids = group("kids");
+        kids.clients = vec!["192.168.50.0/24".to_string()];
+        kids.sections = Some(std::collections::BTreeMap::from([(
+            daygle_dns_core::blocking::GroupSection::Rules,
+            daygle_dns_core::blocking::SectionMode::Override,
+        )]));
+        // Stored order puts the Default anywhere; it is always evaluated last.
+        let ab = AdvancedBlocking::build(&[default_group(), kids], Arc::default());
+        let d = ab.evaluate(ip("10.0.0.2"), "ads.test", None).unwrap();
+        assert_eq!(d.group.as_deref(), Some("Default"));
+        // Kids override the rules with none of their own...
+        assert!(ab.evaluate(ip("192.168.50.7"), "ads.test", None).is_none());
+        // ...but follow the Default's services, Safe Search and AI mode.
+        let kid = ab
+            .evaluate(ip("192.168.50.7"), "www.tiktok.com", None)
+            .unwrap();
+        assert_eq!(kid.group.as_deref(), Some("kids"));
+        assert_eq!(
+            ab.safe_search(ip("192.168.50.7"), None),
+            (true, false, Some("kids"))
+        );
+        assert_eq!(
+            ab.ai_mode(ip("192.168.50.7"), None, AiMode::Train),
+            (AiMode::Enforce, Some("kids"))
+        );
+        assert_eq!(
+            ab.ai_mode(ip("10.0.0.2"), None, AiMode::Train),
+            (AiMode::Enforce, Some("Default"))
+        );
+    }
+
+    #[test]
+    fn a_blank_default_group_changes_nothing() {
+        let blank = group(daygle_dns_core::blocking::DEFAULT_GROUP_ID);
+        let ab = AdvancedBlocking::build(&[blank], Arc::default());
+        assert!(ab.is_empty());
+        assert_eq!(
+            ab.ai_mode(ip("10.0.0.2"), None, AiMode::Train),
+            (AiMode::Train, None)
+        );
+    }
+
+    #[test]
+    fn a_group_can_turn_off_what_the_default_turns_on() {
+        let mut adults = group("adults");
+        adults.clients = vec!["10.9.0.0/16".to_string()];
+        adults.sections = Some(std::collections::BTreeMap::from([
+            (
+                daygle_dns_core::blocking::GroupSection::SafeSearch,
+                daygle_dns_core::blocking::SectionMode::Override,
+            ),
+            (
+                daygle_dns_core::blocking::GroupSection::Services,
+                daygle_dns_core::blocking::SectionMode::Override,
+            ),
+        ]));
+        let ab = AdvancedBlocking::build(&[adults, default_group()], Arc::default());
+        assert_eq!(
+            ab.safe_search(ip("10.9.1.1"), None),
+            (false, false, Some("adults"))
+        );
+        assert!(ab
+            .evaluate(ip("10.9.1.1"), "www.tiktok.com", None)
+            .is_none());
+        // Rules were not overridden: the Default's custom block still applies.
+        assert!(ab.evaluate(ip("10.9.1.1"), "ads.test", None).is_some());
     }
 }

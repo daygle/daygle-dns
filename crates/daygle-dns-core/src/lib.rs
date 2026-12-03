@@ -24,7 +24,7 @@ pub mod stats;
 pub mod totp;
 
 pub use auth::{hash_password, verify_password};
-pub use blocking::{BlockResponse, BlockingGroup, BlockingGroupInput};
+pub use blocking::{BlockResponse, BlockingGroup, BlockingGroupInput, GroupSection, SectionMode};
 pub use config::*;
 pub use error::{DaygleError, DaygleErrorKind, Result};
 pub use local_root::LocalRootView;

@@ -2345,7 +2345,9 @@ fn policy_schemas() -> Value {
         "BlockingGroup": {
             "type": "object",
             "description": "One Advanced Blocking group: client networks and the rules \
-                applied to their queries. The first matching group decides.",
+                applied to their queries. The first matching group decides. The group with \
+                id `default` is the Default group: always last, for every client, and the \
+                settings other groups use section by section.",
             "required": ["id", "name", "enabled", "clients", "response"],
             "properties": {
                 "id": { "type": "string", "description": "Primary key (UUID)." },
@@ -2416,6 +2418,19 @@ fn policy_schemas() -> Value {
                 "limit_payloads": {
                     "type": "boolean",
                     "description": "Block answers with unusually large payloads."
+                },
+                "sections": {
+                    "type": ["object", "null"],
+                    "description": "How each section follows the Default group (id `default`): \
+                        `default` uses its settings, `add` adds the group's own to them (list \
+                        sections), `override` uses the group's own alone. Keys: response, rules, \
+                        security, privacy, services, categories, blocklists, safe_search, ai. A \
+                        section left out follows the Default when the group's own setting is \
+                        empty or off. Ignored on the Default group.",
+                    "additionalProperties": {
+                        "type": "string",
+                        "enum": ["default", "add", "override"]
+                    }
                 }
             }
         },
@@ -2501,7 +2516,20 @@ fn policy_schemas() -> Value {
                     "description": "Top-level domains whose every name is blocked."
                 },
                 "block_local_addresses": { "type": "boolean", "default": false },
-                "limit_payloads": { "type": "boolean", "default": false }
+                "limit_payloads": { "type": "boolean", "default": false },
+                "sections": {
+                    "type": ["object", "null"],
+                    "description": "How each section follows the Default group (id `default`): \
+                        `default` uses its settings, `add` adds the group's own to them (list \
+                        sections), `override` uses the group's own alone. Keys: response, rules, \
+                        security, privacy, services, categories, blocklists, safe_search, ai. A \
+                        section left out follows the Default when the group's own setting is \
+                        empty or off. Ignored on the Default group.",
+                    "additionalProperties": {
+                        "type": "string",
+                        "enum": ["default", "add", "override"]
+                    }
+                }
             }
         },
         "MoveGroupInput": {
@@ -3520,7 +3548,11 @@ fn policy_operation(path: &str, method: &str) -> Option<Value> {
         })),
         ("get", "/policy/blocking") => Some(json!({
             "responses": {
-                "200": json_response("Every group, in evaluation order.", groups)
+                "200": json_response(
+                    "Every group, in evaluation order, the Default group (once saved) last. \
+                        Each other group's `sections` lists every section's mode.",
+                    groups
+                )
             }
         })),
         ("post", "/policy/blocking") => Some(json!({
