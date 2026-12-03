@@ -82,10 +82,20 @@ pub fn explicit_sections(group: &BlockingGroup) -> Option<BTreeMap<GroupSection,
 }
 
 /// `base` followed by the entries of `extra` it does not already hold.
-fn union(base: &[String], extra: &[String]) -> Vec<String> {
+/// Entries are compared ignoring ASCII case (domains, ids, TLDs), except
+/// with `exact`: regex sources that differ only in case can mean different
+/// things (`\d` and `\D`), even though they match ignoring case.
+fn union(base: &[String], extra: &[String], exact: bool) -> Vec<String> {
     let mut out = base.to_vec();
     for e in extra {
-        if !out.iter().any(|o| o.eq_ignore_ascii_case(e)) {
+        let held = |o: &String| {
+            if exact {
+                o == e
+            } else {
+                o.eq_ignore_ascii_case(e)
+            }
+        };
+        if !out.iter().any(held) {
             out.push(e.clone());
         }
     }
@@ -95,9 +105,23 @@ fn union(base: &[String], extra: &[String]) -> Vec<String> {
 /// A list section's entries for a group: the Default's, the Default's plus
 /// the group's, or the group's alone.
 fn merge_list(mode: SectionMode, default: &[String], own: &[String]) -> Vec<String> {
+    merge_entries(mode, default, own, false)
+}
+
+/// [`merge_list`] for regex patterns, which are compared exactly.
+fn merge_patterns(mode: SectionMode, default: &[String], own: &[String]) -> Vec<String> {
+    merge_entries(mode, default, own, true)
+}
+
+fn merge_entries(
+    mode: SectionMode,
+    default: &[String],
+    own: &[String],
+    exact: bool,
+) -> Vec<String> {
     match mode {
         SectionMode::Default => default.to_vec(),
-        SectionMode::Add => union(default, own),
+        SectionMode::Add => union(default, own, exact),
         SectionMode::Override => own.to_vec(),
     }
 }
@@ -112,12 +136,22 @@ fn merge_flag(mode: SectionMode, default: bool, own: bool) -> bool {
 }
 
 /// The settings `group` enforces once each section follows `default` as
-/// the group chose. The Default group itself, and every group when there
-/// is no Default group, come back unchanged.
+/// the group chose. Until the Default group is saved, a section set to use
+/// it follows empty settings (what the console shows for it); a section
+/// without a stored mode then keeps the group's own, as before the Default
+/// existed. The Default group itself comes back unchanged.
 pub fn apply_defaults(group: &BlockingGroup, default: Option<&BlockingGroup>) -> BlockingGroup {
     let mut g = group.clone();
-    let Some(d) = default.filter(|_| !group.is_default()) else {
+    if group.is_default() {
         return g;
+    }
+    let blank;
+    let d = match default {
+        Some(d) => d,
+        None => {
+            blank = blank_default();
+            &blank
+        }
     };
     let mode = |s| section_mode(group, s);
 
@@ -128,8 +162,8 @@ pub fn apply_defaults(group: &BlockingGroup, default: Option<&BlockingGroup>) ->
     let rules = mode(GroupSection::Rules);
     g.allow = merge_list(rules, &d.allow, &group.allow);
     g.block = merge_list(rules, &d.block, &group.block);
-    g.allow_regex = merge_list(rules, &d.allow_regex, &group.allow_regex);
-    g.block_regex = merge_list(rules, &d.block_regex, &group.block_regex);
+    g.allow_regex = merge_patterns(rules, &d.allow_regex, &group.allow_regex);
+    g.block_regex = merge_patterns(rules, &d.block_regex, &group.block_regex);
 
     // Security and privacy categories share one stored list: merge each
     // half on its own.
@@ -170,6 +204,35 @@ pub fn apply_defaults(group: &BlockingGroup, default: Option<&BlockingGroup>) ->
         g.ai_mode = d.ai_mode;
     }
     g
+}
+
+/// The Default group as it stands before its first save: nothing set.
+fn blank_default() -> BlockingGroup {
+    BlockingGroup {
+        id: DEFAULT_GROUP_ID.to_string(),
+        name: daygle_dns_core::blocking::DEFAULT_GROUP_NAME.to_string(),
+        enabled: true,
+        clients: vec![],
+        allow: vec![],
+        block: vec![],
+        allow_regex: vec![],
+        block_regex: vec![],
+        blocklists: vec![],
+        response: BlockResponse::default(),
+        ai_mode: None,
+        safe_search: false,
+        youtube_restricted: false,
+        schedule: vec![],
+        blocked_services: vec![],
+        blocked_categories: vec![],
+        blocked_security: vec![],
+        blocked_tlds: vec![],
+        block_local_addresses: false,
+        limit_payloads: false,
+        sections: None,
+        position: 0,
+        last_modified_at: None,
+    }
 }
 
 /// Whether the Default group sets nothing at all, so clients no other
@@ -291,6 +354,49 @@ mod tests {
         assert_eq!(apply_defaults(&d, Some(&d)), d);
         let g = group("kids");
         assert_eq!(apply_defaults(&g, None), g);
+    }
+
+    #[test]
+    fn explicit_use_default_applies_before_the_default_group_is_saved() {
+        let g = BlockingGroup {
+            safe_search: true,
+            blocked_services: vec!["tiktok".into()],
+            sections: Some(BTreeMap::from([(
+                GroupSection::SafeSearch,
+                SectionMode::Default,
+            )])),
+            ..group("kids")
+        };
+        let e = apply_defaults(&g, None);
+        // Explicitly following the (blank) Default turns Safe Search off...
+        assert!(!e.safe_search);
+        // ...while a section without a stored mode keeps the group's own.
+        assert_eq!(e.blocked_services, vec!["tiktok".to_string()]);
+    }
+
+    #[test]
+    fn added_regex_patterns_differing_only_in_case_are_both_kept() {
+        let d = BlockingGroup {
+            block_regex: vec![r"^\d+\.test$".into()],
+            ..group(DEFAULT_GROUP_ID)
+        };
+        let g = BlockingGroup {
+            block_regex: vec![r"^\D+\.test$".into(), r"^\d+\.test$".into()],
+            block: vec!["ADS.test".into()],
+            sections: Some(BTreeMap::from([(GroupSection::Rules, SectionMode::Add)])),
+            ..group("kids")
+        };
+        let d = BlockingGroup {
+            block: vec!["ads.test".into()],
+            ..d
+        };
+        let e = apply_defaults(&g, Some(&d));
+        assert_eq!(
+            e.block_regex,
+            vec![r"^\d+\.test$".to_string(), r"^\D+\.test$".to_string()]
+        );
+        // Domains still merge ignoring case.
+        assert_eq!(e.block, vec!["ads.test".to_string()]);
     }
 
     #[test]
