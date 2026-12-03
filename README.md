@@ -60,6 +60,8 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   **blocked services** (TikTok, YouTube, Roblox and 30-odd more), blocked
   categories, and security and privacy protections (newly registered
   domains, Google Safe Browsing, DNS rebinding, native trackers, and more).
+  A **Default** group sets the baseline once; each group uses, adds to or
+  overrides it section by section.
 - An **AI scanner** that categorizes visited domains and can block threats.
   Feed-corroborated threats block from the start, and its own findings block
   once independent evidence has confirmed enough of them; see

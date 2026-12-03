@@ -6,6 +6,8 @@
 //! (`daygle-dns-policy`); neither the compiled regex nor any runtime state
 //! lives here.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::AiMode;
@@ -27,6 +29,76 @@ pub enum BlockResponse {
     NoData,
     /// Synthesize an address answer pointing at this IP (e.g. `0.0.0.0`).
     Redirect(std::net::IpAddr),
+}
+
+/// The id of the Default filtering group: the settings every other group
+/// can use or add to section by section, and the policy for clients no
+/// other group covers. It is stored like any group, created the first time
+/// it is saved, always evaluated last and covers every client.
+pub const DEFAULT_GROUP_ID: &str = "default";
+
+/// The name the Default group is stored and explained under.
+pub const DEFAULT_GROUP_NAME: &str = "Default";
+
+/// A part of a group's settings that can follow the Default group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupSection {
+    /// The blocked response.
+    Response,
+    /// Custom allow and block domains and patterns.
+    Rules,
+    /// Security categories, blocked TLDs and the two response filters.
+    Security,
+    /// Privacy categories (native tracking included).
+    Privacy,
+    /// Blocked services.
+    Services,
+    /// Blocked AI content categories.
+    Categories,
+    /// Group-scoped blocklists.
+    Blocklists,
+    /// Safe Search and YouTube Restricted Mode.
+    SafeSearch,
+    /// AI threat blocking mode.
+    Ai,
+}
+
+impl GroupSection {
+    /// Every section, in the console's order.
+    pub const ALL: [GroupSection; 9] = [
+        GroupSection::Response,
+        GroupSection::Security,
+        GroupSection::Privacy,
+        GroupSection::Services,
+        GroupSection::Categories,
+        GroupSection::Blocklists,
+        GroupSection::Ai,
+        GroupSection::SafeSearch,
+        GroupSection::Rules,
+    ];
+
+    /// Whether the section is a set of entries a group can add to the
+    /// Default's (`SectionMode::Add`), rather than a single choice.
+    pub fn is_list(self) -> bool {
+        !matches!(
+            self,
+            GroupSection::Response | GroupSection::SafeSearch | GroupSection::Ai
+        )
+    }
+}
+
+/// How a group uses one section of the Default group's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionMode {
+    /// Use the Default group's settings; the group's own are ignored.
+    Default,
+    /// The Default group's entries plus the group's own (list sections; a
+    /// single-choice section treats it as `Override`).
+    Add,
+    /// The group's own settings alone.
+    Override,
 }
 
 /// One Advanced Blocking group: a set of client networks and the allow/block
@@ -102,6 +174,13 @@ pub struct BlockingGroup {
     /// more TXT data than everyday use needs) for these clients.
     #[serde(default)]
     pub limit_payloads: bool,
+    /// How each section follows the Default group. A section missing here
+    /// (every section of a group saved before the Default group existed, or
+    /// by an API client that does not send this) follows the Default when
+    /// the group's own setting for it is empty or off, and is the group's
+    /// own otherwise. Ignored on the Default group itself.
+    #[serde(default)]
+    pub sections: Option<BTreeMap<GroupSection, SectionMode>>,
     /// Ordering position (lower groups are evaluated first).
     pub position: i64,
     /// When the group was last created or edited through the console or API,
@@ -160,9 +239,16 @@ pub struct BlockingGroupInput {
     pub block_local_addresses: bool,
     #[serde(default)]
     pub limit_payloads: bool,
+    #[serde(default)]
+    pub sections: Option<BTreeMap<GroupSection, SectionMode>>,
 }
 
 impl BlockingGroup {
+    /// Whether this is the Default group.
+    pub fn is_default(&self) -> bool {
+        self.id == DEFAULT_GROUP_ID
+    }
+
     /// The input that saves this group back unchanged (by id).
     pub fn to_input(&self) -> BlockingGroupInput {
         BlockingGroupInput {
@@ -186,6 +272,7 @@ impl BlockingGroup {
             blocked_tlds: self.blocked_tlds.clone(),
             block_local_addresses: self.block_local_addresses,
             limit_payloads: self.limit_payloads,
+            sections: self.sections.clone(),
         }
     }
 }

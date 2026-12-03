@@ -5734,10 +5734,25 @@ fn validate_group_regexes(
     Ok(())
 }
 
+/// The stored groups as the console lists them: each group's sections
+/// spelled out, so a group saved before the modes existed shows what it
+/// follows.
+fn listed_groups(
+    groups: Vec<daygle_dns_core::blocking::BlockingGroup>,
+) -> Vec<daygle_dns_core::blocking::BlockingGroup> {
+    groups
+        .into_iter()
+        .map(|mut g| {
+            g.sections = daygle_dns_policy::defaults::explicit_sections(&g);
+            g
+        })
+        .collect()
+}
+
 /// `GET /api/policy/blocking` - list all Advanced Blocking groups.
 pub async fn list_blocking_groups(State(state): State<AppState>) -> Response {
     match state.catalog.store().list_blocking_groups() {
-        Ok(groups) => Json(groups).into_response(),
+        Ok(groups) => Json(listed_groups(groups)).into_response(),
         Err(e) => map_err(e),
     }
 }
@@ -5934,7 +5949,7 @@ pub async fn upsert_blocking_group(
     match state.catalog.store().upsert_blocking_group(&input) {
         Ok(group) => {
             rebuild_advanced_blocking(&state);
-            Json(group).into_response()
+            Json(listed_groups(vec![group]).pop()).into_response()
         }
         Err(e) => map_err(e),
     }
@@ -5969,7 +5984,7 @@ pub async fn move_blocking_group(
         Ok(true) => {
             rebuild_advanced_blocking(&state);
             match state.catalog.store().list_blocking_groups() {
-                Ok(groups) => Json(groups).into_response(),
+                Ok(groups) => Json(listed_groups(groups)).into_response(),
                 Err(e) => map_err(e),
             }
         }

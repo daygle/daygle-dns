@@ -181,9 +181,10 @@
     <p class="muted help" style="margin: 10px 0">
       Answers the search engines' names with their "safe" addresses, which
       hide explicit results whatever the device, browser or account settings
-      say. These switches apply to every client; to turn them on for some
-      devices only, leave them off here and tick them in a filtering group
-      under Clients → Filtering Groups. Devices using their own encrypted DNS
+      say. These switches apply to every client, with no exceptions. To turn
+      them on by default but let some groups turn them off (adults' devices,
+      say), leave them off here and set them in the Default filtering group
+      under Clients → Filtering Groups instead. Devices using their own encrypted DNS
       (for example a browser's secure DNS) bypass this, as they bypass all
       filtering.
     </p>
