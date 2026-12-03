@@ -99,10 +99,17 @@ async fn group_scoped_source_blocks_only_its_groups() {
             "scope": "groups",
         }])
     };
-    let resp = put(source("Big List"), json!({})).await.unwrap();
+    let mut sources = source("Big List");
+    sources.as_array_mut().unwrap().push(json!({
+        "name": "DoT list",
+        "url": format!("http://{list}/domainswild2"),
+        "format": "wildcard",
+        "scope": "dot",
+    }));
+    let resp = put(sources, json!({})).await.unwrap();
     assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
 
-    // A group can only select a source that exists.
+    // A group can only select a source that exists...
     let resp = client
         .post(format!("{api}/policy/blocking"))
         .json(&json!({ "name": "lan", "blocklists": ["nope"] }))
@@ -110,6 +117,19 @@ async fn group_scoped_source_blocks_only_its_groups() {
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    // ...and is scoped to groups: a DoT source never reaches the group.
+    let resp = client
+        .post(format!("{api}/policy/blocking"))
+        .json(&json!({ "name": "lan", "blocklists": ["dot list"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("not scoped to client groups"));
 
     let group: Value = client
         .post(format!("{api}/policy/blocking"))

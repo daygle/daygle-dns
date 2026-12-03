@@ -2371,7 +2371,13 @@ device from a broader group (one device on a LAN), give it a group of its
 own above the broader one.
 `POST /api/policy/blocking/test` accepts an optional `"listener"` of
 `"doT"` / `"doH"` / `"doq"` (case-insensitive, omitted or `null` for plain
-DNS) so a group's listener entries can be tested.
+DNS) so a group's listener entries can be tested. The domain is matched in
+the form queries arrive in: an internationalized name such as `bücher.de` is
+converted to punycode (`xn--bcher-kva.de`), as group rules are stored. The
+tester does not resolve the name, so checks made on the answer (local
+addresses, payload size, newly registered domains, Safe Browsing, CNAME
+trackers) are listed in `response_checks` rather than judged: an `allow`
+verdict can still be blocked by one of them.
 
 ```
 GET    /api/policy/explain?domain=&client=&qtype=A&listener=

@@ -2308,7 +2308,20 @@ impl DaygleConfig {
         groups
             .into_iter()
             .map(|mut group| {
-                group.clients = resolve_network_list(&networks, &group.clients);
+                // Listener (`dot`, `doh`, `doq`) and `account:` entries are
+                // selectors, not network names: a network that happens to
+                // share the name must not replace them with its addresses.
+                group.clients = group
+                    .clients
+                    .iter()
+                    .flat_map(|entry| {
+                        if is_group_client_selector(entry) {
+                            vec![entry.trim().to_string()]
+                        } else {
+                            resolve_network_list(&networks, std::slice::from_ref(entry))
+                        }
+                    })
+                    .collect();
                 group
             })
             .collect()
@@ -2409,6 +2422,24 @@ impl DaygleConfig {
             }
         }
     }
+}
+
+/// The listener names a filtering group's client list may hold.
+pub const GROUP_LISTENER_SELECTORS: [&str; 3] = ["dot", "doh", "doq"];
+
+/// The prefix of a filtering group's `account:<name>` client entry.
+pub const GROUP_ACCOUNT_SELECTOR_PREFIX: &str = "account:";
+
+/// Whether a filtering-group client entry is a listener or account
+/// selector rather than an address or a network name.
+pub fn is_group_client_selector(entry: &str) -> bool {
+    let entry = entry.trim();
+    GROUP_LISTENER_SELECTORS
+        .iter()
+        .any(|k| entry.eq_ignore_ascii_case(k))
+        || entry
+            .get(..GROUP_ACCOUNT_SELECTOR_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(GROUP_ACCOUNT_SELECTOR_PREFIX))
 }
 
 /// Check a named network's name and addresses.
@@ -6342,6 +6373,14 @@ pub fn normalize_domains(entries: impl IntoIterator<Item = String>) -> BTreeSet<
         .collect()
 }
 
+/// A domain typed by an operator (a tester or explain request) in the form
+/// queries reach the policy in: trimmed, without the trailing dot, an
+/// internationalized name in punycode, lowercase. `bücher.de` becomes
+/// `xn--bcher-kva.de`, the form group rules are stored and matched in.
+pub fn normalize_query_name(name: &str) -> String {
+    to_ascii_domain(name.trim().trim_end_matches('.')).to_ascii_lowercase()
+}
+
 /// An internationalized entry (`bücher.de`, `*.bücher.de`, `@@bücher.de`)
 /// in the punycode form queries arrive in (`xn--bcher-kva.de`), so it
 /// matches the query name. ASCII entries, and ones IDNA rejects, are
@@ -6367,6 +6406,47 @@ fn to_ascii_domain(entry: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_names_are_normalized_like_group_rules() {
+        assert_eq!(normalize_query_name(" Bücher.DE. "), "xn--bcher-kva.de");
+        let rules = normalize_domains(["bücher.de".to_string()]);
+        assert!(rules.contains(&normalize_query_name("BÜCHER.de")));
+        assert_eq!(normalize_query_name("Example.COM."), "example.com");
+    }
+
+    /// A network named like a listener or account selector must not turn a
+    /// filtering group's selector into that network's addresses.
+    #[test]
+    fn group_selectors_are_not_resolved_as_network_names() {
+        let mut cfg = DaygleConfig::default();
+        for name in ["doh", "account:kid"] {
+            cfg.networks.push(NamedNetwork {
+                name: name.into(),
+                cidrs: vec!["192.0.2.0/24".into()],
+                ..Default::default()
+            });
+        }
+        cfg.networks.push(NamedNetwork {
+            name: "LAN".into(),
+            cidrs: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        });
+        let group: crate::blocking::BlockingGroup = serde_json::from_value(serde_json::json!({
+            "id": "g", "name": "g", "enabled": true,
+            "clients": ["DoH", "account:kid", "lan", "203.0.113.5"],
+            "allow": [], "block": [], "allow_regex": [], "block_regex": [],
+            "response": {"kind": "nx_domain"}, "position": 0
+        }))
+        .unwrap();
+        let resolved = cfg.resolve_blocking_groups(vec![group]);
+        assert_eq!(
+            resolved[0].clients,
+            ["DoH", "account:kid", "198.51.100.0/24", "203.0.113.5"]
+        );
+        assert!(is_group_client_selector(" DOQ "));
+        assert!(!is_group_client_selector("LAN"));
+    }
     use std::collections::BTreeMap;
 
     /// The label list splits into three explicit roles, so a classification

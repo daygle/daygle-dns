@@ -2565,6 +2565,19 @@ fn policy_schemas() -> Value {
                     "items": { "type": "string" },
                     "description": "Groups covering the client that are outside their \
                         schedule now."
+                },
+                "response_checks": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": [
+                            "local_addresses", "payloads", "newly_registered",
+                            "safe_browsing", "cname_trackers"
+                        ]
+                    },
+                    "description": "Checks the deciding group makes on the answer after \
+                        resolution. The tester does not resolve the name, so an allowed \
+                        verdict can still be blocked by one of these."
                 }
             }
         },
