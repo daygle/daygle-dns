@@ -39,8 +39,7 @@ pub const NO_CATEGORY: &str = "none";
 /// What the model said about one page.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LlmReading {
-    /// One of the offered labels, or `None` when it answered
-    /// [`NO_CATEGORY`] or a label it was not offered.
+    /// One of the offered labels, or `None` when it answered [`NO_CATEGORY`].
     pub category: Option<String>,
     /// Whether it reads the page itself as phishing, a scam or malware.
     pub threat: bool,
@@ -121,28 +120,34 @@ fn schema(labels: &[String]) -> Value {
 
 /// Parse the model's answer (the `response` field of `/api/generate`).
 pub fn parse_answer(answer: &str, labels: &[String]) -> Option<LlmReading> {
-    let value: Value = serde_json::from_str(answer.trim())
-        .ok()
-        .or_else(|| salvage(answer))?;
-    let category = value
-        .get("category")
-        .and_then(Value::as_str)
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| c != NO_CATEGORY && labels.iter().any(|l| l == c));
-    let threat = value
-        .get("threat")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let confidence = value
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .map(|c| if c > 1.0 && c <= 100.0 { c / 100.0 } else { c })
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0) as f32;
-    let reason: String = value
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("")
+    let (value, salvaged): (Value, bool) = match serde_json::from_str(answer.trim()) {
+        Ok(value) => (value, false),
+        Err(_) => (salvage(answer)?, true),
+    };
+    let category = value.get("category")?.as_str()?.trim().to_ascii_lowercase();
+    let category = if category == NO_CATEGORY {
+        None
+    } else if labels.contains(&category) {
+        Some(category)
+    } else {
+        return None;
+    };
+    let threat = value.get("threat")?.as_bool()?;
+    let confidence = value.get("confidence")?.as_f64()?;
+    if !(0.0..=100.0).contains(&confidence) {
+        return None;
+    }
+    let confidence = if confidence > 1.0 {
+        confidence / 100.0
+    } else {
+        confidence
+    } as f32;
+    let reason = if salvaged {
+        ""
+    } else {
+        value.get("reason")?.as_str()?
+    };
+    let reason = reason
         .chars()
         .filter(|c| !c.is_control())
         .take(200)
@@ -530,7 +535,9 @@ impl LlmManager {
         let base_url = base_url.to_string();
         let model = model.to_string();
         tokio::spawn(async move {
-            let outcome = manager.pull(&base_url, &model).await;
+            let outcome = manager
+                .pull(&base_url, &model, Duration::from_secs(300))
+                .await;
             if let Ok(mut pull) = manager.pull.lock() {
                 if let Some(state) = pull.as_mut() {
                     state.done = true;
@@ -548,30 +555,41 @@ impl LlmManager {
         Ok(())
     }
 
-    async fn pull(&self, base_url: &str, model: &str) -> Result<(), String> {
-        // Downloads run for minutes: no overall timeout, but a stalled
-        // stream (no progress line for 5 minutes) is given up.
+    async fn pull(
+        &self,
+        base_url: &str,
+        model: &str,
+        idle_timeout: Duration,
+    ) -> Result<(), String> {
+        // Downloads can run for minutes. Bound each wait without imposing
+        // an overall deadline on a download that keeps making progress.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .no_proxy()
             .build()
             .map_err(|e| format!("client error: {e}"))?;
-        let mut response = client
+        let request = client
             .post(api(base_url, "/api/pull"))
-            .json(&json!({ "model": model, "name": model, "stream": true }))
-            .send()
+            .json(&json!({ "model": model, "name": model, "stream": true }));
+        let mut response = tokio::time::timeout(idle_timeout, request.send())
             .await
+            .map_err(|_| "Ollama did not start the download".to_string())?
             .map_err(|e| format!("cannot reach {base_url}: {e}"))?;
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = tokio::time::timeout(idle_timeout, response.text())
+                .await
+                .map_err(|_| {
+                    format!("HTTP {status}: Ollama did not finish sending the error response")
+                })?
+                .unwrap_or_default();
             return Err(error_text(&body).unwrap_or_else(|| format!("HTTP {status}")));
         }
         let mut buffer: Vec<u8> = Vec::new();
         let mut succeeded = false;
         const MAX_PROGRESS_LINE: usize = 64 * 1024;
         loop {
-            let chunk = tokio::time::timeout(Duration::from_secs(300), response.chunk())
+            let chunk = tokio::time::timeout(idle_timeout, response.chunk())
                 .await
                 .map_err(|_| "the download stalled".to_string())?
                 .map_err(|e| format!("download interrupted: {e}"))?;
@@ -708,7 +726,7 @@ pub fn older(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn labels() -> Vec<String> {
@@ -728,16 +746,31 @@ mod tests {
         assert_eq!(got.category.as_deref(), Some("jobs"));
         assert!(!got.threat);
         assert!((got.confidence - 0.82).abs() < 1e-6);
-        // A label it was not offered, a percentage, junk.
+        // Accept a percentage from models that report confidence that way.
         let got = parse_answer(
-            r#"{"category":"banking","threat":true,"confidence":95,"reason":"x"}"#,
+            r#"{"category":"phishing","threat":true,"confidence":95,"reason":"x"}"#,
             &labels(),
         )
         .unwrap();
-        assert_eq!(got.category, None);
+        assert_eq!(got.category.as_deref(), Some("phishing"));
         assert!(got.threat);
         assert!((got.confidence - 0.95).abs() < 1e-6);
-        assert!(parse_answer("not json", &labels()).is_none());
+    }
+
+    #[test]
+    fn invalid_answers_are_rejected() {
+        for answer in [
+            "not json",
+            "{}",
+            "null",
+            r#"{"category":"banking","threat":true,"confidence":0.95,"reason":"x"}"#,
+            r#"{"category":"phishing","threat":true,"confidence":101,"reason":"x"}"#,
+            r#"{"category":"phishing","threat":true,"confidence":-1,"reason":"x"}"#,
+            r#"{"category":"phishing","threat":"true","confidence":0.9,"reason":"x"}"#,
+            r#"{"category":"phishing","threat":true,"confidence":0.9}"#,
+        ] {
+            assert!(parse_answer(answer, &labels()).is_none(), "{answer}");
+        }
     }
 
     /// The model may say no offered label fits: the prompt and the schema
@@ -826,9 +859,22 @@ mod tests {
         assert!(err.contains("cannot connect"), "{err}");
     }
 
+    #[tokio::test]
+    async fn pull_times_out_before_response_headers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Leave the listener open without replying, so the connection
+        // succeeds but Ollama never sends response headers.
+        let error = LlmManager::new()
+            .pull(&url, "m", Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Ollama did not start the download");
+    }
+
     /// A stand-in Ollama server for one request: replies with `reply` (the
     /// whole `/api/generate` body) and keeps the request body it was sent.
-    fn fake_ollama(reply: Value) -> (String, Arc<Mutex<String>>) {
+    pub(crate) fn fake_ollama(reply: Value) -> (String, Arc<Mutex<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

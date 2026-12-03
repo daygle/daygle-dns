@@ -5954,7 +5954,7 @@ fn the_language_model_can_raise_a_threat_but_not_under_the_evidence_rule() {
 #[test]
 fn the_language_model_never_lowers_a_threat() {
     let (url, _) = fake_ollama(
-        r#"{"category":"news","threat":false,"confidence":0.99,"reason":"A news site."}"#,
+        r#"{"category":"none","threat":false,"confidence":0.99,"reason":"An ordinary site."}"#,
     );
     let dir = TempDir::new().unwrap();
     let zones = zone_store(&dir);

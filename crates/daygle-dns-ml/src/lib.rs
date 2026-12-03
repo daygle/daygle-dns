@@ -761,7 +761,7 @@ impl AiEngine {
         scanner.set_domain_age(domain_age.clone());
 
         let plugin = plugin::AiBlockPlugin::new(
-            snapshot.clone(),
+            scanner.policy_blocks(),
             categories.clone(),
             scanner.exemptions(),
             settings_swap.clone(),
@@ -1392,12 +1392,8 @@ impl AiEngine {
 
     /// Force a snapshot rebuild from the current store contents.
     pub fn refresh_snapshot_now(&self) {
-        let cfg = self.settings.load().clone();
-        let now = chrono::Utc::now().timestamp();
-        // Snapshot rebuild logic lives in the scanner (which owns the
-        // invariant "enforce mode ⇒ populated; train mode ⇒ empty"); the
-        // direct clone keeps this path cheap.
-        self.scanner.refresh_snapshot(&cfg, now);
+        self.scanner
+            .refresh_snapshot(chrono::Utc::now().timestamp());
     }
 
     /// Run scan + expiry cycles until `shutdown` fires.
@@ -2826,7 +2822,7 @@ fn recover_held_scoring(
         retrainer.complete_recovered_activation(candidate)?;
     }
     scanner.stage_scoring(false);
-    scanner.refresh_snapshot(&settings, chrono::Utc::now().timestamp());
+    scanner.refresh_snapshot(chrono::Utc::now().timestamp());
     logs.push(
         daygle_dns_core::LogLevel::Info,
         "ai",
@@ -2885,7 +2881,7 @@ fn restore_binary_rollback_scoring(
     scanner.set_signal_weights(weights);
     settings.store(Arc::new(config));
     scanner.stage_scoring(false);
-    scanner.refresh_snapshot(&settings.load_full(), chrono::Utc::now().timestamp());
+    scanner.refresh_snapshot(chrono::Utc::now().timestamp());
     Ok(())
 }
 

@@ -13,8 +13,10 @@ install turns it on in **enforce mode under earned authority** (see
 [Signals, calibration and versioned scoring](#signals-calibration-and-versioned-scoring)): findings a threat
 feed corroborates block from the start, and the model's own findings are only
 recorded until independent evidence has confirmed enough of them. Set
-`ai.mode = "train"` to record verdicts and block nothing. An upgrade keeps its
-configuration; one from before the AI section gets it in train mode. Set
+`ai.mode = "train"` to record threat verdicts by default. Filtering groups
+with their own Enforce setting still apply threat blocks to their clients.
+An upgrade keeps its configuration. An upgrade from before the AI section
+gets it in train mode. Set
 `DAYGLE_DNS_AI=0` when installing to leave the scanner off.
 
 - The operator allowlist always wins.
@@ -863,9 +865,11 @@ an enum, it can only strengthen a threat, and its labels (`backend = llm`)
 are never used for retraining. Your own labels and exemptions win.
 
 Each answer takes seconds on a CPU, so at most `ai.llm_candidates_per_scan`
-(6) pages are read per scan cycle, threats first, within 3 minutes and
-`ai.llm_timeout_secs` (120) per answer. An unreachable server is skipped
-until the next cycle.
+(6) pages are attempted per scan cycle, within 3 minutes and
+`ai.llm_timeout_secs` (120) per answer. The scanner starts with untried
+verdicts, with threats first. Failed readings wait at least 60 seconds,
+then become eligible for retry. An unreachable server is skipped until the
+next cycle.
 
 Each question asks Ollama to keep the model loaded for 10 minutes, and scans
 run every 5, so a loaded model would never unload and would hold its memory

@@ -191,7 +191,10 @@ pub struct Scanner {
     /// Threat detection: the only channel that feeds the block snapshot.
     threat: Box<dyn DomainClassifier + Send + Sync>,
     settings: Arc<ArcSwap<AiSettings>>,
+    /// Blocks reported for the global mode.
     snapshot: Arc<ArcSwap<BlockSnapshot>>,
+    /// Capped threat entries for clients whose effective mode is Enforce.
+    policy_blocks: Arc<ArcSwap<BlockSnapshot>>,
     /// Domain → content category, for per-group category blocking.
     categories: Arc<ArcSwap<CategorySnapshot>>,
     /// The operator's AI exemptions, for the plugin's query-time check.
@@ -264,6 +267,7 @@ impl Scanner {
             threat,
             settings,
             snapshot,
+            policy_blocks: Arc::default(),
             categories,
             exemptions: Arc::new(ArcSwap::from_pointee(ExemptionSnapshot::new())),
             own_hosts: ArcSwap::from_pointee(HashSet::new()),
@@ -571,7 +575,7 @@ impl Scanner {
         // new is harvested, classified, read or retrained. Enforcement stays
         // as the operator set it: `mode` is a separate setting.
         if !cfg.autonomy {
-            self.refresh_snapshot(&cfg, now);
+            self.refresh_snapshot(now);
             return Ok(0);
         }
 
@@ -765,7 +769,7 @@ impl Scanner {
         }
 
         // 4. Refresh the block snapshot.
-        self.refresh_snapshot(&cfg, Utc::now().timestamp());
+        self.refresh_snapshot(Utc::now().timestamp());
 
         // 5. Page content: evidence for the domains just flagged. Only the
         //    threat channel's candidates are read, and only when the operator
@@ -1094,8 +1098,9 @@ impl Scanner {
     }
 
     /// Ask the configured language model (see [`crate::llm`]) to read kept
-    /// pages: threats below the block threshold first, then content
-    /// verdicts below [`CATEGORY_PAGE_BELOW`]. A threat it agrees with is
+    /// pages: untried threats below the block threshold first, then untried
+    /// content verdicts below [`CATEGORY_PAGE_BELOW`], followed by retries.
+    /// A threat it agrees with is
     /// raised (with `ai.page_rule` other than `evidence`); an unsure
     /// domain takes the category it names. It never lowers or clears a
     /// threat. Returns `(read, changed)`.
@@ -1142,6 +1147,9 @@ impl Scanner {
             enabled: cfg.llm_release_after_scan,
         };
         for candidate in candidates {
+            if self.settings.load().as_ref() != cfg {
+                break;
+            }
             // Each answer gets the configured limit, but never more than the
             // stage has left: a slow server cannot hold the scan past it.
             // A question started with less than a typical answer's time
@@ -1171,7 +1179,7 @@ impl Scanner {
                 continue;
             }
             release.armed = true;
-            let reading = match crate::llm::ask(
+            let answer = crate::llm::ask(
                 &cfg.llm_url,
                 &cfg.llm_model,
                 timeout.min(left),
@@ -1179,25 +1187,36 @@ impl Scanner {
                 &candidate.title,
                 &candidate.text,
                 &labels,
-            ) {
+            );
+            if self.settings.load().as_ref() != cfg {
+                break;
+            }
+            let reading = match answer {
                 Ok(reading) => reading,
-                // The scan's budget, not the answer limit, ran out: the page
-                // is read next cycle. Not a fault.
+                // The scan budget ran out. Retry this page behind untried
+                // candidates so one slow answer cannot monopolize the stage.
                 Err(e) if budget_cut && e.starts_with("no answer within") => {
                     self.log_info(format!(
-                        "AI language model stopped for this scan (its time budget ran out); {} is read next scan",
+                        "AI language model stopped for this scan (its time budget ran out); {} will be retried",
                         candidate.domain
                     ));
+                    self.store
+                        .record_llm_failure(&candidate.domain, &candidate.channel)?;
                     break;
                 }
                 Err(e) => {
-                    // An unreachable server would fail every candidate the
-                    // same way: stop for this cycle, the rows stay queued.
+                    // Give untried candidates priority while this one waits
+                    // for a retry. A connection failure affects the whole server.
                     self.log_warn(format!(
                         "AI language model ({}) could not read {}: {e}",
                         cfg.llm_model, candidate.domain
                     ));
-                    break;
+                    if e.starts_with("cannot connect to the Ollama server") {
+                        break;
+                    }
+                    self.store
+                        .record_llm_failure(&candidate.domain, &candidate.channel)?;
+                    continue;
                 }
             };
             read += 1;
@@ -1246,8 +1265,7 @@ impl Scanner {
                     None => (said, None, None),
                 }
             };
-            let moved = confidence.is_some();
-            self.store.record_llm_reading(
+            let recorded = self.store.record_llm_reading(
                 &candidate.domain,
                 &candidate.channel,
                 &note,
@@ -1257,13 +1275,15 @@ impl Scanner {
             )?;
             // A raised threat confidence has to be calibrated again before the
             // snapshot is rebuilt, or the gate would compare a stale map.
-            if moved && candidate.channel == "threat" {
-                self.reassess_domain(cfg, &candidate.domain, now);
+            if recorded && confidence.is_some() {
+                if candidate.channel == "threat" {
+                    self.reassess_domain(cfg, &candidate.domain, now);
+                }
                 changed += 1;
             }
         }
         if changed > 0 {
-            self.refresh_snapshot(cfg, now);
+            self.refresh_snapshot(Utc::now().timestamp());
         }
         Ok((read, changed))
     }
@@ -1681,7 +1701,7 @@ impl Scanner {
         }
         if set > 0 {
             // Category blocking follows the new labels at once.
-            self.refresh_snapshot(cfg, now);
+            self.refresh_snapshot(Utc::now().timestamp());
         }
         Ok((readings.len(), set))
     }
@@ -1988,7 +2008,7 @@ impl Scanner {
         }
         if adjusted > 0 {
             // A page decision moves what blocks and what the exports list.
-            self.refresh_snapshot(cfg, now);
+            self.refresh_snapshot(Utc::now().timestamp());
             self.log_info(format!(
                 "AI adjusted {adjusted} threat verdict(s) from their page content"
             ));
@@ -2190,8 +2210,7 @@ impl Scanner {
             || crate::authority::decision_for(&decisions, page_source)
                 .is_some_and(|decision| decision.may_block());
         if let Some(intel) = self.intel.get().filter(|_| {
-            cfg.mode == AiMode::Enforce
-                && cfg.fetch_pages
+            cfg.fetch_pages
                 && cfg.monitor_page_discovery
                 && cfg.enforce_page_discovery
                 && cfg.page_rule != daygle_dns_core::config::PageRule::Evidence
@@ -2334,12 +2353,14 @@ impl Scanner {
 
     /// Force-swap the block snapshot from the current store contents. Used
     /// by the scanner after each cycle and by operators after an override
-    /// or settings change; enforce mode => populated, train mode => empty.
-    /// The category snapshot is published in both modes: blocking a category
-    /// is the operator's rule, not a verdict the AI acted on.
-    pub fn refresh_snapshot(&self, cfg: &AiSettings, now: i64) {
+    /// or settings change. The plugin applies the effective mode per client.
+    pub fn refresh_snapshot(&self, now: i64) {
         let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-        // One read of the exemptions serves both snapshots and the plugin.
+        // Read live settings under the publication lock so a scan cannot
+        // replace a newer snapshot with one built under its old settings.
+        let settings = self.settings.load();
+        let cfg = settings.as_ref();
+        // One read of the exemptions serves the snapshots and the plugin.
         let overrides = match self.store.allow_overrides() {
             Ok(overrides) => overrides,
             Err(e) => {
@@ -2374,18 +2395,17 @@ impl Scanner {
             Ok(categories) => self.categories.store(Arc::new(categories)),
             Err(e) => self.log_warn(format!("AI category snapshot refresh failed: {e}")),
         }
-        let snapshot = if cfg.mode == AiMode::Enforce {
-            eligible
+        let previous = if cfg.mode == AiMode::Enforce {
+            self.snapshot.load()
         } else {
-            BlockSnapshot::new()
+            self.policy_blocks.load()
         };
-        let previous = self.snapshot.load();
         // Safety rail: a broken model (or a tagger change) that suddenly
         // calls half the network a threat must not black it out in one
         // refresh. Domains already blocked stay blocked; only the new ones
         // are held back, oldest name first, and the next refresh admits the
         // rest once the operator has had a chance to look.
-        let mut snapshot = snapshot;
+        let mut snapshot = eligible;
         let fresh: Vec<String> = snapshot
             .keys()
             .filter(|domain| !previous.contains_key(*domain))
@@ -2401,12 +2421,14 @@ impl Scanner {
                 snapshot.remove(domain);
             }
         }
-        let snapshot = snapshot;
         let mut added: Vec<(&String, &ActiveBlock)> = snapshot
             .iter()
             .filter(|(domain, _)| !previous.contains_key(*domain))
             .collect();
-        if self.primed.swap(true, std::sync::atomic::Ordering::Relaxed) && !added.is_empty() {
+        if self.primed.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && cfg.mode == AiMode::Enforce
+            && !added.is_empty()
+        {
             added.sort_by_key(|(domain, _)| *domain);
             let list: Vec<String> = added
                 .iter()
@@ -2451,7 +2473,13 @@ impl Scanner {
                 ),
             );
         }
-        self.snapshot.store(Arc::new(snapshot));
+        let snapshot = Arc::new(snapshot);
+        self.policy_blocks.store(snapshot.clone());
+        self.snapshot.store(if cfg.mode == AiMode::Enforce {
+            snapshot
+        } else {
+            Arc::default()
+        });
     }
 
     pub(crate) fn stage_scoring(&self, staged: bool) {
@@ -2603,6 +2631,10 @@ impl Scanner {
                  15 minutes. If this alert stays, check the AI log for why, and restart Daygle-DNS."
             ),
         );
+    }
+
+    pub(crate) fn policy_blocks(&self) -> Arc<ArcSwap<BlockSnapshot>> {
+        self.policy_blocks.clone()
     }
 
     /// The published exemptions, for the policy plugin.
@@ -2879,6 +2911,86 @@ pub fn looks_like_domain(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn llm_retries_do_not_take_the_only_slot_from_an_untried_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        for domain in ["a.example", "b.example"] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    "ads",
+                    "info",
+                    "classified",
+                    0.3,
+                    "heuristic",
+                    "",
+                    3600,
+                )
+                .unwrap();
+            store.save_page_text(domain, "Title", "Page text").unwrap();
+        }
+        let candidates = |now| store.llm_candidates(now, 0.99, 0.5, 1).unwrap();
+        let now = Utc::now().timestamp();
+        assert_eq!(candidates(now)[0].domain, "a.example");
+        store.record_llm_failure("a.example", "content").unwrap();
+        assert_eq!(candidates(now)[0].domain, "b.example");
+        assert_eq!(candidates(now + 120)[0].domain, "b.example");
+        assert!(store
+            .llm_candidates(now + 120, 0.99, 0.5, 2)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.domain == "a.example"));
+    }
+
+    #[test]
+    fn llm_content_change_is_published_in_the_same_stage() {
+        let (url, _) = crate::llm::tests::fake_ollama(serde_json::json!({
+            "response": r#"{"category":"gambling","threat":false,"confidence":0.9,"reason":"An online casino."}"#
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let cfg = AiSettings {
+            llm_enabled: true,
+            llm_release_after_scan: false,
+            llm_url: url,
+            ..AiSettings::default()
+        };
+        let categories = Arc::new(ArcSwap::from_pointee(CategorySnapshot::new()));
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(cfg.clone())),
+            Arc::default(),
+            categories.clone(),
+            Arc::new(LogStore::new(16)),
+        );
+        let domain = "games.example";
+        store.observe(domain).unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                "ads",
+                "info",
+                "classified",
+                0.3,
+                "heuristic",
+                "",
+                3600,
+            )
+            .unwrap();
+        store
+            .save_page_text(domain, "Games and prizes", "Play slots and bet on sports.")
+            .unwrap();
+        let now = Utc::now().timestamp();
+        assert_eq!(scanner.llm_stage(&cfg, now).unwrap(), (1, 1));
+        assert_eq!(categories.load()[domain].category, "gambling");
+    }
+
     /// A registry takedown confirms a finding only when an earlier check saw
     /// the domain active; one already on hold at its first check is no
     /// prediction, and while outcomes are held a takedown waits.
@@ -3031,7 +3143,7 @@ mod tests {
                 );
             }
         }
-        scanner.refresh_snapshot(&cfg, Utc::now().timestamp());
+        scanner.refresh_snapshot(Utc::now().timestamp());
         let exempted = scanner.exemptions().load_full();
         assert!(exempt("data.iana.org", &exempted));
         assert!(exempt("llm.example.net", &exempted));

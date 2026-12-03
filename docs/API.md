@@ -1882,10 +1882,10 @@ alone. `label_role` is `threat`, `suppressed` or `classification` (a
 `decision` says what the gateway does about the domain: `block`, `override`
 (an exemption, a *not a threat* mark or a suppressed label wins), `monitor`
 (reported but not blocked) or `allow`. Each row
-also carries `blocked`, whether the domain is in the *current* block
-snapshot - actually auto-blocked in enforce mode (in train mode the snapshot
-is empty, so every row is `false`). The console's AI → Threats tab renders
-this list. `category_blocked` says whether a filtering group blocks the
+also carries `blocked`, whether the domain is blocked by the global AI threat
+policy. In global train mode this field is `false`, and individual filtering
+groups can still enforce AI threat blocks for their clients. The console's
+AI → Threats tab renders this list. `category_blocked` says whether a filtering group blocks the
 category the domain carries (blocked for that group's clients in either
 mode); a threat label counts as such a category only at or above
 `ai.block_threshold`. `not_threat` marks rows the operator corrected: they
