@@ -2395,11 +2395,11 @@ impl Scanner {
             Ok(categories) => self.categories.store(Arc::new(categories)),
             Err(e) => self.log_warn(format!("AI category snapshot refresh failed: {e}")),
         }
-        let previous = if cfg.mode == AiMode::Enforce {
-            self.snapshot.load()
-        } else {
-            self.policy_blocks.load()
-        };
+        // Compare against the policy snapshot in both modes: it is what
+        // enforcing groups already apply under a global Train mode, so a
+        // switch to global Enforce must not count those blocks as new and
+        // let the cap below drop them.
+        let previous = self.policy_blocks.load();
         // Safety rail: a broken model (or a tagger change) that suddenly
         // calls half the network a threat must not black it out in one
         // refresh. Domains already blocked stay blocked; only the new ones
@@ -2943,6 +2943,63 @@ mod tests {
             .unwrap()
             .iter()
             .any(|candidate| candidate.domain == "a.example"));
+    }
+
+    /// Blocks a group already enforces under global Train mode survive a
+    /// switch to global Enforce, even when there are more of them than one
+    /// refresh may add.
+    #[test]
+    fn switching_to_global_enforce_keeps_existing_group_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let total = MAX_NEW_BLOCKS_PER_REFRESH + 1;
+        for i in 0..total {
+            let domain = format!("bad{i:04}.example");
+            store.observe(&domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Threat,
+                    &domain,
+                    "malware",
+                    "threat",
+                    "classified",
+                    0.95,
+                    "fasttext",
+                    "test",
+                    3600,
+                )
+                .unwrap();
+        }
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings {
+            enabled: true,
+            mode: AiMode::Train,
+            block_threshold: 0.9,
+            ..AiSettings::default()
+        }));
+        let global = Arc::new(ArcSwap::from_pointee(BlockSnapshot::new()));
+        let scanner = Scanner::new(
+            store,
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings.clone(),
+            global.clone(),
+            Arc::default(),
+            Arc::new(LogStore::new(16)),
+        );
+        let policy = scanner.policy_blocks();
+        let now = Utc::now().timestamp();
+        scanner.refresh_snapshot(now);
+        assert_eq!(policy.load().len(), MAX_NEW_BLOCKS_PER_REFRESH);
+        scanner.refresh_snapshot(now);
+        assert_eq!(policy.load().len(), total);
+        assert!(global.load().is_empty());
+
+        let mut enforce = (*settings.load_full()).clone();
+        enforce.mode = AiMode::Enforce;
+        settings.store(Arc::new(enforce));
+        scanner.refresh_snapshot(now);
+        assert_eq!(policy.load().len(), total);
+        assert_eq!(global.load().len(), total);
     }
 
     #[test]
