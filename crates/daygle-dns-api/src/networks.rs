@@ -86,6 +86,19 @@ pub async fn save_network(
     };
     let mut config = (*old).clone();
     let original = input.original_name.as_deref().map(str::trim);
+    // A filtering group reads `dot`, `doh`, `doq` and `account:<name>` as
+    // listener and account selectors, so a network may not take one of
+    // those names. A network saved before this check keeps its name.
+    let keeps_name = original.is_some_and(|o| o.eq_ignore_ascii_case(&network.name));
+    if !keeps_name && daygle_dns_core::config::is_group_client_selector(&network.name) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "'{}' is reserved for filtering group selectors (DoT, DoH, DoQ, account:<name>): pick another name",
+                network.name
+            ),
+        );
+    }
     match original {
         Some(original) => {
             if let Some(taken) = rename_conflict(&config, original, &network.name) {

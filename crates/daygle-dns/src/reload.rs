@@ -174,14 +174,13 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
             Ok(()) => info!("networks reloaded"),
             Err(e) => warn!("cannot apply the networks: {e}"),
         }
-        match shared.catalog.store().list_blocking_groups() {
-            Ok(groups) => shared
-                .advanced_blocking
-                .store(Arc::new(AdvancedBlocking::build(
-                    &new.resolve_blocking_groups(groups),
-                    shared.advanced_blocking.load().lists(),
-                ))),
-            Err(e) => warn!("cannot rebuild the filtering groups: {e}"),
+        let rebuilt = daygle_dns_policy::rebuild_groups(&shared.advanced_blocking, || {
+            Ok::<_, daygle_dns_core::error::DaygleError>(
+                new.resolve_blocking_groups(shared.catalog.store().list_blocking_groups()?),
+            )
+        });
+        if let Err(e) = rebuilt {
+            warn!("cannot rebuild the filtering groups: {e}");
         }
     }
 

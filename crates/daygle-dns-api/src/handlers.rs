@@ -5704,17 +5704,16 @@ pub async fn cancel_restore(State(state): State<AppState>) -> Response {
 /// publish it to the dispatcher. Best-effort: a store read failure leaves the
 /// previous engine in place and is logged.
 pub(crate) fn rebuild_advanced_blocking(state: &AppState) {
-    match state.catalog.store().list_blocking_groups() {
-        Ok(groups) => {
-            let groups = state.config.load().resolve_blocking_groups(groups);
-            state
-                .advanced_blocking
-                .store(Arc::new(daygle_dns_policy::AdvancedBlocking::build(
-                    &groups,
-                    state.advanced_blocking.load().lists(),
-                )))
-        }
-        Err(e) => tracing::warn!("failed to rebuild advanced blocking: {e}"),
+    // Read, compile and publish under one lock, so a slower rebuild that
+    // read an older group order cannot publish over a newer one.
+    let rebuilt = daygle_dns_policy::rebuild_groups(&state.advanced_blocking, || {
+        let groups = state.catalog.store().list_blocking_groups()?;
+        Ok::<_, daygle_dns_core::error::DaygleError>(
+            state.config.load().resolve_blocking_groups(groups),
+        )
+    });
+    if let Err(e) = rebuilt {
+        tracing::warn!("failed to rebuild advanced blocking: {e}");
     }
 }
 
@@ -5821,8 +5820,10 @@ pub async fn upsert_blocking_group(
                 .find(|g| g.name.trim().eq_ignore_ascii_case(input.name.trim()))
         }),
     };
-    let stored_categories = match stored {
-        Ok(group) => group.map(|g| g.blocked_categories).unwrap_or_default(),
+    let (stored_categories, stored_blocklists) = match stored {
+        Ok(group) => group
+            .map(|g| (g.blocked_categories, g.blocklists))
+            .unwrap_or_default(),
         Err(e) => return map_err(e),
     };
     let mut categories: Vec<String> = Vec::new();
@@ -5895,8 +5896,11 @@ pub async fn upsert_blocking_group(
         }
     }
     input.clients = clients;
-    // Selected blocklists must name configured sources; store each under the
-    // source's own spelling.
+    // Selected blocklists must name configured sources scoped to groups
+    // (only those reach the group matcher; an Everyone or DoT source would
+    // save and do nothing for the group). Store each under the source's own
+    // spelling. A source the group already had is kept whatever its scope
+    // now, so the group can still be edited after a source's scope changed.
     let mut blocklists: Vec<String> = Vec::new();
     for name in &input.blocklists {
         let Some(source) = config
@@ -5910,6 +5914,18 @@ pub async fn upsert_blocking_group(
                 format!("no blocklist source named '{}'", name.trim()),
             );
         };
+        let kept = stored_blocklists
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&source.name));
+        if source.scope != daygle_dns_core::config::BlocklistScope::Groups && !kept {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "blocklist source '{}' is not scoped to client groups: set its scope to Groups to select it here",
+                    source.name
+                ),
+            );
+        }
         if !blocklists.contains(&source.name) {
             blocklists.push(source.name.clone());
         }
@@ -6044,11 +6060,12 @@ async fn test_blocking_as(state: AppState, input: BlockingTestInput) -> Response
         Ok(ip) => ip.to_canonical(),
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "client must be an IP address"),
     };
-    let domain = input
-        .domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    // The form queries arrive in: an internationalized name in punycode,
+    // as group rules are stored, so `bücher.de` matches its rule.
+    let domain = daygle_dns_core::config::normalize_query_name(&input.domain);
+    if domain.is_empty() || domain.contains(char::is_whitespace) {
+        return error_response(StatusCode::BAD_REQUEST, "domain must be a domain name");
+    }
     let listener = input
         .listener
         .as_deref()
@@ -6083,6 +6100,24 @@ async fn test_blocking_as(state: AppState, input: BlockingTestInput) -> Response
         .into_iter()
         .map(str::to_string)
         .collect();
+    // Checks the resolver makes on the answer, after resolution. The tester
+    // does not resolve the name, so it names them rather than judging them:
+    // an "allow" here can still be blocked by one of these.
+    let response_checks: Vec<&str> = if allowlisted || verdict.is_some() {
+        Vec::new()
+    } else {
+        let filters = groups.response_filters(client, &domain, listener);
+        [
+            ("local_addresses", filters.local_addresses),
+            ("payloads", filters.payloads),
+            ("newly_registered", filters.newly_registered),
+            ("safe_browsing", filters.safe_browsing),
+            ("cname_trackers", filters.cname_trackers),
+        ]
+        .into_iter()
+        .filter_map(|(check, group)| group.map(|_| check))
+        .collect()
+    };
     let (blocked, action, reason, group) = match verdict {
         Some(d) => (true, d.action.as_str().to_string(), d.reason, d.group),
         None => (
@@ -6090,8 +6125,13 @@ async fn test_blocking_as(state: AppState, input: BlockingTestInput) -> Response
             "allow".to_string(),
             if allowlisted {
                 "domain is on the allowlist".to_string()
-            } else {
+            } else if response_checks.is_empty() {
                 "no group blocked this query".to_string()
+            } else {
+                format!(
+                    "no group blocked this query; the answer is still checked after resolution ({})",
+                    response_checks.join(", ")
+                )
             },
             None,
         ),
@@ -6109,6 +6149,7 @@ async fn test_blocking_as(state: AppState, input: BlockingTestInput) -> Response
         "youtube_restricted": youtube_restricted,
         "safe_search_target": safe_search_target,
         "scheduled_off": scheduled_off,
+        "response_checks": response_checks,
     }))
     .into_response()
 }
@@ -6151,11 +6192,7 @@ pub async fn explain_blocking(
 
 async fn explain_blocking_as(state: AppState, input: ExplainInput) -> Response {
     use daygle_dns_policy::{source, Action, Check};
-    let domain = input
-        .domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let domain = daygle_dns_core::config::normalize_query_name(&input.domain);
     if domain.is_empty() || domain.contains(char::is_whitespace) {
         return error_response(StatusCode::BAD_REQUEST, "domain must be a domain name");
     }

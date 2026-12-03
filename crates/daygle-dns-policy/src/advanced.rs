@@ -35,11 +35,11 @@ use crate::{Action, Blocklist, Decision, GroupBlocklists};
 /// (e.g. `DOT` alongside `192.168.1.0/24`). This is how a group targets
 /// public/remote encrypted-DNS users, whose addresses cannot be expressed
 /// as networks ("everything except my private ranges" is not a CIDR set).
-pub const LISTENER_KEYWORDS: [&str; 3] = ["dot", "doh", "doq"];
+pub const LISTENER_KEYWORDS: [&str; 3] = daygle_dns_core::config::GROUP_LISTENER_SELECTORS;
 
 /// The client-list entry prefix that names a DNS account
 /// (`account:<name>`, the name case-insensitive).
-pub const ACCOUNT_PREFIX: &str = "account:";
+pub const ACCOUNT_PREFIX: &str = daygle_dns_core::config::GROUP_ACCOUNT_SELECTOR_PREFIX;
 
 /// The account an `account:<name>` client-list entry names.
 pub fn account_entry(entry: &str) -> Option<&str> {
@@ -799,6 +799,27 @@ fn tld_of(entry: &str) -> &str {
     entry.strip_prefix("*.").unwrap_or(entry)
 }
 
+/// Serializes [`rebuild_groups`] across the process.
+static GROUP_REBUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Rebuild the filtering groups from `load` (the stored groups, with their
+/// network names resolved) and publish them into `target`.
+///
+/// Reading, compiling and publishing happen under one process-wide lock.
+/// Without it, two rebuilds racing (two group moves, say) could each read
+/// the store, and the one that read the older order could publish last,
+/// leaving DNS on a different order from the store and the console.
+pub fn rebuild_groups<E>(
+    target: &arc_swap::ArcSwap<AdvancedBlocking>,
+    load: impl FnOnce() -> std::result::Result<Vec<BlockingGroup>, E>,
+) -> std::result::Result<(), E> {
+    let _rebuild = GROUP_REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let groups = load()?;
+    let lists = target.load().lists();
+    target.store(Arc::new(AdvancedBlocking::build(&groups, lists)));
+    Ok(())
+}
+
 /// The listener keyword (`dot`, `doh` or `doq`) a client-list entry names,
 /// in the static lowercase form queries are tagged with.
 pub fn listener_keyword(entry: &str) -> Option<&'static str> {
@@ -808,8 +829,31 @@ pub fn listener_keyword(entry: &str) -> Option<&'static str> {
         .find(|k| entry.eq_ignore_ascii_case(k))
 }
 
-/// Parse CIDR strings, logging and skipping any that are invalid.
+/// Parse CIDR strings, logging and skipping any that are invalid. An
+/// IPv4-mapped IPv6 entry (`::ffff:192.0.2.1`, `::ffff:192.0.2.0/120`) is
+/// stored as the IPv4 network it stands for, because the dispatcher
+/// canonicalizes mapped client addresses to IPv4 before groups match.
 fn parse_networks(cidrs: &[String], group: &str) -> Vec<IpNet> {
+    parse_networks_raw(cidrs, group)
+        .into_iter()
+        .map(canonical_network)
+        .collect()
+}
+
+/// An IPv4-mapped IPv6 network as plain IPv4; any other network unchanged.
+fn canonical_network(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => match v6.addr().to_ipv4_mapped() {
+            Some(v4) => ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96)
+                .map(|n| IpNet::V4(n.trunc()))
+                .unwrap_or(net),
+            None => net,
+        },
+        _ => net,
+    }
+}
+
+fn parse_networks_raw(cidrs: &[String], group: &str) -> Vec<IpNet> {
     cidrs
         .iter()
         .filter_map(|c| match c.trim().parse::<IpNet>() {
@@ -1291,6 +1335,28 @@ mod tests {
     /// `DoT` in a group's client list matches external DoT users only;
     /// plain-DNS and other-listener clients are untouched, and a group
     /// already network-scoped only also matches on the listed listener.
+    #[test]
+    fn ipv4_mapped_client_entries_match_the_ipv4_client() {
+        let mut g = group("mapped");
+        g.clients = vec![
+            "::ffff:192.0.2.10".to_string(),
+            "::ffff:198.51.100.0/120".to_string(),
+        ];
+        g.block = vec!["games.test".to_string()];
+        let ab = AdvancedBlocking::build(&[g], Arc::default());
+        // The dispatcher hands groups the canonical IPv4 address.
+        assert!(ab.evaluate(ip("192.0.2.10"), "games.test", None).is_some());
+        assert!(ab
+            .evaluate(ip("198.51.100.77"), "games.test", None)
+            .is_some());
+        assert!(ab.evaluate(ip("192.0.2.11"), "games.test", None).is_none());
+        // A non-mapped IPv6 entry is left as IPv6.
+        assert_eq!(
+            canonical_network("2001:db8::/32".parse().unwrap()),
+            "2001:db8::/32".parse::<IpNet>().unwrap()
+        );
+    }
+
     #[test]
     fn dot_listener_keyword_scopes_the_group_to_encrypted_clients() {
         let mut g = group("public");
