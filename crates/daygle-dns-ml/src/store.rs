@@ -245,6 +245,7 @@ const VERDICTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ai_verdicts (
     last_seen     INTEGER NOT NULL DEFAULT 0,
     page_fetched_at INTEGER NOT NULL DEFAULT 0,
     llm_checked_at INTEGER NOT NULL DEFAULT 0,
+    llm_failed_at INTEGER NOT NULL DEFAULT 0,
     llm_reading   TEXT NOT NULL DEFAULT '',
     finding_version TEXT NOT NULL DEFAULT '',
     threat_score  REAL NOT NULL DEFAULT 0,
@@ -462,6 +463,12 @@ impl AiStore {
         if !has_column("llm_checked_at")? {
             conn.execute(
                 "ALTER TABLE ai_verdicts ADD COLUMN llm_checked_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !has_column("llm_failed_at")? {
+            conn.execute(
+                "ALTER TABLE ai_verdicts ADD COLUMN llm_failed_at INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -702,7 +709,8 @@ impl AiStore {
                 "UPDATE ai_verdicts
                  SET category = ?3, severity = ?4, status = ?5, confidence = ?6,
                      backend = ?7, evidence = ?8, classified_at = ?9, expires_at = ?10,
-                     threat_score = ?11, finding_version = '', llm_reading = '', llm_checked_at = 0
+                     threat_score = ?11, finding_version = '', llm_reading = '', llm_checked_at = 0,
+                     llm_failed_at = 0
                  WHERE domain = ?1 AND channel = ?2 AND {guard} AND ?12 = ?12"
             ))?;
             for v in verdicts {
@@ -1280,11 +1288,10 @@ impl AiStore {
         Ok(collected)
     }
 
-    /// Verdicts for the language model to read, threats first: a threat
-    /// below `block_threshold` that no feed lists, or a content verdict
-    /// below `below`, whose page text is kept and which the model has not
-    /// read since the verdict was made. Overridden and relabelled domains
-    /// are settled and left out.
+    /// Unread verdicts with retained page text and no operator override.
+    /// The queue takes untried verdicts first, then the oldest failed
+    /// attempts. Threats below `block_threshold` without a feed listing
+    /// precede content verdicts below `below` at the same retry priority.
     pub fn llm_candidates(
         &self,
         now_epoch: i64,
@@ -1292,11 +1299,13 @@ impl AiStore {
         below: f32,
         limit: u32,
     ) -> Result<Vec<LlmCandidate>> {
+        const RETRY_DELAY_SECS: i64 = 60;
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT v.domain, v.channel, v.category, v.confidence, p.title, p.text, v.evidence
              FROM ai_verdicts v JOIN ai_page_texts p ON p.domain = v.domain
              WHERE v.expires_at > ?1 AND v.llm_checked_at < v.classified_at
+               AND (v.llm_failed_at = 0 OR v.llm_failed_at <= ?6)
                AND (
                    (v.channel = 'threat' AND v.status = 'classified' AND v.severity = 'threat'
                     AND v.confidence < ?2 AND instr(v.evidence, ?5) = 0)
@@ -1308,7 +1317,7 @@ impl AiStore {
                    WHERE o.domain = v.domain AND o.action IN ('allow', 'not_threat')
                )
                AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)
-             ORDER BY v.channel = 'content', v.observations DESC, v.domain
+             ORDER BY v.llm_failed_at, v.channel = 'content', v.observations DESC, v.domain
              LIMIT ?4",
         )?;
         let rows = stmt
@@ -1318,7 +1327,8 @@ impl AiStore {
                     block_threshold,
                     below,
                     limit as i64,
-                    crate::evidence::LISTED_NOTE
+                    crate::evidence::LISTED_NOTE,
+                    now_epoch - RETRY_DELAY_SECS
                 ],
                 |r| {
                     Ok(LlmCandidate {
@@ -1334,6 +1344,15 @@ impl AiStore {
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Defer a failed reading without marking the verdict as read.
+    pub(crate) fn record_llm_failure(&self, domain: &str, channel: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE ai_verdicts SET llm_failed_at = ?3 WHERE domain = ?1 AND channel = ?2",
+            params![domain, channel, now_epoch()],
+        )?;
+        Ok(())
     }
 
     /// Record what the language model said on one verdict: always a note in
@@ -1367,6 +1386,7 @@ impl AiStore {
                  severity = CASE WHEN ?5 IS NOT NULL THEN 'info' ELSE severity END,
                  backend = CASE WHEN ?5 IS NOT NULL THEN 'llm' ELSE backend END,
                  llm_checked_at = ?6,
+                 llm_failed_at = 0,
                  llm_reading = ?7
              WHERE domain = ?1 AND channel = ?2",
             params![

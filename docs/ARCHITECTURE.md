@@ -360,9 +360,8 @@ see [AI.md](AI.md).
   implies (so nothing stops blocking) and the other channel is queued.
 - **Enforcement (threats).** The `AiBlockPlugin` (a `PolicyPlugin`
   registered last in the engine) consults a pre-built, atomically-swapped
-  block snapshot (`ArcSwap<HashMap<domain, block>>`). In `train` mode the
-  snapshot stays empty and nothing blocks; in `enforce` mode it contains
-  fresh *threat-channel* verdicts (disputed ones excluded) whose confidence
+  block snapshot (`ArcSwap<HashMap<domain, block>>`) in either global mode.
+  It contains fresh *threat-channel* verdicts (disputed ones excluded) whose confidence
   meets `block_threshold`, is not vetoed by an operator override (`allow`
   exempts it, `not_threat` records a correction that suppresses it while
   keeping the verdict), and whose category is a threat label.

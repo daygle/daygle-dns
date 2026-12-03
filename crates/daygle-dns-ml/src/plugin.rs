@@ -356,16 +356,52 @@ mod tests {
     /// client in no group) records only.
     #[tokio::test]
     async fn a_group_can_enforce_while_the_rest_record() {
-        let mut snapshot = BlockSnapshot::new();
-        snapshot.insert(
-            "bad.example.com".to_string(),
-            ActiveBlock {
-                category: "malware".to_string(),
-                expires_at: i64::MAX,
-                exact_host: false,
-            },
+        use crate::{
+            backend::Channel, heuristic::HeuristicBackend, scanner::Scanner, store::AiStore,
+        };
+        use daygle_dns_core::LogStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        store.observe("bad.example.com").unwrap();
+        store
+            .save_verdict(
+                Channel::Threat,
+                "bad.example.com",
+                "malware",
+                "threat",
+                "classified",
+                0.95,
+                "fasttext",
+                "test",
+                3600,
+            )
+            .unwrap();
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings {
+            enabled: true,
+            mode: AiMode::Train,
+            block_threshold: 0.9,
+            ..AiSettings::default()
+        }));
+        let global_snapshot = Arc::new(ArcSwap::from_pointee(BlockSnapshot::new()));
+        let categories = Arc::new(ArcSwap::from_pointee(CategorySnapshot::new()));
+        let scanner = Scanner::new(
+            store,
+            Box::new(HeuristicBackend),
+            Box::new(HeuristicBackend),
+            settings.clone(),
+            global_snapshot.clone(),
+            categories.clone(),
+            Arc::new(LogStore::new(16)),
         );
-        let p = plugin(AiMode::Train, snapshot);
+        let p = AiBlockPlugin::new(
+            scanner.policy_blocks(),
+            categories,
+            scanner.exemptions(),
+            settings.clone(),
+        );
+        scanner.refresh_snapshot(Utc::now().timestamp());
+        assert!(global_snapshot.load().is_empty());
         assert!(p.evaluate(&ctx("bad.example.com")).await.is_none());
 
         p.set_client_groups(groups_blocking(&[], Some(AiMode::Enforce)));
@@ -374,6 +410,12 @@ mod tests {
         let mut outside = ctx("bad.example.com");
         outside.client = "192.0.2.1".parse().unwrap();
         assert!(p.evaluate(&outside).await.is_none());
+
+        let mut stricter = (*settings.load_full()).clone();
+        stricter.block_threshold = 0.99;
+        settings.store(Arc::new(stricter));
+        scanner.refresh_snapshot(Utc::now().timestamp());
+        assert!(p.evaluate(&ctx("bad.example.com")).await.is_none());
     }
 
     /// An exemption on a subdomain holds even though the verdict that
