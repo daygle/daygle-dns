@@ -288,6 +288,12 @@ const REJECTION_STREAK: usize = 3;
 /// The longest retraining pauses after repeated rejections.
 const MAX_PAUSE_SECS: i64 = 7 * 86_400;
 
+/// Threats the model before a promotion would have found in `classified`
+/// domains, at its `(classified, threats)` baseline rate.
+fn expected_threats((base_classified, base_threats): (u64, u64), classified: u64) -> f64 {
+    base_threats as f64 / base_classified as f64 * classified as f64
+}
+
 /// Most recent domains a trial compares the two models on.
 const TRIAL_DOMAINS: u32 = 5_000;
 
@@ -1687,13 +1693,33 @@ impl Retrainer {
         };
         if now >= until {
             let _ = std::fs::remove_file(self.watch_path());
-            self.log(
-                LogLevel::Info,
-                format!(
-                    "AI's new classifier passed its {}-day watch",
-                    WATCH_SECS / 86_400
+            let days = WATCH_SECS / 86_400;
+            let (level, summary) = match self.watch_rate_samples(promoted_at, until) {
+                Ok([(before, _), (after, _)])
+                    if before < WATCH_MIN_CLASSIFIED || after < WATCH_MIN_CLASSIFIED =>
+                {
+                    (
+                        LogLevel::Info,
+                        format!(
+                            "AI's new classifier watch ended after {days} days: not enough traffic to compare threat rates ({before} classifications before promotion, {after} during the watch; need {WATCH_MIN_CLASSIFIED} each)"
+                        ),
+                    )
+                }
+                Ok([before, (after_classified, after_threats)]) => (
+                    LogLevel::Info,
+                    format!(
+                        "AI's new classifier watch ended after {days} days without an automatic rollback: it blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
+                        expected_threats(before, after_classified)
+                    ),
                 ),
-            );
+                Err(error) => (
+                    LogLevel::Warn,
+                    format!(
+                        "AI's new classifier watch ended after {days} days: could not read traffic counts to compare threat rates: {error}"
+                    ),
+                ),
+            };
+            self.log(level, summary);
             return false;
         }
         match self.watch_verdict(promoted_at, now) {
@@ -1713,16 +1739,12 @@ impl Retrainer {
                 "you marked {marks} of its new detections \"not a threat\""
             ));
         }
-        let (before_classified, before_threats) = self
-            .store
-            .threat_rate(promoted_at - WATCH_BASELINE_SECS, promoted_at)
-            .ok()?;
-        let (after_classified, after_threats) =
-            self.store.threat_rate(promoted_at, now + 1).ok()?;
+        let [(before_classified, before_threats), (after_classified, after_threats)] =
+            self.watch_rate_samples(promoted_at, now + 1).ok()?;
         if before_classified < WATCH_MIN_CLASSIFIED || after_classified < WATCH_MIN_CLASSIFIED {
             return None;
         }
-        let expected = before_threats as f64 / before_classified as f64 * after_classified as f64;
+        let expected = expected_threats((before_classified, before_threats), after_classified);
         let after = after_threats as f64;
         (after > expected * WATCH_RATE_FACTOR && after - expected >= WATCH_RATE_MIN_EXTRA).then(
             || {
@@ -1732,6 +1754,16 @@ impl Retrainer {
                 )
             },
         )
+    }
+
+    /// Baseline and watched traffic as (classifications, threats), excluding
+    /// traffic at or after `end`.
+    fn watch_rate_samples(&self, promoted_at: i64, end: i64) -> Result<[(u64, u64); 2]> {
+        Ok([
+            self.store
+                .threat_rate(promoted_at - WATCH_BASELINE_SECS, promoted_at)?,
+            self.store.threat_rate(promoted_at, end)?,
+        ])
     }
 
     /// Put back the model the watched one replaced (the previous learned
@@ -2379,6 +2411,69 @@ mod tests {
         assert_eq!(std::fs::read(&stats).unwrap(), b"original stats");
         assert!(!previous_stats_path(&learned).exists());
         assert!(!recover_rotation(&ai.store, &learned).unwrap());
+    }
+
+    #[test]
+    fn expired_watch_reports_when_traffic_is_too_low_to_compare_rates() {
+        let minimum = WATCH_MIN_CLASSIFIED as usize;
+        for (before, after, low_traffic) in [
+            (minimum - 1, minimum, true),
+            (minimum, minimum - 1, true),
+            (minimum, minimum, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("ai.db");
+            let learned = crate::learn::learned_model_path(&database);
+            let store = Arc::new(AiStore::open(&database).unwrap());
+            let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+            let logs = Arc::new(LogStore::new(64));
+            let retrainer = Retrainer::new(
+                store.clone(),
+                settings.clone(),
+                logs.clone(),
+                learned,
+                Arc::new(ArcSwap::from_pointee(String::new())),
+            );
+            let promoted_at = WATCH_BASELINE_SECS;
+            let until = promoted_at + WATCH_SECS;
+
+            store
+                .record_threat_rate_at(before, 10, promoted_at - 1)
+                .unwrap();
+            store.record_threat_rate_at(after, 15, promoted_at).unwrap();
+            // Traffic after the deadline does not count, even when the
+            // maintenance loop notices the expired watch late.
+            store.record_threat_rate_at(minimum, 0, until).unwrap();
+            retrainer.start_watch(promoted_at);
+            assert!(!retrainer.check_watch(&settings.load(), until + 1));
+            assert!(retrainer.watching().is_none());
+
+            let entries = logs.entries();
+            assert_eq!(entries.len(), 1);
+            let message = &entries[0].message;
+            assert_eq!(entries[0].level, LogLevel::Info, "{message}");
+            if low_traffic {
+                assert!(
+                    message.contains("not enough traffic to compare"),
+                    "{message}"
+                );
+                let counts =
+                    format!("{before} classifications before promotion, {after} during the watch");
+                assert!(message.contains(&counts), "{message}");
+            } else {
+                assert!(
+                    message.contains("without an automatic rollback"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(
+                        "blocked 15 of 200 domains it scanned, where the model before it would have blocked about 10"
+                    ),
+                    "{message}"
+                );
+            }
+            assert!(!message.contains("passed"), "{message}");
+        }
     }
 
     /// A passed trial is recorded and its scoring applied before the model is
