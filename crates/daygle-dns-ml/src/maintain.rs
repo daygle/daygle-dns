@@ -288,6 +288,12 @@ const REJECTION_STREAK: usize = 3;
 /// The longest retraining pauses after repeated rejections.
 const MAX_PAUSE_SECS: i64 = 7 * 86_400;
 
+/// Threats the model before a promotion would have found in `classified`
+/// domains, at its `(classified, threats)` baseline rate.
+fn expected_threats((base_classified, base_threats): (u64, u64), classified: u64) -> f64 {
+    base_threats as f64 / base_classified as f64 * classified as f64
+}
+
 /// Most recent domains a trial compares the two models on.
 const TRIAL_DOMAINS: u32 = 5_000;
 
@@ -1688,22 +1694,32 @@ impl Retrainer {
         if now >= until {
             let _ = std::fs::remove_file(self.watch_path());
             let days = WATCH_SECS / 86_400;
-            let summary = match self.watch_rate_samples(promoted_at, until) {
+            let (level, summary) = match self.watch_rate_samples(promoted_at, until) {
                 Ok([(before, _), (after, _)])
                     if before < WATCH_MIN_CLASSIFIED || after < WATCH_MIN_CLASSIFIED =>
                 {
-                    format!(
-                        "AI's new classifier watch ended after {days} days: not enough traffic to compare threat rates ({before} classifications before promotion, {after} during the watch; need {WATCH_MIN_CLASSIFIED} each)"
+                    (
+                        LogLevel::Info,
+                        format!(
+                            "AI's new classifier watch ended after {days} days: not enough traffic to compare threat rates ({before} classifications before promotion, {after} during the watch; need {WATCH_MIN_CLASSIFIED} each)"
+                        ),
                     )
                 }
-                Ok(_) => format!(
-                    "AI's new classifier watch ended after {days} days without an automatic rollback"
+                Ok([before, (after_classified, after_threats)]) => (
+                    LogLevel::Info,
+                    format!(
+                        "AI's new classifier watch ended after {days} days without an automatic rollback: it blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
+                        expected_threats(before, after_classified)
+                    ),
                 ),
-                Err(error) => format!(
-                    "AI's new classifier watch ended after {days} days: could not read traffic counts to compare threat rates: {error}"
+                Err(error) => (
+                    LogLevel::Warn,
+                    format!(
+                        "AI's new classifier watch ended after {days} days: could not read traffic counts to compare threat rates: {error}"
+                    ),
                 ),
             };
-            self.log(LogLevel::Info, summary);
+            self.log(level, summary);
             return false;
         }
         match self.watch_verdict(promoted_at, now) {
@@ -1728,7 +1744,7 @@ impl Retrainer {
         if before_classified < WATCH_MIN_CLASSIFIED || after_classified < WATCH_MIN_CLASSIFIED {
             return None;
         }
-        let expected = before_threats as f64 / before_classified as f64 * after_classified as f64;
+        let expected = expected_threats((before_classified, before_threats), after_classified);
         let after = after_threats as f64;
         (after > expected * WATCH_RATE_FACTOR && after - expected >= WATCH_RATE_MIN_EXTRA).then(
             || {
@@ -2422,9 +2438,9 @@ mod tests {
             let until = promoted_at + WATCH_SECS;
 
             store
-                .record_threat_rate_at(before, 0, promoted_at - 1)
+                .record_threat_rate_at(before, 10, promoted_at - 1)
                 .unwrap();
-            store.record_threat_rate_at(after, 0, promoted_at).unwrap();
+            store.record_threat_rate_at(after, 15, promoted_at).unwrap();
             // Traffic after the deadline does not count, even when the
             // maintenance loop notices the expired watch late.
             store.record_threat_rate_at(minimum, 0, until).unwrap();
@@ -2435,6 +2451,7 @@ mod tests {
             let entries = logs.entries();
             assert_eq!(entries.len(), 1);
             let message = &entries[0].message;
+            assert_eq!(entries[0].level, LogLevel::Info, "{message}");
             if low_traffic {
                 assert!(
                     message.contains("not enough traffic to compare"),
@@ -2446,6 +2463,12 @@ mod tests {
             } else {
                 assert!(
                     message.contains("without an automatic rollback"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(
+                        "blocked 15 of 200 domains it scanned, where the model before it would have blocked about 10"
+                    ),
                     "{message}"
                 );
             }
