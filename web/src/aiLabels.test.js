@@ -45,5 +45,17 @@ test('detectorCheck rewords the detector checks in plain words', () => {
     detectorCheck('3 of 800 established domains flagged (live 5)'),
     'It wrongly flagged 3 of 800 ordinary domains it had never seen (the detector it replaced flagged 5).',
   );
+  assert.equal(
+    detectorCheck('that is over the 3% target (34) but at least a quarter fewer than the detector it replaced (167), so it went live'),
+    'That is over the 3% target (34) but at least a quarter fewer than the detector it replaced (167), so it went live.',
+  );
+  assert.equal(
+    detectorCheck('it wrongly flagged 46 of those 1160 ordinary domains, over the 3% target (34) but at least a quarter fewer than the 167 the detector it replaced flagged'),
+    'That is over the 3% target (34) but at least a quarter fewer than the detector it replaced (167), so it went live.',
+  );
+  assert.equal(
+    detectorCheck('it had to wrongly flag no more than 34 of those 1160 ordinary domains (3%), whatever the detector it replaced did'),
+    `That is within the 3% target (at most 34 of ${(1160).toLocaleString()}).`,
+  );
   assert.equal(detectorCheck('something else'), 'Something else.');
 });
