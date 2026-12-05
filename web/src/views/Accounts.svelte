@@ -12,8 +12,8 @@
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
   let accounts = $state([]);
-  let settings = $state({ domain: '', require: false });
-  let saved = $state({ domain: '', require: false });
+  let settings = $state({ domain: '', require: false, log_refusals: false });
+  let saved = $state({ domain: '', require: false, log_refusals: false });
   let dohPort = $state(443);
   let dohEnabled = $state(false);
   let dotEnabled = $state(false);
@@ -27,7 +27,9 @@
 
   const domain = $derived(saved.domain.trim().replace(/\.$/, '').toLowerCase());
   const dirty = $derived(
-    settings.domain.trim() !== saved.domain.trim() || !!settings.require !== !!saved.require,
+    settings.domain.trim() !== saved.domain.trim() ||
+    !!settings.require !== !!saved.require ||
+    !!settings.log_refusals !== !!saved.log_refusals,
   );
 
   onMount(load);
@@ -36,7 +38,11 @@
     try {
       const data = await api.accounts();
       accounts = data.accounts || [];
-      saved = { domain: data.settings?.domain || '', require: !!data.settings?.require };
+      saved = {
+        domain: data.settings?.domain || '',
+        require: !!data.settings?.require,
+        log_refusals: !!data.settings?.log_refusals,
+      };
       if (!loaded) settings = { ...saved };
       const config = await api.config().catch(() => null);
       if (config) {
@@ -71,7 +77,11 @@
     e.preventDefault();
     const domainValue = settings.domain.trim().replace(/\.$/, '').toLowerCase();
     // Without a domain nothing can be recognised, so nothing is required.
-    const accountsSettings = { domain: domainValue, require: !!settings.require && !!domainValue };
+    const accountsSettings = {
+      domain: domainValue,
+      require: !!settings.require && !!domainValue,
+      log_refusals: !!settings.log_refusals,
+    };
     run(async () => {
       await api.updateSettings({ accounts: accountsSettings });
       settings = { ...accountsSettings };
@@ -154,6 +164,10 @@
     <label class="check">
       <input type="checkbox" bind:checked={settings.require} disabled={!isAdmin || (!settings.domain.trim() && !settings.require)} />
       <span>Require an account: refuse DoT, DoH and DoQ queries that name no known, enabled account (plain DNS is not affected)</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={settings.log_refusals} disabled={!isAdmin || !settings.require} />
+      <span>Log DNS account refusals (for troubleshooting). Queries are still refused when this is off.</span>
     </label>
     {#if isAdmin}
       <div class="actions">

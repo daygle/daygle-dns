@@ -2727,25 +2727,30 @@ impl DnsDispatcher {
             return None;
         }
         let encrypted = matches!(request.protocol(), P::Tls | P::Quic | P::Https | P::H3);
-        if !encrypted || !self.accounts.required() {
+        if !encrypted {
             return None;
         }
+        let log_refusals = self.accounts.refusal_logging()?;
         let why = match identity {
             Identity::Unknown(_) => "unknown or disabled DNS account",
             _ => "this server needs a DNS account: connect as <client id>.<account domain>",
         };
-        debug!(%client, protocol, ?identity, "query refused: no DNS account");
         self.metrics.inc(&self.metrics.blocked);
         let (qname, qtype) = logged_question(request, "(account-required)");
-        self.observe_blocked(
-            client,
-            &qname,
-            &qtype,
-            protocol,
-            Some("REFUSED"),
-            started,
-            block_reason(source::LISTENER, None, None, why),
-        );
+        if log_refusals {
+            debug!(%client, protocol, ?identity, "query refused: no DNS account");
+            self.observe_blocked(
+                client,
+                &qname,
+                &qtype,
+                protocol,
+                Some("REFUSED"),
+                started,
+                block_reason(source::LISTENER, None, None, why),
+            );
+        } else {
+            self.record_stats(client, &qname, Outcome::Blocked);
+        }
         Some(
             send_error(
                 response_handle,

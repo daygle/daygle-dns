@@ -398,6 +398,8 @@ domain = ""
 # Refuse DoT/DoH/DoQ queries that name no known, enabled account (plain DNS
 # on port 53 cannot carry one and is unaffected).
 require = false
+# Write per-query account refusal logs for troubleshooting only.
+log_refusals = false
 
 # REST API + embedded web GUI.
 [api]
