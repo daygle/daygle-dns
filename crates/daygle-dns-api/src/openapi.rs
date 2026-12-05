@@ -4853,7 +4853,7 @@ fn admin_schemas() -> Value {
             "properties": {
                 "settings": {
                     "type": "object",
-                    "required": ["domain", "require"],
+                    "required": ["domain", "require", "log_refusals"],
                     "properties": {
                         "domain": {
                             "type": "string",
@@ -4865,6 +4865,12 @@ fn admin_schemas() -> Value {
                             "type": "boolean",
                             "description": "Refuse encrypted queries that name no known, \
                                 enabled account. Plain DNS is not affected."
+                        },
+                        "log_refusals": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Log queries refused by the account requirement. \
+                                Does not change enforcement."
                         }
                     }
                 },

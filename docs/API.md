@@ -2569,6 +2569,7 @@ The `accounts` settings group (`PUT /api/config`, Clients → DNS Accounts):
 |---|---|---|
 | `domain` | `""` | The name client IDs go under; empty turns recognition off. |
 | `require` | `false` | Refuse DoT/DoH/DoQ queries (REFUSED, EDE 18 Prohibited) that name no known, enabled account. Needs `domain`. |
+| `log_refusals` | `false` | Log per-query refusals caused by `require` for troubleshooting. Refusals still count in statistics, and access rules and other logging are unchanged. |
 
 `GET` returns `{ "settings": {...}, "accounts": [...] }`; each account has
 `id`, `name` (unique, ignoring case), `client_id`, `enabled`, `created_at`,

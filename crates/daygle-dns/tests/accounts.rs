@@ -287,12 +287,58 @@ async fn accounts_are_recognised_filtered_logged_and_required() {
         ResponseCode::Refused,
         "a disabled account is refused on a connection opened before"
     );
+    assert_eq!(
+        doh_ask("/dns-query").await.response_code,
+        ResponseCode::Refused
+    );
     // Plain DNS cannot carry an account and is not affected.
     let plain = udp_query(server.udp_addr.unwrap(), "games.test.", RecordType::A).await;
     assert_eq!(first_answer(&plain).as_deref(), Some("192.0.2.80"));
 
-    // A refusal is logged under the name and type the device asked for, not
-    // a placeholder, so the log shows what the device was trying to reach.
+    // The default is quiet. A plain query is queued after the refusals;
+    // wait until the async query logger has written that later query.
+    let mut caught_up = false;
+    for _ in 0..100 {
+        let logged = api(
+            &server,
+            "GET",
+            "/querylogs?qname=games.test&protocol=udp",
+            Value::Null,
+        )
+        .await;
+        if logged["total"].as_u64().unwrap_or(0) >= 1 {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        caught_up,
+        "the query logger did not flush the plain DNS query"
+    );
+    let quiet = api(
+        &server,
+        "GET",
+        "/querylogs?qname=games.test&block_source=listener",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(quiet["total"], 0, "{quiet}");
+
+    // Opt in live: the next refusal is logged under its real name and type.
+    api(
+        &server,
+        "PUT",
+        "/config",
+        json!({ "accounts": { "domain": "acct.test", "require": true, "log_refusals": true } }),
+    )
+    .await;
+    let settings = api(&server, "GET", "/accounts", Value::Null).await;
+    assert_eq!(settings["settings"]["log_refusals"], true);
+    assert_eq!(
+        ask_on(&mut open, "games.test.").await.response_code,
+        ResponseCode::Refused
+    );
     let mut refused = Vec::new();
     for _ in 0..100 {
         let logged = api(

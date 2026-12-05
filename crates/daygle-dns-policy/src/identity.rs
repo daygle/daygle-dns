@@ -66,12 +66,13 @@ pub fn current_account() -> Option<Arc<str>> {
         .flatten()
 }
 
-/// The account domain and whether an account is required.
+/// The account domain, requirement and refusal logging settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Settings {
     /// Lowercase, no trailing dot; empty when recognition is off.
     domain: String,
     require: bool,
+    log_refusals: bool,
 }
 
 /// [`Settings`] derived from one configuration, kept until the live
@@ -139,6 +140,7 @@ impl AccountDirectory {
             settings: Settings {
                 domain: current.accounts.normalized_domain(),
                 require: current.accounts.require,
+                log_refusals: current.accounts.log_refusals,
             },
         };
         let result = f(&fresh.settings);
@@ -152,6 +154,7 @@ impl AccountDirectory {
         self.settings.store(Arc::new(Settings {
             domain: domain.trim().trim_end_matches('.').to_ascii_lowercase(),
             require,
+            log_refusals: false,
         }));
     }
 
@@ -176,7 +179,12 @@ impl AccountDirectory {
 
     /// Whether encrypted queries must name a known account.
     pub fn required(&self) -> bool {
-        self.with_settings(|s| s.require && !s.domain.is_empty())
+        self.refusal_logging().is_some()
+    }
+
+    /// Whether to log a refusal, or `None` when accounts are not required.
+    pub fn refusal_logging(&self) -> Option<bool> {
+        self.with_settings(|s| (s.require && !s.domain.is_empty()).then_some(s.log_refusals))
     }
 
     /// Who a connection is: from the client ID in the DoH path when there

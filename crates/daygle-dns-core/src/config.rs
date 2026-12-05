@@ -195,6 +195,8 @@ pub struct AccountSettings {
     /// enabled account. Plain DNS on port 53 cannot carry an account and
     /// is not affected.
     pub require: bool,
+    /// Write per-query refusal logs for the account requirement. Off by default.
+    pub log_refusals: bool,
 }
 
 impl AccountSettings {
