@@ -187,5 +187,13 @@ export function detectorCheck(note) {
   if (m) {
     return `It wrongly flagged ${n(m[1])} of ${n(m[2])} ordinary domains it had never seen (the detector it replaced flagged ${n(m[3])}).`;
   }
+  // Records written before the flag-limit note stopped repeating the counts
+  // of the note above it: say only the rule it met.
+  m = /^it wrongly flagged \d+ of those \d+ ordinary domains, over the 3% target \((\d+)\) but at least a quarter fewer than the (\d+) the detector it replaced flagged$/.exec(text);
+  if (m) {
+    return `That is over the 3% target (${n(m[1])}) but at least a quarter fewer than the detector it replaced (${n(m[2])}), so it went live.`;
+  }
+  m = /^it had to wrongly flag no more than (\d+) of those (\d+) ordinary domains \(3%\), whatever the detector it replaced did$/.exec(text);
+  if (m) return `That is within the 3% target (at most ${n(m[1])} of ${n(m[2])}).`;
   return sentence(text);
 }

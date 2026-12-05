@@ -2825,6 +2825,7 @@ fn ai_schemas() -> Value {
                 "expire_check_secs": { "type": "integer" },
                 "confidence_floor": { "type": "number", "description": "The threat channel's floor." },
                 "category_confidence_floor": { "type": "number" },
+                "category_block_floor": { "type": "number", "description": "How confident a content label must be before a filtering group's category block acts on it; weaker labels are shown but block nothing." },
                 "category_ttl_secs": { "type": "integer" },
                 "threat_ttl_secs": { "type": "integer" },
                 "block_threshold": { "type": "number" },

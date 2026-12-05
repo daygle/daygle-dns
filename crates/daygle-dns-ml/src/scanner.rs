@@ -2294,8 +2294,10 @@ impl Scanner {
     /// mode: blocking a category is the operator's rule. The categorizer's
     /// own guess at such a label is left out: it has only the low
     /// categorization floor to clear, and a group blocking "malware" then
-    /// blocked Windows Update on a 77% guess. A label the operator set by
-    /// hand stands.
+    /// blocked Windows Update on a 77% guess. Any other label counts only at
+    /// `category_block_floor` or above: below it, a group blocking "adult"
+    /// cut off Netflix's video servers and a camera's live view on 20%
+    /// guesses. A label the operator set by hand stands.
     fn categories_with(
         &self,
         cfg: &AiSettings,
@@ -2305,7 +2307,9 @@ impl Scanner {
     ) -> Result<CategorySnapshot> {
         let relabels = self.store.category_overrides()?;
         let mut snapshot = CategorySnapshot::new();
-        for (domain, category, expires_at) in self.store.fresh_categories(now)? {
+        for (domain, category, expires_at) in
+            self.store.fresh_categories(now, cfg.category_block_floor)?
+        {
             if exempt(&domain, overrides) {
                 continue;
             }

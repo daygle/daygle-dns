@@ -1720,7 +1720,9 @@ actually running (`backend`, plus `content_backend` and `threat_backend`
 individually: `heuristic`, `fasttext` or `fasttext+minilm-onnx`; a
 configured model file that is missing falls back to `heuristic`), workers,
 intervals, TTLs and thresholds (`confidence_floor` is the threat channel's,
-`category_confidence_floor` the categorizer's), per-status domain counts,
+`category_confidence_floor` the categorizer's, `category_block_floor` the
+confidence a label needs before a group's category block acts on it),
+per-status domain counts,
 `blockable_counts` (domains that qualify for auto-blocking, by category:
 blocked in enforce mode, what would be blocked in train mode), `threat_counts`
 (stored threat verdicts by label: what saving a label list that drops the

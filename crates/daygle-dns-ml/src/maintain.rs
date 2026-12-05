@@ -1413,6 +1413,50 @@ impl Retrainer {
                 if let Some(record) = record.as_object_mut() {
                     record.insert("shadow_scoring".to_string(), scoring.clone());
                 }
+                // Too few reviews to refit the scoring is not evidence against
+                // the candidate: it already passed the same automatic checks
+                // a manual retrain must pass (held-out threats, established
+                // names, the trial's own traffic). A home network seldom
+                // files the sixty reviews a refit needs, so rejecting here
+                // rejected every scheduled retrain and paused retraining for
+                // days. The candidate goes live under the scoring already in
+                // force, as with trials off, and is watched like any other.
+                if scoring
+                    .get("insufficient_reviews")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(candidate.with_extension("json"));
+                    if let Err(e) = self.promote(&candidate, &record) {
+                        self.reject(
+                            settings,
+                            trial,
+                            format!("the new model passed its trial but could not be loaded: {e}"),
+                            now,
+                            Some(&scoring),
+                        );
+                        return;
+                    }
+                    self.start_watch(chrono::Utc::now().timestamp());
+                    self.log(
+                        LogLevel::Info,
+                        format!(
+                            "AI promoted its candidate classifier after a shadow trial: {why}. Too few reviews were filed to refit its scoring, so the current calibration and threshold stay. It is watched for {} days and undone if it misbehaves",
+                            WATCH_SECS / 86_400
+                        ),
+                    );
+                    self.write_trial(
+                        &trial
+                            .concluded(
+                                format!(
+                                    "promoted: {why}; too few reviews to refit the scoring, so the current calibration stays"
+                                ),
+                                None,
+                            )
+                            .with_scoring(Some(&scoring)),
+                    );
+                    return;
+                }
                 if !scoring
                     .get("passed")
                     .and_then(serde_json::Value::as_bool)
@@ -2417,6 +2461,88 @@ mod tests {
             outcome.starts_with("rejected") && outcome.contains("could not be recorded"),
             "{outcome}"
         );
+    }
+
+    /// A classifier trial with too few reviews to refit the scoring promotes
+    /// the candidate on the automatic checks it passed, under the scoring in
+    /// force, instead of rejecting it and pausing retraining. No activation
+    /// runs: there is no new calibration or threshold to record.
+    #[test]
+    fn too_few_reviews_promotes_on_the_automatic_checks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("ai.db");
+        let learned = crate::learn::learned_model_path(&database);
+        let live = dir.path().join("live.bin");
+        let starter = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/daygle-starter.bin"
+        );
+        std::fs::copy(starter, &live).unwrap();
+        std::fs::copy(starter, candidate_path(&learned)).unwrap();
+        let store = Arc::new(AiStore::open(&database).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings {
+            mode: daygle_dns_core::config::AiMode::Enforce,
+            block_threshold: 0.5,
+            ..AiSettings::default()
+        }));
+        let retrainer = Retrainer::new(
+            store,
+            settings.clone(),
+            Arc::new(LogStore::new(64)),
+            learned.clone(),
+            Arc::new(ArcSwap::from_pointee(live.to_string_lossy().into_owned())),
+        );
+        retrainer.set_shadow_scoring(Box::new(|_, _, _, _| {
+            Ok(serde_json::json!({
+                "passed": false,
+                "reason": "insufficient explicit reviews during the shadow trial",
+                "reviews": 0,
+                "insufficient_reviews": true,
+            }))
+        }));
+        let installs = Arc::new(AtomicUsize::new(0));
+        let counted = installs.clone();
+        retrainer.set_installer(Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let activations = Arc::new(AtomicUsize::new(0));
+        let activated = activations.clone();
+        retrainer.set_activation(Box::new(move |_, _, _| {
+            activated.fetch_add(1, Ordering::SeqCst);
+            Err(DaygleError::Database("no activation expected".to_string()))
+        }));
+
+        let now = chrono::Utc::now().timestamp();
+        let trial = Trial {
+            started_at: Some(now - 600),
+            ends_at: Some(now + 1),
+            ..Default::default()
+        };
+        let current = settings.load_full();
+        retrainer.conclude_trial(&current, &trial);
+
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            1,
+            "the candidate went live"
+        );
+        assert_eq!(
+            activations.load(Ordering::SeqCst),
+            0,
+            "the scoring in force stays"
+        );
+        assert!(learned.is_file());
+        assert!(!candidate_path(&learned).exists());
+        let trial = retrainer.trial();
+        let outcome = trial.last_outcome.unwrap_or_default();
+        assert!(
+            outcome.starts_with("promoted") && outcome.contains("too few reviews"),
+            "{outcome}"
+        );
+        assert!(trial.retry_after.is_none(), "retraining is not paused");
     }
 
     /// The scan loop runs maintenance after every cycle, including with

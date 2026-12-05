@@ -64,13 +64,15 @@ const MAX_HOSTNAME_PROBE: usize = 1_000;
 fn flag_limit(flagged: usize, live: usize, total: usize) -> std::result::Result<String, String> {
     let allowed = (total as f64 * MAX_FLAGGED_SHARE).floor() as usize;
     if flagged <= allowed {
+        // The counts are in the note before this one; only the rule it met
+        // is said here, so the console does not repeat them.
         return Ok(format!(
-            "it had to wrongly flag no more than {allowed} of those {total} ordinary domains (3%), whatever the detector it replaced did"
+            "that is within the 3% target (at most {allowed} of {total})"
         ));
     }
     if flagged * 4 <= live * 3 {
         return Ok(format!(
-            "it wrongly flagged {flagged} of those {total} ordinary domains, over the 3% target ({allowed}) but at least a quarter fewer than the {live} the detector it replaced flagged"
+            "that is over the 3% target ({allowed}) but at least a quarter fewer than the detector it replaced ({live}), so it went live"
         ));
     }
     Err(format!(
@@ -500,7 +502,8 @@ mod tests {
 
     #[test]
     fn a_retrain_within_the_target_goes_live() {
-        assert!(flag_limit(34, 0, 1_160).is_ok());
+        let note = flag_limit(34, 0, 1_160).unwrap();
+        assert_eq!(note, "that is within the 3% target (at most 34 of 1160)");
     }
 
     /// Over the target but far better than the detector in use: it goes
@@ -509,7 +512,7 @@ mod tests {
     fn a_clear_improvement_goes_live_over_the_target() {
         let note = flag_limit(48, 112, 1_160).unwrap();
         assert!(
-            note.contains("at least a quarter fewer than the 112"),
+            note.contains("at least a quarter fewer than the detector it replaced (112)"),
             "{note}"
         );
     }
