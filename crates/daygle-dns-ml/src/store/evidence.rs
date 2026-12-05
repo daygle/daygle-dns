@@ -934,15 +934,16 @@ impl AiStore {
         Ok((classified.max(0) as u64, threats.max(0) as u64))
     }
 
-    /// "Not a threat" marks filed since `since` on threat detections made
-    /// since then: the operator correcting what a new model flagged.
-    pub fn not_threat_marks_since(&self, since: i64) -> Result<u64> {
+    /// "Not a threat" marks filed in `[from, to)` on threat detections made
+    /// since `from`: the operator correcting what a new model flagged.
+    pub fn not_threat_marks_between(&self, from: i64, to: i64) -> Result<u64> {
         let conn = self.lock()?;
         let marks: i64 = conn.query_row(
             "SELECT COUNT(*) FROM ai_overrides o
              JOIN ai_verdicts v ON v.domain = o.domain AND v.channel = 'threat'
-             WHERE o.action = 'not_threat' AND o.created_at >= ?1 AND v.classified_at >= ?1",
-            params![since],
+             WHERE o.action = 'not_threat' AND o.created_at >= ?1 AND o.created_at < ?2
+               AND v.classified_at >= ?1",
+            params![from, to],
             |r| r.get(0),
         )?;
         Ok(marks.max(0) as u64)

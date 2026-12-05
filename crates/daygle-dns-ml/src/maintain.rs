@@ -1686,61 +1686,77 @@ impl Retrainer {
     /// operator marks [`WATCH_MARKS`] of its new detections "not a threat",
     /// it is undone - the model before it goes back live - and the operator
     /// is told. The trial judged it on a few hours of traffic; this catches
-    /// what only shows on days of it. Returns whether it undid the model.
+    /// what only shows on days of it. Once the watch is over it is judged one
+    /// last time on the whole of it, so what crossed a limit after the last
+    /// check is still caught however late that last pass runs. Returns
+    /// whether it undid the model.
     pub fn check_watch(&self, settings: &AiSettings, now: i64) -> bool {
         let Some((promoted_at, until)) = self.watching() else {
             return false;
         };
-        if now >= until {
-            let _ = std::fs::remove_file(self.watch_path());
-            let days = WATCH_SECS / 86_400;
-            let (level, summary) = match self.watch_rate_samples(promoted_at, until) {
-                Ok([(before, _), (after, _)])
-                    if before < WATCH_MIN_CLASSIFIED || after < WATCH_MIN_CLASSIFIED =>
-                {
-                    (
-                        LogLevel::Info,
-                        format!(
-                            "AI's new classifier watch ended after {days} days: not enough traffic to compare threat rates ({before} classifications before promotion, {after} during the watch; need {WATCH_MIN_CLASSIFIED} each)"
-                        ),
-                    )
-                }
-                Ok([before, (after_classified, after_threats)]) => (
-                    LogLevel::Info,
-                    format!(
-                        "AI's new classifier watch ended after {days} days without an automatic rollback: it blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
-                        expected_threats(before, after_classified)
-                    ),
-                ),
-                Err(error) => (
-                    LogLevel::Warn,
-                    format!(
-                        "AI's new classifier watch ended after {days} days: could not read traffic counts to compare threat rates: {error}"
-                    ),
-                ),
-            };
-            self.log(level, summary);
+        let expired = now >= until;
+        // Judge what happened up to now, or up to the deadline once it has
+        // passed: nothing after the watch counts against the model.
+        let end = if expired { until } else { now + 1 };
+        let samples = self.watch_rate_samples(promoted_at, end);
+        if let Some(why) = self.watch_verdict(promoted_at, end, &samples) {
+            self.undo_promotion(settings, &why, now);
+            return true;
+        }
+        if !expired {
             return false;
         }
-        match self.watch_verdict(promoted_at, now) {
-            Some(why) => {
-                self.undo_promotion(settings, &why, now);
-                true
+        let _ = std::fs::remove_file(self.watch_path());
+        let days = WATCH_SECS / 86_400;
+        let (level, summary) = match samples {
+            Ok([(before, _), (after, _)])
+                if before < WATCH_MIN_CLASSIFIED || after < WATCH_MIN_CLASSIFIED =>
+            {
+                (
+                    LogLevel::Info,
+                    format!(
+                        "AI's new classifier watch ended after {days} days: not enough traffic to compare threat rates ({before} classifications before promotion, {after} during the watch; need {WATCH_MIN_CLASSIFIED} each)"
+                    ),
+                )
             }
-            None => false,
-        }
+            Ok([before, (after_classified, after_threats)]) => (
+                LogLevel::Info,
+                format!(
+                    "AI's new classifier watch ended after {days} days without an automatic rollback: it blocked {after_threats} of {after_classified} domains it scanned, where the model before it would have blocked about {:.0}",
+                    expected_threats(before, after_classified)
+                ),
+            ),
+            Err(error) => (
+                LogLevel::Warn,
+                format!(
+                    "AI's new classifier watch ended after {days} days: could not read traffic counts to compare threat rates: {error}"
+                ),
+            ),
+        };
+        self.log(level, summary);
+        false
     }
 
-    /// Why the watched model should be undone, if it should.
-    fn watch_verdict(&self, promoted_at: i64, now: i64) -> Option<String> {
-        let marks = self.store.not_threat_marks_since(promoted_at).unwrap_or(0);
+    /// Why the watched model should be undone, if it should, judged on what
+    /// happened in `[promoted_at, end)`; `samples` are that window's
+    /// [`Self::watch_rate_samples`].
+    fn watch_verdict(
+        &self,
+        promoted_at: i64,
+        end: i64,
+        samples: &Result<[(u64, u64); 2]>,
+    ) -> Option<String> {
+        let marks = self
+            .store
+            .not_threat_marks_between(promoted_at, end)
+            .unwrap_or(0);
         if marks >= WATCH_MARKS {
             return Some(format!(
                 "you marked {marks} of its new detections \"not a threat\""
             ));
         }
         let [(before_classified, before_threats), (after_classified, after_threats)] =
-            self.watch_rate_samples(promoted_at, now + 1).ok()?;
+            *samples.as_ref().ok()?;
         if before_classified < WATCH_MIN_CLASSIFIED || after_classified < WATCH_MIN_CLASSIFIED {
             return None;
         }

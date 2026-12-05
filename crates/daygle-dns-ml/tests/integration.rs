@@ -5496,6 +5496,101 @@ fn a_well_behaved_promoted_model_stays_live() {
     assert!(!ai.maintained_status()["watch"].is_null());
 }
 
+/// Promote a model on its own and move its watch into the past, so the next
+/// maintenance pass finds it over. Returns the watch's `(promoted_at, until)`.
+fn promote_with_an_ended_watch(dir: &TempDir) -> (Arc<AiEngine>, i64, i64) {
+    let ai = engine(
+        dir,
+        with_reference(
+            dir,
+            SITE_SHAPES,
+            AiSettings {
+                auto_retrain: true,
+                trial_new_models: false,
+                block_threshold: 0.5,
+                ..settings(AiMode::Train)
+            },
+        ),
+    );
+    seed_content_verdicts(&ai, 0..240);
+    ai.run_due_maintenance().unwrap().unwrap();
+    assert!(learned_active(&ai), "trials are off: it went live");
+    let watch = &ai.maintained_status()["watch"];
+    let promoted_at =
+        watch["promoted_at"].as_i64().expect("watched") - daygle_dns_ml::maintain::WATCH_SECS - 60;
+    let until = promoted_at + daygle_dns_ml::maintain::WATCH_SECS;
+    std::fs::write(
+        ai.learned_model_path().with_extension("watch.json"),
+        serde_json::json!({ "promoted_at": promoted_at, "until": until }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(ai.maintained_status()["watch"]["until"], until);
+    (ai, promoted_at, until)
+}
+
+/// A watch is judged one last time when it ends: a model whose rate crossed
+/// the limit after the last check, or whose watch the maintenance loop only
+/// noticed late, is still rolled back.
+#[test]
+fn an_ended_watch_still_rolls_back_a_model_that_blocks_far_more() {
+    let _train = training_guard();
+    let dir = TempDir::new().unwrap();
+    let (ai, promoted_at, _) = promote_with_an_ended_watch(&dir);
+    ai.store
+        .record_threat_rate_at(1_000, 10, promoted_at - 3_600)
+        .unwrap();
+    ai.store
+        .record_threat_rate_at(1_000, 200, promoted_at)
+        .unwrap();
+    ai.run_due_maintenance();
+
+    assert!(!learned_active(&ai), "the configured model is back");
+    let outcome = learned_trial(&ai).last_outcome.unwrap_or_default();
+    assert!(outcome.starts_with("rolled back"), "{outcome}");
+    assert!(ai.maintained_status()["watch"].is_null());
+}
+
+/// What happens after a watch's deadline does not count against the model:
+/// neither traffic nor "not a threat" marks the loop finds when it notices
+/// the ended watch late.
+#[test]
+fn an_ended_watch_ignores_what_happened_after_it() {
+    let _train = training_guard();
+    let dir = TempDir::new().unwrap();
+    let (ai, promoted_at, until) = promote_with_an_ended_watch(&dir);
+    ai.store
+        .record_threat_rate_at(1_000, 10, promoted_at - 3_600)
+        .unwrap();
+    ai.store
+        .record_threat_rate_at(1_000, 14, promoted_at)
+        .unwrap();
+    ai.store.record_threat_rate_at(1_000, 500, until).unwrap();
+    // Detections and marks made now, after the deadline.
+    for i in 0..3 {
+        let domain = format!("late{i}.example");
+        ai.store.observe(&domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Threat,
+                &domain,
+                "phishing",
+                "threat",
+                "classified",
+                0.9,
+                "fasttext",
+                "ev",
+                3600,
+            )
+            .unwrap();
+        ai.set_not_threat_override(&domain, "Misclassified")
+            .unwrap();
+    }
+    ai.run_due_maintenance();
+
+    assert!(learned_active(&ai), "the watched model stays live");
+    assert!(ai.maintained_status()["watch"].is_null(), "the watch ended");
+}
+
 /// Each threat verdict is looked up once: the age note marks it done, and a
 /// re-classification (which rewrites the evidence) makes it a candidate again.
 #[test]
