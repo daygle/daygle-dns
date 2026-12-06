@@ -1980,6 +1980,29 @@ impl AiStore {
         Ok(collected)
     }
 
+    /// Per-channel verdict counts, so the content and threat totals can be read independently.
+    pub fn channel_status_counts(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT channel, status, COUNT(*) FROM ai_verdicts GROUP BY channel, status",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+        let mut counts = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, _>>::new();
+        for row in rows {
+            let (channel, status, count) = row?;
+            counts.entry(channel).or_default().insert(status, count);
+        }
+        Ok(counts)
+    }
+
     /// Per-status domain counts, for the status endpoint (missing statuses are
     /// absent). Counted by domain, not by row: a domain has one row per
     /// channel, and the console talks about domains.
