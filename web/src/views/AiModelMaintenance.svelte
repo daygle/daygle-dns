@@ -375,6 +375,7 @@
         {/if}
         {#each [
           { title: 'Skipped Threat Audit', audit: readiness.skipped_threat_audit },
+          { title: 'Disputed Threat Audit', audit: readiness.disputed_threat_audit },
           { title: 'Allowed Recursive Traffic Audit', audit: readiness.allowed_traffic_audit },
         ] as { title, audit } (title)}
           {#if audit}

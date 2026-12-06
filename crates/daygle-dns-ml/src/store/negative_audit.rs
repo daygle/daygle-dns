@@ -1,4 +1,4 @@
-//! Audit a bounded sample of names the threat scanner skipped. The log is
+//! Audit bounded samples of skipped, disputed and allowed names. The log is
 //! observational and is never read by enforcement, authority or training.
 
 use daygle_dns_core::error::Result;
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS ai_threat_audit (
 #[derive(Clone, Copy)]
 pub(crate) enum AuditCohort {
     SkippedThreat,
+    DisputedThreat,
     AllowedRecursive,
 }
 
@@ -36,6 +37,7 @@ impl AuditCohort {
     fn as_str(self) -> &'static str {
         match self {
             Self::SkippedThreat => "skipped_threat",
+            Self::DisputedThreat => "disputed_threat",
             Self::AllowedRecursive => "allowed_recursive",
         }
     }

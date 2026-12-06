@@ -993,6 +993,7 @@ impl AiEngine {
         let held = self.intel.outcome_sources_unhealthy(now);
         for (cohort, key) in [
             (store::AuditCohort::SkippedThreat, "skipped_threat_audit"),
+            (store::AuditCohort::DisputedThreat, "disputed_threat_audit"),
             (
                 store::AuditCohort::AllowedRecursive,
                 "allowed_traffic_audit",

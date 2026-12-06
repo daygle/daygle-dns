@@ -559,8 +559,9 @@ The **Allowed Recursive Traffic Audit** samples a separate set of up to 24
 hostnames per UTC day from DNS query log entries that reached recursion and
 returned NOERROR or NXDOMAIN. It uses the same 30-day follow-up. This cohort
 captures outcomes across client filtering policies and keeps neither client
-identifiers nor an inferred AI scoring version. Both cohorts report
-feed-backed discoveries among the sampled hostnames.
+identifiers nor an inferred AI scoring version. The **Disputed Threat Audit** applies the same daily and retention limits to
+fresh findings that the scanner explicitly disputed. Each cohort reports
+feed-backed discoveries among its sampled hostnames.
 
 The AI status response exposes recent independently confirmed and
 contradicted findings with their evidence, decision time and original scoring

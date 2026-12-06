@@ -651,6 +651,7 @@ impl Scanner {
             pending.extend(rechecked.iter().cloned());
         }
         let category_version = self.category_version();
+        let threat_version = self.verdict_scoring_version(&cfg);
         let verdicts = self.classify_all(&pending, cfg.workers);
         let mut classified = 0usize;
         let mut skipped = 0usize;
@@ -784,10 +785,15 @@ impl Scanner {
             Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
         }
 
-        // Audit skipped threat verdicts separately from authority outcomes.
+        // Audit skipped and disputed verdicts separately from outcomes that
+        // earn authority.
         // Only queued verdicts are used: a concurrent correction can make a
         // conditional model re-check lose its write.
-        if let Err(e) = self.threat_audit_stage(&cfg, &queued, source, &hosted, since_epoch, now) {
+        let audit_version = (threat_version == self.verdict_scoring_version(&cfg))
+            .then_some(threat_version.as_str());
+        if let Err(e) =
+            self.threat_audit_stage(audit_version, &queued, source, &hosted, since_epoch, now)
+        {
             self.log_warn(format!("AI could not audit threat decisions: {e}"));
         }
 
@@ -1457,7 +1463,7 @@ impl Scanner {
 
     fn threat_audit_stage(
         &self,
-        cfg: &AiSettings,
+        version: Option<&str>,
         queued: &[NewVerdict],
         source: &daygle_dns_authoritative::store::ZoneStore,
         hosted: &HashSet<String>,
@@ -1471,12 +1477,18 @@ impl Scanner {
             .iter()
             .filter(|row| row.channel == Channel::Threat && row.status == "skipped")
             .map(|row| row.domain.as_str());
-        self.store.sample_threat_audit(
-            AuditCohort::SkippedThreat,
-            skipped,
-            Some(&self.verdict_scoring_version(cfg)),
-            now,
-        )?;
+        self.store
+            .sample_threat_audit(AuditCohort::SkippedThreat, skipped, version, now)?;
+        let disputed = queued
+            .iter()
+            .filter(|row| {
+                row.channel == Channel::Threat
+                    && row.status == "classified"
+                    && row.severity == "disputed"
+            })
+            .map(|row| row.domain.as_str());
+        self.store
+            .sample_threat_audit(AuditCohort::DisputedThreat, disputed, version, now)?;
         let day_start = now - now.rem_euclid(86_400);
         let allowed = source
             .recent_allowed_recursive_names(since_epoch.max(day_start), HARVEST_LIMIT)?
