@@ -189,6 +189,14 @@ pub struct NewVerdict {
     pub expires_after_secs: i64,
 }
 
+pub(crate) struct CategoryCandidate {
+    pub domain: String,
+    pub category: String,
+    pub expires_at: i64,
+    pub backend: String,
+    pub version: String,
+}
+
 /// One operator correction: an exemption, a "not a threat" mark or a
 /// category relabel. Collected as training data for an offline model; the
 /// engine never learns from it at runtime.
@@ -684,7 +692,15 @@ impl AiStore {
     /// [`Self::save_verdict`] for a whole cycle's results, in one
     /// transaction.
     pub fn save_verdicts(&self, verdicts: &[NewVerdict]) -> Result<()> {
-        self.save_verdicts_where(verdicts, "status = 'pending'", 0)
+        self.save_verdicts_where(verdicts, "status = 'pending'", 0, "")
+    }
+
+    pub(crate) fn save_versioned_verdicts(
+        &self,
+        verdicts: &[NewVerdict],
+        version: &str,
+    ) -> Result<()> {
+        self.save_verdicts_where(verdicts, "status = 'pending'", 0, version)
     }
 
     /// Save the re-check of verdicts a model made before `before` (see
@@ -694,14 +710,30 @@ impl AiStore {
     /// while it is still the one picked (classified or skipped, and not
     /// re-classified since the round began).
     pub fn save_rechecked_verdicts(&self, verdicts: &[NewVerdict], before: i64) -> Result<()> {
+        self.save_versioned_rechecks(verdicts, before, "")
+    }
+
+    pub(crate) fn save_versioned_rechecks(
+        &self,
+        verdicts: &[NewVerdict],
+        before: i64,
+        version: &str,
+    ) -> Result<()> {
         self.save_verdicts_where(
             verdicts,
             "status IN ('classified', 'skipped') AND classified_at < ?12",
             before,
+            version,
         )
     }
 
-    fn save_verdicts_where(&self, verdicts: &[NewVerdict], guard: &str, before: i64) -> Result<()> {
+    fn save_verdicts_where(
+        &self,
+        verdicts: &[NewVerdict],
+        guard: &str,
+        before: i64,
+        version: &str,
+    ) -> Result<()> {
         let now = now_epoch();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -712,7 +744,8 @@ impl AiStore {
                 "UPDATE ai_verdicts
                  SET category = ?3, severity = ?4, status = ?5, confidence = ?6,
                      backend = ?7, evidence = ?8, classified_at = ?9, expires_at = ?10,
-                     threat_score = ?11, finding_version = '', llm_reading = '', llm_checked_at = 0,
+                     threat_score = ?11, finding_version = CASE WHEN channel = 'content' THEN ?13 ELSE '' END,
+                     llm_reading = '', llm_checked_at = 0,
                      llm_failed_at = 0
                  WHERE domain = ?1 AND channel = ?2 AND {guard} AND ?12 = ?12"
             ))?;
@@ -734,7 +767,8 @@ impl AiStore {
                     now,
                     expires_at,
                     v.threat_score,
-                    before
+                    before,
+                    version
                 ])?;
             }
         }
@@ -1149,24 +1183,26 @@ impl AiStore {
     /// category the console can show and a group can block. The scanner
     /// narrows these to non-exempt domains and applies operator relabels.
     /// Verdicts below `min_confidence` are left out.
-    pub fn fresh_categories(
+    pub(crate) fn fresh_categories(
         &self,
         now_epoch: i64,
         min_confidence: f32,
-    ) -> Result<Vec<(String, String, i64)>> {
+    ) -> Result<Vec<CategoryCandidate>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT domain, category, expires_at FROM ai_verdicts
+            "SELECT domain, category, expires_at, backend, finding_version FROM ai_verdicts
              WHERE channel = 'content' AND status = 'classified'
                AND category != '' AND expires_at > ?1 AND confidence >= ?2",
         )?;
         let collected = stmt
             .query_map(params![now_epoch, f64::from(min_confidence)], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
+                Ok(CategoryCandidate {
+                    domain: r.get(0)?,
+                    category: r.get(1)?,
+                    expires_at: r.get(2)?,
+                    backend: r.get(3)?,
+                    version: r.get(4)?,
+                })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(collected)

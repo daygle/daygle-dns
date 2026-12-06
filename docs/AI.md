@@ -531,10 +531,10 @@ The model earns its steps in either of two ways, and the faster one counts:
   `advance_min_reviews` outcomes from the last 90 days, and the upper end of
   the 95% interval on the contradiction rate must be within
   `advance_fp_rate`. At the defaults (20, 5%), Enforce needs at least 52
-  outcomes with none contradicted, and more for each contradiction. Outcomes
-  span model versions: each promoted model has passed its shadow trial and is
-  watched for three days, and per-version credit would send every daily
-  retrain back to Monitor.
+  outcomes with none contradicted, and more for each contradiction. Advancement
+  uses the active scoring version and counts each registrable domain once.
+  A contradiction on any reviewed hostname under that domain counts as a
+  contradiction. Rolling outcomes across versions still apply to demotion.
 
 Contradicted outcomes past `demote_fp_rate` (over at least
 `demote_min_samples` of them) demote the model to Monitor with no review, as
@@ -559,13 +559,48 @@ The **Allowed Recursive Traffic Audit** samples a separate set of up to 24
 hostnames per UTC day from DNS query log entries that reached recursion and
 returned NOERROR or NXDOMAIN. It uses the same 30-day follow-up. This cohort
 captures outcomes across client filtering policies and keeps neither client
-identifiers nor an inferred AI scoring version. Both cohorts report
-feed-backed discoveries among the sampled hostnames.
+identifiers nor an inferred AI scoring version. The **Disputed Threat Audit** applies the same daily and retention limits to
+fresh findings that the scanner explicitly disputed. Each cohort reports
+feed-backed discoveries among its sampled hostnames.
 
 The AI status response exposes recent independently confirmed and
 contradicted findings with their evidence, decision time and original scoring
 version. Outcomes created before version capture show an unknown version.
 
+
+### Live shadow policy and category validation
+
+With graduated authority and advancement enabled, the AI plugin observes
+a proposed policy beside the enforced policy on each request that reaches
+it. The proposed policy applies the current thresholds and expiry, honours
+group allow rules and exemptions, and uses Enforce as the inherited default.
+Explicit per-group Record Only settings still apply. The shadow counters show
+matches before authority and the admission cap, including how many requests
+would gain an AI block. They reset on restart or scoring changes. Earlier
+DNS policies and downstream response filters can still determine the final
+answer.
+
+Set `ai.authority.require_live_shadow = true` to require a current-version
+shadow match from each automated threat source before it can enforce.
+Independent reviews or outcomes must still pass the source's promotion gate.
+The configured source ceiling, automatic demotion and new-block cap continue
+to apply. Feed and operator decisions keep their existing rules.
+
+Set `ai.authority.category_validation_path` to a local UTF-8 file with one
+`domain<TAB>category` pair per line. Supply independent labels on domains whose
+registrable roots were held out of training. Validation rejects repeated
+roots and overlap with the starter corpus. Scheduled classifier retrains
+exclude the supplied roots. The file may contain up to 2,000 labelled roots.
+
+Informational labels have a separate 20% upper error budget and remain
+visible while unvalidated. For each inferred category, the stricter
+filtering gate requires `advance_min_reviews` qualifying decisions and a
+95% upper error bound at or below `advance_fp_rate`. Only fresh labels
+from the validated classifier version can drive these automatic category
+matches. Operator labels and threat-authorized categories keep their own
+rules. Revalidation can withdraw category eligibility as soon as the evidence
+no longer meets the budget. An empty setting keeps the current threshold-only
+category filtering.
 
 Outcomes are only settled while every list that settles them is current: threat
 feeds on, each threat feed, confirm-only list and the popular-sites list

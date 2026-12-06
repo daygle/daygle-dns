@@ -39,6 +39,8 @@ pub struct ActiveBlock {
     pub expires_at: i64,
     /// Page findings apply only to the inspected hostname.
     pub exact_host: bool,
+    /// Independent source for automatic candidates, or None for operator labels.
+    pub source: Option<crate::authority::Source>,
 }
 
 /// Longest the language-model stage may run in one scan cycle.
@@ -170,6 +172,8 @@ pub type BlockSnapshot = HashMap<String, ActiveBlock>;
 pub struct ActiveCategory {
     pub category: String,
     pub expires_at: i64,
+    /// Keep even a withheld label in the snapshot so its parent cannot take over.
+    pub can_block: bool,
 }
 
 /// Domain → content category. This is what "block category X" matches
@@ -195,6 +199,8 @@ pub struct Scanner {
     snapshot: Arc<ArcSwap<BlockSnapshot>>,
     /// Capped threat entries for clients whose effective mode is Enforce.
     policy_blocks: Arc<ArcSwap<BlockSnapshot>>,
+    category_validation: arc_swap::ArcSwapOption<crate::category_validation::CategoryValidation>,
+    pub(crate) shadow_policy: Arc<arc_swap::ArcSwapOption<crate::shadow::ShadowPolicy>>,
     /// Domain → content category, for per-group category blocking.
     categories: Arc<ArcSwap<CategorySnapshot>>,
     /// The operator's AI exemptions, for the plugin's query-time check.
@@ -245,6 +251,7 @@ pub struct Scanner {
     /// The signal weights in force: the active candidate's, or the defaults.
     weights: Arc<ArcSwap<SignalWeights>>,
     classifier_digest: std::sync::OnceLock<Arc<ArcSwap<String>>>,
+    content_digest: std::sync::OnceLock<Arc<ArcSwap<String>>>,
     /// Threat feeds and popularity, for the structured observations.
     intel: std::sync::OnceLock<Arc<crate::intel::Intel>>,
 }
@@ -268,6 +275,8 @@ impl Scanner {
             settings,
             snapshot,
             policy_blocks: Arc::default(),
+            category_validation: arc_swap::ArcSwapOption::empty(),
+            shadow_policy: Arc::default(),
             categories,
             exemptions: Arc::new(ArcSwap::from_pointee(ExemptionSnapshot::new())),
             own_hosts: ArcSwap::from_pointee(HashSet::new()),
@@ -288,6 +297,7 @@ impl Scanner {
             calibration_suspended: std::sync::atomic::AtomicBool::new(false),
             weights: Arc::new(ArcSwap::from_pointee(SignalWeights::default())),
             classifier_digest: std::sync::OnceLock::new(),
+            content_digest: std::sync::OnceLock::new(),
             intel: std::sync::OnceLock::new(),
         })
     }
@@ -371,6 +381,9 @@ impl Scanner {
         else {
             return (Vec::new(), 0);
         };
+        // Version the stored value so installs recheck old rows once,
+        // while consumers can still read the existing metadata key.
+        let digest = format!("v2:{digest}");
         let recorded = self.store.meta(RECHECK_MODEL_KEY).ok().flatten();
         if recorded.as_deref() != Some(digest.as_str()) {
             let started = self
@@ -417,6 +430,10 @@ impl Scanner {
 
     pub(crate) fn set_classifier_digest(&self, digest: Arc<ArcSwap<String>>) {
         let _ = self.classifier_digest.set(digest);
+    }
+
+    pub(crate) fn set_content_digest(&self, digest: Arc<ArcSwap<String>>) {
+        let _ = self.content_digest.set(digest);
     }
 
     pub(crate) fn verdict_scoring_version(&self, settings: &AiSettings) -> String {
@@ -636,6 +653,8 @@ impl Scanner {
                 .collect();
             pending.extend(rechecked.iter().cloned());
         }
+        let category_version = self.category_version();
+        let threat_version = self.verdict_scoring_version(&cfg);
         let verdicts = self.classify_all(&pending, cfg.workers);
         let mut classified = 0usize;
         let mut skipped = 0usize;
@@ -697,9 +716,15 @@ impl Scanner {
             .iter()
             .cloned()
             .partition(|row| rechecked.contains(&(row.domain.clone(), row.channel)));
-        self.store.save_verdicts(&queued)?;
+        let version = if category_version == self.category_version() {
+            category_version.as_str()
+        } else {
+            ""
+        };
+        self.store.save_versioned_verdicts(&queued, version)?;
         if !again.is_empty() {
-            self.store.save_rechecked_verdicts(&again, recheck_before)?;
+            self.store
+                .save_versioned_rechecks(&again, recheck_before, version)?;
         }
         // The evidence behind every threat verdict, recorded as structured
         // observations, with the fused view and the calibrated score beside
@@ -763,10 +788,15 @@ impl Scanner {
             Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
         }
 
-        // Audit skipped threat verdicts separately from authority outcomes.
+        // Audit skipped and disputed verdicts separately from outcomes that
+        // earn authority.
         // Only queued verdicts are used: a concurrent correction can make a
         // conditional model re-check lose its write.
-        if let Err(e) = self.threat_audit_stage(&cfg, &queued, source, &hosted, since_epoch, now) {
+        let audit_version = (threat_version == self.verdict_scoring_version(&cfg))
+            .then_some(threat_version.as_str());
+        if let Err(e) =
+            self.threat_audit_stage(audit_version, &queued, source, &hosted, since_epoch, now)
+        {
             self.log_warn(format!("AI could not audit threat decisions: {e}"));
         }
 
@@ -774,6 +804,13 @@ impl Scanner {
         //     accuracy confidently low, or authority stalled at monitor.
         if let Err(e) = self.autonomy_health_stage(&cfg, Utc::now().timestamp()) {
             self.log_warn(format!("AI could not check its own track record: {e}"));
+        }
+
+        if let Err(error) = self.validate_categories(&cfg) {
+            self.category_validation.store(None);
+            self.log_warn(format!(
+                "AI category validation is holding inferred filters: {error}"
+            ));
         }
 
         // 4. Refresh the block snapshot.
@@ -1429,7 +1466,7 @@ impl Scanner {
 
     fn threat_audit_stage(
         &self,
-        cfg: &AiSettings,
+        version: Option<&str>,
         queued: &[NewVerdict],
         source: &daygle_dns_authoritative::store::ZoneStore,
         hosted: &HashSet<String>,
@@ -1443,12 +1480,18 @@ impl Scanner {
             .iter()
             .filter(|row| row.channel == Channel::Threat && row.status == "skipped")
             .map(|row| row.domain.as_str());
-        self.store.sample_threat_audit(
-            AuditCohort::SkippedThreat,
-            skipped,
-            Some(&self.verdict_scoring_version(cfg)),
-            now,
-        )?;
+        self.store
+            .sample_threat_audit(AuditCohort::SkippedThreat, skipped, version, now)?;
+        let disputed = queued
+            .iter()
+            .filter(|row| {
+                row.channel == Channel::Threat
+                    && row.status == "classified"
+                    && row.severity == "disputed"
+            })
+            .map(|row| row.domain.as_str());
+        self.store
+            .sample_threat_audit(AuditCohort::DisputedThreat, disputed, version, now)?;
         let day_start = now - now.rem_euclid(86_400);
         let allowed = source
             .recent_allowed_recursive_names(since_epoch.max(day_start), HARVEST_LIMIT)?
@@ -2156,7 +2199,20 @@ impl Scanner {
     /// In enforce mode these are blocked; in train mode they are what would
     /// be.
     pub fn eligible_blocks(&self, cfg: &AiSettings, now: i64) -> Result<BlockSnapshot> {
-        self.blocks_with(cfg, now, &self.store.allow_overrides()?)
+        self.blocks_with(cfg, now, &self.store.allow_overrides()?, false)
+    }
+
+    fn shadow_ready(
+        &self,
+        cfg: &AiSettings,
+        version: Option<&str>,
+        source: crate::authority::Source,
+    ) -> bool {
+        !cfg.authority.require_live_shadow
+            || source == crate::authority::Source::Feed
+            || self.shadow_policy.load().as_deref().is_some_and(|policy| {
+                Some(policy.version.as_str()) == version && policy.observed_source(source)
+            })
     }
 
     fn blocks_with(
@@ -2164,13 +2220,14 @@ impl Scanner {
         cfg: &AiSettings,
         now: i64,
         overrides: &ExemptionSnapshot,
+        shadow: bool,
     ) -> Result<BlockSnapshot> {
         let mut eligible = BlockSnapshot::new();
         // Graduated authority (off by default): with it on, a finding from a
         // source at `monitor` or `propose` is recorded and listed but never
         // reaches the block snapshot. A source is demoted here automatically
         // when its measured false-positive share passes the configured limit.
-        let decisions = if cfg.authority.enabled {
+        let decisions = if cfg.authority.enabled && !shadow {
             match self.authority_decisions(cfg) {
                 Ok(decisions) => decisions,
                 Err(e) => {
@@ -2196,6 +2253,7 @@ impl Scanner {
             .store
             .fresh_blocked(now, cfg.block_threshold, cfg.fusion)?
         {
+            let source = crate::authority::Source::of(&candidate.source);
             if cfg.authority.enabled {
                 if version
                     .as_ref()
@@ -2203,10 +2261,9 @@ impl Scanner {
                 {
                     continue;
                 }
-                let source = crate::authority::Source::of(&candidate.source);
                 let may_block = crate::authority::decision_for(&decisions, source)
                     .is_some_and(|decision| decision.may_block());
-                if !may_block {
+                if !shadow && !(may_block && self.shadow_ready(cfg, version.as_deref(), source)) {
                     continue;
                 }
             }
@@ -2226,6 +2283,7 @@ impl Scanner {
                         category: candidate.category,
                         expires_at: candidate.expires_at,
                         exact_host: false,
+                        source: Some(source),
                     },
                 );
             }
@@ -2241,6 +2299,7 @@ impl Scanner {
                         category,
                         expires_at: i64::MAX,
                         exact_host: false,
+                        source: None,
                     },
                 );
             }
@@ -2257,7 +2316,8 @@ impl Scanner {
         } else {
             crate::authority::Source::Model
         };
-        let automated_may_block = !cfg.authority.enabled
+        let automated_may_block = shadow
+            || !cfg.authority.enabled
             || crate::authority::decision_for(&decisions, page_source)
                 .is_some_and(|decision| decision.may_block());
         if let Some(intel) = self.intel.get().filter(|_| {
@@ -2266,6 +2326,7 @@ impl Scanner {
                 && cfg.enforce_page_discovery
                 && cfg.page_rule != daygle_dns_core::config::PageRule::Evidence
                 && automated_may_block
+                && (shadow || self.shadow_ready(cfg, version.as_deref(), page_source))
                 && self.settings.load().enforce_page_discovery
         }) {
             let intel = intel.index();
@@ -2329,11 +2390,72 @@ impl Scanner {
                         category: block_category,
                         expires_at,
                         exact_host: true,
+                        source: Some(page_source),
                     },
                 );
             }
         }
         Ok(eligible)
+    }
+
+    fn category_version(&self) -> String {
+        let digest = self.content_digest.get().map(|digest| digest.load_full());
+        format!(
+            "{}:{}",
+            self.content.name(),
+            digest.as_deref().map(String::as_str).unwrap_or("builtin")
+        )
+    }
+
+    fn validate_categories(&self, cfg: &AiSettings) -> Result<()> {
+        let path = &cfg.authority.category_validation_path;
+        if path.is_empty() {
+            self.category_validation.store(None);
+            return Ok(());
+        }
+        let text = crate::category_validation::read_holdout(path)?;
+        let digest = crate::category_validation::fingerprint(&text);
+        let version = self.category_version();
+        let previous = self.category_validation.load();
+        if previous.as_deref().is_some_and(|state| {
+            state.path == *path
+                && state.version == version
+                && state.digest == digest
+                && state.matches_floors(cfg)
+        }) {
+            return Ok(());
+        }
+        let validation = crate::category_validation::evaluate(
+            &text,
+            digest,
+            version,
+            cfg,
+            self.content.as_ref(),
+        )?;
+        if validation.version == self.category_version() {
+            self.category_validation.store(Some(Arc::new(validation)));
+        } else {
+            self.category_validation.store(None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn category_validation_report(&self, cfg: &AiSettings) -> serde_json::Value {
+        if cfg.authority.category_validation_path.is_empty() {
+            return serde_json::Value::Null;
+        }
+        self.category_validation
+            .load()
+            .as_deref()
+            .filter(|state| {
+                state.path == cfg.authority.category_validation_path
+                    && state.version == self.category_version()
+                    && state.matches_floors(cfg)
+            })
+            .map_or_else(
+                || serde_json::json!({"waiting": true}),
+                |state| state.report(cfg),
+            )
     }
 
     /// Domain -> category, for per-group category blocking.
@@ -2355,15 +2477,35 @@ impl Scanner {
         now: i64,
         overrides: &ExemptionSnapshot,
         blocks: &BlockSnapshot,
+        shadow: bool,
     ) -> Result<CategorySnapshot> {
         let relabels = self.store.category_overrides()?;
         let mut snapshot = CategorySnapshot::new();
-        for (domain, category, expires_at) in
-            self.store.fresh_categories(now, cfg.category_block_floor)?
-        {
+        let validation = self.category_validation.load();
+        let strict = !shadow && !cfg.authority.category_validation_path.is_empty();
+        let version = strict.then(|| self.category_version());
+        let backend = strict.then(|| self.content.name());
+        for candidate in self.store.fresh_categories(now, cfg.category_block_floor)? {
+            let crate::store::CategoryCandidate {
+                domain,
+                category,
+                expires_at,
+                backend: row_backend,
+                version: row_version,
+            } = candidate;
             if exempt(&domain, overrides) {
                 continue;
             }
+            let can_block = relabels.contains_key(&domain)
+                || !strict
+                || validation.as_deref().is_some_and(|state| {
+                    state.path == cfg.authority.category_validation_path
+                        && state.matches_floors(cfg)
+                        && Some(state.version.as_str()) == version.as_deref()
+                        && Some(row_version.as_str()) == version.as_deref()
+                        && Some(row_backend.as_str()) == backend.as_deref()
+                        && state.allows(&category, cfg)
+                });
             let category = match relabels.get(&domain) {
                 Some(relabel) => relabel.clone(),
                 None if cfg.is_auto_block_category(&category) => continue,
@@ -2374,6 +2516,7 @@ impl Scanner {
                 ActiveCategory {
                     category,
                     expires_at,
+                    can_block,
                 },
             );
         }
@@ -2389,6 +2532,7 @@ impl Scanner {
                 ActiveCategory {
                     category: block.category.clone(),
                     expires_at: block.expires_at,
+                    can_block: true,
                 },
             );
         }
@@ -2401,9 +2545,37 @@ impl Scanner {
                 .or_insert_with(|| ActiveCategory {
                     category: category.clone(),
                     expires_at: i64::MAX,
+                    can_block: true,
                 });
         }
         Ok(snapshot)
+    }
+
+    fn build_shadow_policy(
+        &self,
+        cfg: &AiSettings,
+        now: i64,
+        overrides: &ExemptionSnapshot,
+    ) -> Result<Option<crate::shadow::ShadowPolicy>> {
+        if !cfg.enabled || !cfg.autonomy || !crate::shadow::enabled(cfg) {
+            return Ok(None);
+        }
+        let version = self.verdict_scoring_version(cfg);
+        let blocks = self.blocks_with(cfg, now, overrides, true)?;
+        let categories = self.categories_with(cfg, now, overrides, &blocks, true)?;
+        let counts = self
+            .shadow_policy
+            .load()
+            .as_deref()
+            .filter(|previous| previous.version == version)
+            .map(|previous| previous.counts.clone())
+            .unwrap_or_default();
+        Ok(Some(crate::shadow::ShadowPolicy {
+            version,
+            blocks,
+            categories,
+            counts,
+        }))
     }
 
     /// Force-swap the block snapshot from the current store contents. Used
@@ -2437,7 +2609,7 @@ impl Scanner {
             return;
         }
         // The eligible threats, read once: both snapshots are built from them.
-        let eligible = match self.blocks_with(cfg, now, &overrides) {
+        let eligible = match self.blocks_with(cfg, now, &overrides, false) {
             Ok(eligible) => eligible,
             Err(e) => {
                 // Keep the previous snapshots rather than dropping every
@@ -2446,9 +2618,19 @@ impl Scanner {
                 return;
             }
         };
-        match self.categories_with(cfg, now, &overrides, &eligible) {
+        match self.categories_with(cfg, now, &overrides, &eligible, false) {
             Ok(categories) => self.categories.store(Arc::new(categories)),
             Err(e) => self.log_warn(format!("AI category snapshot refresh failed: {e}")),
+        }
+        // The proposed policy has the same evidence, exemptions and category
+        // rules. It asks what could block if source authority were granted,
+        // before admitting entries under the live per-refresh cap.
+        match self.build_shadow_policy(cfg, now, &overrides) {
+            Ok(policy) => self.shadow_policy.store(policy.map(Arc::new)),
+            Err(error) => {
+                self.shadow_policy.store(None);
+                self.log_warn(format!("AI shadow snapshot refresh failed: {error}"));
+            }
         }
         // Compare against the policy snapshot in both modes: it is what
         // enforcing groups already apply under a global Train mode, so a

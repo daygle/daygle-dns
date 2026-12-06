@@ -2025,7 +2025,7 @@ pub async fn ai_threats(
                         "blocked": blocked,
                         "category_blocked": !exempt
                             && suffix_entry(&r.domain, &categories, |c, _| c.expires_at > now)
-                                .is_some_and(|(_, c)| groups.blocks_category(&c.category)),
+                                .is_some_and(|(_, c)| c.can_block && groups.blocks_category(&c.category)),
                         "decision_scope": "global_eligibility",
                         "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                             .map(|t| t.to_rfc3339()),
@@ -2394,9 +2394,10 @@ pub async fn ai_explain(
                         .map(|(_, category)| category.category.clone())
                 })
                 .or_else(|| content.map(|r| r.category.clone()));
-            let blocking_groups: Vec<String> = label
-                .as_deref()
-                .map(|label| {
+            let blocking_groups: Vec<String> = suffix_entry(&domain, &categories, |c, _| c.expires_at > now)
+                .filter(|(_, c)| c.can_block)
+                .map(|(_, c)| {
+                    let label = &c.category;
                     groups
                         .groups_blocking_category(label)
                         .into_iter()
@@ -10351,6 +10352,7 @@ mod settings_persistence_tests {
         snapshot.insert(
             "login.example".into(),
             ActiveBlock {
+                source: None,
                 category: "phishing".into(),
                 expires_at: 10,
                 exact_host: true,

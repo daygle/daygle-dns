@@ -44,6 +44,7 @@ pub mod authority;
 pub mod backend;
 pub mod calibration;
 pub mod candidate;
+mod category_validation;
 pub mod channel;
 pub mod detector;
 pub mod evidence;
@@ -61,6 +62,7 @@ pub mod plugin;
 pub mod reference;
 pub mod replay;
 pub mod scanner;
+mod shadow;
 pub mod signals;
 pub mod store;
 pub mod threshold;
@@ -367,6 +369,9 @@ impl AiEngine {
             &shared_path,
             &threat_path,
         )));
+        let content_digest = Arc::new(ArcSwap::from_pointee(threshold::model_version(
+            &shared_path,
+        )));
         // The model file the threat channel loaded.
         let threat_model = Arc::new(ArcSwap::from_pointee(threat_path));
 
@@ -402,6 +407,7 @@ impl AiEngine {
         // rollback - goes through these.
         let install_model: ModelInstaller = {
             let retrainer = Arc::downgrade(&shared.retrainer);
+            let content_digest = content_digest.clone();
             let classifier_digest = classifier_digest.clone();
             let settings = settings_swap.clone();
             let logs = logs.clone();
@@ -432,7 +438,9 @@ impl AiEngine {
                 if let Some(retrainer) = retrainer.upgrade() {
                     retrainer.set_binary_name_model(learn::is_binary_model(path));
                 }
+                content_digest.store(Arc::new(String::new()));
                 content_swap.replace(content);
+                content_digest.store(Arc::new(threshold::model_version(&file)));
                 threat_swap.replace(threat);
                 announce(&logs, path == learned, "classifier", &file);
                 classifier_digest.store(Arc::new(classifier_identity(&file, &threat_file)));
@@ -584,6 +592,7 @@ impl AiEngine {
         scanner.set_page_model(page_model.clone());
         scanner.set_intel(intel.clone());
         scanner.set_classifier_digest(classifier_digest);
+        scanner.set_content_digest(content_digest);
         // A promoted candidate is already in force at startup: its calibration
         // map and signal weights are what the scanner applies from the first
         // cycle. With no active candidate (every existing install) these stay
@@ -771,6 +780,7 @@ impl AiEngine {
             scanner.exemptions(),
             settings_swap.clone(),
         );
+        plugin.set_shadow_policy(scanner.shadow_policy.clone());
         let engine = Arc::new(Self {
             store,
             scanner,
@@ -983,6 +993,7 @@ impl AiEngine {
         let held = self.intel.outcome_sources_unhealthy(now);
         for (cohort, key) in [
             (store::AuditCohort::SkippedThreat, "skipped_threat_audit"),
+            (store::AuditCohort::DisputedThreat, "disputed_threat_audit"),
             (
                 store::AuditCohort::AllowedRecursive,
                 "allowed_traffic_audit",
@@ -992,6 +1003,13 @@ impl AiEngine {
             audit["held"] = serde_json::json!(held);
             status[key] = audit;
         }
+        status["category_validation"] = self.scanner.category_validation_report(&settings);
+        status["live_shadow"] = serde_json::json!(self
+            .scanner
+            .shadow_policy
+            .load()
+            .as_deref()
+            .map(shadow::ShadowPolicy::report));
         status["recent_finding_decisions"] =
             serde_json::json!(self.store.recent_finding_decisions(now)?);
         // Possible hacked subdomains (monitor only): what was found, and

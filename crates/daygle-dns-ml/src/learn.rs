@@ -473,6 +473,20 @@ pub fn collect_dataset_with(
     settings: &AiSettings,
     sources: &Sources<'_>,
 ) -> Result<Dataset> {
+    let holdout = &settings.authority.category_validation_path;
+    let validation_roots: HashSet<_> = if holdout.is_empty() {
+        HashSet::new()
+    } else {
+        let text = crate::category_validation::read_holdout(holdout)?;
+        crate::category_validation::holdout_rows(&text, settings)?
+            .keys()
+            .map(|domain| crate::assessment::registrable(domain))
+            .collect()
+    };
+    let in_category_holdout = |domain: &str| {
+        !validation_roots.is_empty()
+            && validation_roots.contains(&crate::assessment::registrable(domain))
+    };
     let known = sources.known;
     // Two labels agree when they are the same, or both are threats: a
     // phishing verdict confirmed as scam is still a confirmed threat.
@@ -500,7 +514,7 @@ pub fn collect_dataset_with(
             .trim()
             .trim_matches('.')
             .to_ascii_lowercase();
-        if !looks_like_domain(&domain) {
+        if !looks_like_domain(&domain) || in_category_holdout(&domain) {
             continue;
         }
         // Newest first: a later correction for the same domain supersedes
@@ -560,7 +574,7 @@ pub fn collect_dataset_with(
             .sample(|label| crate::intel::wanted_label(settings, known, label))
             .1
             .into_iter()
-            .filter(|(_, domain)| !corrected.contains(domain))
+            .filter(|(_, domain)| !corrected.contains(domain) && !in_category_holdout(domain))
             .collect(),
         None => Vec::new(),
     };
@@ -582,6 +596,7 @@ pub fn collect_dataset_with(
             || corrected.contains(&domain)
             || intel_held.contains(domain.as_str())
             || !looks_like_domain(&domain)
+            || in_category_holdout(&domain)
         {
             continue;
         }
@@ -693,6 +708,7 @@ pub fn collect_dataset_with(
             || labelled.contains(&domain)
             || corrected.contains(&domain)
             || intel_held.contains(domain.as_str())
+            || in_category_holdout(&domain)
         {
             continue;
         }

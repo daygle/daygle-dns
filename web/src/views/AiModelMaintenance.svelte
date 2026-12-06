@@ -342,8 +342,40 @@
             {/if}
           </p>
         {/if}
+        {#if readiness.live_shadow}
+          {@const shadow = readiness.live_shadow}
+          <details style="margin: 6px 0">
+            <summary>Live Shadow Policy · {fmt(shadow.additional_blocks)} additional block matches</summary>
+            <p class="muted">
+              {fmt(shadow.queries)} queries reached the AI policy.
+              The proposed policy matched {fmt(shadow.threat_matches)} threat decisions
+              and {fmt(shadow.category_matches)} category decisions.
+              These are query counts, including repeat requests.
+            </p>
+            <p class="muted">Model threat observed {shadow.model_observed ? 'yes' : 'no'} · Page threat observed {shadow.page_observed ? 'yes' : 'no'}</p>
+          </details>
+        {/if}
+        {#if readiness.category_validation}
+          {@const validation = readiness.category_validation}
+          <details style="margin: 6px 0">
+            <summary>Category Validation{validation.waiting ? ' · Waiting for evidence' : ''}</summary>
+            {#if !validation.waiting}
+              <p class="muted">
+                Informational labels {validation.informational.passed ? 'passed' : 'below the validation target'}.
+                {fmt(validation.informational.errors)} errors across {fmt(validation.informational.decisions)}
+                decisions from {fmt(validation.validation_roots)} validation domains.
+              </p>
+              <ul style="padding-left: 18px; margin: 4px 0">
+                {#each Object.entries(validation.filtering) as [label, result] (label)}
+                  <li>{titleCase(label)} · {result.passed ? 'Filtering eligible' : 'Filtering held'} · {fmt(result.errors)} of {fmt(result.decisions)} decisions incorrect</li>
+                {/each}
+              </ul>
+            {/if}
+          </details>
+        {/if}
         {#each [
           { title: 'Skipped Threat Audit', audit: readiness.skipped_threat_audit },
+          { title: 'Disputed Threat Audit', audit: readiness.disputed_threat_audit },
           { title: 'Allowed Recursive Traffic Audit', audit: readiness.allowed_traffic_audit },
         ] as { title, audit } (title)}
           {#if audit}

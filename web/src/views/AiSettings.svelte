@@ -28,6 +28,8 @@
     advancement: false,
     advance_min_reviews: 20,
     advance_fp_rate: 0.05,
+    category_validation_path: '',
+    require_live_shadow: false,
   };
   const STAGES = [
     ['monitor', 'Monitor - Record Only'],
@@ -99,6 +101,8 @@
         advancement: !!ai_.authority.advancement,
         advance_min_reviews: Number(ai_.authority.advance_min_reviews),
         advance_fp_rate: Number(aiForm.advancePct) / 100,
+        category_validation_path: ai_.authority.category_validation_path.trim(),
+        require_live_shadow: !!ai_.authority.require_live_shadow,
       },
     };
   }
@@ -142,6 +146,9 @@
     }
     if (!(body.workers >= 1 && body.workers <= 32)) return 'Classification Workers must be between 1 and 32.';
     if (!(body.max_domains_per_scan >= 1)) return 'Domains Classified Per Scan must be at least 1.';
+    if (body.authority.require_live_shadow && !(body.authority.enabled && body.authority.advancement)) {
+      return 'Live Shadow Required needs source authority and advancement enabled.';
+    }
     if (!(body.authority.max_new_blocks_per_refresh >= 1 && body.authority.max_new_blocks_per_refresh <= 500)) {
       return 'New Blocks Per Refresh must be between 1 and 500.';
     }
@@ -304,6 +311,12 @@
     <h4>Enforcement Authority</h4>
     <label class="check"><input type="checkbox" bind:checked={ai_.authority.enabled} /> <span>Grade Authority per Evidence Source</span></label>
     <label class="check"><input type="checkbox" bind:checked={ai_.authority.advancement} disabled={!ai_.authority.enabled} /> <span>Advance Authority From Reviewed Findings</span></label>
+    <label class="check"><input type="checkbox" bind:checked={ai_.authority.require_live_shadow} /> <span>Require Live Shadow Before Learned Threat Enforcement</span></label>
+    <label>
+      <span>Category Validation File</span>
+      <input type="text" bind:value={ai_.authority.category_validation_path} placeholder="/etc/daygle-dns/category-holdout.tsv" />
+    </label>
+    <p class="muted help">Use a server-side file of independently labelled domains to validate inferred categories before they can block. Leave blank to use confidence thresholds.</p>
     <div class="form-grid">
       <label>
         <span>Feed-Confirmed Findings</span>

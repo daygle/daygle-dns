@@ -202,6 +202,10 @@ pub(crate) fn evaluate_for_identity(
     // the evidence that lets the model channel earn authority without a
     // person reviewing it.
     let outcomes = store.finding_outcomes(now)?;
+    let current_outcomes = match identity.filter(|_| settings.advancement) {
+        Some(version) => store.versioned_finding_outcomes(now, version)?,
+        None => outcomes,
+    };
     let mut sources = vec![Source::Feed, Source::Model];
     if let Some(page_identity) = page_identity {
         let (findings, corrected, confirmed) =
@@ -253,7 +257,7 @@ pub(crate) fn evaluate_for_identity(
                 0
             };
         let (confirmed_outcomes, contradicted_outcomes) = match source {
-            Source::Model => (outcomes.confirmed, outcomes.contradicted),
+            Source::Model => (current_outcomes.confirmed, current_outcomes.contradicted),
             _ => (0, 0),
         };
         let decided = confirmed_outcomes + contradicted_outcomes;
@@ -280,14 +284,18 @@ pub(crate) fn evaluate_for_identity(
             advanced
         };
         let min_samples = i64::from(settings.demote_min_samples.max(1));
-        let outcome_rate = if decided > 0 {
-            contradicted_outcomes as f32 / decided as f32
+        let rolling_decided = outcomes.decided();
+        let rolling_contradicted = outcomes.contradicted;
+        let outcome_rate = if rolling_decided > 0 {
+            rolling_contradicted as f32 / rolling_decided as f32
         } else {
             0.0
         };
         // Demotion needs no review either: contradicted outcomes past the
         // limit take the model's authority away on their own.
-        let outcome_demote = decided >= min_samples && outcome_rate > settings.demote_fp_rate;
+        let outcome_demote = source == Source::Model
+            && rolling_decided >= min_samples
+            && outcome_rate > settings.demote_fp_rate;
         let demote = (total >= min_samples && rate > settings.demote_fp_rate) || outcome_demote;
         let effective = if demote {
             AuthorityStage::Monitor
@@ -306,7 +314,7 @@ pub(crate) fn evaluate_for_identity(
         };
         let reason = if outcome_demote {
             format!(
-                "Demoted to Monitor: {contradicted_outcomes} of {decided} findings checked against independent evidence were contradicted ({:.1}%, above the {:.1}% limit).",
+                "Demoted to Monitor: {rolling_contradicted} of {rolling_decided} findings checked against independent evidence were contradicted ({:.1}%, above the {:.1}% limit).",
                 outcome_rate * 100.0,
                 settings.demote_fp_rate * 100.0
             )
