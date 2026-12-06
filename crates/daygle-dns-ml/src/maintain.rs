@@ -294,6 +294,59 @@ fn expected_threats((base_classified, base_threats): (u64, u64), classified: u64
     base_threats as f64 / base_classified as f64 * classified as f64
 }
 
+/// Held-out corrections needed before the candidate's score on them must
+/// also clear [`MIN_ACCURACY`]; below it, the candidate only has to match
+/// the model in use on them.
+const MIN_FLOOR_VALIDATION: usize = 20;
+
+/// The pass marks on training data and held-out corrections.
+///
+/// Held-out corrections are names a model got wrong, so a handful of them
+/// says little: one network was refused every retrain because a candidate
+/// got 1 of 4 right, where the model in use got none. With fewer than
+/// [`MIN_FLOOR_VALIDATION`] of them (and a model in use to compare with),
+/// [`MIN_ACCURACY`] applies to the training data instead, and the held-out
+/// names only have to go no worse than with the model in use.
+fn held_out_gate(
+    train_accuracy: f32,
+    candidate: Option<f32>,
+    baseline: Option<f32>,
+    held_out: usize,
+) -> Result<()> {
+    let Some(candidate) = candidate else {
+        if train_accuracy < MIN_ACCURACY {
+            return Err(DaygleError::Config(format!(
+                "the new model reproduced only {:.0}% of its own training data, so the current model was kept",
+                train_accuracy * 100.0
+            )));
+        }
+        return Ok(());
+    };
+    let floor_applies = held_out >= MIN_FLOOR_VALIDATION || baseline.is_none();
+    if !floor_applies && train_accuracy < MIN_ACCURACY {
+        return Err(DaygleError::Config(format!(
+            "the new model reproduced only {:.0}% of its own training data, so the current model was kept",
+            train_accuracy * 100.0
+        )));
+    }
+    if floor_applies && candidate < MIN_ACCURACY {
+        return Err(DaygleError::Config(format!(
+            "the new model scored {:.0}% on {held_out} held-out corrections, so the current model was kept",
+            candidate * 100.0
+        )));
+    }
+    if let Some(baseline) = baseline {
+        if candidate + VALIDATION_SLACK < baseline {
+            return Err(DaygleError::Config(format!(
+                "the new model scored {:.0}% on {held_out} held-out corrections, against {:.0}% for the current model, so the current model was kept",
+                candidate * 100.0,
+                baseline * 100.0
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Most recent domains a trial compares the two models on.
 const TRIAL_DOMAINS: u32 = 5_000;
 
@@ -861,36 +914,15 @@ impl Retrainer {
         let candidate_labels = model_labels(temp).unwrap_or_default();
         refuse_forgotten_threats(settings, current_labels, &candidate_labels)?;
 
-        let mut validation_accuracy = None;
-        if validation.is_empty() {
-            if train_accuracy < MIN_ACCURACY {
-                return Err(DaygleError::Config(format!(
-                    "the new model reproduced only {:.0}% of its own training data, so the current model was kept",
-                    train_accuracy * 100.0
-                )));
-            }
+        let validation_accuracy = if validation.is_empty() {
+            held_out_gate(train_accuracy, None, None, 0)?;
+            None
         } else {
             let candidate = probe_accuracy(temp, validation)?;
             let baseline = current_model.and_then(|model| probe_accuracy(model, validation).ok());
-            if candidate < MIN_ACCURACY {
-                return Err(DaygleError::Config(format!(
-                    "the new model scored {:.0}% on {} held-out corrections, so the current model was kept",
-                    candidate * 100.0,
-                    validation.len()
-                )));
-            }
-            if let Some(baseline) = baseline {
-                if candidate + VALIDATION_SLACK < baseline {
-                    return Err(DaygleError::Config(format!(
-                        "the new model scored {:.0}% on {} held-out corrections, against {:.0}% for the current model, so the current model was kept",
-                        candidate * 100.0,
-                        validation.len(),
-                        baseline * 100.0
-                    )));
-                }
-            }
-            validation_accuracy = Some(candidate);
-        }
+            held_out_gate(train_accuracy, Some(candidate), baseline, validation.len())?;
+            Some(candidate)
+        };
 
         // However well the candidate scores overall, it may not stop reading
         // a held-out threat as a threat - as `benign` or as any label that
@@ -2427,6 +2459,23 @@ mod tests {
         assert_eq!(std::fs::read(&stats).unwrap(), b"original stats");
         assert!(!previous_stats_path(&learned).exists());
         assert!(!recover_rotation(&ai.store, &learned).unwrap());
+    }
+
+    /// A few held-out corrections decide only against the model in use: 1
+    /// of 4 right, against none for the current model, goes through.
+    #[test]
+    fn a_few_held_out_corrections_compare_with_the_model_in_use() {
+        assert!(held_out_gate(0.97, Some(0.25), Some(0.0), 4).is_ok());
+        let worse = held_out_gate(0.97, Some(0.25), Some(0.5), 4).unwrap_err();
+        assert!(worse.to_string().contains("against 50%"), "{worse}");
+        // The training data still has to clear the pass mark.
+        assert!(held_out_gate(0.4, Some(0.25), Some(0.0), 4).is_err());
+        // Enough of them, or nothing to compare with: the floor applies.
+        assert!(held_out_gate(0.97, Some(0.25), Some(0.0), 20).is_err());
+        assert!(held_out_gate(0.97, Some(0.25), None, 4).is_err());
+        assert!(held_out_gate(0.97, Some(0.6), Some(0.5), 20).is_ok());
+        assert!(held_out_gate(0.97, None, None, 0).is_ok());
+        assert!(held_out_gate(0.4, None, None, 0).is_err());
     }
 
     #[test]
