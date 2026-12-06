@@ -262,9 +262,8 @@ impl CacheAssistant {
         )
     }
 
-    /// On upstream failure (transport/timeout only - negative answers are
-    /// handled by [`Self::cached_failure_code`]), return a previously-good
-    /// answer for `key` when it expired less than `serve_stale_secs` ago.
+    /// On a resolution failure, return a previously good answer for `key`
+    /// when it expired less than `serve_stale_secs` ago.
     pub fn stale_answer(&self, key: &CacheKey) -> Option<Lookup> {
         if self.config.serve_stale_secs == 0 {
             return None;
@@ -276,7 +275,7 @@ impl CacheAssistant {
         // Still-fresh entries are irrelevant here: Hickory's cache would
         // have answered. Only *expired* entries are eligible.
         let expired_for = now.saturating_duration_since(snapshot.valid_until);
-        if snapshot.valid_until >= now || expired_for > max_age {
+        if snapshot.answers.is_empty() || snapshot.valid_until >= now || expired_for > max_age {
             return None;
         }
         debug!(
@@ -313,9 +312,26 @@ impl CacheAssistant {
             failure_soa: None,
             restored: false,
         });
+        if matches!(
+            <hickory_proto::op::ResponseCode as From<u16>>::from(code),
+            hickory_proto::op::ResponseCode::NXDomain | hickory_proto::op::ResponseCode::NoError
+        ) {
+            // A completed negative response supersedes the positive answer.
+            snapshot.answers.clear();
+            snapshot.restored = false;
+        }
         snapshot.failure_until = Some(until);
         snapshot.failure_code = Some(code);
         snapshot.failure_soa = None;
+    }
+
+    /// Drop a superseded positive answer when a negative response cannot be
+    /// cached by this assistant (for example, an RFC 8198 synthesized denial).
+    pub(crate) fn discard_answer(&self, key: &CacheKey) {
+        if let Some(snapshot) = self.snapshots.lock().get_mut(key) {
+            snapshot.answers.clear();
+            snapshot.restored = false;
+        }
     }
 
     /// Keep the SOA of the negative answer just recorded with
@@ -606,8 +622,8 @@ fn clamp_answer_ttls(answers: &[Record], cap: u32) -> Vec<Record> {
         .collect()
 }
 
-/// A deadline safely in the past, for failure-only snapshots that must never
-/// look fresh (so serve-stale never picks them up).
+/// A deadline in the past, for failure-only snapshots that must never
+/// look fresh.
 fn now_in_the_past() -> Instant {
     Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -987,6 +1003,9 @@ mod tests {
         ca.record_failure(&key, &query, nxdomain, until);
         assert_eq!(ca.tracked_names(), 1, "failure-only snapshot created");
         assert_eq!(ca.cached_failure_code(&key), Some(nxdomain));
+        // A failure-only entry has a deadline in the past, but there has
+        // never been a good answer to serve while retrying this lookup.
+        assert!(ca.stale_answer(&key).is_none());
     }
 
     #[test]
@@ -1002,10 +1021,22 @@ mod tests {
             let s = snaps.get_mut(&key).unwrap();
             s.valid_until = Instant::now() - Duration::from_secs(300);
         }
-        // stale_answer is only consulted for transport failures, never for a
-        // negative answer: the caller routes coded errors away from it.
-        let stale = ca.stale_answer(&key).expect("stale fallback");
-        assert_eq!(stale.answers().first().unwrap().ttl, STALE_TTL_SECS);
+        let query = lookup_a("negative.example.", 300).query().clone();
+        ca.record_failure(
+            &key,
+            &query,
+            hickory_proto::op::ResponseCode::NXDomain.into(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(ca.stale_answer(&key).is_none());
+        // A later transient failure must not resurrect the superseded A record.
+        ca.record_failure(
+            &key,
+            &query,
+            hickory_proto::op::ResponseCode::ServFail.into(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(ca.stale_answer(&key).is_none());
     }
 
     #[test]

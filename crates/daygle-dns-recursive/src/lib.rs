@@ -50,7 +50,7 @@ use daygle_dns_core::config::{
 };
 use daygle_dns_core::error::{DaygleError, Result};
 use daygle_dns_core::{LocalRootView, Metrics};
-use hickory_proto::op::Query;
+use hickory_proto::op::{Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::lookup::Lookup;
@@ -950,6 +950,10 @@ impl Inner {
             .cached_failure_code(&key)
             .filter(|_| shared)
         {
+            inner.metrics.inc(&inner.metrics.cache_hits);
+            if let Some(stale) = inner.stale_after_resolution_failure(&key, Some(code)) {
+                return Ok(stale);
+            }
             note_negative_soa(inner.cache_assist.cached_failure_soa(&key));
             debug!(
                 name = %key.name,
@@ -957,7 +961,6 @@ impl Inner {
                 "serving cached failure response"
             );
             inner.metrics.inc(&inner.metrics.resolver.failures_replayed);
-            inner.metrics.inc(&inner.metrics.cache_hits);
             return Err(DaygleError::Resolution {
                 message: "cached failure response".to_string(),
                 response_code: Some(code),
@@ -995,30 +998,10 @@ impl Inner {
         match result {
             Ok(lookup) => Ok(lookup),
             Err(e @ DaygleError::Resolution { response_code, .. }) => {
-                // True transport/timeout failures (no response code) may be
-                // covered by a serve-stale snapshot; negative answers
-                // (NXDOMAIN etc.) are real answers, never stale-served.
-                if response_code.is_none() {
-                    if let Some(stale) = inner.cache_assist.stale_answer(&key) {
-                        warn!(
-                            name = %key.name,
-                            error = %e,
-                            "upstream failed; serving stale answer"
-                        );
-                        inner.metrics.inc(&inner.metrics.resolver.stale_served);
-                        let _ = SERVED_STALE.try_with(|stale| stale.set(true));
-                        return Ok(stale);
-                    }
-                } else if let Some(code) = response_code {
-                    // Negative answers (NXDOMAIN/NODATA etc.) and upstream error
-                    // codes: cache the failure for next time (when enabled).
-                    // RFC 8198 answers are bounded by each proof's remaining
-                    // TTL; do not extend an authenticated denial past it with
-                    // this separate failure-cache timer.
-                    if shared
-                        && !aggressive_synthesized
-                        && inner.cache_assist.failure_cache_ttl() > 0
-                    {
+                if let Some(code) = response_code.filter(|_| shared) {
+                    // RFC 8198 denials are bounded by their remaining proof
+                    // TTL. They still supersede an old positive answer.
+                    if !aggressive_synthesized && inner.cache_assist.failure_cache_ttl() > 0 {
                         let until = Instant::now()
                             + Duration::from_secs(inner.cache_assist.failure_cache_ttl() as u64);
                         let query = Query::query(
@@ -1029,12 +1012,39 @@ impl Inner {
                         if let Some(soa) = noted_negative_soa() {
                             inner.cache_assist.set_failure_soa(&key, soa);
                         }
+                    } else if matches!(
+                        <ResponseCode as From<u16>>::from(code),
+                        ResponseCode::NoError | ResponseCode::NXDomain
+                    ) {
+                        inner.cache_assist.discard_answer(&key);
                     }
+                }
+                if let Some(stale) = inner.stale_after_resolution_failure(&key, response_code) {
+                    warn!(name = %key.name, error = %e, "upstream failed; serving stale answer");
+                    return Ok(stale);
                 }
                 Err(e)
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn stale_after_resolution_failure(
+        &self,
+        key: &cache_assist::CacheKey,
+        response_code: Option<u16>,
+    ) -> Option<Lookup> {
+        // A server reporting SERVFAIL did not refresh the data. Keep the
+        // same stale fallback as for transport failure. Preserve negative
+        // answers and explicit refusals, which can represent upstream policy.
+        if response_code.is_some_and(|code| code != u16::from(ResponseCode::ServFail)) {
+            return None;
+        }
+        let stale = self.cache_assist.stale_answer(key)?;
+        debug!(name = %key.name, ?response_code, "resolution failed; serving stale answer");
+        self.metrics.inc(&self.metrics.resolver.stale_served);
+        let _ = SERVED_STALE.try_with(|stale| stale.set(true));
+        Some(stale)
     }
 
     /// Prefetch refresh: re-resolve a popular name in the background so the
