@@ -555,6 +555,18 @@ later corroborated a missed signal. It cannot estimate overall recall or
 report client-specific allow decisions. It has no effect on enforcement,
 authority or training and makes no outbound lookups for sampled names.
 
+The **Allowed Recursive Traffic Audit** samples a separate set of up to 24
+hostnames per UTC day from DNS query log entries that reached recursion and
+returned NOERROR or NXDOMAIN. It uses the same 30-day follow-up. This cohort
+captures outcomes across client filtering policies and keeps neither client
+identifiers nor an inferred AI scoring version. Both cohorts report
+feed-backed discoveries among the sampled hostnames.
+
+The AI status response exposes recent independently confirmed and
+contradicted findings with their evidence, decision time and original scoring
+version. Outcomes created before version capture show an unknown version.
+
+
 Outcomes are only settled while every list that settles them is current: threat
 feeds on, each threat feed, confirm-only list and the popular-sites list
 downloaded within the last two days, and, with a Google Safe Browsing key set,

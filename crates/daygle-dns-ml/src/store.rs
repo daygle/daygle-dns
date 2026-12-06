@@ -38,6 +38,7 @@ use crate::backend::Channel;
 mod assessment;
 mod evidence;
 mod negative_audit;
+pub(crate) use negative_audit::AuditCohort;
 mod outcome;
 mod threshold;
 use crate::page::TextVerdict;

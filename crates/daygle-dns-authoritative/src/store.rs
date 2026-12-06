@@ -4354,6 +4354,28 @@ impl ZoneStore {
         Ok(names)
     }
 
+    /// Public-recursion names that reached resolution. A blocked, refused or
+    /// rate-limited request does not qualify. Return no client identifiers.
+    pub fn recent_allowed_recursive_names(
+        &self,
+        since_epoch: i64,
+        limit: u32,
+    ) -> Result<Vec<String>> {
+        let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
+            .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
+            .to_rfc3339();
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT qname FROM query_logs
+             WHERE ts >= ?1 AND outcome = 'recursive' AND rcode IN ('NOERROR', 'NXDOMAIN')
+             GROUP BY qname ORDER BY MAX(ts) DESC, qname LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff, i64::from(limit)], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// [`Self::distinct_recent_query_names`] with the distinct clients that
     /// looked each name up (at most `MAX_CLIENTS` each): the AI keeps how
     /// widely a domain is used as evidence beside its name.
@@ -5483,6 +5505,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stale, 0, "the expired row must be pruned when saving");
+    }
+
+    #[test]
+    fn recursive_audit_queries_exclude_denials_and_duplicates() {
+        let s = store();
+        let row = |name: &str, outcome: &str, rcode: &str| QueryLogRow {
+            id: 0,
+            ts: "2026-10-20T00:00:00+00:00".into(),
+            client: "10.0.0.1".into(),
+            qname: name.into(),
+            qtype: "A".into(),
+            protocol: "udp".into(),
+            outcome: outcome.into(),
+            rcode: Some(rcode.into()),
+            elapsed_ms: 1,
+            block: None,
+            account: None,
+        };
+        s.insert_query_logs(&[
+            row("served.example", "recursive", "NOERROR"),
+            row("served.example", "recursive", "NOERROR"),
+            row("missing.example", "recursive", "NXDOMAIN"),
+            row("blocked.example", "blocked", "NXDOMAIN"),
+            row("refused.example", "recursive", "REFUSED"),
+            row("internal.example", "authoritative", "NOERROR"),
+        ])
+        .unwrap();
+        assert_eq!(
+            s.recent_allowed_recursive_names(0, 10).unwrap(),
+            ["missing.example", "served.example"]
+        );
     }
 
     #[test]

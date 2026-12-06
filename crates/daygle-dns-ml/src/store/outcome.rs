@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS ai_finding_outcomes (
     outcome    TEXT NOT NULL DEFAULT '',
     decided_at INTEGER NOT NULL DEFAULT 0,
     detail     TEXT NOT NULL DEFAULT '',
+    scoring_version TEXT NOT NULL DEFAULT '',
     checked_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
@@ -50,7 +51,8 @@ CREATE INDEX IF NOT EXISTS idx_ai_finding_outcomes_open
 
 /// Model-only threat findings with no outcome opened yet: domain, category
 /// and when each was flagged.
-const UNOPENED_FINDINGS: &str = "SELECT v.domain, v.category, v.classified_at FROM ai_verdicts v
+const UNOPENED_FINDINGS: &str =
+    "SELECT v.domain, v.category, v.classified_at, v.finding_version FROM ai_verdicts v
      WHERE v.channel = 'threat' AND v.status = 'classified'
        AND v.severity = 'threat' AND v.classified_at > 0
        AND instr(v.evidence, ', listed by ') = 0
@@ -86,6 +88,17 @@ pub(super) fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
                 [],
             )?;
         }
+    }
+    let versioned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_finding_outcomes') WHERE name = 'scoring_version')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !versioned {
+        conn.execute(
+            "ALTER TABLE ai_finding_outcomes ADD COLUMN scoring_version TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -210,10 +223,10 @@ impl AiStore {
         already_listed: &dyn Fn(&str) -> bool,
     ) -> Result<usize> {
         let mut conn = self.lock()?;
-        let candidates: Vec<(String, String, i64)> = {
+        let candidates: Vec<(String, String, i64, String)> = {
             let mut stmt = conn.prepare(UNOPENED_FINDINGS)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
@@ -223,10 +236,10 @@ impl AiStore {
         {
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO ai_finding_outcomes
-                     (domain, category, flagged_at, outcome, decided_at, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     (domain, category, flagged_at, outcome, decided_at, detail, scoring_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
-            for (domain, category, flagged_at) in candidates {
+            for (domain, category, flagged_at, scoring_version) in candidates {
                 if already_listed(&domain) {
                     insert.execute(params![
                         domain,
@@ -234,10 +247,19 @@ impl AiStore {
                         flagged_at,
                         EXCLUDED,
                         now,
-                        "a threat list already listed it"
+                        "a threat list already listed it",
+                        scoring_version
                     ])?;
                 } else {
-                    opened += insert.execute(params![domain, category, flagged_at, "", 0, ""])?;
+                    opened += insert.execute(params![
+                        domain,
+                        category,
+                        flagged_at,
+                        "",
+                        0,
+                        "",
+                        scoring_version
+                    ])?;
                 }
             }
         }
@@ -413,6 +435,31 @@ impl AiStore {
         Ok(pruned)
     }
 
+    /// Recent independent decisions with their original version. Historical
+    /// decisions without a captured version are explicitly unidentified.
+    pub(crate) fn recent_finding_decisions(&self, now: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT domain, category, outcome, decided_at, detail, NULLIF(scoring_version, '')
+             FROM ai_finding_outcomes
+             WHERE outcome IN ('confirmed', 'contradicted') AND decided_at >= ?1
+             ORDER BY decided_at DESC, domain LIMIT 20",
+        )?;
+        let decisions = stmt
+            .query_map([now - OUTCOME_WINDOW_SECS], |r| {
+                Ok(serde_json::json!({
+                    "domain": r.get::<_, String>(0)?,
+                    "category": r.get::<_, String>(1)?,
+                    "outcome": r.get::<_, String>(2)?,
+                    "decided_at": r.get::<_, i64>(3)?,
+                    "evidence": r.get::<_, String>(4)?,
+                    "scoring_version": r.get::<_, Option<String>>(5)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(decisions)
+    }
+
     /// Decided outcomes in the window, and how many are still open. Findings
     /// an operator has since reviewed are left out, as when deciding them.
     pub fn finding_outcomes(&self, now: i64) -> Result<OutcomeCounts> {
@@ -440,6 +487,29 @@ impl AiStore {
 mod tests {
     use super::*;
     use crate::backend::Channel;
+
+    #[test]
+    fn finding_evidence_retains_the_version_at_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        let domain = "versioned.example";
+        finding(&store, domain, "model");
+        let set_version = |version: &str| {
+            store.lock().unwrap().execute(
+                "UPDATE ai_verdicts SET finding_version = ?1 WHERE domain = ?2 AND channel = 'threat'",
+                params![version, domain],
+            ).unwrap();
+        };
+        set_version("v1");
+        store.open_finding_outcomes(&|_| false).unwrap();
+        set_version("v2");
+        store
+            .decide_finding_outcome(domain, Outcome::Confirmed, "independent list")
+            .unwrap();
+        let decisions = store.recent_finding_decisions(now_epoch()).unwrap();
+        assert_eq!(decisions[0]["scoring_version"], "v1");
+        assert_eq!(decisions[0]["evidence"], "independent list");
+    }
 
     fn finding(store: &AiStore, domain: &str, evidence: &str) {
         store.observe(domain).unwrap();
