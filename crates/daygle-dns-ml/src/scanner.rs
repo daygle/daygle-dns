@@ -381,6 +381,9 @@ impl Scanner {
         else {
             return (Vec::new(), 0);
         };
+        // Version the stored value so installs recheck old rows once,
+        // while consumers can still read the existing metadata key.
+        let digest = format!("v2:{digest}");
         let recorded = self.store.meta(RECHECK_MODEL_KEY).ok().flatten();
         if recorded.as_deref() != Some(digest.as_str()) {
             let started = self
@@ -3077,7 +3080,7 @@ fn is_random_label(label: &str) -> bool {
 /// The `ai_meta` keys of the model re-check (see
 /// [`Scanner::model_recheck_batch`]): the classifier digest verdicts are
 /// being brought up to, and the moment it went live (`0` once done).
-const RECHECK_MODEL_KEY: &str = "recheck_model_digest_v2";
+const RECHECK_MODEL_KEY: &str = "recheck_model_digest";
 const RECHECK_BEFORE_KEY: &str = "recheck_before";
 
 /// Suffixes whose names are one-off probes, a new random label for each
