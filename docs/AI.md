@@ -300,7 +300,10 @@ Threat-feed names themselves never train the classifier (see below).
 
 A candidate model is refused when it:
 
-- scores worse on held-out corrections than the model in use,
+- scores worse on held-out corrections than the model in use, or, with 20
+  or more of them, gets fewer than half right. Held-out corrections are
+  names a model got wrong, so with fewer than 20 the half-right mark
+  applies to the training data instead,
 - can no longer report a threat label the model in use can report,
 - misses more held-out threats than the model in use, even when its overall
   score is fine. Whole word families (grouped by shared words) are held back
