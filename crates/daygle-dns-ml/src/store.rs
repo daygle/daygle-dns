@@ -1992,7 +1992,7 @@ impl AiStore {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, usize>(2)?,
+                r.get::<_, i64>(2)? as usize,
             ))
         })?;
         let mut counts = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, _>>::new();
