@@ -342,6 +342,32 @@
             {/if}
           </p>
         {/if}
+        {#if readiness.skipped_threat_audit}
+          {@const audit = readiness.skipped_threat_audit}
+          <details style="margin: 6px 0">
+            <summary>Skipped Threat Audit · {fmt(audit.matched)} feed matches</summary>
+            <p class="muted">
+              Over {fmt(audit.window_days)} days, {fmt(audit.sampled)} sampled names had
+              {fmt(audit.matched)} threat-list matches and {fmt(audit.unresolved)} unresolved results.
+              Up to {fmt(audit.daily_limit)} names the threat scanner skipped are sampled per UTC day.
+              Checks begin the next day. A missing listing leaves a name unresolved.
+            </p>
+            {#if audit.held}
+              <p class="muted">Checking is paused while {audit.held.replace(/\.$/, '')}.</p>
+            {/if}
+            {#if audit.recent_matches.length}
+              <ul style="padding-left: 18px; margin: 4px 0">
+                {#each audit.recent_matches as match (match.domain + ':' + match.sampled_at)}
+                  <li>
+                    <span style="overflow-wrap: anywhere">{match.domain}</span>
+                    <div class="muted">{match.evidence} · {formatDateTime(match.matched_at * 1000)}</div>
+                    <div class="muted" style="overflow-wrap: anywhere">Scoring version {match.scoring_version}</div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </details>
+        {/if}
         {#if readiness.hacked_subdomains?.findings?.length}
           <div style="margin: 6px 0">
             <strong>Possible Hacked Subdomains</strong>
