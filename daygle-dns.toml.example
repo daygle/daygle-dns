@@ -741,6 +741,9 @@ auto_block_categories = ["malware", "phishing", "scam"]
 # many were contradicted (proved popular or established) stays within
 # advance_fp_rate, or from your reviews. Contradictions past demote_fp_rate
 # take the authority away again. Feed-corroborated findings run at feed_stage.
+# Optional authority keys in the inline table: category_validation_path
+# takes a held-out domain<TAB>category file, and require_live_shadow = true
+# requires a live shadow match from each automated threat source.
 authority = { enabled = true, feed_stage = "enforce", model_stage = "enforce", operator_stage = "enforce", advancement = true }
 block_threshold = 0.99
 confidence_floor = 0.2
@@ -773,6 +776,7 @@ verifier_threshold = 0.35
 # http_port = 0 means api.port. https_certificate names a certificate from
 # the console's Certificates page; empty generates a self-signed one.
 # ---------------------------------------------------------------------------
+
 [web]
 http_enabled = true
 http_port = 0

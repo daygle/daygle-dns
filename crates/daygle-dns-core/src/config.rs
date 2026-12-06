@@ -1498,6 +1498,12 @@ pub struct AuthoritySettings {
     /// Highest false-positive share among the reviewed findings that may
     /// still advance. Enough negative evidence has to bound the source.
     pub advance_fp_rate: f32,
+    /// Optional local domain<TAB>category holdout for validating inferred
+    /// categories before they can drive client-group filtering.
+    pub category_validation_path: String,
+    /// Require a current-version live shadow match for each automated
+    /// threat source before that source can enforce.
+    pub require_live_shadow: bool,
 }
 
 impl Default for AuthoritySettings {
@@ -1515,6 +1521,8 @@ impl Default for AuthoritySettings {
             advancement: false,
             advance_min_reviews: 20,
             advance_fp_rate: 0.05,
+            category_validation_path: String::new(),
+            require_live_shadow: false,
         }
     }
 }
@@ -4709,6 +4717,12 @@ impl DaygleConfig {
         if !(0.0..=1.0).contains(&ai.threshold_fpr_target) {
             return Err(DaygleError::Config(
                 "ai.threshold_fpr_target must be in 0.0..=1.0".to_string(),
+            ));
+        }
+        if ai.authority.require_live_shadow && !(ai.authority.enabled && ai.authority.advancement) {
+            return Err(DaygleError::Config(
+                "ai.authority.require_live_shadow requires enabled graduated authority and advancement"
+                    .to_string(),
             ));
         }
         if ai.authority.max_new_blocks_per_refresh < 1 {

@@ -72,6 +72,7 @@ pub struct AiBlockPlugin {
     /// The live client groups, consulted for their per-group enforcement mode
     /// (installed once the server has built them).
     groups: arc_swap::ArcSwapOption<ArcSwap<AdvancedBlocking>>,
+    shadow: std::sync::OnceLock<Arc<arc_swap::ArcSwapOption<crate::shadow::ShadowPolicy>>>,
 }
 
 impl AiBlockPlugin {
@@ -87,7 +88,15 @@ impl AiBlockPlugin {
             exemptions,
             settings,
             groups: arc_swap::ArcSwapOption::empty(),
+            shadow: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(crate) fn set_shadow_policy(
+        &self,
+        policy: Arc<arc_swap::ArcSwapOption<crate::shadow::ShadowPolicy>>,
+    ) {
+        let _ = self.shadow.set(policy);
     }
 
     /// Let the client groups decide which clients AI blocking covers.
@@ -138,50 +147,58 @@ impl PolicyPlugin for AiBlockPlugin {
         // query pays nothing for them.
         let is_exempt = || exempt(name, &self.exemptions.load()) || policy.allows(name);
 
-        // 1. Detected threats: blocked where the effective mode is enforce.
-        //    The global mode is the default; the first enabled group covering
-        //    the client can replace it either way (enforce one group while
-        //    the server records, or record for one while it enforces).
-        if policy.mode == AiMode::Enforce {
-            let snapshot = self.snapshot.load();
-            if let Some(block) = suffix_match(name, &snapshot, |b, exact| {
-                b.expires_at > now && (exact || !b.exact_host)
-            })
-            .filter(|_| !is_exempt())
-            {
-                return Some(
-                    Decision::new(
-                        format!(
-                            "'{}' auto-blocked by AI threat detection (category '{}')",
-                            context.query_name, block.category
-                        ),
-                        Action::Block,
-                    )
-                    .with_group("ai")
-                    .with_source(daygle_dns_policy::source::AI, Some(block.category.clone())),
-                );
-            }
-        }
-
-        // 2. Blocked categories (both modes: this is an operator policy).
-        let blocked = policy.blocked_categories;
-        if blocked.is_empty() {
-            return None;
-        }
+        let blocks = self.snapshot.load();
         let categories = self.categories.load();
-        let labelled = suffix_match(name, &categories, |c, _| c.expires_at > now)?;
-        let category = labelled.category.as_str();
-        if !blocked.iter().any(|c| c.eq_ignore_ascii_case(category)) || is_exempt() {
-            return None;
+        let (live_threat, live_category) =
+            match_policy(name, now, &policy, &blocks, &categories, is_exempt);
+        // Resolve the same client and listener under the proposed default.
+        // Explicit record-only groups and all group allow rules still apply.
+        if let Some(shadow) = self
+            .shadow
+            .get()
+            .filter(|_| settings.autonomy && crate::shadow::enabled(&settings))
+            .and_then(|slot| slot.load_full())
+        {
+            let proposed = match &groups {
+                Some(groups) => groups.ai_policy(context.client, context.listener, AiMode::Enforce),
+                None => AiPolicy::ungrouped(AiMode::Enforce),
+            };
+            let (threat, category) = match_policy(
+                name,
+                now,
+                &proposed,
+                &shadow.blocks,
+                &shadow.categories,
+                is_exempt,
+            );
+            shadow.observe(
+                threat,
+                category.is_some(),
+                live_threat.is_some() || live_category.is_some(),
+            );
         }
-        let group_name = policy.group();
+        if let Some(threat) = live_threat {
+            let category = &threat.category;
+            return Some(
+                Decision::new(
+                    format!(
+                        "'{}' auto-blocked by AI threat detection (category '{}')",
+                        context.query_name, category
+                    ),
+                    Action::Block,
+                )
+                .with_group("ai")
+                .with_source(daygle_dns_policy::source::AI, Some(category.to_string())),
+            );
+        }
+        let category = live_category?;
         Some(
             Decision::new(
                 format!(
                     "'{}' blocked by category policy (category '{}', group '{}')",
                     context.query_name,
                     category,
-                    group_name.unwrap_or("filtering group")
+                    policy.group().unwrap_or("filtering group")
                 ),
                 Action::Block,
             )
@@ -189,6 +206,42 @@ impl PolicyPlugin for AiBlockPlugin {
             .with_source(daygle_dns_policy::source::AI, Some(category.to_string())),
         )
     }
+}
+
+/// One evaluator for live and shadow policy. The closest unexpired category
+/// decides before checking whether the client's group blocks that category.
+fn match_policy<'a>(
+    name: &str,
+    now: i64,
+    policy: &AiPolicy<'_>,
+    blocks: &'a BlockSnapshot,
+    categories: &'a CategorySnapshot,
+    is_exempt: impl Fn() -> bool,
+) -> (Option<&'a crate::scanner::ActiveBlock>, Option<&'a str>) {
+    if policy.mode == AiMode::Enforce {
+        if let Some(threat) = suffix_match(name, blocks, |b, exact| {
+            b.expires_at > now && (exact || !b.exact_host)
+        }) {
+            return if is_exempt() {
+                (None, None)
+            } else {
+                (Some(threat), None)
+            };
+        }
+    }
+    let category = (!policy.blocked_categories.is_empty())
+        .then(|| suffix_match(name, categories, |c, _| c.expires_at > now))
+        .flatten()
+        .filter(|c| c.can_block)
+        .map(|c| c.category.as_str())
+        .filter(|category| {
+            policy
+                .blocked_categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(category))
+        })
+        .filter(|_| !is_exempt());
+    (None, category)
 }
 
 #[cfg(test)]
@@ -228,6 +281,7 @@ mod tests {
         snapshot.insert(
             domain.to_string(),
             crate::scanner::ActiveCategory {
+                can_block: true,
                 category: category.to_string(),
                 expires_at: i64::MAX,
             },
@@ -296,6 +350,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "phishing".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,
@@ -311,6 +366,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "malware".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,
@@ -339,6 +395,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "malware".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,
@@ -428,6 +485,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "malware".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,
@@ -465,6 +523,7 @@ mod tests {
         snapshot.insert(
             "old.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "phishing".to_string(),
                 expires_at: chrono::Utc::now().timestamp() - 1,
                 exact_host: false,
@@ -485,6 +544,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "malware".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,
@@ -524,6 +584,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shadow_respects_group_allows_and_leaves_live_decisions_unchanged() {
+        let p = plugin(AiMode::Train, BlockSnapshot::new());
+        let mut settings = p.settings.load_full().as_ref().clone();
+        settings.autonomy = true;
+        settings.authority.enabled = true;
+        settings.authority.advancement = true;
+        p.settings.store(Arc::new(settings));
+        p.set_client_groups(groups_allowing(&["gambling"], None, &["allow.bad.example"]));
+
+        let mut proposed = BlockSnapshot::new();
+        proposed.insert(
+            "bad.example".into(),
+            ActiveBlock {
+                source: Some(crate::authority::Source::Model),
+                category: "phishing".into(),
+                expires_at: i64::MAX,
+                exact_host: false,
+            },
+        );
+        let policy = Arc::new(crate::shadow::ShadowPolicy {
+            version: "v1".into(),
+            blocks: proposed,
+            categories: category("casino.example", "gambling"),
+            counts: Arc::default(),
+        });
+        p.set_shadow_policy(Arc::new(arc_swap::ArcSwapOption::from(Some(
+            policy.clone(),
+        ))));
+        assert!(p.evaluate(&ctx("bad.example")).await.is_none());
+        assert!(p.evaluate(&ctx("allow.bad.example")).await.is_none());
+        assert!(p.evaluate(&ctx("casino.example")).await.is_none());
+        let mut outside = ctx("casino.example");
+        outside.client = "192.0.2.1".parse().unwrap();
+        assert!(p.evaluate(&outside).await.is_none());
+
+        let report = policy.report();
+        assert_eq!(report["queries"], 4);
+        assert_eq!(report["additional_blocks"], 2);
+        assert_eq!(report["threat_matches"], 1);
+        assert_eq!(report["category_matches"], 1);
+        assert!(policy.observed_source(crate::authority::Source::Model));
+        assert!(!policy.observed_source(crate::authority::Source::Page));
+    }
+
+    #[tokio::test]
+    async fn a_held_category_does_not_fall_back_to_a_blocked_parent() {
+        let mut categories = category("casino.example", "gambling");
+        categories.insert(
+            "held.casino.example".into(),
+            crate::scanner::ActiveCategory {
+                category: "gambling".into(),
+                expires_at: i64::MAX,
+                can_block: false,
+            },
+        );
+        let p = plugin_with(AiMode::Enforce, BlockSnapshot::new(), categories);
+        p.set_client_groups(groups_blocking(&["gambling"], None));
+        assert!(p.evaluate(&ctx("www.casino.example")).await.is_some());
+        assert!(p.evaluate(&ctx("held.casino.example")).await.is_none());
+    }
+
+    #[tokio::test]
     async fn unlisted_category_is_not_blocked() {
         let p = plugin_with(
             AiMode::Train,
@@ -559,6 +681,7 @@ mod tests {
         snapshot.insert(
             "bad.example.com".to_string(),
             ActiveBlock {
+                source: None,
                 category: "malware".to_string(),
                 expires_at: i64::MAX,
                 exact_host: false,

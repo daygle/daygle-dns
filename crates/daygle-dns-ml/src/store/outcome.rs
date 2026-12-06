@@ -460,6 +460,39 @@ impl AiStore {
         Ok(decisions)
     }
 
+    /// Independent, current-version trials for advancement. A registrable
+    /// domain contributes once, and disagreement on any of its hosts wins.
+    pub(crate) fn versioned_finding_outcomes(
+        &self,
+        now: i64,
+        version: &str,
+    ) -> Result<OutcomeCounts> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.domain, f.outcome = 'contradicted' FROM ai_finding_outcomes f
+             WHERE f.scoring_version = ?1 AND f.decided_at >= ?2
+               AND f.outcome IN ('confirmed', 'contradicted')
+               AND NOT EXISTS (SELECT 1 FROM ai_overrides o WHERE o.domain = f.domain)
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = f.domain)",
+        )?;
+        let mut roots = std::collections::HashMap::new();
+        for row in stmt.query_map(params![version, now - OUTCOME_WINDOW_SECS], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })? {
+            let (domain, contradicted) = row?;
+            let result = roots
+                .entry(crate::assessment::registrable(&domain))
+                .or_insert(false);
+            *result |= contradicted;
+        }
+        let contradicted = roots.values().filter(|result| **result).count() as i64;
+        Ok(OutcomeCounts {
+            confirmed: roots.len() as i64 - contradicted,
+            contradicted,
+            open: 0,
+        })
+    }
+
     /// Decided outcomes in the window, and how many are still open. Findings
     /// an operator has since reviewed are left out, as when deciding them.
     pub fn finding_outcomes(&self, now: i64) -> Result<OutcomeCounts> {
@@ -509,6 +542,20 @@ mod tests {
         let decisions = store.recent_finding_decisions(now_epoch()).unwrap();
         assert_eq!(decisions[0]["scoring_version"], "v1");
         assert_eq!(decisions[0]["evidence"], "independent list");
+        assert_eq!(
+            store
+                .versioned_finding_outcomes(now_epoch(), "v1")
+                .unwrap()
+                .confirmed,
+            1
+        );
+        assert_eq!(
+            store
+                .versioned_finding_outcomes(now_epoch(), "v2")
+                .unwrap()
+                .decided(),
+            0
+        );
     }
 
     fn finding(store: &AiStore, domain: &str, evidence: &str) {
