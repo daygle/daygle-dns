@@ -630,6 +630,7 @@
         <ColumnPicker table="ai-threats" columns={COLUMNS} />
       </div>
     </div>
+    <p class="muted small">Block eligibility is shown across the server. Client filtering groups and allow rules determine the DNS outcome.</p>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Make horizontal scrolling available to keyboard users.) -->
     <div class="table-wrap detected-threats-scroll" role="region" aria-labelledby="detected-threats-heading" tabindex="0">
     <table class="detected-threats-table stacked-rows">
@@ -639,7 +640,7 @@
           {#if show('category')}<th>Category</th>{/if}
           {#if show('found-by')}<th title="Which model found the threat: the binary threat detector or the category model">Found By</th>{/if}
           {#if show('state')}<th>State</th>{/if}
-          {#if show('decision')}<th title="What DNS does about the domain: block, override (your decision wins), monitor (reported, not blocking) or allow">Decision</th>{/if}
+          {#if show('decision')}<th title="Global threat eligibility before client filtering rules">Decision</th>{/if}
           {#if show('confidence')}<th class="num">Confidence</th>{/if}
           {#if show('score')}<th class="num" title="The model's threat score before evidence and the block threshold">Threat Score</th>{/if}
           {#if show('signals')}<th title="Each input scored on its own, for inspection only: none of them decides">Signals</th>{/if}
@@ -680,20 +681,20 @@
               {:else if r.severity === 'disputed'}
                 <span class="pill" title="Disputed by the verifier or by this network's own evidence (see Evidence): the domain is never auto-blocked">Disputed</span>
               {:else if r.blocked}
-                <span class="pill err" title="In the current block snapshot: auto-blocked in enforce mode">Auto-Blocked</span>
+                <span class="pill err" title="Matches the threat block snapshot before client filtering rules">Threat Block Eligible</span>
               {:else if r.category_blocked}
-                <span class="pill err" title="A filtering group blocks this category: blocked for that group's clients, in either mode">Blocked by Category</span>
+                <span class="pill err" title="An enabled filtering group blocks the assigned category">Category Block Eligible</span>
               {:else if r.overridden}
                 <span class="pill ok tag" title="Exempt: the operator's allow override vetoed blocking for this domain">Exempt</span>
               {:else}
-                <span class="pill" title="Not in the block snapshot: below the block threshold, not an auto-block category, or expired">Not Blocked</span>
+                <span class="pill" title="No matching global threat or category block eligibility">No Eligible Block</span>
               {/if}
             </td>
             {/if}
             {#if show('decision')}
             <td><span class="stack-label">Decision</span>
               {#if r.decision === 'block'}
-                <span class="pill err" title="Blocked in the current AI block snapshot">Block</span>
+                <span class="pill err" title="Matches the threat block snapshot before client filtering rules">Block Eligible</span>
               {:else if r.decision === 'override'}
                 <span class="pill ok tag" title="Your decision wins: exempt, or marked not a threat">Override</span>
               {:else if r.decision === 'monitor'}

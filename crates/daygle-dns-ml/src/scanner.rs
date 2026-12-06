@@ -447,7 +447,8 @@ impl Scanner {
         crate::candidate::hex(&Sha256::digest(payload.to_string()))
     }
 
-    pub(crate) fn authority_decisions(
+    /// Evaluate the effective authority stages for the supplied settings and live scoring version.
+    pub fn authority_decisions(
         &self,
         settings: &AiSettings,
     ) -> Result<Vec<crate::authority::AuthorityDecision>> {
