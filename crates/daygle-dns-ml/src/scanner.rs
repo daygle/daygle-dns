@@ -30,7 +30,7 @@ use crate::assessment;
 use crate::backend::{Channel, ClassificationInput, DomainClassifier, Verdict};
 use crate::calibration::CalibrationMap;
 use crate::fusion::{self, SignalWeights};
-use crate::store::{AiStore, NewVerdict};
+use crate::store::{AiStore, AuditCohort, NewVerdict};
 
 /// A domain currently auto-blocked in `enforce` mode.
 #[derive(Debug, Clone)]
@@ -763,6 +763,13 @@ impl Scanner {
             Err(e) => self.log_warn(format!("AI could not check its earlier findings: {e}")),
         }
 
+        // Audit skipped threat verdicts separately from authority outcomes.
+        // Only queued verdicts are used: a concurrent correction can make a
+        // conditional model re-check lose its write.
+        if let Err(e) = self.threat_audit_stage(&cfg, &queued, source, &hosted, since_epoch, now) {
+            self.log_warn(format!("AI could not audit threat decisions: {e}"));
+        }
+
         // 3d. Tell the operator when the AI's own record says it needs them:
         //     accuracy confidently low, or authority stalled at monitor.
         if let Err(e) = self.autonomy_health_stage(&cfg, Utc::now().timestamp()) {
@@ -1418,6 +1425,49 @@ impl Scanner {
                 self.safe_browsing_stage(safe_browsing, intel.as_deref(), &held, now)?;
         }
         Ok(stage)
+    }
+
+    fn threat_audit_stage(
+        &self,
+        cfg: &AiSettings,
+        queued: &[NewVerdict],
+        source: &daygle_dns_authoritative::store::ZoneStore,
+        hosted: &HashSet<String>,
+        since_epoch: i64,
+        now: i64,
+    ) -> Result<()> {
+        let Some(intel) = self.intel.get() else {
+            return Ok(());
+        };
+        let skipped = queued
+            .iter()
+            .filter(|row| row.channel == Channel::Threat && row.status == "skipped")
+            .map(|row| row.domain.as_str());
+        self.store.sample_threat_audit(
+            AuditCohort::SkippedThreat,
+            skipped,
+            Some(&self.verdict_scoring_version(cfg)),
+            now,
+        )?;
+        let day_start = now - now.rem_euclid(86_400);
+        let allowed = source
+            .recent_allowed_recursive_names(since_epoch.max(day_start), HARVEST_LIMIT)?
+            .into_iter()
+            .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|name| is_candidate(name, hosted))
+            .collect::<Vec<_>>();
+        // The query log establishes that DNS let this request reach
+        // recursion. It cannot attribute the request to an AI model version.
+        self.store.sample_threat_audit(
+            AuditCohort::AllowedRecursive,
+            allowed.iter().map(String::as_str),
+            None,
+            now,
+        )?;
+        if intel.outcome_sources_unhealthy(now).is_none() {
+            self.store.check_threat_audit(&intel.index(), now)?;
+        }
+        Ok(())
     }
 
     /// Why outcomes are not settled now, or `None`: a threat feed, a

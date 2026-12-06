@@ -545,6 +545,28 @@ Operator decisions still take effect through the existing override rules.
 `GET /api/ai/authority` reports each source's `confirmed_outcomes` and
 `contradicted_outcomes`.
 
+The Models console also shows a **Skipped Threat Audit**. While autonomy runs,
+up to 24 hostnames from fresh queued threat verdicts marked skipped are sampled
+per UTC day and held for 30 days. Each completed daily sample is checked
+repeatedly against the local threat lists while the feeds are current. The
+report keeps the original scoring version and the source and time of each
+match. Unlisted names remain unresolved. This sample measures where a list
+later corroborated a missed signal. It cannot estimate overall recall or
+report client-specific allow decisions. It has no effect on enforcement,
+authority or training and makes no outbound lookups for sampled names.
+
+The **Allowed Recursive Traffic Audit** samples a separate set of up to 24
+hostnames per UTC day from DNS query log entries that reached recursion and
+returned NOERROR or NXDOMAIN. It uses the same 30-day follow-up. This cohort
+captures outcomes across client filtering policies and keeps neither client
+identifiers nor an inferred AI scoring version. Both cohorts report
+feed-backed discoveries among the sampled hostnames.
+
+The AI status response exposes recent independently confirmed and
+contradicted findings with their evidence, decision time and original scoring
+version. Outcomes created before version capture show an unknown version.
+
+
 Outcomes are only settled while every list that settles them is current: threat
 feeds on, each threat feed, confirm-only list and the popular-sites list
 downloaded within the last two days, and, with a Google Safe Browsing key set,

@@ -980,6 +980,20 @@ impl AiEngine {
             .store
             .finding_outcomes(now)?
             .accuracy_json(self.outcome_sources_unhealthy(now).as_deref());
+        let held = self.intel.outcome_sources_unhealthy(now);
+        for (cohort, key) in [
+            (store::AuditCohort::SkippedThreat, "skipped_threat_audit"),
+            (
+                store::AuditCohort::AllowedRecursive,
+                "allowed_traffic_audit",
+            ),
+        ] {
+            let mut audit = self.store.threat_audit(cohort, now)?;
+            audit["held"] = serde_json::json!(held);
+            status[key] = audit;
+        }
+        status["recent_finding_decisions"] =
+            serde_json::json!(self.store.recent_finding_decisions(now)?);
         // Possible hacked subdomains (monitor only): what was found, and
         // whether a threat feed has since listed the exact hostname, which is
         // the independent check a later rollout would earn blocking from.

@@ -37,6 +37,8 @@ use crate::backend::Channel;
 
 mod assessment;
 mod evidence;
+mod negative_audit;
+pub(crate) use negative_audit::AuditCohort;
 mod outcome;
 mod threshold;
 use crate::page::TextVerdict;
@@ -413,11 +415,12 @@ impl AiStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(&format!(
             "{VERDICTS_TABLE};\n{OVERRIDES_TABLE};\n{CATEGORY_OVERRIDES_TABLE};\n\
-             {PAGE_ADJUSTMENTS_TABLE};\n{PAGE_READINGS_TABLE};\n{}\n{}\n{}\n{}",
+             {PAGE_ADJUSTMENTS_TABLE};\n{PAGE_READINGS_TABLE};\n{}\n{}\n{}\n{}\n{}",
             evidence::TABLES,
             threshold::TABLES,
             assessment::TABLES,
-            outcome::TABLES
+            outcome::TABLES,
+            negative_audit::TABLES
         ))?;
         evidence::upgrade(&conn)?;
         outcome::upgrade(&conn)?;
