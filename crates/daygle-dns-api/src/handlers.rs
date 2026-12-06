@@ -1587,9 +1587,17 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
     // stays off the async workers that also serve DNS-over-HTTPS and the API.
     let counts = run_blocking({
         let ai = ai.clone();
+        let settings = settings.clone();
         move || -> daygle_dns_core::error::Result<_> {
+            let authority = if settings.authority.enabled {
+                ai.scanner.authority_decisions(&settings)?
+            } else {
+                Vec::new()
+            };
             Ok((
                 ai.store.status_counts()?,
+                ai.store.channel_status_counts()?,
+                authority,
                 ai.blockable_counts()?,
                 ai.store.threat_verdict_counts()?,
                 ai.store.active_calibration()?.map(|map| map.version),
@@ -1598,8 +1606,15 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         }
     })
     .await;
-    let (statuses, blockable, threat_counts, calibration_version, autonomy_readiness) = match counts
-    {
+    let (
+        statuses,
+        channel_statuses,
+        authority,
+        blockable,
+        threat_counts,
+        calibration_version,
+        autonomy_readiness,
+    ) = match counts {
         Ok(counts) => counts,
         Err(e) => return map_err(e),
     };
@@ -1647,6 +1662,10 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
             "enabled": settings.authority.enabled,
             "feed_stage": settings.authority.feed_stage.as_str(),
             "model_stage": settings.authority.model_stage.as_str(),
+            "effective_stages": authority
+                .iter()
+                .map(|decision| (decision.source.as_str(), decision.effective.as_str()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
             "operator_stage": settings.authority.operator_stage.as_str(),
             "max_new_blocks_per_refresh": settings.authority.max_new_blocks_per_refresh,
         },
@@ -1726,6 +1745,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // reference model keeps itself current too.
         "auto_refresh_models": state.config.load().updates.auto_refresh_models,
         "backend_categories": ai.backend_categories(),
+        "channel_status_counts": channel_statuses,
         "status_counts": serde_json::Map::from_iter(
             statuses
                 .into_iter()
@@ -1901,19 +1921,19 @@ fn threat_reason(
 /// live: unticking a label deletes its stored verdicts, so its rows go at
 /// once and a later re-tick does not bring them back - only a fresh
 /// detection reports the domain again. Each row carries `blocked`:
-/// whether the domain is in the *current* block snapshot - detected, in an
-/// auto-block label, at or above the block threshold, undisputed and not
-/// exempt, and only in enforce mode (an empty snapshot in train mode
-/// therefore reports every row as not blocked). `classification`: what the
+/// whether the domain matches the current threat block snapshot after global
+/// exemptions. Enforcement fields on this list and its CSV report global
+/// eligibility; DNS also applies the querying client's mode and allow rules.
+/// `classification`: what the
 /// categorization pass called the domain, which can differ from `category`
 /// (the assessment): a domain the model named `news` but scored `phishing`
 /// at the block threshold is reported as a threat with that classification.
 /// `label_role`: `threat`, `suppressed` or `classification`.
 /// `decision`: `block`, `override`, `monitor` or `allow` - the three outputs
 /// (classification, threat assessment, enforcement) kept apart.
-/// `category_blocked`: whether a
-/// filtering group blocks the category the domain carries, so it is blocked
-/// for that group's clients in either mode. `category_override`: the
+/// `category_blocked`: whether any enabled group blocks the category assigned
+/// by the nearest unexpired label, after global exemptions.
+/// `category_override`: the
 /// operator's relabel of the domain, if any, which the console shows in
 /// place of the detected label.
 ///
@@ -2003,9 +2023,10 @@ pub async fn ai_threats(
                         "overridden": overridden,
                         "not_threat": not_threat,
                         "blocked": blocked,
-                        "category_blocked": !exempt && categories
-                            .get(&r.domain)
-                            .is_some_and(|c| c.expires_at > now && groups.blocks_category(&c.category)),
+                        "category_blocked": !exempt
+                            && suffix_entry(&r.domain, &categories, |c, _| c.expires_at > now)
+                                .is_some_and(|(_, c)| groups.blocks_category(&c.category)),
+                        "decision_scope": "global_eligibility",
                         "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                             .map(|t| t.to_rfc3339()),
                         "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
@@ -2035,6 +2056,7 @@ pub async fn ai_threats(
                         "reason",
                         "classified_at",
                         "expires_at",
+                        "decision_scope",
                     ],
                     "threat-findings",
                 );

@@ -159,8 +159,17 @@
     }
   }
 
-  function countFor(key) {
-    return status?.status_counts?.[key] ?? 0;
+  function countFor(channel, key) {
+    return status?.channel_status_counts?.[channel]?.[key] ?? 0;
+  }
+
+  function authorityStage(source) {
+    const ceiling = status.authority[`${source}_stage`];
+    const effective = status.authority.effective_stages?.[source];
+    if (!effective) return `ceiling ${titleCase(ceiling)}`;
+    return effective === ceiling
+      ? titleCase(effective)
+      : `${titleCase(effective)} (ceiling ${titleCase(ceiling)})`;
   }
 
   // One switch saves at a time: a second click while a save is in flight
@@ -290,21 +299,24 @@
   {/if}
 
   <div class="grid">
-    <div class="card stat" title={enforcing && !switchedOff ? 'Domains the AI is blocking right now' : 'Domains the AI would block in Enforce mode'}>
-      <div class="muted">{enforcing && !switchedOff ? 'Auto-Blocked Now' : 'Would Auto-Block'}</div>
+    <div class="card stat" title="Global threat block eligibility before client filtering rules">
+      <div class="muted">{enforcing && !switchedOff ? 'Threat Block Eligible' : 'Would Auto-Block'}</div>
       <div class="big">{fmt(enforcing && !switchedOff ? status.snapshot_len : blockableTotal)}</div>
     </div>
     <div class="card stat">
       <div class="muted">Waiting to Classify</div>
-      <div class="big">{fmt(countFor('pending'))}</div>
+      <div>Categories <strong>{fmt(countFor('content', 'pending'))}</strong></div>
+      <div>Threats <strong>{fmt(countFor('threat', 'pending'))}</strong></div>
     </div>
     <div class="card stat">
       <div class="muted">Classified</div>
-      <div class="big">{fmt(countFor('classified'))}</div>
+      <div>Categories <strong>{fmt(countFor('content', 'classified'))}</strong></div>
+      <div>Threats <strong>{fmt(countFor('threat', 'classified'))}</strong></div>
     </div>
-    <div class="card stat" title="No category matched, or the match was below the confidence floor">
+    <div class="card stat" title="No verdict or a score below the corresponding channel’s floor">
       <div class="muted">Skipped (Low or No Signal)</div>
-      <div class="big">{fmt(countFor('skipped'))}</div>
+      <div>Categories <strong>{fmt(countFor('content', 'skipped'))}</strong></div>
+      <div>Threats <strong>{fmt(countFor('threat', 'skipped'))}</strong></div>
     </div>
   </div>
 
@@ -339,7 +351,7 @@
             <tr><td class="muted">Classifier</td><td>{backendLabel(status.threat_backend || status.backend)}</td></tr>
           {/if}
           <tr><td class="muted">Scans</td><td>Every {duration(status.scan_interval_secs)} · {status.workers} Worker{status.workers === 1 ? '' : 's'}</td></tr>
-          <tr><td class="muted">Block Threshold</td><td>{percent(status.block_threshold)} Confidence</td></tr>
+          <tr><td class="muted">Block Threshold</td><td>{percent(status.block_threshold)} {status.fusion === 'decide' ? 'Threat Score' : 'Confidence'}</td></tr>
           <tr>
             <td class="muted">Signal Fusion</td>
             <td>
@@ -370,7 +382,7 @@
               {#if status.authority && status.authority.enabled}
                 Per source
                 <span class="muted small">
-                  (feed: {titleCase(status.authority.feed_stage)}, model: {titleCase(status.authority.model_stage)})
+                  Feed {authorityStage('feed')} · Model {authorityStage('model')}
                 </span>
               {:else}
                 Off
@@ -409,10 +421,10 @@
 
     <div class="card">
       <div class="spread" style="margin-bottom: 4px; gap: 8px; flex-wrap: wrap">
-        <h3 style="margin: 0">{enforcing && !switchedOff ? 'Auto-Blocked Domains' : 'Would Auto-Block'}</h3>
+        <h3 style="margin: 0">{enforcing && !switchedOff ? 'Threat Block Eligibility' : 'Would Auto-Block'}</h3>
       </div>
       <p class="muted small" style="margin: 0 0 10px">
-        Threats at or above the block threshold, not exempt or disputed{enforcing && !switchedOff ? '.' : ' - what Enforce mode would block.'}
+        Threats eligible for auto-blocking under the scanner rules. Client filtering groups can change the outcome.
       </p>
       {#if blockable.length}
         <table>

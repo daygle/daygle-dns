@@ -455,6 +455,9 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
             .unwrap();
     }
     let state = AppState::for_tests(Some(ai.clone()));
+    let scanner = json(state.clone(), "/api/ai/status").await;
+    assert_eq!(scanner["channel_status_counts"]["content"]["classified"], 3);
+    assert_eq!(scanner["channel_status_counts"]["threat"]["classified"], 3);
 
     // A page size of one is ignored: the download is the whole list.
     let (status, headers, body) = call(
@@ -480,7 +483,7 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
         lines[0],
         "domain,category,category_override,classification,severity,decision,blocked,\
          category_blocked,not_threat,overridden,confidence,threat_score,signals,observations,\
-         backend,reason,classified_at,expires_at"
+         backend,reason,classified_at,expires_at,decision_scope"
     );
     assert_eq!(lines.len(), 4, "header plus all three findings: {body}");
     for domain in ["rdap.registry.click", "storage.live.com", "vidmoly.biz"] {
@@ -498,6 +501,7 @@ async fn list_tabs_download_every_filtered_row_as_csv() {
         .find(|line| line.starts_with("storage.live.com,"))
         .unwrap();
     assert!(disputed.contains(",disputed,"), "{disputed}");
+    assert!(disputed.ends_with(",global_eligibility"), "{disputed}");
     assert!(disputed.contains("\"model judged"), "{disputed}");
 
     // The filters still apply.

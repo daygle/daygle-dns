@@ -326,27 +326,27 @@ impl Detector {
             .filter(|(_, threat, _)| !*threat)
             .map(|(domain, _, _)| domain.clone())
             .collect();
-        let trained: std::collections::HashSet<&str> =
-            pairs.iter().map(|(_, domain)| domain.as_str()).collect();
         // The held-out hostnames under popular domains: the long machine
         // names a network actually looks up, which bare registered names
         // alone would not check.
-        // Only roots the retrain learned nothing under: the starter corpus
-        // and the other sources partition differently, so a held-out
-        // hostname's root can still have trained siblings. A name held out
-        // as a threat is never also ordinary.
+        // Keep roots seen in training or labelled as threats out of both
+        // sources of additional benign probes. The starter corpus and the
+        // other sources partition differently, so even held-out hostnames
+        // can have trained siblings.
         let trained_roots: std::collections::HashSet<String> = pairs
             .iter()
             .map(|(_, domain)| crate::assessment::registrable(domain))
             .collect();
-        let held_out_threats: std::collections::HashSet<&str> =
-            threats.iter().map(|(_, domain)| domain.as_str()).collect();
+        let held_out_threat_roots: std::collections::HashSet<String> = threats
+            .iter()
+            .map(|(_, domain)| crate::assessment::registrable(domain))
+            .collect();
         let held_out_hostnames =
             learn::popular_hostnames(&self.store, settings, &self.evidence.intel(), true)?
                 .into_iter()
                 .filter(|domain| {
-                    !trained_roots.contains(&crate::assessment::registrable(domain))
-                        && !held_out_threats.contains(domain.as_str())
+                    let root = crate::assessment::registrable(domain);
+                    !trained_roots.contains(&root) && !held_out_threat_roots.contains(&root)
                 })
                 .take(MAX_HOSTNAME_PROBE)
                 .collect::<Vec<_>>();
@@ -357,7 +357,11 @@ impl Detector {
             .into_iter()
             .chain(held_out_hostnames)
         {
-            if !trained.contains(domain.as_str()) && seen.insert(domain.clone()) {
+            let root = crate::assessment::registrable(&domain);
+            if !trained_roots.contains(&root)
+                && !held_out_threat_roots.contains(&root)
+                && seen.insert(domain.clone())
+            {
                 ordinary.push(domain);
             }
         }
