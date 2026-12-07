@@ -62,6 +62,16 @@ fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<DnsAccount> {
     })
 }
 
+fn account_by_id(conn: &Connection, id: &str) -> Result<Option<DnsAccount>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM dns_accounts WHERE id = ?1"),
+        [id],
+        row_to_account,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 /// A valid account name: 1-64 characters, none of them a control
 /// character, `,` or `:` (it is written into `account:<name>` entries of
 /// comma-separated client lists).
@@ -175,17 +185,15 @@ fn rewrite_group_entries(conn: &Connection, old: &str, new: Option<&str>) -> Res
 /// `NOCASE` only folds ASCII, so `Éva` and `éva` would both get in).
 fn ensure_name_free(conn: &Connection, name: &str, except: Option<&str>) -> Result<()> {
     let folded = name.to_lowercase();
-    let mut stmt = conn.prepare("SELECT id, name FROM dns_accounts")?;
-    let taken = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .filter_map(std::result::Result::ok)
-        .any(|(id, other)| Some(id.as_str()) != except && other.to_lowercase() == folded);
-    if taken {
-        return Err(DaygleError::Config(format!(
-            "an account named '{name}' already exists"
-        )));
+    let mut stmt =
+        conn.prepare_cached("SELECT name FROM dns_accounts WHERE ?1 IS NULL OR id <> ?1")?;
+    let names = stmt.query_map([except], |row| row.get::<_, String>(0))?;
+    for other in names {
+        if other?.to_lowercase() == folded {
+            return Err(DaygleError::Config(format!(
+                "an account named '{name}' already exists"
+            )));
+        }
     }
     Ok(())
 }
@@ -218,15 +226,7 @@ impl ZoneStore {
     }
 
     pub fn get_dns_account(&self, id: &str) -> Result<Option<DnsAccount>> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                &format!("SELECT {COLUMNS} FROM dns_accounts WHERE id = ?1"),
-                [id],
-                row_to_account,
-            )
-            .optional()
-            .map_err(Into::into)
-        })
+        self.with_conn(|conn| account_by_id(conn, id))
     }
 
     /// Create an account; an empty client ID gets a random one.
@@ -278,13 +278,7 @@ impl ZoneStore {
         }
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let current = tx
-                .query_row(
-                    &format!("SELECT {COLUMNS} FROM dns_accounts WHERE id = ?1"),
-                    [id],
-                    row_to_account,
-                )
-                .optional()?
+            let current = account_by_id(&tx, id)?
                 .ok_or_else(|| DaygleError::NotFound(format!("account '{id}'")))?;
             ensure_name_free(&tx, &name, Some(id))?;
             let client_id = if requested_id.is_empty() {
@@ -305,6 +299,32 @@ impl ZoneStore {
                 name,
                 client_id,
                 enabled: input.enabled,
+                ..current
+            })
+        })
+    }
+
+    /// Replace only the client ID. In particular, a concurrent rename or
+    /// disable cannot be overwritten by a rotation using an older account.
+    pub fn rotate_dns_account_client_id(&self, id: &str) -> Result<DnsAccount> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let current = account_by_id(&tx, id)?
+                .ok_or_else(|| DaygleError::NotFound(format!("account '{id}'")))?;
+            let client_id = loop {
+                let candidate = generate_client_id();
+                if candidate != current.client_id {
+                    break candidate;
+                }
+            };
+            tx.execute(
+                "UPDATE dns_accounts SET client_id = ?2 WHERE id = ?1",
+                params![id, client_id],
+            )
+            .map_err(|e| constraint_error(e, &current.name, &client_id))?;
+            tx.commit()?;
+            Ok(DnsAccount {
+                client_id,
                 ..current
             })
         })
@@ -335,7 +355,9 @@ impl ZoneStore {
     pub fn touch_dns_account(&self, name: &str, when: &str) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE dns_accounts SET last_seen_at = ?2 WHERE name = ?1",
+                "UPDATE dns_accounts SET last_seen_at = ?2
+                 WHERE name = ?1
+                   AND (julianday(last_seen_at) IS NULL OR julianday(last_seen_at) < julianday(?2))",
                 params![name, when],
             )?;
             Ok(())
@@ -392,6 +414,43 @@ mod tests {
         store
             .update_dns_account(&chosen.id, &input("PHONE", ""))
             .unwrap();
+    }
+
+    #[test]
+    fn rotation_changes_only_the_client_id_and_seen_time_never_regresses() {
+        let store = ZoneStore::open(":memory:").unwrap();
+        let original = store
+            .create_dns_account(&input("Laptop", "first-id"))
+            .unwrap();
+        let latest = "2026-12-06T16:01:00+00:00";
+        store.touch_dns_account("Laptop", latest).unwrap();
+        store
+            .touch_dns_account("Laptop", "2026-12-06T16:00:00+00:00")
+            .unwrap();
+        let renamed = store
+            .update_dns_account(
+                &original.id,
+                &DnsAccountInput {
+                    enabled: false,
+                    ..input("Renamed", "")
+                },
+            )
+            .unwrap();
+        let rotated = store.rotate_dns_account_client_id(&original.id).unwrap();
+        assert_ne!(rotated.client_id, original.client_id);
+        assert_eq!(rotated.last_seen_at.as_deref(), Some(latest));
+        assert_eq!(
+            rotated,
+            DnsAccount {
+                client_id: rotated.client_id.clone(),
+                ..renamed
+            }
+        );
+        assert_eq!(store.get_dns_account(&original.id).unwrap(), Some(rotated));
+        assert!(matches!(
+            store.rotate_dns_account_client_id("missing"),
+            Err(DaygleError::NotFound(_))
+        ));
     }
 
     #[test]

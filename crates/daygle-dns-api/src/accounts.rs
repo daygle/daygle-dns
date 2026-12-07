@@ -20,7 +20,7 @@ use daygle_dns_authoritative::ZoneStore;
 use daygle_dns_policy::identity::AccountDirectory;
 use serde::Serialize;
 
-use crate::handlers::{error_response, map_err};
+use crate::handlers::{error_response, map_err, run_blocking};
 use crate::AppState;
 
 /// Load the enabled accounts into `directory` (at start-up and after every
@@ -67,12 +67,16 @@ struct AccountView {
 fn view(state: &AppState, account: DnsAccount) -> AccountView {
     let config = state.config.load();
     let domain = config.accounts.normalized_domain();
+    account_view(account, &domain, &config.doh.endpoint)
+}
+
+fn account_view(account: DnsAccount, domain: &str, endpoint: &str) -> AccountView {
     let hostname = if domain.is_empty() {
         String::new()
     } else {
         format!("{}.{domain}", account.client_id)
     };
-    let endpoint = config.doh.endpoint.trim_end_matches('/');
+    let endpoint = endpoint.trim_end_matches('/');
     let doh_path = format!("{endpoint}/{}", account.client_id);
     AccountView {
         account,
@@ -83,32 +87,42 @@ fn view(state: &AppState, account: DnsAccount) -> AccountView {
 
 /// `GET /api/accounts`
 pub async fn list(State(state): State<AppState>) -> Response {
-    let accounts = match state.catalog.store().list_dns_accounts() {
-        Ok(accounts) => accounts,
-        Err(e) => return map_err(e),
-    };
-    let settings = state.config.load().accounts.clone();
-    let views: Vec<AccountView> = accounts.into_iter().map(|a| view(&state, a)).collect();
-    Json(serde_json::json!({
-        "settings": settings,
-        "accounts": views,
-    }))
-    .into_response()
+    run_blocking(move || {
+        let accounts = match state.catalog.store().list_dns_accounts() {
+            Ok(accounts) => accounts,
+            Err(e) => return map_err(e),
+        };
+        let config = state.config.load();
+        let domain = config.accounts.normalized_domain();
+        let views: Vec<_> = accounts
+            .into_iter()
+            .map(|account| account_view(account, &domain, &config.doh.endpoint))
+            .collect();
+        Json(serde_json::json!({
+            "settings": config.accounts,
+            "accounts": views,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 /// `POST /api/accounts`
 pub async fn create(State(state): State<AppState>, Json(input): Json<DnsAccountInput>) -> Response {
-    match state.catalog.store().create_dns_account(&input) {
-        Ok(account) => {
-            reload(&state);
-            state.logs.info(
-                "accounts",
-                format!("DNS account '{}' created", account.name),
-            );
-            (StatusCode::CREATED, Json(view(&state, account))).into_response()
-        }
-        Err(e) => map_err(e),
-    }
+    run_blocking(
+        move || match state.catalog.store().create_dns_account(&input) {
+            Ok(account) => {
+                reload(&state);
+                state.logs.info(
+                    "accounts",
+                    format!("DNS account '{}' created", account.name),
+                );
+                (StatusCode::CREATED, Json(view(&state, account))).into_response()
+            }
+            Err(e) => map_err(e),
+        },
+    )
+    .await
 }
 
 /// `PUT /api/accounts/{id}`
@@ -117,57 +131,56 @@ pub async fn update(
     Path(id): Path<String>,
     Json(input): Json<DnsAccountInput>,
 ) -> Response {
-    match state.catalog.store().update_dns_account(&id, &input) {
-        Ok(account) => {
-            reload(&state);
-            state.logs.info(
-                "accounts",
-                format!("DNS account '{}' changed", account.name),
-            );
-            Json(view(&state, account)).into_response()
-        }
-        Err(e) => map_err(e),
-    }
+    run_blocking(
+        move || match state.catalog.store().update_dns_account(&id, &input) {
+            Ok(account) => {
+                reload(&state);
+                state.logs.info(
+                    "accounts",
+                    format!("DNS account '{}' changed", account.name),
+                );
+                Json(view(&state, account)).into_response()
+            }
+            Err(e) => map_err(e),
+        },
+    )
+    .await
 }
 
 /// `POST /api/accounts/{id}/new-id` - a new random client ID (the old one
 /// stops working, e.g. after it leaked).
 pub async fn new_client_id(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let store = state.catalog.store();
-    let current = match store.get_dns_account(&id) {
-        Ok(Some(account)) => account,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "no such account"),
-        Err(e) => return map_err(e),
-    };
-    let input = DnsAccountInput {
-        name: current.name,
-        client_id: daygle_dns_authoritative::accounts::generate_client_id(),
-        enabled: current.enabled,
-    };
-    match store.update_dns_account(&id, &input) {
-        Ok(account) => {
-            reload(&state);
-            state.logs.info(
-                "accounts",
-                format!("DNS account '{}' given a new client ID", account.name),
-            );
-            Json(view(&state, account)).into_response()
+    run_blocking(move || {
+        let store = state.catalog.store();
+        match store.rotate_dns_account_client_id(&id) {
+            Ok(account) => {
+                load(store, &state.accounts);
+                state.logs.info(
+                    "accounts",
+                    format!("DNS account '{}' given a new client ID", account.name),
+                );
+                Json(view(&state, account)).into_response()
+            }
+            Err(e) => map_err(e),
         }
-        Err(e) => map_err(e),
-    }
+    })
+    .await
 }
 
 /// `DELETE /api/accounts/{id}`
 pub async fn delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.catalog.store().delete_dns_account(&id) {
-        Ok(true) => {
-            reload(&state);
-            state
-                .logs
-                .info("accounts", "DNS account deleted".to_string());
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "no such account"),
-        Err(e) => map_err(e),
-    }
+    run_blocking(
+        move || match state.catalog.store().delete_dns_account(&id) {
+            Ok(true) => {
+                reload(&state);
+                state
+                    .logs
+                    .info("accounts", "DNS account deleted".to_string());
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Ok(false) => error_response(StatusCode::NOT_FOUND, "no such account"),
+            Err(e) => map_err(e),
+        },
+    )
+    .await
 }

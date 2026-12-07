@@ -3917,7 +3917,7 @@ fn config_dir(state: &AppState) -> Option<std::path::PathBuf> {
 }
 
 /// Run blocking host work (process spawns, file I/O) on the blocking pool.
-async fn run_blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn run_blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(job)
         .await
         .expect("blocking task panicked")

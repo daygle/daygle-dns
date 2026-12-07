@@ -159,6 +159,7 @@ async fn serve(
     options: DotOptions,
 ) {
     let label = transport.label;
+    let handler = Arc::new(handler);
     let sessions = Arc::new(Semaphore::new(options.max_connections));
     let clients = Arc::new(ClientSlots::new(per_client_limit(options.max_connections)));
     let mut connections = JoinSet::new();
@@ -290,7 +291,7 @@ struct Connection {
     /// `None` for plain TCP.
     acceptor: Option<TlsAcceptor>,
     transport: Transport,
-    handler: DnsDispatcher,
+    handler: Arc<DnsDispatcher>,
     session: Arc<SessionLog>,
     clients: Arc<ClientSlots>,
     options: DotOptions,
@@ -338,7 +339,7 @@ impl Connection {
             return;
         };
 
-        let Some(acceptor) = self.acceptor.clone() else {
+        let Some(acceptor) = &self.acceptor else {
             // Plain TCP: no handshake, and no server name to read an account
             // from.
             return self.serve(stream, client, None).await;
@@ -406,9 +407,10 @@ impl Connection {
         // write: tokio-rustls seals and sends a TLS record on every write
         // call, so writing frames one by one cost a record, a `send` and
         // (with TCP_NODELAY) a segment per answer of a burst.
-        let write = {
+        let mut writes = JoinSet::new();
+        {
             let on_exit = closed.clone().drop_guard();
-            tokio::spawn(async move {
+            writes.spawn(async move {
                 let _on_exit = on_exit;
                 let bounded = |result: Result<std::io::Result<()>, _>| matches!(result, Ok(Ok(())));
                 while let Some(mut batch) = rx.recv().await {
@@ -426,10 +428,12 @@ impl Connection {
                     }
                 }
                 let _ = tokio::time::timeout(idle, writer.shutdown()).await;
-            })
-        };
+            });
+        }
 
         let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+        // Both sets are owned by the session: dropping it also stops the
+        // writer and its queued frames, even during listener shutdown.
         let mut queries = JoinSet::new();
         loop {
             while queries.try_join_next().is_some() {}
@@ -453,9 +457,13 @@ impl Connection {
                 break;
             }
             let mut body = vec![0u8; len];
-            match tokio::time::timeout(idle, reader.read_exact(&mut body)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(_) => break,
+            let read = tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = closed.cancelled() => break,
+                read = tokio::time::timeout(idle, reader.read_exact(&mut body)) => read,
+            };
+            if !matches!(read, Ok(Ok(_))) {
+                break;
             }
 
             let permit = tokio::select! {
@@ -475,7 +483,7 @@ impl Connection {
                 let identity = handler.accounts().identify(server_name.as_deref(), None);
                 daygle_dns_policy::identity::scope(
                     identity,
-                    answer(body, client, handler, &session, tx, transport),
+                    answer(body, client, &handler, &session, tx, transport),
                 )
                 .await;
             });
@@ -488,7 +496,7 @@ impl Connection {
             _ = self.shutdown.cancelled() => {}
             _ = async {
                 while queries.join_next().await.is_some() {}
-                let _ = write.await;
+                let _ = writes.join_next().await;
             } => {}
         }
     }
@@ -498,14 +506,17 @@ impl Connection {
 async fn answer(
     body: Vec<u8>,
     client: SocketAddr,
-    handler: DnsDispatcher,
+    handler: &DnsDispatcher,
     session: &SessionLog,
     tx: mpsc::Sender<Vec<u8>>,
     transport: Transport,
 ) {
-    let id_hint = Header::read(&mut BinDecoder::new(&body))
-        .map(|h| h.metadata.id)
-        .unwrap_or(0);
+    // A malformed message can still contain its ID. Read only those two
+    // bytes here and let the request decoder parse the header once.
+    let id_hint = body
+        .first_chunk::<2>()
+        .copied()
+        .map_or(0, u16::from_be_bytes);
     let request = match Request::from_bytes(body, client, transport.protocol) {
         Ok(request) => request,
         Err(e) => {
@@ -516,7 +527,7 @@ async fn answer(
                 Some(client.ip()),
                 &format!("malformed request: {e}"),
             );
-            if let Some(frame) = frame(&error_message(id_hint, ResponseCode::FormErr)) {
+            if let Some(frame) = frame(error_message(id_hint, ResponseCode::FormErr)) {
                 let _ = tx.send(frame).await;
             }
             return;
@@ -539,12 +550,14 @@ async fn answer(
 }
 
 /// Length-prefix an encoded message (`None` when it cannot be framed).
-fn frame(message: &[u8]) -> Option<Vec<u8>> {
+fn frame(mut message: Vec<u8>) -> Option<Vec<u8>> {
     let len = u16::try_from(message.len()).ok()?;
-    let mut framed = Vec::with_capacity(message.len() + 2);
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(message);
-    Some(framed)
+    let body_len = usize::from(len);
+    // Keep the encoder's buffer when it has room for the stream prefix.
+    message.resize(body_len + 2, 0);
+    message.copy_within(..body_len, 2);
+    message[..2].copy_from_slice(&len.to_be_bytes());
+    Some(message)
 }
 
 /// A bare response header with `code` (FORMERR for an undecodable query,
@@ -556,7 +569,7 @@ pub(crate) fn error_message(id: u16, code: ResponseCode) -> Vec<u8> {
         metadata,
         counts: HeaderCounts::default(),
     };
-    let mut bytes = Vec::with_capacity(12);
+    let mut bytes = Vec::with_capacity(14);
     let mut encoder = BinEncoder::new(&mut bytes);
     let _ = header.emit(&mut encoder);
     bytes
@@ -604,7 +617,7 @@ fn pad_in_place(mut bytes: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         return Err(bytes);
     };
     bytes[rdlen_at..rdlen_at + 2].copy_from_slice(&rdlen.to_be_bytes());
-    bytes.reserve_exact(4 + pad);
+    bytes.reserve_exact(4 + pad + 2);
     bytes.extend_from_slice(&PADDING_OPTION.to_be_bytes());
     bytes.extend_from_slice(&(pad as u16).to_be_bytes());
     bytes.resize(bytes.len() + pad, 0);
@@ -721,7 +734,7 @@ struct DotResponder {
 impl DotResponder {
     async fn send(&self, bytes: Vec<u8>) -> Result<(), NetError> {
         let bytes = if self.pad { pad_response(bytes) } else { bytes };
-        let framed = frame(&bytes).ok_or(NetError::Message("DNS message exceeds 65535 bytes"))?;
+        let framed = frame(bytes).ok_or(NetError::Message("DNS message exceeds 65535 bytes"))?;
         self.tx
             .send(framed)
             .await
@@ -947,8 +960,8 @@ mod tests {
 
     #[test]
     fn frames_with_a_length_prefix() {
-        assert_eq!(frame(&[1, 2, 3]).unwrap(), vec![0, 3, 1, 2, 3]);
-        assert!(frame(&vec![0; MAX_MESSAGE_LEN + 1]).is_none());
+        assert_eq!(frame(vec![1, 2, 3]).unwrap(), vec![0, 3, 1, 2, 3]);
+        assert!(frame(vec![0; MAX_MESSAGE_LEN + 1]).is_none());
         let formerr = error_message(42, ResponseCode::FormErr);
         let message = Message::from_vec(&formerr).unwrap();
         assert_eq!(message.metadata.id, 42);

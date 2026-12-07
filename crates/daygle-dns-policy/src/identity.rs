@@ -8,6 +8,7 @@
 //! filtering groups, the AI plugin, the query log - reads the account with
 //! [`current`] without it being passed through every call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -91,7 +92,7 @@ struct Accounts {
     by_client_id: HashMap<String, Arc<str>>,
     /// Name -> the minute it was last noted as seen. Atomics, so noting a
     /// sighting on the query path takes no lock.
-    seen: HashMap<Arc<str>, AtomicI64>,
+    seen: HashMap<Arc<str>, Arc<AtomicI64>>,
 }
 
 /// The accounts the listeners recognise, by client ID. The account list is
@@ -160,14 +161,23 @@ impl AccountDirectory {
 
     /// Recognise these accounts: `(client id, name, enabled)`.
     pub fn set_accounts<'a>(&self, accounts: impl IntoIterator<Item = (&'a str, &'a str, bool)>) {
+        let previous = self.accounts.load();
         let mut next = Accounts::default();
         for (id, name, enabled) in accounts {
             if !enabled {
                 continue;
             }
+            let id = id.to_ascii_lowercase();
             let name: Arc<str> = Arc::from(name);
-            next.seen.insert(name.clone(), AtomicI64::new(i64::MIN));
-            next.by_client_id.insert(id.to_ascii_lowercase(), name);
+            let seen = previous
+                .by_client_id
+                .get(&id)
+                .filter(|previous_name| previous_name.as_ref() == name.as_ref())
+                .and_then(|previous_name| previous.seen.get(previous_name))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(AtomicI64::new(i64::MIN)));
+            next.seen.insert(name.clone(), seen);
+            next.by_client_id.insert(id, name);
         }
         self.accounts.store(Arc::new(next));
     }
@@ -198,14 +208,19 @@ impl AccountDirectory {
                 Some(id) => id.trim(),
                 None => client_id_in(server_name?, &settings.domain)?,
             };
-            (!id.is_empty()).then(|| id.to_ascii_lowercase())
+            (!id.is_empty()).then_some(id)
         });
         let Some(client_id) = client_id else {
             return Identity::Anonymous;
         };
-        match self.accounts.load().by_client_id.get(&client_id) {
+        let client_id = if client_id.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(client_id.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(client_id)
+        };
+        match self.accounts.load().by_client_id.get(client_id.as_ref()) {
             Some(name) => Identity::Account(name.clone()),
-            None => Identity::Unknown(Arc::from(client_id)),
+            None => Identity::Unknown(Arc::from(client_id.as_ref())),
         }
     }
 
@@ -324,9 +339,13 @@ mod tests {
         // An account no longer in the list (renamed or deleted since the
         // query started) is not noted.
         assert!(!d.first_sighting(&Arc::from("Gone"), 102));
-        // Replacing the list starts the count again.
-        d.set_accounts([("laptop1", "Laptop", true)]);
-        assert!(d.first_sighting(&laptop, 101));
+        // Publishing an unrelated change preserves the existing throttle.
+        d.set_accounts([("laptop1", "Laptop", true), ("phone", "Phone", true)]);
+        assert!(!d.first_sighting(&laptop, 101));
+        assert!(d.first_sighting(&laptop, 102));
+        // Rotating the ID starts the new identity's throttle.
+        d.set_accounts([("new-laptop", "Laptop", true)]);
+        assert!(d.first_sighting(&laptop, 102));
     }
 
     #[test]
