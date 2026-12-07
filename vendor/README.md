@@ -134,6 +134,12 @@ All are worth offering upstream.
     workspace's `-D warnings` gate rejects. Drop this once upstream matches the
     two.
 
+11. **The ring provider's deprecation is allowed** (`hickory-net` `tls.rs`).
+    rustls 0.23.48 deprecates `crypto::ring::default_provider` for lacking
+    post-quantum key exchange, and every build warned about it. Daygle builds
+    with ring, as `daygle-dns-dot` `cert.rs` does, until it moves to aws-lc-rs.
+    Drop this once upstream handles the deprecation.
+
 ## Upgrading hickory
 
 Bump the version in the workspace `Cargo.toml`, replace each directory here

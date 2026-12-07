@@ -81,6 +81,21 @@ and verdict TTL.
   under (`dns.lan.example.net` covers all of `example.net`), nor the hosts
   its blocklist sources, RPZ zones and threat feeds are downloaded from.
   **AI → Outside Evidence → Never Judged** lists them.
+  With `ai.fetch_pages` on (the default), the AI also reads the home page
+  behind each confident label in a category one of your filtering groups
+  blocks, a few per scan. When the page plainly reads as something else
+  (a news site the name model called "dating") and carries no cue for the
+  label itself, the label stays on screen with the page's reading in its
+  evidence but does not block, and it is left out of retraining. Filter
+  **Classifications** by **Page Disagrees** to review these: relabel a
+  domain (to the same category, to keep the block) and your label stands.
+  A page that agrees, says nothing clear, is a placeholder or cannot be
+  fetched changes nothing, so ad and tracking hosts, which mostly serve no
+  page, keep blocking. Each page is read once per classification, with the
+  same safeguards as the threat page reads; known services, infrastructure
+  and exempt names are not fetched. The page is written by the site itself,
+  so a site could word its home page to slip a block: a cue for the
+  blocked category anywhere on the page keeps the block.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.

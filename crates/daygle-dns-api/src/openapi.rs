@@ -3780,7 +3780,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["set", "scanner"] },
-                    "description": "`set`: categories the operator set; `scanner`: the scanner's own."
+                    "description": "`set`: categories the operator set; `scanner`: the scanner's own; `page_disputed`: confident labels the domain's own page contradicts, which do not block until relabelled."
                 },
                 {
                     "name": "channel",

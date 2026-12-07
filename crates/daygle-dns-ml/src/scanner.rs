@@ -266,6 +266,9 @@ pub struct Scanner {
     /// The server's configuration as it bears on its own hosts (see
     /// [`Self::set_configured_hosts`]), read live at each refresh.
     configured_hosts: std::sync::OnceLock<ConfiguredHosts>,
+    /// The filtering groups, for which categories any group blocks: only
+    /// those labels have their page checked (see `category_check_stage`).
+    client_groups: std::sync::OnceLock<Arc<ArcSwap<daygle_dns_policy::AdvancedBlocking>>>,
     /// The calibration map in force. `None` (the default, and what a
     /// rollback to no calibration restores) leaves the confidence as the
     /// score the gate compares.
@@ -320,6 +323,7 @@ impl Scanner {
             domain_age: std::sync::OnceLock::new(),
             safe_browsing: std::sync::OnceLock::new(),
             configured_hosts: std::sync::OnceLock::new(),
+            client_groups: std::sync::OnceLock::new(),
             calibration: Arc::new(ArcSwap::from_pointee(None)),
             calibration_suspended: std::sync::atomic::AtomicBool::new(false),
             weights: Arc::new(ArcSwap::from_pointee(SignalWeights::default())),
@@ -554,6 +558,12 @@ impl Scanner {
         let mut hosts: Vec<String> = self.own_hosts.load().iter().cloned().collect();
         hosts.sort();
         hosts
+    }
+
+    /// The filtering groups, read for the categories they block. Set once,
+    /// at startup.
+    pub fn set_client_groups(&self, groups: Arc<ArcSwap<daygle_dns_policy::AdvancedBlocking>>) {
+        let _ = self.client_groups.set(groups);
     }
 
     /// Read the server's own names and the URLs it fetches from the live
@@ -882,6 +892,16 @@ impl Scanner {
                 "AI read {read} page(s) of domains it was unsure how to categorize; {set} categorized from their page"
             )),
             Err(e) => self.log_warn(format!("AI category page stage failed: {e}")),
+        }
+
+        // 6b. The pages behind confident labels a group blocks: a page that
+        //     reads as something else outright keeps the label from blocking.
+        match self.category_check_stage(&cfg, Utc::now().timestamp(), deadline) {
+            Ok((0, _)) => {}
+            Ok((read, held)) => self.log_info(format!(
+                "AI checked the pages of {read} confidently labelled domain(s); {held} page(s) disagreed, so their label does not block"
+            )),
+            Err(e) => self.log_warn(format!("AI category check failed: {e}")),
         }
 
         // 7. The language model, when one is configured: it reads pages the
@@ -1856,6 +1876,128 @@ impl Scanner {
         Ok((readings.len(), set))
     }
 
+    /// Read the pages behind confident content labels in a category some
+    /// filtering group blocks, and keep a label from blocking when its page
+    /// plainly reads as something else ([`crate::page::contradiction`]): the
+    /// classifier reads only names and called an image host "dating" at
+    /// 99%. A page that agrees, says nothing clear, cannot be fetched (most
+    /// ad and tracking hosts serve none) or is a placeholder changes
+    /// nothing, so a blocked category keeps its blocks. Known services,
+    /// infrastructure and exempt names are not fetched. Returns
+    /// `(read, held)`.
+    fn category_check_stage(
+        &self,
+        cfg: &AiSettings,
+        now: i64,
+        deadline: std::time::Instant,
+    ) -> Result<(usize, usize)> {
+        if !cfg.fetch_pages || std::time::Instant::now() >= deadline {
+            return Ok((0, 0));
+        }
+        let blocked: Option<Vec<String>> = self.client_groups.get().map(|groups| {
+            let groups = groups.load();
+            self.content
+                .categories()
+                .into_iter()
+                .filter(|category| groups.blocks_category(category))
+                .collect()
+        });
+        if blocked.as_ref().is_some_and(Vec::is_empty) {
+            return Ok((0, 0));
+        }
+        let candidates = self.store.category_check_candidates(
+            now,
+            cfg.category_block_floor,
+            blocked.as_deref(),
+            cfg.page_candidates_per_scan.clamp(1, 64),
+        )?;
+        let exemptions = self.exemptions.load_full();
+        let mut to_read = Vec::new();
+        for (domain, category) in candidates {
+            if crate::infrastructure::known_category(&domain).is_some()
+                || crate::infrastructure::is_infrastructure(&domain)
+                || exempt(&domain, &exemptions)
+            {
+                self.store.record_category_check(
+                    &domain,
+                    "page not read: a known service, infrastructure or exempt",
+                    None,
+                )?;
+            } else {
+                to_read.push((domain, category));
+            }
+        }
+        if to_read.is_empty() {
+            return Ok((0, 0));
+        }
+        let live;
+        let reader: &dyn crate::page::PageReader = match self.page_reader.get() {
+            Some(reader) => reader.as_ref(),
+            None => {
+                live = crate::page::PageFetcher::new(
+                    std::time::Duration::from_secs(cfg.page_fetch_timeout_secs.clamp(1, 30)),
+                    cfg.page_fetch_max_bytes.clamp(16 * 1024, 2 * 1024 * 1024) as usize,
+                );
+                &live
+            }
+        };
+        let workers = crate::page::workers().min(to_read.len());
+        let chunk = to_read.len().div_ceil(workers);
+        let readings: Vec<(String, String, crate::page::Inspection)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = to_read
+                    .chunks(chunk)
+                    .map(|part| {
+                        scope.spawn(move || {
+                            part.iter()
+                                .take_while(|_| std::time::Instant::now() < deadline)
+                                .map(|(domain, category)| {
+                                    (domain.clone(), category.clone(), reader.inspect(domain))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().unwrap_or_default())
+                    .collect()
+            });
+        let mut held = 0usize;
+        for (domain, label, inspection) in &readings {
+            let Some((title, text)) = &inspection.page else {
+                self.store
+                    .record_category_check(domain, &inspection.note, None)?;
+                continue;
+            };
+            let short: String = title.chars().take(80).collect();
+            match crate::page::contradiction(label, title, text, cfg.page_confidence_floor) {
+                Some(page) => {
+                    let note = format!(
+                        "page \"{short}\" reads {} ({:.0}%: {}), not {label}: the label does not block until reviewed",
+                        page.category,
+                        page.confidence * 100.0,
+                        page.cues.iter().take(3).copied().collect::<Vec<_>>().join(", "),
+                    );
+                    if self
+                        .store
+                        .record_category_check(domain, &note, Some(page.category))?
+                    {
+                        held += 1;
+                    }
+                }
+                None => {
+                    let note = format!("page \"{short}\" read, nothing against {label}");
+                    self.store.record_category_check(domain, &note, None)?;
+                }
+            }
+        }
+        if held > 0 {
+            self.refresh_snapshot(Utc::now().timestamp());
+        }
+        Ok((readings.len(), held))
+    }
+
     fn page_discovery_stage(
         &self,
         cfg: &AiSettings,
@@ -2548,6 +2690,7 @@ impl Scanner {
                 expires_at,
                 backend: row_backend,
                 version: row_version,
+                page_disputed,
             } = candidate;
             if exempt(&domain, overrides) {
                 continue;
@@ -2558,9 +2701,12 @@ impl Scanner {
             // relabel.
             let infrastructure = crate::infrastructure::is_infrastructure(&domain);
             let known = crate::infrastructure::known_category(&domain);
+            // A label the domain's own page contradicts shows but does not
+            // block (see `category_check_stage`).
             let can_block = relabels.contains_key(&domain)
                 || known.is_some()
                 || (!infrastructure
+                    && !page_disputed
                     && (!strict
                         || validation.as_deref().is_some_and(|state| {
                             state.path == cfg.authority.category_validation_path
@@ -4322,6 +4468,128 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(store.page_discovery_reviews(now, None).unwrap(), (0, 0, 0));
+    }
+
+    /// A confident label whose page reads as something else outright stops
+    /// blocking; a label with no page to read (an ad server) keeps blocking,
+    /// and a checked page is not read again for the same classification.
+    #[test]
+    fn a_page_that_contradicts_a_confident_label_holds_its_block() {
+        struct Pages;
+        impl crate::page::PageReader for Pages {
+            fn inspect(&self, domain: &str) -> crate::page::Inspection {
+                match domain {
+                    "images-site.example" => crate::page::Inspection {
+                        note: "page read".to_string(),
+                        reading: None,
+                        page: Some((
+                            "Daily Paper".to_string(),
+                            "breaking news and top stories, the latest news every hour".to_string(),
+                        )),
+                    },
+                    _ => crate::page::Inspection {
+                        note: "page not read: no answer".to_string(),
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let cfg = AiSettings {
+            fetch_pages: true,
+            ..AiSettings::default()
+        };
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(cfg.clone())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        assert!(scanner.set_page_reader(Box::new(Pages)));
+        for (domain, label) in [
+            ("images-site.example", "dating"),
+            ("tracker.example", "ads"),
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    label,
+                    "info",
+                    "classified",
+                    0.95,
+                    "fasttext",
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        }
+        let now = Utc::now().timestamp();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert_eq!(
+            scanner.category_check_stage(&cfg, now, deadline).unwrap(),
+            (2, 1)
+        );
+        scanner.refresh_snapshot(now);
+        let categories = scanner.categories.load();
+        let entry = |domain: &str| {
+            categories
+                .get(domain)
+                .map(|c| (c.category.clone(), c.can_block))
+        };
+        assert_eq!(
+            entry("images-site.example"),
+            Some(("dating".to_string(), false)),
+            "the label shows, but does not block"
+        );
+        assert_eq!(entry("tracker.example"), Some(("ads".to_string(), true)));
+        assert!(store
+            .verdicts_for("images-site.example")
+            .unwrap()
+            .iter()
+            .any(|row| row.evidence.contains("reads news")));
+        assert_eq!(
+            scanner.category_check_stage(&cfg, now, deadline).unwrap(),
+            (0, 0),
+            "read once per classification"
+        );
+        let (disputed, _) = store
+            .list_verdicts_filtered(
+                &crate::store::VerdictFilter {
+                    label: Some("page_disputed"),
+                    ..Default::default()
+                },
+                crate::store::VerdictPage {
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            disputed
+                .iter()
+                .map(|r| r.domain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["images-site.example"]
+        );
+        store
+            .set_category_override("images-site.example", "dating")
+            .unwrap();
+        scanner.refresh_snapshot(now);
+        assert_eq!(
+            scanner
+                .categories
+                .load()
+                .get("images-site.example")
+                .map(|c| c.can_block),
+            Some(true),
+            "relabelling keeps the block"
+        );
     }
 
     /// Through the whole discovery stage: a new hostname under a site

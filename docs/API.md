@@ -2206,7 +2206,10 @@ never blocks or trains), and `never_judged`, the sorted hosts the AI never
 judges: this server's own names (the DoT, DoH and DoQ server names, the DDR
 name, the accounts domain) and the registrable domain they sit under, and
 the hosts its blocklist sources, RPZ zones, threat feeds, registry lookups,
-Safe Browsing and language model are reached at. Each maintained model reports `watch`
+Safe Browsing and language model are reached at. The verdict list's `label` filter takes `set`
+(relabelled by you), `scanner` (the scanner's own) or `page_disputed`
+(confident labels the domain's own page contradicts, which do not block
+until relabelled). Each maintained model reports `watch`
 (`promoted_at`, `until`) while a model that went live on its own is watched,
 or `null`. It also reports
 `established_days` and `established_clients`, the thresholds for an

@@ -277,6 +277,9 @@ pub fn default_provider() -> CryptoProvider {
 /// Instantiate a new [`CryptoProvider`] for use with rustls
 #[cfg(feature = "tls-ring")]
 pub fn default_provider() -> CryptoProvider {
+    // rustls 0.23.48 deprecates the ring provider for lacking post-quantum
+    // key exchange; Daygle builds with ring until it moves to aws-lc-rs.
+    #[allow(deprecated)]
     crypto::ring::default_provider()
 }
 

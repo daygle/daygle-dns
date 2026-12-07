@@ -262,6 +262,31 @@ pub fn classify_category(title: &str, text: &str) -> Option<TextVerdict> {
     classify_with(CATEGORY_CUES, title, text)
 }
 
+/// What a domain's page says against the confident label `label`: the
+/// ordinary category the page reads as, at `floor` or above, when it is not
+/// `label` and no cue anywhere on the page points at `label` (on either cue
+/// table). `None` when the page agrees, says nothing clear, or also carries
+/// a cue for the label: a casino page that also reads as news still reads
+/// as a casino. Only a page that says something else outright contradicts.
+pub fn contradiction(label: &str, title: &str, text: &str, floor: f32) -> Option<TextVerdict> {
+    if is_placeholder(title, text) {
+        return None;
+    }
+    // Any cue for the label, however weak and on either table, keeps it:
+    // "gift card" alone is below every reading's minimum score, and still
+    // says the page is not innocent of "scam".
+    let haystack = normalise(&format!("{title} {text}"));
+    if CUES
+        .iter()
+        .chain(CATEGORY_CUES)
+        .any(|cue| cue.category == label && haystack.contains(cue.phrase))
+    {
+        return None;
+    }
+    classify_category(title, text)
+        .filter(|r| r.confidence >= floor && r.category != label && !r.also.contains(&label))
+}
+
 /// Phrases of pages that say nothing about the site: a web server's default
 /// or test page, a directory listing, a parked or for-sale domain, a hosting
 /// platform's "it is running" page. Matched in the title, or in a short page.
@@ -2068,5 +2093,51 @@ mod tests {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(public().allows(ip), "{ip} is public");
         }
+    }
+
+    #[test]
+    fn a_page_contradicts_a_label_only_when_it_says_something_else_outright() {
+        let news = (
+            "Daily Paper - Breaking News",
+            "breaking news and top stories from around the world, the latest news every hour",
+        );
+        let page = contradiction("dating", news.0, news.1, 0.3).expect("a news page is not dating");
+        assert_eq!(page.category, "news");
+        assert!(
+            contradiction("news", news.0, news.1, 0.3).is_none(),
+            "it agrees"
+        );
+        assert!(
+            contradiction("dating", news.0, news.1, 0.99).is_none(),
+            "below the floor it says nothing clear"
+        );
+        let casino = (
+            "Lucky Casino",
+            "breaking news: casino deposit bonus and betting odds, top stories, latest news",
+        );
+        assert!(
+            contradiction("gambling", casino.0, casino.1, 0.3).is_none(),
+            "a gambling cue anywhere keeps the gambling label"
+        );
+        assert!(contradiction("dating", "Welcome to nginx!", "", 0.3).is_none());
+        let games = (
+            "Games",
+            "multiplayer gameplay and online games, game reviews and gift card rewards for our players",
+        );
+        assert!(
+            contradiction("scam", games.0, games.1, 0.0).is_none(),
+            "one weak cue for the label still keeps it"
+        );
+        assert_eq!(
+            contradiction(
+                "scam",
+                games.0,
+                "multiplayer gameplay and online games",
+                0.0
+            )
+            .map(|r| r.category),
+            Some("gaming"),
+            "without it, the page reads as games"
+        );
     }
 }
