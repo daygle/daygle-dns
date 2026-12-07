@@ -720,6 +720,16 @@ impl ZoneStore {
         Ok(())
     }
 
+    /// Check whether a zone is secondary without loading all its metadata.
+    pub fn is_secondary_zone(&self, zone_id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secondary_zones WHERE zone_id = ?1)",
+            params![zone_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// List all secondary zones with their metadata.
     pub fn list_secondary(&self) -> Result<Vec<crate::model::SecondaryZone>> {
         let conn = self.lock_conn()?;

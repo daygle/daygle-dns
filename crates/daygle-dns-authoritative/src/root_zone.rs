@@ -584,9 +584,7 @@ impl LocalRoot {
             return;
         };
         let result = zone.encode().and_then(|bytes| {
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+            daygle_dns_core::atomic_file::replace(path, &bytes).map_err(|e| e.to_string())
         });
         if let Err(e) = result {
             warn!(error = %e, path = %path.display(), "cannot write the local root zone cache");

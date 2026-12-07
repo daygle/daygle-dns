@@ -34,23 +34,26 @@ fn users(state: &AppState, config: &DaygleConfig, name: &str) -> Vec<String> {
 /// `GET /api/networks`: the built-in and configured networks, each with
 /// what uses it.
 pub async fn list_networks(State(state): State<AppState>) -> Response {
-    let config = state.config.load_full();
-    let builtin = daygle_dns_core::config::builtin_networks();
-    let networks: Vec<serde_json::Value> = config
-        .all_networks()
-        .into_iter()
-        .map(|n| {
-            let is_builtin = builtin.iter().any(|b| b.name == n.name);
-            serde_json::json!({
-                "used_by": users(&state, &config, &n.name),
-                "builtin": is_builtin,
-                "name": n.name,
-                "cidrs": n.cidrs,
-                "description": n.description,
+    crate::handlers::run_blocking(move || {
+        let config = state.config.load_full();
+        let builtin = daygle_dns_core::config::builtin_networks();
+        let networks: Vec<serde_json::Value> = config
+            .all_networks()
+            .into_iter()
+            .map(|n| {
+                let is_builtin = builtin.iter().any(|b| b.name == n.name);
+                serde_json::json!({
+                    "used_by": users(&state, &config, &n.name),
+                    "builtin": is_builtin,
+                    "name": n.name,
+                    "cidrs": n.cidrs,
+                    "description": n.description,
+                })
             })
-        })
-        .collect();
-    Json(serde_json::json!({ "networks": networks })).into_response()
+            .collect();
+        Json(serde_json::json!({ "networks": networks })).into_response()
+    })
+    .await
 }
 
 /// Body for `POST /api/networks`.

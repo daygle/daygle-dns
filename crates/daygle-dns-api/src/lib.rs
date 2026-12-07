@@ -151,7 +151,7 @@ pub struct Session {
 pub struct SessionStore {
     sessions: Mutex<HashMap<String, Session>>,
     /// Serializes credential changes with the final stage of session issuance.
-    credential_write: tokio::sync::Mutex<()>,
+    credential_write: Arc<tokio::sync::Mutex<()>>,
     credential_revision: std::sync::atomic::AtomicU64,
     store: Option<daygle_dns_authoritative::ZoneStore>,
 }
@@ -224,7 +224,7 @@ impl SessionStore {
             .collect();
         Self {
             sessions: Mutex::new(sessions),
-            credential_write: tokio::sync::Mutex::new(()),
+            credential_write: Arc::new(tokio::sync::Mutex::new(())),
             credential_revision: std::sync::atomic::AtomicU64::new(0),
             store: Some(store),
         }
