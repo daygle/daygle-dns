@@ -272,11 +272,19 @@ pub fn contradiction(label: &str, title: &str, text: &str, floor: f32) -> Option
     if is_placeholder(title, text) {
         return None;
     }
-    let names = |r: &TextVerdict| r.category == label || r.also.contains(&label);
-    if classify_text(title, text).is_some_and(|r| names(&r)) {
+    // Any cue for the label, however weak and on either table, keeps it:
+    // "gift card" alone is below every reading's minimum score, and still
+    // says the page is not innocent of "scam".
+    let haystack = normalise(&format!("{title} {text}"));
+    if CUES
+        .iter()
+        .chain(CATEGORY_CUES)
+        .any(|cue| cue.category == label && haystack.contains(cue.phrase))
+    {
         return None;
     }
-    classify_category(title, text).filter(|r| r.confidence >= floor && !names(r))
+    classify_category(title, text)
+        .filter(|r| r.confidence >= floor && r.category != label && !r.also.contains(&label))
 }
 
 /// Phrases of pages that say nothing about the site: a web server's default
@@ -2112,5 +2120,24 @@ mod tests {
             "a gambling cue anywhere keeps the gambling label"
         );
         assert!(contradiction("dating", "Welcome to nginx!", "", 0.3).is_none());
+        let games = (
+            "Games",
+            "multiplayer gameplay and online games, game reviews and gift card rewards for our players",
+        );
+        assert!(
+            contradiction("scam", games.0, games.1, 0.0).is_none(),
+            "one weak cue for the label still keeps it"
+        );
+        assert_eq!(
+            contradiction(
+                "scam",
+                games.0,
+                "multiplayer gameplay and online games",
+                0.0
+            )
+            .map(|r| r.category),
+            Some("gaming"),
+            "without it, the page reads as games"
+        );
     }
 }
