@@ -1076,6 +1076,10 @@ async fn outside_evidence_settings_round_trip_over_http() {
         "the popular-sites list is listed too"
     );
     assert!(status["learned_model"]["watch"].is_null());
+    assert!(
+        status["never_judged"].is_array(),
+        "the hosts the AI never judges are listed"
+    );
     let feeds = status["threat_feed_status"].as_array().unwrap();
     assert!(
         feeds.iter().any(|f| f["label"] == "phishing"),

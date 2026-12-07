@@ -2202,7 +2202,11 @@ feeds, then the confirm-only lists, then the popular-sites list with label
 or `null` before the first download), `error` (the last failed attempt, or
 `null`), `stale` (failing and without fresh data for 2 days) and
 `confirm_only` (`true` for a list that only confirms the AI's findings and
-never blocks or trains). Each maintained model reports `watch`
+never blocks or trains), and `never_judged`, the sorted hosts the AI never
+judges: this server's own names (the DoT, DoH and DoQ server names, the DDR
+name, the accounts domain) and the registrable domain they sit under, and
+the hosts its blocklist sources, RPZ zones, threat feeds, registry lookups,
+Safe Browsing and language model are reached at. Each maintained model reports `watch`
 (`promoted_at`, `until`) while a model that went live on its own is watched,
 or `null`. It also reports
 `established_days` and `established_clients`, the thresholds for an

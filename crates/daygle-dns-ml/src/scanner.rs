@@ -547,6 +547,15 @@ impl Scanner {
         let _ = self.safe_browsing.set(safe_browsing);
     }
 
+    /// The hosts the AI never judges because this server contacts them or
+    /// answers for them (see [`Self::refresh_own_hosts`]), sorted: what the
+    /// console lists under Outside Evidence.
+    pub fn own_hosts_sorted(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self.own_hosts.load().iter().cloned().collect();
+        hosts.sort();
+        hosts
+    }
+
     /// Read the server's own names and the URLs it fetches from the live
     /// configuration (see [`ConfiguredHosts`]). Set once, at startup.
     pub fn set_configured_hosts(&self, hosts: ConfiguredHosts) {
