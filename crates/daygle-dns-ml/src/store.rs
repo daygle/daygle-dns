@@ -338,7 +338,9 @@ const VERDICT_COLUMNS: &str = concat!(
     // A relabel is a categorization decision: the threat channel's rows keep
     // the model's own label.
     "COALESCE((SELECT c.category FROM ai_category_overrides c ",
-    "WHERE c.domain = v.domain AND v.channel = 'content'), v.category), ",
+    "WHERE c.domain = v.domain AND v.channel = 'content'), ",
+    "CASE WHEN v.channel = 'content' AND v.status = 'classified' ",
+    "THEN known_category(v.domain) END, v.category), ",
     "v.severity, v.status, v.confidence, ",
     "v.backend, v.evidence, v.observations, v.classified_at, v.expires_at, ",
     "v.threat_score, ",
@@ -349,8 +351,8 @@ const VERDICT_COLUMNS: &str = concat!(
     "EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain), ",
     // The classification output, read from the domain's content verdict on
     // the same pass: the threat row's own `category` is the assessment.
-    "(SELECT c.category FROM ai_verdicts c WHERE c.domain = v.domain ",
-    "AND c.channel = 'content' AND c.status = 'classified')"
+    "(SELECT COALESCE(known_category(c.domain), c.category) FROM ai_verdicts c ",
+    "WHERE c.domain = v.domain AND c.channel = 'content' AND c.status = 'classified')"
 );
 
 /// Map a row selected with [`VERDICT_COLUMNS`].
@@ -421,6 +423,18 @@ impl AiStore {
         // unblocked while a verdict batch commits.
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // A known service's right label (see `infrastructure::known_category`),
+        // so lists, filters, counts and exports read the label it blocks by.
+        conn.create_scalar_function(
+            "known_category",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let domain: String = ctx.get(0)?;
+                Ok(crate::infrastructure::known_category(&domain))
+            },
+        )?;
         conn.execute_batch(&format!(
             "{VERDICTS_TABLE};\n{OVERRIDES_TABLE};\n{CATEGORY_OVERRIDES_TABLE};\n\
              {PAGE_ADJUSTMENTS_TABLE};\n{PAGE_READINGS_TABLE};\n{}\n{}\n{}\n{}\n{}",
@@ -1949,7 +1963,9 @@ impl AiStore {
                 OR (v.status = 'classified' AND v.severity IN ('threat', 'disputed')))
             AND (?2 = '' OR v.status = ?2)
             AND (?3 = '%%' OR lower(COALESCE((SELECT c.category FROM ai_category_overrides c
-                WHERE c.domain = v.domain AND v.channel = 'content'), v.category))
+                WHERE c.domain = v.domain AND v.channel = 'content'),
+                CASE WHEN v.channel = 'content' AND v.status = 'classified'
+                THEN known_category(v.domain) END, v.category))
                 LIKE ?3 ESCAPE '\\'
                 OR (v.channel = 'threat' AND EXISTS (SELECT 1 FROM ai_category_overrides c
                 WHERE c.domain = v.domain AND lower(c.category) LIKE ?3 ESCAPE '\\')))

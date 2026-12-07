@@ -3664,6 +3664,102 @@ fn infrastructure_labels_never_block() {
     );
 }
 
+/// A known service the classifier misreads blocks by its right label, on
+/// screen and in the snapshot, and an operator relabel still wins.
+#[test]
+fn known_services_block_by_their_right_label() {
+    let dir = TempDir::new().unwrap();
+    let ai = engine(&dir, settings(AiMode::Train));
+    for (domain, category) in [
+        ("ipv4-c090-syd002-ix.1.oca.nflxvideo.net", "adult"),
+        ("authorization.franchise.minecraft-services.net", "ads"),
+        ("lpa.ds.gsma.com", "dating"),
+    ] {
+        ai.store.observe(domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                category,
+                "info",
+                "classified",
+                0.99,
+                "fasttext",
+                "categorizer",
+                3600,
+            )
+            .unwrap();
+    }
+    ai.refresh_snapshot_now();
+
+    let categories = ai.category_snapshot().load();
+    let entry = |domain: &str| {
+        categories
+            .get(domain)
+            .map(|c| (c.category.clone(), c.can_block))
+    };
+    assert_eq!(
+        entry("ipv4-c090-syd002-ix.1.oca.nflxvideo.net"),
+        Some(("streaming".to_string(), true))
+    );
+    assert_eq!(
+        entry("authorization.franchise.minecraft-services.net"),
+        Some(("gaming".to_string(), true))
+    );
+    assert_eq!(
+        entry("lpa.ds.gsma.com"),
+        Some(("dating".to_string(), false)),
+        "eSIM provisioning is infrastructure"
+    );
+    drop(categories);
+    let shown = ai
+        .store
+        .verdict("ipv4-c090-syd002-ix.1.oca.nflxvideo.net", "content")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.category, "streaming");
+    let listed = |category: &str| {
+        let (rows, total) = ai
+            .store
+            .list_verdicts_filtered(
+                &daygle_dns_ml::store::VerdictFilter {
+                    category: Some(category),
+                    ..Default::default()
+                },
+                daygle_dns_ml::store::VerdictPage {
+                    limit: 100,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(rows.len() as u64, total);
+        rows.into_iter().map(|r| r.domain).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listed("gaming"),
+        vec!["authorization.franchise.minecraft-services.net".to_string()],
+        "the category filter reads the label it shows"
+    );
+    assert!(listed("ads").is_empty());
+
+    ai.set_category_override("authorization.franchise.minecraft-services.net", "cloud")
+        .unwrap();
+    assert_eq!(
+        ai.category_snapshot()
+            .load()
+            .get("authorization.franchise.minecraft-services.net")
+            .map(|c| c.category.clone()),
+        Some("cloud".to_string()),
+        "the operator's own label stands"
+    );
+    let shown = ai
+        .store
+        .verdict("authorization.franchise.minecraft-services.net", "content")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.category, "cloud");
+}
+
 /// An operator relabel wins over the model, survives re-classification and is
 /// what the console and category blocking see.
 #[test]

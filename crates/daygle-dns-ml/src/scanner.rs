@@ -187,6 +187,29 @@ pub type CategorySnapshot = HashMap<String, ActiveCategory>;
 /// query is on the parent `bad.example`.
 pub type ExemptionSnapshot = HashSet<String>;
 
+/// Reads, from the live configuration, the names clients reach this server
+/// by and the URLs it fetches from or posts to:
+/// `(served_names, outbound_urls)`.
+pub type ConfiguredHosts = Arc<dyn Fn() -> (Vec<String>, Vec<String>) + Send + Sync>;
+
+/// A name clients reach this server by, and the operator's own domain it
+/// sits under (`dns.lan.example.net` → `example.net`): the operator's own
+/// hosts (`vpn.`, `nas.`, the DDR `_dns.` records) are theirs to decide,
+/// never the AI's. Under a shared suffix (`home.duckdns.org`) the
+/// registrable name is the operator's own, as the Public Suffix List
+/// draws it.
+fn own_domain_names(name: &str) -> Vec<String> {
+    let name = name.trim().trim_start_matches("*.").trim_end_matches('.');
+    let name = name.to_ascii_lowercase();
+    let mut names = vec![name.clone()];
+    if let Some(registered) = psl::domain_str(&name) {
+        if registered != name {
+            names.push(registered.to_string());
+        }
+    }
+    names
+}
+
 /// Shared scanner handles (also handed to the policy plugin and API).
 pub struct Scanner {
     store: Arc<AiStore>,
@@ -240,6 +263,9 @@ pub struct Scanner {
     /// Google Safe Browsing, set once by the server: the same lists the DNS
     /// side blocks with, used here only to confirm findings.
     safe_browsing: std::sync::OnceLock<Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>>,
+    /// The server's configuration as it bears on its own hosts (see
+    /// [`Self::set_configured_hosts`]), read live at each refresh.
+    configured_hosts: std::sync::OnceLock<ConfiguredHosts>,
     /// The calibration map in force. `None` (the default, and what a
     /// rollback to no calibration restores) leaves the confidence as the
     /// score the gate compares.
@@ -293,6 +319,7 @@ impl Scanner {
             page_model: std::sync::OnceLock::new(),
             domain_age: std::sync::OnceLock::new(),
             safe_browsing: std::sync::OnceLock::new(),
+            configured_hosts: std::sync::OnceLock::new(),
             calibration: Arc::new(ArcSwap::from_pointee(None)),
             calibration_suspended: std::sync::atomic::AtomicBool::new(false),
             weights: Arc::new(ArcSwap::from_pointee(SignalWeights::default())),
@@ -518,6 +545,12 @@ impl Scanner {
         safe_browsing: Arc<daygle_dns_policy::safe_browsing::SafeBrowsing>,
     ) {
         let _ = self.safe_browsing.set(safe_browsing);
+    }
+
+    /// Read the server's own names and the URLs it fetches from the live
+    /// configuration (see [`ConfiguredHosts`]). Set once, at startup.
+    pub fn set_configured_hosts(&self, hosts: ConfiguredHosts) {
+        let _ = self.configured_hosts.set(hosts);
     }
 
     fn log_info(&self, msg: String) {
@@ -1028,6 +1061,15 @@ impl Scanner {
             .map(|age| age.own_hosts())
             .unwrap_or_default();
         hosts.extend(self.safe_browsing.get().and_then(|sb| sb.host()));
+        hosts.extend(crate::intel::download_hosts());
+        if let Some(configured) = self.configured_hosts.get() {
+            let (served, urls) = configured();
+            hosts.extend(served.iter().flat_map(|name| own_domain_names(name)));
+            hosts.extend(
+                urls.iter()
+                    .filter_map(|url| daygle_dns_policy::rdap::host_of(url)),
+            );
+        }
         if cfg.llm_enabled {
             hosts.extend(daygle_dns_policy::rdap::host_of(&cfg.llm_url));
         }
@@ -1039,7 +1081,12 @@ impl Scanner {
         }
         let mut forget: Vec<String> = hosts.difference(&previous).cloned().collect();
         forget.sort();
-        match self.store.delete_verdicts_for_domains(&forget) {
+        // A name under one is as much this server's (`vpn.` under the
+        // operator's own domain), and was judged before it was known.
+        match self
+            .store
+            .delete_verdicts_under(&forget.iter().map(String::as_str).collect::<Vec<_>>())
+        {
             Ok(0) => {}
             Ok(n) => self.log_info(format!(
                 "AI dropped {n} verdict(s) on hosts this server contacts itself"
@@ -2497,9 +2544,13 @@ impl Scanner {
                 continue;
             }
             // Infrastructure keeps the model's label on screen but never
-            // blocks by it (see `infrastructure`); a relabel still does.
+            // blocks by it (see `infrastructure`); a relabel still does. A
+            // known service carries its right label, which blocks like a
+            // relabel.
             let infrastructure = crate::infrastructure::is_infrastructure(&domain);
+            let known = crate::infrastructure::known_category(&domain);
             let can_block = relabels.contains_key(&domain)
+                || known.is_some()
                 || (!infrastructure
                     && (!strict
                         || validation.as_deref().is_some_and(|state| {
@@ -2510,10 +2561,11 @@ impl Scanner {
                                 && Some(row_backend.as_str()) == backend.as_deref()
                                 && state.allows(&category, cfg)
                         })));
-            let category = match relabels.get(&domain) {
-                Some(relabel) => relabel.clone(),
-                None if cfg.is_auto_block_category(&category) => continue,
-                None => category,
+            let category = match (relabels.get(&domain), known) {
+                (Some(relabel), _) => relabel.clone(),
+                (None, Some(known)) => known.to_string(),
+                (None, None) if cfg.is_auto_block_category(&category) => continue,
+                (None, None) => category,
             };
             snapshot.insert(
                 domain,
@@ -3447,6 +3499,87 @@ mod tests {
         assert!(exempt("llm.example.net", &exempted));
         assert!(!exempt("bad.example", &exempted));
         assert!(!is_candidate("data.iana.org", &hosts));
+    }
+
+    /// The operator's own domain (under the names clients reach this server
+    /// by), the hosts its blocklists come from and the AI's own feed hosts
+    /// are never judged.
+    #[test]
+    fn the_operators_domain_and_list_hosts_are_never_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let cfg = AiSettings::default();
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(cfg.clone())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        // Judged before the operator's domain was known.
+        store.observe("vpn.mydomain.net").unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                "vpn.mydomain.net",
+                "vpn-proxy",
+                "info",
+                "classified",
+                0.99,
+                "fasttext",
+                "model",
+                3_600,
+            )
+            .unwrap();
+        store.observe("mydomain.net.example").unwrap();
+        scanner.set_configured_hosts(Arc::new(|| {
+            (
+                vec![
+                    "dns.lan.mydomain.net".to_string(),
+                    "home.duckdns.org".to_string(),
+                ],
+                vec![
+                    "https://big.oisd.nl/domainswild".to_string(),
+                    "not a url".to_string(),
+                ],
+            )
+        }));
+        let hosts = scanner.refresh_own_hosts(&cfg);
+        for host in [
+            "dns.lan.mydomain.net",
+            "mydomain.net",
+            "home.duckdns.org",
+            "big.oisd.nl",
+            "hole.cert.pl",
+            "phishing.army",
+        ] {
+            assert!(hosts.contains(host), "{host}");
+        }
+        assert!(
+            !hosts.contains("duckdns.org"),
+            "a shared suffix is not the operator's"
+        );
+        assert!(store.verdicts_for("vpn.mydomain.net").unwrap().is_empty());
+        assert!(
+            !store
+                .verdicts_for("mydomain.net.example")
+                .unwrap()
+                .is_empty(),
+            "only names under the domain go"
+        );
+        scanner.refresh_snapshot(Utc::now().timestamp());
+        let exempted = scanner.exemptions().load_full();
+        for name in [
+            "vpn.mydomain.net",
+            "_dns.abc.dns.mydomain.net",
+            "nas.home.duckdns.org",
+            "big.oisd.nl",
+        ] {
+            assert!(exempt(name, &exempted), "{name}");
+        }
+        assert!(!exempt("other.duckdns.org", &exempted));
     }
 
     #[test]

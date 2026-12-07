@@ -63,9 +63,21 @@ and verdict TTL.
   confident: certificate authorities (and any `ocsp`/`crl` host),
   operating-system connectivity, time and update services, Google's
   download servers (`gvt1.com`), location services, browser sync and
-  checkout fraud checks (`forter.com`). Their labels are still shown, and
+  checkout fraud checks (`forter.com`), payment gateways, eSIM
+  provisioning, AWS WAF's bot check, SafeSearch enforcement names, browser
+  sign-in and security lists, device management and parental controls,
+  and NAS, firewall and antivirus updates. Their labels are still shown, and
   a label you set by hand on one of them still blocks. Threat blocks are
   unaffected.
+  Some services the model misreads carry a built-in label instead, which
+  is shown and blocks like your own: Netflix's video servers are
+  "streaming", Minecraft and Xbox are "gaming", and a few CDN, cloud and
+  developer hosts are labelled as such. A group blocking "gaming" still
+  blocks Minecraft; your own relabel still wins.
+  The AI never judges this server's own names (the DoT, DoH and DoQ server
+  names, the DDR name and the accounts domain) or the domain they sit
+  under (`dns.lan.example.net` covers all of `example.net`), nor the hosts
+  its blocklist sources, RPZ zones and threat feeds are downloaded from.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.

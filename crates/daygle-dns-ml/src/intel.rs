@@ -118,6 +118,16 @@ fn downloaded_lists() -> impl Iterator<Item = &'static IntelFeed> {
     INTEL_FEEDS.iter().chain(CONFIRM_LISTS)
 }
 
+/// The hosts every list here is downloaded from (the threat feeds, the
+/// confirm-only lists and the popular-sites list), before any mirror: the
+/// AI never judges the sources it learns from.
+pub fn download_hosts() -> impl Iterator<Item = String> {
+    downloaded_lists()
+        .map(|feed| feed.url)
+        .chain(std::iter::once(POPULAR.latest_url))
+        .filter_map(daygle_dns_policy::rdap::host_of)
+}
+
 /// The popular-sites list: Tranco's research ranking, combined from several
 /// providers and hard to manipulate. Only its top [`POPULAR_SIZE`] are kept.
 pub struct PopularList {
