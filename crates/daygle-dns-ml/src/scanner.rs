@@ -1081,7 +1081,12 @@ impl Scanner {
         }
         let mut forget: Vec<String> = hosts.difference(&previous).cloned().collect();
         forget.sort();
-        match self.store.delete_verdicts_for_domains(&forget) {
+        // A name under one is as much this server's (`vpn.` under the
+        // operator's own domain), and was judged before it was known.
+        match self
+            .store
+            .delete_verdicts_under(&forget.iter().map(String::as_str).collect::<Vec<_>>())
+        {
             Ok(0) => {}
             Ok(n) => self.log_info(format!(
                 "AI dropped {n} verdict(s) on hosts this server contacts itself"
@@ -3513,6 +3518,22 @@ mod tests {
             Arc::new(ArcSwap::from_pointee(Default::default())),
             Arc::new(LogStore::new(16)),
         );
+        // Judged before the operator's domain was known.
+        store.observe("vpn.mydomain.net").unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                "vpn.mydomain.net",
+                "vpn-proxy",
+                "info",
+                "classified",
+                0.99,
+                "fasttext",
+                "model",
+                3_600,
+            )
+            .unwrap();
+        store.observe("mydomain.net.example").unwrap();
         scanner.set_configured_hosts(Arc::new(|| {
             (
                 vec![
@@ -3539,6 +3560,14 @@ mod tests {
         assert!(
             !hosts.contains("duckdns.org"),
             "a shared suffix is not the operator's"
+        );
+        assert!(store.verdicts_for("vpn.mydomain.net").unwrap().is_empty());
+        assert!(
+            !store
+                .verdicts_for("mydomain.net.example")
+                .unwrap()
+                .is_empty(),
+            "only names under the domain go"
         );
         scanner.refresh_snapshot(Utc::now().timestamp());
         let exempted = scanner.exemptions().load_full();
