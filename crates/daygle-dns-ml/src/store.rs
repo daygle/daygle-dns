@@ -195,6 +195,9 @@ pub(crate) struct CategoryCandidate {
     pub expires_at: i64,
     pub backend: String,
     pub version: String,
+    /// The domain's own page, read after this label was given, reads as
+    /// another category (see [`AiStore::record_category_check`]).
+    pub page_disputed: bool,
 }
 
 /// One operator correction: an exemption, a "not a threat" mark or a
@@ -257,6 +260,7 @@ const VERDICTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ai_verdicts (
     llm_checked_at INTEGER NOT NULL DEFAULT 0,
     llm_failed_at INTEGER NOT NULL DEFAULT 0,
     llm_reading   TEXT NOT NULL DEFAULT '',
+    page_category TEXT NOT NULL DEFAULT '',
     finding_version TEXT NOT NULL DEFAULT '',
     threat_score  REAL NOT NULL DEFAULT 0,
     calibrated_score REAL NOT NULL DEFAULT 0,
@@ -500,6 +504,14 @@ impl AiStore {
         if !has_column("llm_reading")? {
             conn.execute(
                 "ALTER TABLE ai_verdicts ADD COLUMN llm_reading TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        // What the page said when it contradicted a confident content
+        // label (see `record_category_check`); empty when it did not.
+        if !has_column("page_category")? {
+            conn.execute(
+                "ALTER TABLE ai_verdicts ADD COLUMN page_category TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -1204,7 +1216,9 @@ impl AiStore {
     ) -> Result<Vec<CategoryCandidate>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT domain, category, expires_at, backend, finding_version FROM ai_verdicts
+            "SELECT domain, category, expires_at, backend, finding_version,
+                    page_category != '' AND page_fetched_at >= classified_at
+             FROM ai_verdicts
              WHERE channel = 'content' AND status = 'classified'
                AND category != '' AND expires_at > ?1 AND confidence >= ?2",
         )?;
@@ -1216,6 +1230,7 @@ impl AiStore {
                     expires_at: r.get(2)?,
                     backend: r.get(3)?,
                     version: r.get(4)?,
+                    page_disputed: r.get(5)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1258,6 +1273,9 @@ impl AiStore {
             "SELECT channel, category, domain FROM ai_verdicts v
              WHERE status = 'classified' AND severity != 'disputed' AND category != ''
                AND backend NOT IN ('page', 'llm')
+               -- A label its own page contradicts is not evidence either.
+               AND NOT (channel = 'content' AND page_category != ''
+                        AND page_fetched_at >= classified_at)
                AND NOT (channel = 'threat' AND substr(evidence, 1, length(?4)) = ?4)
                AND expires_at > ?3
                AND confidence >= CASE channel WHEN 'threat' THEN ?2 ELSE ?1 END
@@ -1514,6 +1532,87 @@ impl AiStore {
         Ok(collected)
     }
 
+    /// Confident content labels whose page has not been read since they
+    /// were given: `(domain, category)`, most looked-up first. Relabelled
+    /// domains and domains with a threat finding are left out.
+    pub fn category_check_candidates(
+        &self,
+        now_epoch: i64,
+        at_least: f32,
+        categories: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.lock()?;
+        // Only the categories asked for (any case); `None` takes every one.
+        let wanted: Vec<String> = categories
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let category_filter = if categories.is_none() {
+            String::new()
+        } else {
+            let marks = (0..wanted.len())
+                .map(|i| format!("?{}", 4 + i))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" AND lower(category) IN ({marks})")
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT domain, category FROM ai_verdicts v
+             WHERE channel = 'content' AND status = 'classified' AND category != ''
+               AND backend != 'page'
+               AND confidence >= ?1 AND expires_at > ?2
+               AND page_fetched_at < classified_at
+               AND NOT EXISTS (SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)
+               AND NOT EXISTS (
+                   SELECT 1 FROM ai_verdicts t
+                   WHERE t.domain = v.domain AND t.channel = 'threat'
+                     AND t.status = 'classified' AND t.severity IN ('threat', 'disputed')
+               ){category_filter}
+             ORDER BY observations DESC, domain
+             LIMIT ?3",
+        ))?;
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            f64::from(at_least).into(),
+            now_epoch.into(),
+            i64::from(limit).into(),
+        ];
+        values.extend(wanted.into_iter().map(rusqlite::types::Value::from));
+        let collected = stmt
+            .query_map(params_from_iter(values), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(collected)
+    }
+
+    /// Record the page check of a confident content label: `note` joins the
+    /// evidence, and `contradicts` is the category the page read as when it
+    /// disagreed with the label (the label then shows but does not block,
+    /// until the domain is classified again or relabelled), or `None`.
+    pub fn record_category_check(
+        &self,
+        domain: &str,
+        note: &str,
+        contradicts: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE ai_verdicts
+             SET evidence = CASE
+                     WHEN evidence = '' THEN ?2
+                     WHEN length(evidence) > 2000 THEN evidence
+                     ELSE evidence || char(10) || ?2
+                 END,
+                 page_fetched_at = ?3,
+                 page_category = ?4
+             WHERE domain = ?1 AND channel = 'content'",
+            params![domain, note, now_epoch(), contradicts.unwrap_or("")],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Record a page read for the domain's content verdict. With a
     /// `category`, the page's reading replaces the categorizer's: the
     /// verdict is marked as the page's (`backend = 'page'`), which keeps it
@@ -1530,7 +1629,8 @@ impl AiStore {
             Some((category, confidence)) => conn.execute(
                 "UPDATE ai_verdicts
                  SET category = ?2, confidence = ?3, status = 'classified', severity = 'info',
-                     backend = 'page', evidence = ?4, page_fetched_at = ?5
+                     backend = 'page', evidence = ?4, page_fetched_at = ?5,
+                     page_category = ''
                  WHERE domain = ?1 AND channel = 'content'",
                 params![domain, category, confidence, note, now_epoch()],
             )?,
@@ -1541,7 +1641,8 @@ impl AiStore {
                          WHEN length(evidence) > 2000 THEN evidence
                          ELSE evidence || char(10) || ?2
                      END,
-                     page_fetched_at = ?3
+                     page_fetched_at = ?3,
+                     page_category = ''
                  WHERE domain = ?1 AND channel = 'content'",
                 params![domain, note, now_epoch()],
             )?,
@@ -1980,7 +2081,11 @@ impl AiStore {
             AND (?8 = '' OR (?8 = 'set' AND v.channel = 'content' AND EXISTS (
                 SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain))
                 OR (?8 = 'scanner' AND NOT (v.channel = 'content' AND EXISTS (
-                SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain))))";
+                SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)))
+                OR (?8 = 'page_disputed' AND v.channel = 'content'
+                    AND v.page_category != '' AND v.page_fetched_at >= v.classified_at
+                    AND NOT EXISTS (
+                    SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)))";
         // Numbered parameters built as values so the label list can add as
         // many as it names, after the filter's own eight.
         let mut params: Vec<Value> = vec![

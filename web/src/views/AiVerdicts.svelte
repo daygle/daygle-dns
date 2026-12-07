@@ -36,6 +36,7 @@
     { value: '', label: 'All Labels' },
     { value: 'set', label: 'Set By You' },
     { value: 'scanner', label: "Scanner's Label" },
+    { value: 'page_disputed', label: 'Page Disagrees' },
   ];
 
   let rows = $state([]);
