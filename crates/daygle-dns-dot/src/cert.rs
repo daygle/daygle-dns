@@ -96,6 +96,11 @@ pub fn generate_self_signed_pem_with_addresses(
 
 /// Generate a self-signed ECDSA certificate and write PEM files to disk.
 pub fn generate_self_signed(cert_path: &str, key_path: &str, server_name: &str) -> Result<()> {
+    if Path::new(cert_path) == Path::new(key_path) {
+        return Err(DaygleError::Tls(
+            "self-signed generation requires separate certificate and key paths".to_string(),
+        ));
+    }
     let (cert_pem, key_pem) = generate_self_signed_pem(server_name)?;
 
     write_pem_file(cert_path, cert_pem.as_bytes(), false)?;
@@ -491,6 +496,15 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&key_only).unwrap(), b"stray key");
+    }
+
+    #[test]
+    fn generation_rejects_a_shared_output_path_without_writing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("shared.pem");
+        let path = pem.to_str().unwrap();
+        assert!(ensure_certificate_paths(path, path, true, "dns.example").is_err());
+        assert!(!pem.exists());
     }
 
     #[test]
