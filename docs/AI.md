@@ -258,7 +258,10 @@ against 2. Off by default; switching it takes effect without a restart.
   none can be fitted or applied, while the detector scores threats.
 * **Findings.** A detector finding is a **Binary Threat**, with the same
   block score, authority, exemptions, verifier disputes and refresh cap as
-  any other. The status API lists it in `active_threat_labels`.
+  any other. The status API lists it in `active_threat_labels`, and the
+  **Labels Treated as Threats** list shows it ticked while the detector runs.
+  Unticking it stops binary findings blocking and deletes the stored ones,
+  as unticking any label does.
 
 ### Signals
 

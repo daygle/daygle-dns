@@ -104,8 +104,11 @@
     try {
       const status = await api.aiStatus();
       modelLabels = [...new Set(status?.backend_categories || [])].sort();
+      // `active_threat_labels` adds `binary-threat` while a binary detector
+      // runs (it counts as a threat unless unticked), so the box shows what
+      // is in force; `threat_labels` alone would show it unticked.
       threatLabels = effectiveThreatLabels(
-        status?.threat_labels,
+        status?.active_threat_labels ?? status?.threat_labels,
         status?.auto_block_categories,
         status?.auto_block_removals,
       );
@@ -460,7 +463,8 @@
       {/if}
     </div>
     <p class="muted help" style="margin: 0 0 10px">
-      Malware, phishing and scam are threats unless you untick them. Only
+      Malware, phishing and scam are threats unless you untick them, and so
+      is Binary Threat while the Binary Threat Detector runs. Only
       ticked labels count as threats: in Enforce mode they block once
       confident enough, and unticked labels never block.
     </p>

@@ -5980,6 +5980,31 @@ fn a_threat_label_you_set_makes_the_domain_a_threat() {
     assert!(!threat_list(&ai).contains(&"news-site.example".to_string()));
 }
 
+/// Binary Threat counts as a threat without being listed, so unticking it
+/// (a removal) withdraws its stored verdicts as unticking any label does,
+/// which is what the console warns before the save.
+#[test]
+fn unticking_binary_threat_withdraws_its_verdicts() {
+    let dir = TempDir::new().unwrap();
+    let ai = engine(&dir, settings(AiMode::Enforce));
+    threat_verdict(&ai, "odd-name.example", "binary-threat", 0.99);
+    threat_verdict(&ai, "phish.example", "phishing", 0.99);
+
+    let mut unticked = (*ai.settings.load_full()).clone();
+    unticked.auto_block_removals = vec!["binary-threat".to_string()];
+    ai.apply_settings(&unticked);
+    assert!(ai
+        .store
+        .verdict("odd-name.example", "threat")
+        .unwrap()
+        .is_none());
+    assert!(ai
+        .store
+        .verdict("phish.example", "threat")
+        .unwrap()
+        .is_some());
+}
+
 /// Labelling a detected threat as an ordinary category stops it blocking
 /// and takes it off the threat list; removing the label lets the AI decide
 /// again.
