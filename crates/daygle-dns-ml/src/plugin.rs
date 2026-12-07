@@ -233,6 +233,13 @@ fn match_policy<'a>(
         .then(|| suffix_match(name, categories, |c, _| c.expires_at > now))
         .flatten()
         .filter(|c| c.can_block)
+        // A label found on a parent never blocks an infrastructure name
+        // (`ocsp.` on a labelled CA domain); a label on the name itself has
+        // already been decided by `can_block`.
+        .filter(|_| {
+            categories.get(name).is_some_and(|c| c.expires_at > now)
+                || !crate::infrastructure::is_infrastructure(name)
+        })
         .map(|c| c.category.as_str())
         .filter(|category| {
             policy
@@ -626,6 +633,21 @@ mod tests {
         assert_eq!(report["category_matches"], 1);
         assert!(policy.observed_source(crate::authority::Source::Model));
         assert!(!policy.observed_source(crate::authority::Source::Page));
+    }
+
+    /// A label on a parent never blocks an infrastructure name under it,
+    /// while ordinary names under that parent stay blocked.
+    #[tokio::test]
+    async fn a_parent_label_does_not_block_an_infrastructure_name() {
+        let p = plugin_with(
+            AiMode::Enforce,
+            BlockSnapshot::new(),
+            category("someca.example", "ads"),
+        );
+        p.set_client_groups(groups_blocking(&["ads"], None));
+        assert!(p.evaluate(&ctx("ocsp.someca.example")).await.is_none());
+        assert!(p.evaluate(&ctx("crl3.someca.example")).await.is_none());
+        assert!(p.evaluate(&ctx("www.someca.example")).await.is_some());
     }
 
     #[tokio::test]

@@ -59,6 +59,13 @@ and verdict TTL.
   (default 0.6) and on labels you set by hand. Weaker labels are still
   recorded and shown (down to `ai.category_confidence_floor`, 0.2) but block
   nothing, so a 20% guess that a video server is "adult" cannot cut it off.
+  Internet infrastructure never blocks by the model's label, however
+  confident: certificate authorities (and any `ocsp`/`crl` host),
+  operating-system connectivity, time and update services, Google's
+  download servers (`gvt1.com`), location services, browser sync and
+  checkout fraud checks (`forter.com`). Their labels are still shown, and
+  a label you set by hand on one of them still blocks. Threat blocks are
+  unaffected.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.

@@ -51,6 +51,7 @@ pub mod evidence;
 pub mod fasttext_backend;
 pub mod fusion;
 pub mod heuristic;
+pub mod infrastructure;
 pub mod intel;
 pub mod learn;
 pub mod llm;
