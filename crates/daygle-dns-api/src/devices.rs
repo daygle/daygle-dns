@@ -57,17 +57,21 @@ pub fn name_key(address: &str, mac: &str) -> String {
 /// Every device seen in the last `period` or holding a DHCP lease, or
 /// named by hand, with its name. Busiest first.
 pub async fn devices(state: &AppState, period: Duration) -> Result<Vec<Device>, String> {
-    let store = state.catalog.store();
+    let store = state.catalog.store().clone();
     let since =
         chrono::Utc::now() - chrono::Duration::from_std(period).map_err(|e| e.to_string())?;
-    let recent = store
-        .recent_clients(&since.to_rfc3339(), RECENT_CLIENTS)
-        .map_err(|e| e.to_string())?;
-    let manual: HashMap<String, String> = store
-        .list_device_names()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
+    let (recent, manual) = crate::handlers::run_blocking(move || -> Result<_, String> {
+        let recent = store
+            .recent_clients(&since.to_rfc3339(), RECENT_CLIENTS)
+            .map_err(|e| e.to_string())?;
+        let manual: HashMap<String, String> = store
+            .list_device_names()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        Ok((recent, manual))
+    })
+    .await?;
     // Bound leases: address -> (MAC, host name).
     let leases: HashMap<IpAddr, (String, String)> = state
         .dhcp

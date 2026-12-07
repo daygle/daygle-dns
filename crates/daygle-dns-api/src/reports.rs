@@ -344,24 +344,32 @@ pub async fn run_reports(state: AppState, shutdown: CancellationToken) {
         if !settings.enabled {
             continue;
         }
-        let store = state.catalog.store();
-        let last_sent: i64 = store
-            .get_named_setting(LAST_SENT)
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        let now_unix = chrono::Utc::now().timestamp();
-        if !due(
-            &settings,
-            daygle_dns_core::schedule::now(),
-            now_unix,
-            last_sent,
-        ) {
+        let store = state.catalog.store().clone();
+        let frequency_settings = settings.clone();
+        let ready = crate::handlers::run_blocking(move || {
+            let last_sent = store
+                .get_named_setting(LAST_SENT)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let now_unix = chrono::Utc::now().timestamp();
+            if !due(
+                &frequency_settings,
+                daygle_dns_core::schedule::now(),
+                now_unix,
+                last_sent,
+            ) {
+                return false;
+            }
+            // Recorded first: a failing destination is retried next period,
+            // not every minute.
+            let _ = store.put_named_setting(LAST_SENT, &now_unix);
+            true
+        })
+        .await;
+        if !ready {
             continue;
         }
-        // Recorded first: a failing destination is retried next period,
-        // not every minute.
-        let _ = store.put_named_setting(LAST_SENT, &now_unix);
         match send(&state, &settings).await {
             Ok(()) => state.logs.info("reports", "scheduled report sent"),
             Err(e) => state.logs.warn(
