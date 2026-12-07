@@ -355,7 +355,7 @@ const VERDICT_COLUMNS: &str = concat!(
 
 /// Map a row selected with [`VERDICT_COLUMNS`].
 fn verdict_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerdictRow> {
-    Ok(VerdictRow {
+    let mut row = VerdictRow {
         domain: r.get(0)?,
         channel: r.get(1)?,
         category: r.get(2)?,
@@ -371,7 +371,18 @@ fn verdict_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerdictRow> {
         overridden: r.get(12)?,
         category_overridden: r.get(13)?,
         classification: r.get(14)?,
-    })
+    };
+    // A known service shows the label it blocks by (see
+    // `infrastructure::known_category`), unless the operator relabelled it.
+    if let Some(known) = crate::infrastructure::known_category(&row.domain) {
+        if row.channel == "content" && row.status == "classified" && !row.category_overridden {
+            row.category = known.to_string();
+        }
+        if row.classification.is_some() {
+            row.classification = Some(known.to_string());
+        }
+    }
+    Ok(row)
 }
 
 /// Drop page readings and page-rule decisions whose domain no longer has a

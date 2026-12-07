@@ -8,6 +8,10 @@
 //! client in the group. The names here keep their labels on screen but
 //! never trigger a category block. A label the operator sets by hand still
 //! blocks, and threat blocks are unaffected.
+//!
+//! Services the classifier misreads but a group may well want to block
+//! (Netflix, Minecraft) are not infrastructure: they carry their right
+//! label instead ([`known_category`]), and block by it.
 
 /// Registrable domains and host suffixes whose every name is
 /// infrastructure, matched on the name or any parent of it.
@@ -67,6 +71,81 @@ const SUFFIXES: &[&str] = &[
     "phonedeviceverification-pa.googleapis.com",
     // Payment fraud checks at online checkouts.
     "forter.com",
+    // More certificate authorities' status servers.
+    "geotrust.com",
+    "rapidssl.com",
+    // Payments at checkouts and in apps.
+    "braintreegateway.com",
+    "smp-paymentservices.apple.com",
+    // eSIM provisioning (GSMA discovery).
+    "ds.gsma.com",
+    // AWS WAF's bot challenge, which many sites load before their pages.
+    "awswaf.com",
+    // SafeSearch enforcement targets: blocking them breaks the enforcement.
+    "forcesafesearch.google.com",
+    "restrict.youtube.com",
+    "restrictmoderate.youtube.com",
+    "strict.bing.com",
+    "safe.duckduckgo.com",
+    // Chrome's own configuration service.
+    "clientservices.googleapis.com",
+    // Sign-in.
+    "accounts.firefox.com",
+    "auth.services.adobe.com",
+    "adobeid-na1.services.adobe.com",
+    "federatedid-na1.services.adobe.com",
+    // Browser security lists and settings.
+    "settings.services.mozilla.com",
+    "firefox-settings-attachments.cdn.mozilla.net",
+    "mitmdetection.services.mozilla.com",
+    // Device management and parental controls.
+    "manage.microsoft.com",
+    "family.microsoft.com",
+    // NAS, firewall and antivirus updates and remote access.
+    "synology.com",
+    "quickconnect.to",
+    "opnsense.org",
+    "crowdsec.net",
+    "clamav.net",
+];
+
+/// Services whose names the classifier reads wrongly, with the label they
+/// carry instead (Netflix's video servers read as "adult", Minecraft's
+/// sign-in as "ads"). Unlike infrastructure these still block: a group
+/// that blocks "gaming" blocks Minecraft, by its right label. An operator's
+/// relabel still wins. Matched like [`SUFFIXES`], the longest match first.
+const KNOWN_LABELS: &[(&str, &str)] = &[
+    // Netflix's video servers and image and script hosts.
+    ("nflxvideo.net", "streaming"),
+    ("nflxso.net", "streaming"),
+    ("nflximg.net", "streaming"),
+    ("nflxext.com", "streaming"),
+    ("indazn.com", "streaming"),
+    ("dailymotion.com", "streaming"),
+    // Games and their sign-in, chat and stores.
+    ("minecraft-services.net", "gaming"),
+    ("xboxlive.com", "gaming"),
+    ("xboxservices.com", "gaming"),
+    ("privatemessages.roblox.com", "gaming"),
+    // News.
+    ("ntp.msn.com", "news"),
+    // Content delivery and cloud hosting.
+    ("ampproject.org", "cdn"),
+    ("ctfassets.net", "cdn"),
+    ("resources.office.net", "cdn"),
+    ("msedge.net", "cdn"),
+    ("boltdns.net", "cdn"),
+    ("brightcove.net", "cdn"),
+    ("fontawesome.com", "cdn"),
+    ("trafficmanager.net", "cloud"),
+    ("firebasestorage.googleapis.com", "cloud"),
+    ("footprintdns.com", "internet-infrastructure"),
+    ("akadns.net", "internet-infrastructure"),
+    // Developer tools and package downloads.
+    ("rustup.rs", "developer"),
+    ("astral.sh", "developer"),
+    ("gradle.org", "developer"),
+    ("tfhub.dev", "developer"),
 ];
 
 /// First labels that name a certificate service on any authority's domain
@@ -86,17 +165,31 @@ pub fn is_infrastructure(domain: &str) -> bool {
     {
         return true;
     }
-    SUFFIXES.iter().any(|suffix| {
-        domain == *suffix
-            || domain
-                .strip_suffix(suffix)
-                .is_some_and(|head| head.ends_with('.'))
-    })
+    SUFFIXES.iter().any(|suffix| under(&domain, suffix))
+}
+
+/// Whether `domain` is `suffix` or a name under it.
+fn under(domain: &str, suffix: &str) -> bool {
+    domain == suffix
+        || domain
+            .strip_suffix(suffix)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// The label a known service carries in place of the classifier's (see
+/// [`KNOWN_LABELS`]), when `domain` is one.
+pub fn known_category(domain: &str) -> Option<&'static str> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    KNOWN_LABELS
+        .iter()
+        .filter(|(suffix, _)| under(&domain, suffix))
+        .max_by_key(|(suffix, _)| suffix.len())
+        .map(|(_, category)| *category)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_infrastructure;
+    use super::{is_infrastructure, known_category};
 
     #[test]
     fn infrastructure_names_and_their_subdomains_match() {
@@ -134,6 +227,57 @@ mod tests {
             "imgur.com",
         ] {
             assert!(!is_infrastructure(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn more_infrastructure_matches() {
+        for name in [
+            "lpa.ds.gsma.com",
+            "edge.sdk.awswaf.com",
+            "forcesafesearch.google.com",
+            "js.braintreegateway.com",
+            "account.synology.com",
+            "usc.quickconnect.to",
+            "rulesets.opnsense.org",
+            "database.clamav.net",
+            "api.accounts.firefox.com",
+            "firefox.settings.services.mozilla.com",
+            "agentsnprim.manage.microsoft.com",
+            "public.settings.family.microsoft.com",
+            "auth.services.adobe.com",
+            "status.rapidssl.com",
+        ] {
+            assert!(is_infrastructure(name), "{name}");
+        }
+        for name in ["sstats.adobe.com", "telemetry.mozilla.org", "microsoft.com"] {
+            assert!(!is_infrastructure(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn known_services_carry_their_own_label() {
+        for (name, label) in [
+            ("ipv4-c090-syd002-ix.1.oca.nflxvideo.net", "streaming"),
+            ("authorization.franchise.minecraft-services.net", "gaming"),
+            ("store.mktpl.minecraft-services.net", "gaming"),
+            ("chat.xboxlive.com", "gaming"),
+            ("ntp.msn.com", "news"),
+            ("NTP.MSN.COM.", "news"),
+            ("cdn.ampproject.org", "cdn"),
+            ("vscode-sync.trafficmanager.net", "cloud"),
+            ("sh.rustup.rs", "developer"),
+        ] {
+            assert_eq!(known_category(name), Some(label), "{name}");
+        }
+        for name in [
+            "browser.events.data.msn.com",
+            "msn.com",
+            "metrics.roblox.com",
+            "notnflxvideo.net",
+            "nflxvideo.net.example",
+        ] {
+            assert_eq!(known_category(name), None, "{name}");
         }
     }
 }

@@ -607,6 +607,13 @@ pub async fn bind_with(
     if let Some(ai) = &ai_engine {
         ai.set_rdap_bootstrap(&config.policy.rdap_bootstrap);
         ai.set_safe_browsing(safe_browsing.clone());
+        ai.set_configured_hosts({
+            let config = config_swap.clone();
+            Arc::new(move || {
+                let config = config.load();
+                (config.served_names(), config.outbound_urls())
+            })
+        });
         policy.add_plugin(ai.block_plugin());
         tokio::spawn({
             let ai = ai.clone();

@@ -853,6 +853,14 @@ impl AiEngine {
         self.domain_age.set_bootstrap(url);
     }
 
+    /// Never judge the server's own names, the operator's domain they sit
+    /// under, or the hosts it downloads blocklists and feeds from (see
+    /// [`scanner::ConfiguredHosts`]). Read from the live configuration at
+    /// each refresh. Set once, at startup.
+    pub fn set_configured_hosts(&self, hosts: scanner::ConfiguredHosts) {
+        self.scanner.set_configured_hosts(hosts);
+    }
+
     /// Confirm the AI's own findings with Google Safe Browsing: the server's
     /// one copy of the lists, which does nothing until
     /// `policy.safe_browsing_key` is set. Set once, at startup.

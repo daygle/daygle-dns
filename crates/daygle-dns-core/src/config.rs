@@ -2219,6 +2219,47 @@ fn builtin_network_list() -> &'static [NamedNetwork] {
 }
 
 impl DaygleConfig {
+    /// The names clients reach this server by: the encrypted listeners'
+    /// server names, the DDR name and the accounts domain. Empty ones are
+    /// left out.
+    pub fn served_names(&self) -> Vec<String> {
+        [
+            &self.dot.server_name,
+            &self.doh.server_name,
+            &self.doq.server_name,
+            &self.ddr.name,
+            &self.accounts.domain,
+        ]
+        .into_iter()
+        .map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+    }
+
+    /// The URLs this server downloads from or posts to on the operator's
+    /// behalf: blocklist sources, RPZ zone files, the feed mirror, the RDAP
+    /// bootstrap, Safe Browsing, PeeringDB, the alert webhook and the log
+    /// export. Empty ones are left out.
+    pub fn outbound_urls(&self) -> Vec<String> {
+        let policy = &self.policy;
+        policy
+            .blocklist_sources
+            .iter()
+            .map(|source| &source.url)
+            .chain(self.rpz.iter().map(|zone| &zone.url))
+            .chain([
+                &policy.feed_mirror,
+                &policy.rdap_bootstrap,
+                &policy.safe_browsing_url,
+                &policy.peeringdb_url,
+                &self.alerts.webhook_url,
+                &self.log_export.url,
+            ])
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .collect()
+    }
+
     /// The built-in networks followed by the configured ones.
     pub fn all_networks(&self) -> Vec<NamedNetwork> {
         let mut all = builtin_networks();
@@ -6440,6 +6481,25 @@ fn to_ascii_domain(entry: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn served_names_and_outbound_urls_skip_empty_settings() {
+        let mut config = DaygleConfig::default();
+        config.doh.server_name = " DNS.Lan.Example.NET. ".into();
+        config.dot.server_name = String::new();
+        config.doq.server_name = String::new();
+        config.ddr.name = String::new();
+        config.accounts.domain = String::new();
+        assert_eq!(config.served_names(), vec!["dns.lan.example.net"]);
+        config.policy.blocklist_sources = vec![BlocklistSourceConfig {
+            url: "https://big.oisd.nl/domainswild".into(),
+            ..Default::default()
+        }];
+        config.policy.feed_mirror = String::new();
+        let urls = config.outbound_urls();
+        assert!(urls.contains(&"https://big.oisd.nl/domainswild".to_string()));
+        assert!(urls.iter().all(|url| !url.is_empty()));
+    }
 
     #[test]
     fn query_names_are_normalized_like_group_rules() {
