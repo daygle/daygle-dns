@@ -149,8 +149,15 @@ impl PolicyPlugin for AiBlockPlugin {
 
         let blocks = self.snapshot.load();
         let categories = self.categories.load();
-        let (live_threat, live_category) =
-            match_policy(name, now, &policy, &blocks, &categories, is_exempt);
+        let (live_threat, live_category) = match_policy(
+            name,
+            now,
+            &settings,
+            &policy,
+            &blocks,
+            &categories,
+            is_exempt,
+        );
         // Resolve the same client and listener under the proposed default.
         // Explicit record-only groups and all group allow rules still apply.
         if let Some(shadow) = self
@@ -166,6 +173,7 @@ impl PolicyPlugin for AiBlockPlugin {
             let (threat, category) = match_policy(
                 name,
                 now,
+                &settings,
                 &proposed,
                 &shadow.blocks,
                 &shadow.categories,
@@ -213,6 +221,7 @@ impl PolicyPlugin for AiBlockPlugin {
 fn match_policy<'a>(
     name: &str,
     now: i64,
+    settings: &AiSettings,
     policy: &AiPolicy<'_>,
     blocks: &'a BlockSnapshot,
     categories: &'a CategorySnapshot,
@@ -233,11 +242,14 @@ fn match_policy<'a>(
         .then(|| suffix_match(name, categories, |c, _| c.expires_at > now))
         .flatten()
         .filter(|c| c.can_block)
-        // A label found on a parent never blocks an infrastructure name
-        // (`ocsp.` on a labelled CA domain); a label on the name itself has
-        // already been decided by `can_block`.
-        .filter(|_| {
-            categories.get(name).is_some_and(|c| c.expires_at > now)
+        // A content label found on a parent never blocks an infrastructure
+        // name (`ocsp.` on a labelled CA domain); a label on the name itself
+        // has already been decided by `can_block`. A threat label (a verdict
+        // on the threat channel's terms, or the operator's) still covers
+        // every name under it: `ocsp.bad.example` stays blocked.
+        .filter(|c| {
+            settings.is_auto_block_category(&c.category)
+                || categories.get(name).is_some_and(|c| c.expires_at > now)
                 || !crate::infrastructure::is_infrastructure(name)
         })
         .map(|c| c.category.as_str())
@@ -648,6 +660,19 @@ mod tests {
         assert!(p.evaluate(&ctx("ocsp.someca.example")).await.is_none());
         assert!(p.evaluate(&ctx("crl3.someca.example")).await.is_none());
         assert!(p.evaluate(&ctx("www.someca.example")).await.is_some());
+    }
+
+    /// A threat label on a parent still blocks an infrastructure-looking
+    /// name under it, as a group blocking "phishing" expects.
+    #[tokio::test]
+    async fn a_parent_threat_label_still_blocks_an_infrastructure_name() {
+        let p = plugin_with(
+            AiMode::Train,
+            BlockSnapshot::new(),
+            category("bad.example", "phishing"),
+        );
+        p.set_client_groups(groups_blocking(&["phishing"], None));
+        assert!(p.evaluate(&ctx("ocsp.bad.example")).await.is_some());
     }
 
     #[tokio::test]
