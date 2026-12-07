@@ -190,20 +190,18 @@ pub async fn audit(State(state): State<AppState>, req: Request, next: Next) -> R
     let (username, via) = identify(&state, &req);
     let client = client_of(&req);
     let response = next.run(req).await;
-    record(
-        &state,
-        AuditEntry {
-            id: 0,
-            ts: now(),
-            username,
-            via: via.to_string(),
-            client,
-            action: action_for(&method, &path),
-            method: method.to_string(),
-            path: full_path,
-            status: response.status().as_u16(),
-        },
-    );
+    let entry = AuditEntry {
+        id: 0,
+        ts: now(),
+        username,
+        via: via.to_string(),
+        client,
+        action: action_for(&method, &path),
+        method: method.to_string(),
+        path: full_path,
+        status: response.status().as_u16(),
+    };
+    crate::handlers::run_blocking(move || record(&state, entry)).await;
     response
 }
 
