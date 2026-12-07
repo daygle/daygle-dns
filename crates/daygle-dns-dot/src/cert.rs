@@ -264,7 +264,12 @@ pub fn crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
     }
     // Fall back: install ring explicitly. On a race with another thread that
     // already installed a provider, `install_default` returns it in the Err.
-    match rustls::crypto::ring::default_provider().install_default() {
+    // rustls 0.23.48 deprecates the ring provider for lacking post-quantum
+    // key exchange. Daygle builds with ring, so it stays until the build moves
+    // to aws-lc-rs; nothing about the handshake changes.
+    #[allow(deprecated)]
+    let ring = rustls::crypto::ring::default_provider();
+    match ring.install_default() {
         Ok(()) => rustls::crypto::CryptoProvider::get_default().cloned(),
         Err(installed) => Some(installed),
     }

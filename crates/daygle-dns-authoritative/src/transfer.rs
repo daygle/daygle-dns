@@ -126,6 +126,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> TransferStream for T {}
 fn xot_client_config(
     ca: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<rustls::ClientConfig> {
+    // rustls 0.23.48 deprecates the ring provider for lacking post-quantum
+    // key exchange. Daygle builds with ring, so it stays until the build moves
+    // to aws-lc-rs; nothing about the handshake changes.
+    #[allow(deprecated)]
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
