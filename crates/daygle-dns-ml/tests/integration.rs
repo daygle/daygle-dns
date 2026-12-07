@@ -3612,6 +3612,58 @@ fn weak_content_labels_do_not_reach_the_category_snapshot() {
     );
 }
 
+/// Infrastructure keeps the model's label but never blocks by it: a group
+/// blocking "ads" cut off certificate revocation lists the model called ads
+/// with 99% confidence. The operator's own label still blocks.
+#[test]
+fn infrastructure_labels_never_block() {
+    let dir = TempDir::new().unwrap();
+    let ai = engine(&dir, settings(AiMode::Train));
+    for (domain, category) in [
+        ("publication.certigna.fr", "ads"),
+        ("gvt1.com", "dating"),
+        ("ads.example", "ads"),
+    ] {
+        ai.store.observe(domain).unwrap();
+        ai.store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                category,
+                "info",
+                "classified",
+                0.99,
+                "fasttext",
+                "categorizer",
+                3600,
+            )
+            .unwrap();
+    }
+    ai.refresh_snapshot_now();
+
+    let categories = ai.category_snapshot().load();
+    let blocks = |domain: &str| categories.get(domain).map(|c| c.can_block);
+    assert_eq!(blocks("publication.certigna.fr"), Some(false));
+    assert_eq!(blocks("gvt1.com"), Some(false));
+    assert_eq!(blocks("ads.example"), Some(true));
+    assert_eq!(
+        categories.get("gvt1.com").map(|c| c.category.as_str()),
+        Some("dating"),
+        "the label is kept, so a parent's label cannot take over"
+    );
+    drop(categories);
+
+    ai.set_category_override("gvt1.com", "dating").unwrap();
+    assert_eq!(
+        ai.category_snapshot()
+            .load()
+            .get("gvt1.com")
+            .map(|c| c.can_block),
+        Some(true),
+        "the operator's own label stands"
+    );
+}
+
 /// An operator relabel wins over the model, survives re-classification and is
 /// what the console and category blocking see.
 #[test]

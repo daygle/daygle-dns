@@ -2496,16 +2496,20 @@ impl Scanner {
             if exempt(&domain, overrides) {
                 continue;
             }
+            // Infrastructure keeps the model's label on screen but never
+            // blocks by it (see `infrastructure`); a relabel still does.
+            let infrastructure = crate::infrastructure::is_infrastructure(&domain);
             let can_block = relabels.contains_key(&domain)
-                || !strict
-                || validation.as_deref().is_some_and(|state| {
-                    state.path == cfg.authority.category_validation_path
-                        && state.matches_floors(cfg)
-                        && Some(state.version.as_str()) == version.as_deref()
-                        && Some(row_version.as_str()) == version.as_deref()
-                        && Some(row_backend.as_str()) == backend.as_deref()
-                        && state.allows(&category, cfg)
-                });
+                || (!infrastructure
+                    && (!strict
+                        || validation.as_deref().is_some_and(|state| {
+                            state.path == cfg.authority.category_validation_path
+                                && state.matches_floors(cfg)
+                                && Some(state.version.as_str()) == version.as_deref()
+                                && Some(row_version.as_str()) == version.as_deref()
+                                && Some(row_backend.as_str()) == backend.as_deref()
+                                && state.allows(&category, cfg)
+                        })));
             let category = match relabels.get(&domain) {
                 Some(relabel) => relabel.clone(),
                 None if cfg.is_auto_block_category(&category) => continue,
