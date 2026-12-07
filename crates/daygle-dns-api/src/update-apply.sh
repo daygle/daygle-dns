@@ -28,8 +28,9 @@
 # that writes apply.bin, so it only proves the copy is intact - never that
 # the content is genuine. Root therefore trusts nothing it did not fetch
 # itself: kind=install runs an installer root downloads from the canonical
-# repository, and kind=models installs a bundle only when its checksum
-# matches the one published with that release (fetched by root). Any other
+# repository, and kind=models validates the release bundle before extracting
+# it. Enrolled hosts require a detached signature and a pinned key; legacy
+# hosts still use the HTTPS-only path. Any other
 # kind - including the retired binary-swap "release" kind - is refused.
 
 set -eu
@@ -296,6 +297,91 @@ file_sha() {
   (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null) | cut -d' ' -f1 | tr -d '[:space:]'
 }
 
+# The signing trust root is installed separately by the operator, next to
+# this root-owned helper. Either file enables fail-closed behavior, even if
+# its counterpart is accidentally deleted. Never read keys from staging.
+HELPER_DIR="$(dirname -- "$0")"
+RELEASE_PUBKEY="$HELPER_DIR/release-signing.pub"
+RELEASE_FLOOR="$HELPER_DIR/release-signing-required"
+SIGNED_RELEASE=0
+
+has_signing_policy() {
+  [ -e "$RELEASE_FLOOR" ] || [ -L "$RELEASE_FLOOR" ] ||
+    [ -e "$RELEASE_PUBKEY" ] || [ -L "$RELEASE_PUBKEY" ]
+}
+
+# This helper is a Linux systemd oneshot (root in production). Protect the
+# key, policy and their containing directory from non-owner writes.
+owner_controls() {
+  [ ! -L "$1" ] || return 1
+  actual="$(stat -c '%u %a' -- "$1")" || return 1
+  [ "${actual%% *}" = "$(id -u)" ] || return 1
+  case "${actual#* }" in
+    *[2367]?|*[2367]) return 1 ;;
+  esac
+}
+
+release_version() {
+  printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+}
+
+# Both operands are checked by release_version before arithmetic.
+version_at_least() {
+  awk -v candidate="$1" -v floor="$2" 'BEGIN {
+    split(candidate, c, "."); split(floor, f, ".");
+    for (i = 1; i <= 3; i++) {
+      if (c[i] + 0 > f[i] + 0) exit 0;
+      if (c[i] + 0 < f[i] + 0) exit 1;
+    }
+    exit 0;
+  }'
+}
+
+verify_signed_release() {
+  [ -f "$RELEASE_PUBKEY" ] && [ -f "$RELEASE_FLOOR" ] &&
+    owner_controls "$HELPER_DIR" && owner_controls "$RELEASE_PUBKEY" &&
+    owner_controls "$RELEASE_FLOOR" || return 1
+  release_version "$VERSION" || return 1
+  minimum="$(cat -- "$RELEASE_FLOOR")" || return 1
+  release_version "$minimum" && version_at_least "$VERSION" "$minimum" || return 1
+  # Reject replays older than the installed server as well as the configured
+  # floor. An administrator can still do an explicit manual rollback.
+  current="$("$EXE" --version 2>/dev/null | awk '$1 == "daygle-dns" && NF == 2 {print $2; exit}')" || return 1
+  release_version "$current" && version_at_least "$VERSION" "$current" || return 1
+
+  command -v openssl >/dev/null 2>&1 || return 1
+  manifest_url="$RELEASE_BASE_URL/v${VERSION}/daygle-dns-release-v1.txt"
+  # Make private, bounded downloads before parsing anything. A missing
+  # signature is an error, not permission to use the legacy update path.
+  (ulimit -f 8; root_fetch "$manifest_url" "$PRIV/release.txt") >>"$LOG" 2>&1 &&
+    (ulimit -f 8; root_fetch "$manifest_url.sig" "$PRIV/release.sig") >>"$LOG" 2>&1 || return 1
+  openssl dgst -sha256 -verify "$RELEASE_PUBKEY" -signature "$PRIV/release.sig" "$PRIV/release.txt" >>"$LOG" 2>&1 || return 1
+
+  fields="$(LC_ALL=C awk -v tag="v$VERSION" '
+    function hex(s, n) { return length(s) == n && s ~ /^[0-9a-f]+$/ }
+    NR == 1 && $0 == "DAYGLE-DNS-RELEASE-V1" { magic = 1; next }
+    NR == 2 && $0 == "tag " tag { matched = 1; next }
+    NR == 3 && NF == 2 && $1 == "commit" && hex($2, 40) { commit = $2; next }
+    NR == 4 && NF == 2 && $1 == "installer" && hex($2, 64) { installer = $2; next }
+    NR == 5 && NF == 2 && $1 == "models" && hex($2, 64) { models = $2; next }
+    NR == 6 && NF == 2 && $1 == "binary" && hex($2, 64) { binary = $2; next }
+    { bad = 1 }
+    END {
+      if (bad || NR != 6 || !magic || !matched || !commit || !installer || !models || !binary) exit 1;
+      print commit, installer, models;
+    }' "$PRIV/release.txt")" || return 1
+  read -r RELEASE_COMMIT SIGNED_INSTALLER_SHA SIGNED_MODELS_SHA <<EOF
+$fields
+EOF
+}
+
+reject_signed_release() {
+  log "signed release v${VERSION} failed verification: $1"
+  as_service rm -f -- "$REQ.processing"
+  fail "Signed release v${VERSION} rejected: $1. See apply.log."
+  exit 1
+}
+
 # Nothing pending: the marker's own rename/removal events can re-trigger this
 # unit; a run without a request is a clean no-op.
 if ! as_service test -f "$REQ"; then
@@ -430,6 +516,11 @@ if [ "$KIND" = "ollama" ]; then
   exit 1
 fi
 
+if has_signing_policy; then
+  SIGNED_RELEASE=1
+  verify_signed_release || reject_signed_release "check the signature, signing policy, version and OpenSSL installation"
+fi
+
 # ---- installer-run update ---------------------------------------------
 # The canonical installer script (install.sh) from the repository's main
 # branch - the same one-line install an operator would run by hand - run
@@ -450,7 +541,17 @@ if [ "$KIND" = "install" ]; then
   state applying "Running the full installer (this can take several minutes)..."
   log "running the canonical installer for v${VERSION}"
 
-  if root_fetch "$INSTALLER_URL" "$PRIV/install.sh" 2>>"$LOG" && [ -s "$PRIV/install.sh" ]; then
+  unset DAYGLE_DNS_SIGNED_TAG DAYGLE_DNS_SIGNED_COMMIT || true
+  if [ "$SIGNED_RELEASE" -eq 1 ]; then
+    if ! (ulimit -f 4096; root_fetch "$RELEASE_BASE_URL/v${VERSION}/install.sh" "$PRIV/install.sh") >>"$LOG" 2>&1 ||
+       [ "$(file_sha "$PRIV/install.sh")" != "$SIGNED_INSTALLER_SHA" ] ||
+       ! grep -qxF '# DAYGLE_DNS_SIGNED_SOURCE_V1' "$PRIV/install.sh"; then
+      reject_signed_release "the tagged installer is missing, does not match its signed hash, or cannot pin its source"
+    fi
+    DAYGLE_DNS_SIGNED_TAG="v${VERSION}"
+    DAYGLE_DNS_SIGNED_COMMIT="$RELEASE_COMMIT"
+    export DAYGLE_DNS_SIGNED_TAG DAYGLE_DNS_SIGNED_COMMIT
+  elif root_fetch "$INSTALLER_URL" "$PRIV/install.sh" 2>>"$LOG" && [ -s "$PRIV/install.sh" ]; then
     :
   elif command -v git >/dev/null 2>&1 \
        && git clone --depth 1 "$REPO_URL" "$PRIV/repo" >>"$LOG" 2>&1 \
@@ -667,10 +768,15 @@ if [ "$KIND" = "models" ]; then
   # fetched here by root (before root extracts anything from it).
   PUBLISHED="$PRIV/models.sha256"
   WANT_BUNDLE=""
-  if root_fetch "$RELEASE_BASE_URL/v${VERSION}/daygle-dns-models.tar.gz.sha256" "$PUBLISHED" 2>>"$LOG"; then
+  if [ "$SIGNED_RELEASE" -eq 1 ]; then
+    WANT_BUNDLE="$SIGNED_MODELS_SHA"
+  elif root_fetch "$RELEASE_BASE_URL/v${VERSION}/daygle-dns-models.tar.gz.sha256" "$PUBLISHED" 2>>"$LOG"; then
     WANT_BUNDLE="$(cut -d' ' -f1 "$PUBLISHED" 2>/dev/null | tr -d '[:space:]' | tr 'A-F' 'a-f')"
   fi
   if [ -z "$WANT_BUNDLE" ] || [ "$WANT_BUNDLE" != "$(printf '%s' "$ACTUAL" | tr 'A-F' 'a-f')" ]; then
+    if [ "$SIGNED_RELEASE" -eq 1 ]; then
+      reject_signed_release "the model bundle does not match its signed hash"
+    fi
     log "rejecting models bundle: it does not match the checksum published for v${VERSION}"
     as_service rm -f -- "$REQ.processing"
     fail "the staged AI models bundle does not match the checksum published with release v${VERSION} (or it could not be fetched) - refusing to install it."

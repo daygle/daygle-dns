@@ -155,6 +155,8 @@ jobs:
           crates/daygle-dns-api/src/update.sh
           crates/daygle-dns-api/src/update-apply.sh
           crates/daygle-dns-api/src/ollama-setup.sh
+          scripts/prepare-signed-release.sh
+          scripts/test-signed-release.sh
 
       - name: Parse the scripts as POSIX sh
         run: |
@@ -163,6 +165,9 @@ jobs:
             sh -n "$script"
             echo "sh -n $script: ok"
           done
+
+      - name: Verify signed release apply and rejection paths
+        run: sh scripts/test-signed-release.sh
 
   # Unit and integration tests (integration tests spin up real servers on
   # ephemeral ports - no network access or services required).

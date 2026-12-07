@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
 # DAYGLE_DNS_GUI_UPDATE_SAFE_V1
+# DAYGLE_DNS_SIGNED_SOURCE_V1
 # Daygle DNS - one-line installer.
 #
 # Usage:
@@ -647,13 +648,25 @@ fi
 # Build the latest stable release, not the tip of main: "update to the
 # latest release" must install exactly that release's code, and the version
 # the binary reports must name the code it runs.
-RELEASE_TAG="$(download_url "https://api.github.com/repos/daygle/daygle-dns/releases/latest" 2>/dev/null \
-    | sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1 || true)"
-if [ -z "$RELEASE_TAG" ]; then
-    RELEASE_TAG="$(download_url "https://github.com/daygle/daygle-dns/releases/latest" 2>/dev/null \
-        | sed -n 's#.*releases/tag/\([^"/?#]*\).*#\1#p' \
+SIGNED_TAG="${DAYGLE_DNS_SIGNED_TAG:-}"
+SIGNED_COMMIT="${DAYGLE_DNS_SIGNED_COMMIT:-}"
+if [ -n "$SIGNED_TAG$SIGNED_COMMIT" ]; then
+    if [ "${DAYGLE_DNS_GUI_UPDATE:-}" != "1" ] ||
+       ! printf '%s\n' "$SIGNED_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+       ! printf '%s\n' "$SIGNED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+        log "ERROR: Invalid signed update source handoff."
+        exit 1
+    fi
+    RELEASE_TAG="$SIGNED_TAG"
+else
+    RELEASE_TAG="$(download_url "https://api.github.com/repos/daygle/daygle-dns/releases/latest" 2>/dev/null \
+        | sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1 || true)"
+    if [ -z "$RELEASE_TAG" ]; then
+        RELEASE_TAG="$(download_url "https://github.com/daygle/daygle-dns/releases/latest" 2>/dev/null \
+            | sed -n 's#.*releases/tag/\([^"/?#]*\).*#\1#p' \
+            | head -n 1 || true)"
+    fi
 fi
 RELEASE_VERSION="${RELEASE_TAG#v}"
 if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
@@ -662,6 +675,10 @@ if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0
 fi
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$RELEASE_TAG" \
     https://github.com/daygle/daygle-dns.git "$SRC_DIR"
+if [ -n "$SIGNED_COMMIT" ] && [ "$(git -C "$SRC_DIR" rev-parse HEAD)" != "$SIGNED_COMMIT" ]; then
+    log "ERROR: The release tag does not match the signed commit. Refusing to build it."
+    exit 1
+fi
 cd "$SRC_DIR"
 
 # Cargo embeds the workspace package version into the binary, and a tag's
@@ -682,6 +699,22 @@ if ! awk -v version="$RELEASE_VERSION" '
     exit 1
 fi
 mv Cargo.toml.tmp Cargo.toml
+BUILD_LOCKED=""
+if [ -n "$SIGNED_COMMIT" ]; then
+    # Stamp only workspace versions, as the release workflow does. Do not
+    # let Cargo re-resolve versions from the authenticated source's lockfile.
+    if ! awk -v version="$RELEASE_VERSION" '
+        /^name = "daygle-dns(-[a-z0-9]+)?"$/ { workspace = 1; print; next }
+        workspace && /^version = "/ { print "version = \"" version "\""; count++; workspace = 0; next }
+        { workspace = 0; print }
+        END { if (!count) exit 1 }
+    ' Cargo.lock > Cargo.lock.tmp; then
+        log "ERROR: Could not stamp the signed release lockfile."
+        exit 1
+    fi
+    mv Cargo.lock.tmp Cargo.lock
+    BUILD_LOCKED=--locked
+fi
 # The MiniLM/ONNX AI verifier links a prebuilt ONNX Runtime compiled for
 # CPUs with AVX2. On older or low-power x86 CPUs without it (Atom, many
 # Celerons) the whole binary dies with "Illegal instruction" before it
@@ -706,8 +739,8 @@ built_version() {
     target/release/daygle-dns --version 2>/dev/null | awk '{print $2}'
 }
 log "Building Daygle DNS release $RELEASE_TAG (this may take a few minutes)..."
-# shellcheck disable=SC2086 # BUILD_FEATURES is empty or one flag
-cargo build --release -p daygle-dns $BUILD_FEATURES
+# shellcheck disable=SC2086 # BUILD_LOCKED and BUILD_FEATURES are empty or one flag each
+cargo build $BUILD_LOCKED --release -p daygle-dns $BUILD_FEATURES
 BUILT_VERSION="$(built_version)"
 # Safety net for a CPU the check above missed: a build with the verifier
 # that will not run here is rebuilt without it.
@@ -716,7 +749,7 @@ if [ "$BUILT_VERSION" != "$RELEASE_VERSION" ] && [ -z "$BUILD_FEATURES" ] \
     log "The built binary does not run on this CPU: rebuilding without the ONNX AI verifier..."
     BUILD_FEATURES="--no-default-features"
     # shellcheck disable=SC2086
-    cargo build --release -p daygle-dns $BUILD_FEATURES
+    cargo build $BUILD_LOCKED --release -p daygle-dns $BUILD_FEATURES
     BUILT_VERSION="$(built_version)"
 fi
 if [ "$BUILT_VERSION" != "$RELEASE_VERSION" ]; then

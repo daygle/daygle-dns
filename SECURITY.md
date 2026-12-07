@@ -121,16 +121,11 @@ the channel above.
 
 ### Open work
 
-- **Updates are authenticated by HTTPS only.** The self-updater
-  (`crates/daygle-dns-api/src/update.rs`, `update-apply.sh`) verifies staged
-  artifacts against a release manifest fetched from GitHub, and the
-  privileged script re-fetches the canonical `install.sh` and models
-  checksum itself, so a compromised service account cannot get root to run
-  arbitrary code on its own. Releases carry no detached signature, however,
-  so a compromised repository or release, or a CA-level MITM of `github.com`
-  / `raw.githubusercontent.com`, becomes root code execution on every host
-  that applies an update. Fixing this needs release-signing and key-rotation
-  infrastructure.
+- **Update signing requires enrollment.** Hosts that install a separately
+  verified public key and signing policy verify the installer and model bundle
+  against a signed release manifest before privileged work. Without enrollment,
+  the updater still uses HTTPS only. See [release signing](docs/RELEASE-SIGNING.md)
+  for signing and the first trusted bootstrap.
 - **Most console handlers still call SQLite on async workers.** Of the 153
   async handlers in `crates/daygle-dns-api/src/handlers.rs`, 60 still call
   the store directly on the async worker; the rest either move that work to
