@@ -78,6 +78,8 @@ fn client_tls(trusted_cert: Option<&Path>, alpn: &[u8]) -> rustls::ClientConfig 
             roots.add(cert.expect("parse cert")).expect("add root");
         }
     }
+    // The server under test builds with ring (deprecated in rustls 0.23.48).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
