@@ -72,9 +72,8 @@ impl Drop for Inner {
 /// Persistent per-query logger with daily file rotation.
 pub struct QueryLogger {
     inner: Mutex<Inner>,
-    /// Directory and retention are immutable for the lifetime of the logger
-    /// (set at construction), so we keep them outside the mutex. This lets the
-    /// slow path - directory create, sweep - happen without blocking writers.
+    /// Immutable directory and retention settings; the retention sweep does
+    /// not need the writer lock.
     dir: PathBuf,
     retention_days: u32,
 }
@@ -96,73 +95,44 @@ impl QueryLogger {
     /// Append one query. Never panics; on I/O failure the logger disables
     /// itself after a single warning.
     pub fn log(&self, entry: &QueryLogEntry) {
-        // Decide whether we need a new file BEFORE taking the mutex so we can
-        // run the slow directory-creation / sweep outside the lock.
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let needs_rotation = {
-            let inner = self.inner.lock();
-            inner.disabled
-                || inner
-                    .writer
-                    .as_ref()
-                    .map(|(d, _)| d != &today)
-                    .unwrap_or(true)
-        };
-        if !needs_rotation {
-            // Fast path: writer is ready and still on today's file.
+        let rotated = {
             let mut inner = self.inner.lock();
             if inner.disabled {
                 return;
             }
-            let Some((_, writer)) = inner.writer.as_mut() else {
-                return;
-            };
-            if let Err(e) = write_line(writer, entry) {
-                warn!(error = %e, "query log write failed; persistent query logging disabled");
-                inner.writer = None;
-                inner.disabled = true;
+            let today = Utc::now().format("%Y-%m-%d").to_string();
+            let rotated = inner.writer.as_ref().is_none_or(|(day, _)| day != &today);
+            if rotated {
+                // Serialize the one daily open with the writers so concurrent
+                // requests cannot reopen the same file or repeat the sweep.
+                match open_log_file(&self.dir, &today) {
+                    Ok(file) => inner.writer = Some((today.clone(), BufWriter::new(file))),
+                    Err(e) => {
+                        warn!(
+                            dir = %self.dir.display(),
+                            error = %e,
+                            "query log open failed; persistent query logging disabled"
+                        );
+                        inner.writer = None;
+                        inner.disabled = true;
+                        return;
+                    }
+                }
+                info!(dir = %self.dir.display(), file = %today, "query log opened");
             }
-            return;
-        }
-
-        // Slow path: open today's file (may create the directory and sweep
-        // old ones). Run all blocking syscalls OUTSIDE the mutex.
-        if let Err(e) = std::fs::create_dir_all(&self.dir) {
-            warn!(error = %e, "query log dir create failed; persistent query logging disabled");
-            self.inner.lock().disabled = true;
-            return;
-        }
-        let file = match open_log_file(&self.dir, &today) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!(
-                    dir = %self.dir.display(),
-                    error = %e,
-                    "query log open failed; persistent query logging disabled"
-                );
-                self.inner.lock().disabled = true;
-                return;
+            if let Some((_, writer)) = inner.writer.as_mut() {
+                if let Err(e) = write_line(writer, entry) {
+                    warn!(error = %e, "query log write failed; persistent query logging disabled");
+                    inner.writer = None;
+                    inner.disabled = true;
+                }
             }
+            rotated
         };
-        sweep_old_logs(&self.dir, self.retention_days);
 
-        let mut inner = self.inner.lock();
-        if inner.disabled {
-            return;
-        }
-        if let Some((_, w)) = inner.writer.as_mut() {
-            let _ = w.flush();
-        }
-        inner.writer = Some((today.clone(), BufWriter::new(file)));
-        info!(dir = %self.dir.display(), file = %today, "query log opened");
-
-        let Some((_, writer)) = inner.writer.as_mut() else {
-            return;
-        };
-        if let Err(e) = write_line(writer, entry) {
-            warn!(error = %e, "query log write failed; persistent query logging disabled");
-            inner.writer = None;
-            inner.disabled = true;
+        // Deleting old files can be slow and does not need the writer lock.
+        if rotated {
+            sweep_old_logs(&self.dir, self.retention_days);
         }
     }
 
@@ -193,8 +163,7 @@ fn write_line(w: &mut BufWriter<File>, entry: &QueryLogEntry) -> std::io::Result
     }
     line.push(b'\n');
     w.write_all(&line)?;
-    // Flush eagerly: a crash must not lose the log tail (queries are low-rate
-    // compared to disk throughput, and BufWriter already coalesces bursts).
+    // Flush each entry to the OS so it does not sit in the in-process buffer.
     w.flush()
 }
 
@@ -278,6 +247,23 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         assert_eq!(first["qname"], "a.example");
         assert_eq!(first["outcome"], "recursive");
+    }
+
+    #[test]
+    fn disabled_logger_does_not_reopen_or_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("log");
+        std::fs::write(&dir, "").unwrap();
+        let logger = QueryLogger::new(&dir, 1);
+        logger.log(&entry("cannot-write.example"));
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let old = dir.join("queries-2000-01-01.log");
+        std::fs::write(&old, "").unwrap();
+        logger.log(&entry("still-disabled.example"));
+        assert!(old.exists(), "a disabled logger must not run retention");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]

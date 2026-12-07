@@ -100,16 +100,18 @@ impl DnstapSender {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Queue one event, encoding it with the settings in force now.
-    fn emit(&self, event: Event) {
+    /// Reserve a slot before copying DNS bytes or encoding a frame.
+    fn emit(&self, event: impl FnOnce() -> Event) {
         let config = self.config.load();
         let settings = &config.dnstap;
         if !settings.enabled {
             return;
         }
-        let frame = encode(settings, &event);
-        if self.tx.try_send(frame).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        match self.tx.try_reserve() {
+            Ok(permit) => permit.send(encode(settings, &event())),
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -167,7 +169,7 @@ impl<R> DnstapResponder<R> {
             questions,
             question_count: request.queries.len(),
         };
-        responder.sender.emit(Event {
+        responder.sender.emit(|| Event {
             msg_type: CLIENT_QUERY,
             client,
             server: None,
@@ -210,17 +212,15 @@ impl<R: ResponseHandler> ResponseHandler for DnstapResponder<R> {
                 return self.inner.send_response(servfail).await;
             }
         }
-        if self.sender.enabled() {
-            self.sender.emit(Event {
-                msg_type: CLIENT_RESPONSE,
-                client: self.client,
-                server: None,
-                transport: self.transport,
-                query_time: self.query_time,
-                response_time: Some(SystemTime::now()),
-                message: bytes.clone(),
-            });
-        }
+        self.sender.emit(|| Event {
+            msg_type: CLIENT_RESPONSE,
+            client: self.client,
+            server: None,
+            transport: self.transport,
+            query_time: self.query_time,
+            response_time: Some(SystemTime::now()),
+            message: bytes.clone(),
+        });
         // Re-read what was just encoded and hand an equivalent response on:
         // the frame above is the one that goes to the collector, and the
         // rebuilt one is what the client receives.
@@ -715,6 +715,26 @@ mod tests {
                 .then(|| UNIX_EPOCH + Duration::new(1_700_000_000, 456_000_000)),
             message: wire_query(),
         }
+    }
+
+    #[test]
+    fn a_full_queue_counts_the_drop_without_constructing_the_event() {
+        let config = Arc::new(ArcSwap::from_pointee(DaygleConfig {
+            dnstap: settings(),
+            ..Default::default()
+        }));
+        let (tx, mut rx) = mpsc::channel(1);
+        let sender = DnstapSender {
+            tx,
+            config,
+            dropped: AtomicU64::new(0),
+        };
+        let expected = encode(&settings(), &event(CLIENT_QUERY));
+        sender.emit(|| event(CLIENT_QUERY));
+        sender.emit(|| panic!("a full queue must not construct an event"));
+        assert_eq!(sender.dropped(), 1);
+        assert_eq!(rx.try_recv().unwrap(), expected);
+        assert!(rx.try_recv().is_err());
     }
 
     /// Read a varint from `bytes` at `*at`.

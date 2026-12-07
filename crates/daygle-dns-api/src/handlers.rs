@@ -13,7 +13,7 @@ use chrono::Datelike;
 use daygle_dns_authoritative::model::{
     MoveDirection, RecordInput, SplitHorizonEntryInput, SplitHorizonNetworkInput, ZoneInput,
 };
-use daygle_dns_authoritative::store::MoveResult;
+use daygle_dns_authoritative::store::{MoveResult, ZoneStore};
 use daygle_dns_core::VERSION;
 use serde::{Deserialize, Serialize};
 
@@ -4487,6 +4487,10 @@ struct ZoneView {
 }
 
 pub async fn list_zones(State(state): State<AppState>) -> Response {
+    run_blocking(move || list_zones_response(&state)).await
+}
+
+fn list_zones_response(state: &AppState) -> Response {
     let zones = match state.catalog.store().list_zones() {
         Ok(z) => z,
         Err(e) => return map_err(e),
@@ -5055,7 +5059,7 @@ pub async fn update_zone_soa(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "zone not found"),
         Err(e) => return map_err(e),
     };
-    if let Some(response) = reject_secondary_mutation(&state, &id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
         return response;
     }
 
@@ -5142,19 +5146,21 @@ pub async fn update_zone_soa(
 }
 
 pub async fn list_records(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.catalog.store().list_records(&id) {
+    run_blocking(move || match state.catalog.store().list_records(&id) {
         Ok(records) => Json(records).into_response(),
         Err(e) => map_err(e),
-    }
+    })
+    .await
 }
 
-fn reject_secondary_mutation(state: &AppState, zone_id: &str) -> Option<Response> {
-    match state.catalog.store().list_secondary() {
-        Ok(items) if items.iter().any(|item| item.zone_id == zone_id) => Some(error_response(
+fn reject_secondary_mutation(store: &ZoneStore, zone_id: &str) -> Option<Response> {
+    match store.is_secondary_zone(zone_id) {
+        Ok(true) => Some(error_response(
             StatusCode::CONFLICT,
             "secondary zones are read-only",
         )),
-        _ => None,
+        Ok(false) => None,
+        Err(err) => Some(map_err(err)),
     }
 }
 
@@ -5187,7 +5193,7 @@ pub async fn upsert_record(
     Query(options): Query<crate::reverse::ReverseOptions>,
     Json(input): Json<RecordInput>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
         return response;
     }
     match state.catalog.store().upsert_record(&id, &input) {
@@ -5205,7 +5211,7 @@ pub async fn replace_record(
     Query(options): Query<crate::reverse::ReverseOptions>,
     Json(input): Json<RecordInput>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     let before = state.catalog.store().get_record(&rid).ok().flatten();
@@ -5223,7 +5229,7 @@ pub async fn delete_record(
     Path((zone_id, rid)): Path<(String, String)>,
     Query(options): Query<crate::reverse::ReverseOptions>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     // The route's zone id must own the record: `ZoneStore::delete_record`
@@ -5276,7 +5282,7 @@ pub async fn set_record_disabled(
     Query(options): Query<crate::reverse::ReverseOptions>,
     axum::Json(input): axum::Json<RecordDisabledInput>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     // Scoped to the route's zone for the same reason as `delete_record`:
@@ -5349,7 +5355,7 @@ pub async fn set_health_check(
     Path((zone_id, rid)): Path<(String, String)>,
     axum::Json(input): axum::Json<HealthCheckInput>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     let record = match state.catalog.store().get_record(&rid) {
@@ -5390,7 +5396,7 @@ pub async fn delete_health_check(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     match state.catalog.store().get_record(&rid) {
@@ -5423,10 +5429,11 @@ pub struct RecordWeightInput {
 /// `GET /api/record-weights` - the load-balancing weight of every weighted
 /// record, by record id.
 pub async fn list_record_weights(State(state): State<AppState>) -> Response {
-    match state.catalog.store().list_record_weights() {
+    run_blocking(move || match state.catalog.store().list_record_weights() {
         Ok(weights) => Json(weights).into_response(),
         Err(e) => map_err(e),
-    }
+    })
+    .await
 }
 
 /// `PUT /api/zones/{id}/records/{rid}/weight` - set the load-balancing
@@ -5436,7 +5443,7 @@ pub async fn set_record_weight(
     Path((zone_id, rid)): Path<(String, String)>,
     axum::Json(input): axum::Json<RecordWeightInput>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &zone_id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
         return response;
     }
     let record = match state.catalog.store().get_record(&rid) {
@@ -5467,10 +5474,11 @@ pub struct ZoneAliasesInput {
 
 /// `GET /api/zone-aliases` - every zone alias.
 pub async fn list_zone_aliases(State(state): State<AppState>) -> Response {
-    match state.catalog.store().list_zone_aliases() {
+    run_blocking(move || match state.catalog.store().list_zone_aliases() {
         Ok(aliases) => Json(aliases).into_response(),
         Err(e) => map_err(e),
-    }
+    })
+    .await
 }
 
 /// `PUT /api/zones/{id}/aliases` - replace the names the zone is also
@@ -6433,7 +6441,7 @@ pub async fn sign_zone(
     Path(id): Path<String>,
     body: Option<Json<SignZoneBody>>,
 ) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
         return response;
     }
     let nsec3 = body.and_then(|Json(b)| b.nsec3);
@@ -6444,7 +6452,7 @@ pub async fn sign_zone(
 }
 
 pub async fn unsign_zone(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(response) = reject_secondary_mutation(&state, &id) {
+    if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
         return response;
     }
     match state.catalog.unsign_zone(&id) {
@@ -10458,5 +10466,25 @@ mod settings_persistence_tests {
             overlay_keys, listed,
             "RuntimeSettings::capture does not capture every settings section"
         );
+    }
+}
+
+#[cfg(test)]
+mod secondary_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn database_error_does_not_permit_zone_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zones.sqlite");
+        let store = ZoneStore::open(path.to_str().unwrap()).unwrap();
+        assert!(reject_secondary_mutation(&store, "example").is_none());
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute("DROP TABLE secondary_zones", [])
+            .unwrap();
+        let response = reject_secondary_mutation(&store, "example").unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
