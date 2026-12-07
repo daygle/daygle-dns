@@ -1375,11 +1375,20 @@ impl AiEngine {
         // editing the list does.
         let old_labels = old.threat_labels();
         let new_labels = new.threat_labels();
-        let removed: Vec<String> = old_labels
+        let mut removed: Vec<String> = old_labels
             .iter()
             .filter(|label| !new.is_auto_block_category(label))
             .cloned()
             .collect();
+        // `binary-threat` counts as a threat without being listed, until it
+        // is unticked; unticking it withdraws its verdicts like any label.
+        let binary = backend::BINARY_THREAT_LABEL;
+        if old.label_role(binary) != daygle_dns_core::config::LabelRole::Suppressed
+            && new.label_role(binary) == daygle_dns_core::config::LabelRole::Suppressed
+            && !removed.iter().any(|label| label == binary)
+        {
+            removed.push(binary.to_string());
+        }
         if !removed.is_empty() {
             match self.store.delete_threats_for_labels(&removed) {
                 Ok(deleted) if deleted > 0 => tracing::info!(
