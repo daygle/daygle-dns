@@ -1714,6 +1714,9 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // own usage.
         "threat_feeds": settings.threat_feeds,
         "threat_feed_status": ai.intel_status(),
+        // Hosts the AI never judges: this server's own names and the domain
+        // they sit under, and the hosts its lists, feeds and lookups come from.
+        "never_judged": ai.scanner.own_hosts_sorted(),
         "network_evidence": settings.network_evidence,
         "domain_age": settings.domain_age,
         "llm_enabled": settings.llm_enabled,

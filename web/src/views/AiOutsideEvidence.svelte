@@ -185,6 +185,23 @@
         </tbody>
       </table>
     {/if}
+    {#if status.never_judged?.length}
+      <details class="how" style="margin: 10px 0 0">
+        <summary class="muted">Never Judged ({fmt(status.never_judged.length)})</summary>
+        <p class="muted help" style="margin: 6px 0">
+          The AI never labels or blocks these, or any name under them: this
+          server's own names and your domain they sit under, and the sites its
+          blocklists, threat feeds and lookups come from. They follow your
+          listener, DDR, account and blocklist settings. Use Exempt on a
+          domain to add one of your own.
+        </p>
+        <ul class="never-judged">
+          {#each status.never_judged as host (host)}
+            <li>{host}</li>
+          {/each}
+        </ul>
+      </details>
+    {/if}
     {#if isAdmin}
       <div class="row" style="margin-top: 10px; gap: 10px; align-items: center; flex-wrap: wrap">
         <button class="secondary" onclick={updateFeeds} disabled={feedsBusy || !status.threat_feeds}>
@@ -204,4 +221,11 @@
   .how-list { margin: 6px 0 0; padding-left: 18px; font-size: 0.85rem; line-height: 1.45; }
   .how-list li { margin: 3px 0; }
   .how-list ul { margin: 3px 0 0; padding-left: 18px; }
+  .never-judged {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 0.85rem;
+    columns: 2 220px;
+    overflow-wrap: anywhere;
+  }
 </style>

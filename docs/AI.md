@@ -73,11 +73,14 @@ and verdict TTL.
   is shown and blocks like your own: Netflix's video servers are
   "streaming", Minecraft and Xbox are "gaming", and a few CDN, cloud and
   developer hosts are labelled as such. A group blocking "gaming" still
-  blocks Minecraft; your own relabel still wins.
+  blocks Minecraft; your own relabel still wins. Retraining learns these
+  labels too, so the model stops misreading those names itself, and it never
+  trains on its own content label for an infrastructure name.
   The AI never judges this server's own names (the DoT, DoH and DoQ server
   names, the DDR name and the accounts domain) or the domain they sit
   under (`dns.lan.example.net` covers all of `example.net`), nor the hosts
   its blocklist sources, RPZ zones and threat feeds are downloaded from.
+  **AI → Outside Evidence → Never Judged** lists them.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.

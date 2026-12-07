@@ -4826,6 +4826,57 @@ fn without_a_model_the_rules_anchor_self_training() {
     assert_eq!(dataset.stats.unconfirmed, 1);
 }
 
+/// A known service trains its right label with no anchor needed, and a
+/// content guess on infrastructure never trains.
+#[test]
+fn known_services_train_their_right_label_and_infrastructure_guesses_do_not() {
+    let dir = TempDir::new().unwrap();
+    let store = tmp_store(&dir);
+    let verdict = |domain: &str, label: &str| {
+        store.observe(domain).unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                label,
+                "info",
+                "classified",
+                0.95,
+                "fasttext",
+                "ev",
+                3600,
+            )
+            .unwrap();
+    };
+    verdict("ipv4-c090-syd002-ix.1.oca.nflxvideo.net", "adult");
+    verdict("publication.certigna.fr", "ads");
+
+    let cfg = settings(AiMode::Train);
+    let dataset = daygle_dns_ml::learn::collect_dataset_with(
+        &store,
+        &cfg,
+        &daygle_dns_ml::learn::Sources {
+            anchor: Some(daygle_dns_ml::learn::Anchor::Rules),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trained = |domain: &str| {
+        dataset
+            .pairs
+            .iter()
+            .filter(|(_, d)| d == domain)
+            .map(|(l, _)| l.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        trained("ipv4-c090-syd002-ix.1.oca.nflxvideo.net"),
+        vec!["streaming".to_string()]
+    );
+    assert!(trained("publication.certigna.fr").is_empty());
+    assert_eq!(dataset.stats.unconfirmed, 1);
+}
+
 /// Anchored self-training: a verdict of the scanner's own trains only when
 /// the reference model or the page behind the domain agrees with it.
 #[test]

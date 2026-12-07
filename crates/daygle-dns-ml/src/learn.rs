@@ -600,6 +600,21 @@ pub fn collect_dataset_with(
         {
             continue;
         }
+        // A known service trains its right label (see
+        // `infrastructure::known_category`): the model learns what the
+        // console shows, instead of the misreading the label replaces.
+        // Infrastructure has no right label to learn, so a content label on
+        // it never trains: the model's guess there blocks nothing, and
+        // trained back in it would only grow surer.
+        let known_label = crate::infrastructure::known_category(&domain);
+        if known_label.is_none()
+            && crate::infrastructure::is_infrastructure(&domain)
+            && !is_threat_label(settings, &label)
+        {
+            stats.unconfirmed += 1;
+            continue;
+        }
+        let label = known_label.map_or(label, str::to_string);
         // Anchored self-training: the scanner's own label trains only when
         // something independent of it agrees - the fixed reference model or
         // what the page itself says. A label nothing else backs stays out,
@@ -611,7 +626,7 @@ pub fn collect_dataset_with(
         // back in, a 30% threat guess on an ordinary service (an analytics
         // host, a certificate authority) came back as 99.9%. A threat trains
         // only when the page, the verifier or a threat feed backs it.
-        if let Some(anchor) = sources.anchor {
+        if let Some(anchor) = sources.anchor.as_ref().filter(|_| known_label.is_none()) {
             let anchored = anchor.label(&domain);
             let paged = sources.confirmations.and_then(|pages| pages.get(&domain));
             let listed = sources.intel.and_then(|index| index.label_for(&domain));
