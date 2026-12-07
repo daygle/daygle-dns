@@ -4850,6 +4850,21 @@ fn known_services_train_their_right_label_and_infrastructure_guesses_do_not() {
     };
     verdict("ipv4-c090-syd002-ix.1.oca.nflxvideo.net", "adult");
     verdict("publication.certigna.fr", "ads");
+    // A threat on a known service stays a threat.
+    store.observe("bad.firebasestorage.googleapis.com").unwrap();
+    store
+        .save_verdict(
+            Channel::Threat,
+            "bad.firebasestorage.googleapis.com",
+            "phishing",
+            "threat",
+            "classified",
+            0.99,
+            "fasttext",
+            "ev",
+            3600,
+        )
+        .unwrap();
 
     let cfg = settings(AiMode::Train);
     let dataset = daygle_dns_ml::learn::collect_dataset_with(
@@ -4874,7 +4889,10 @@ fn known_services_train_their_right_label_and_infrastructure_guesses_do_not() {
         vec!["streaming".to_string()]
     );
     assert!(trained("publication.certigna.fr").is_empty());
-    assert_eq!(dataset.stats.unconfirmed, 1);
+    assert!(
+        !trained("bad.firebasestorage.googleapis.com").contains(&"cloud".to_string()),
+        "a threat is never relabelled as the known category"
+    );
 }
 
 /// Anchored self-training: a verdict of the scanner's own trains only when

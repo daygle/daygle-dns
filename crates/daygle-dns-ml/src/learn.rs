@@ -606,10 +606,15 @@ pub fn collect_dataset_with(
         // Infrastructure has no right label to learn, so a content label on
         // it never trains: the model's guess there blocks nothing, and
         // trained back in it would only grow surer.
-        let known_label = crate::infrastructure::known_category(&domain);
+        // Only a content label is replaced: a threat label on a known
+        // service stays a threat, and trains or validates as one.
+        let threat_label = is_threat_label(settings, &label);
+        let known_label = (channel == "content" && !threat_label)
+            .then(|| crate::infrastructure::known_category(&domain))
+            .flatten();
         if known_label.is_none()
             && crate::infrastructure::is_infrastructure(&domain)
-            && !is_threat_label(settings, &label)
+            && !threat_label
         {
             stats.unconfirmed += 1;
             continue;
