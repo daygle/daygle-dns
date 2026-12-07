@@ -42,12 +42,7 @@ pub fn write_snapshot(path: &Path, entries: &[PersistedEntry]) -> io::Result<usi
     for entry in entries {
         encode_entry(&mut buf, entry);
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &buf)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    daygle_dns_core::atomic_file::replace(path, &buf)?;
     Ok(entries.len())
 }
 
@@ -335,7 +330,7 @@ mod tests {
 
     #[test]
     fn snapshot_round_trips() {
-        let dir = tempdir();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resolver-cache.bin");
         let entries = vec![entry_a(), entry_failure()];
         let written = write_snapshot(&path, &entries).unwrap();
@@ -358,7 +353,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_empty() {
-        let dir = tempdir();
+        let dir = tempfile::tempdir().unwrap();
         assert!(read_snapshot(&dir.path().join("nope.bin"))
             .unwrap()
             .is_empty());
@@ -366,7 +361,7 @@ mod tests {
 
     #[test]
     fn truncated_file_is_rejected() {
-        let dir = tempdir();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resolver-cache.bin");
         let entries = vec![entry_a(), entry_failure()];
         write_snapshot(&path, &entries).unwrap();
@@ -388,7 +383,7 @@ mod tests {
 
     #[test]
     fn garbage_is_rejected() {
-        let dir = tempdir();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resolver-cache.bin");
         std::fs::write(&path, b"a handful of bytes").unwrap();
         assert!(read_snapshot(&path).is_err());
@@ -420,43 +415,5 @@ mod tests {
         far.valid_through_secs += 90 * 24 * 60 * 60;
         assert_eq!(assistant.import_persisted(vec![far]), 0);
         assert!(assistant.tracked_names() >= 3);
-    }
-
-    fn tempdir() -> tempfile_stub::Dir {
-        tempfile_stub::Dir::new()
-    }
-
-    /// Minimal scratch directory for these tests (no external dependency):
-    /// unique dirs under the system temp path.
-    mod tempfile_stub {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        pub struct Dir {
-            path: PathBuf,
-        }
-
-        impl Dir {
-            pub fn new() -> Self {
-                static SEQ: AtomicU64 = AtomicU64::new(0);
-                let path = std::env::temp_dir().join(format!(
-                    "daygle-cache-persist-{}-{}",
-                    std::process::id(),
-                    SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                std::fs::create_dir_all(&path).unwrap();
-                Self { path }
-            }
-
-            pub fn path(&self) -> &Path {
-                &self.path
-            }
-        }
-
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.path);
-            }
-        }
     }
 }

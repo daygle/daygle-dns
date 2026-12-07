@@ -3,10 +3,10 @@
 //! Shared foundation for Daygle DNS: the global configuration model, the error
 //! type used across all crates, runtime metrics and the in-memory log store.
 //!
-//! Nothing in this crate performs I/O on its own; it is a set of pure data
-//! structures plus small runtime helpers that the server crates share.
+//! Includes the storage and file I/O helpers shared by the server crates.
 
 pub mod alerts;
+pub mod atomic_file;
 pub mod auth;
 pub mod block_log;
 pub mod blocking;

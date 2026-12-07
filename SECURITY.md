@@ -131,16 +131,13 @@ the channel above.
   / `raw.githubusercontent.com`, becomes root code execution on every host
   that applies an update. Fixing this needs release-signing and key-rotation
   infrastructure.
-- **Most console handlers still call SQLite on async workers.** Of the 153
-  async handlers in `crates/daygle-dns-api/src/handlers.rs`, 60 still call
-  the store directly on the async worker; the rest either move that work to
-  a blocking thread (`run_blocking`/`spawn_blocking`) or do no database work.
-  The per-request authentication path is converted; the remaining handlers
-  are being converted one at a time, and under load they can queue behind the
-  store's single connection mutex.
+- **Some console handlers still call SQLite on async workers.** Authentication
+  and several common reads run on the blocking pool, but other handlers can
+  still stall async workers while waiting on the store's single connection
+  mutex. Move that work to the blocking pool as those handlers are updated.
 
 ### Accepted risks
 
-- **Console build-time advisories.** `npm audit` reports two low-severity
-  advisories in the `deepmerge` chain of `@sveltejs/vite-plugin-svelte`,
-  with no upstream fix available; they are not shipped in the bundle.
+- **Console dependencies.** Run `npm audit` against the current
+  `web/package-lock.json`. Distinguish advisories affecting build tooling
+  from issues in code shipped in the console bundle.
