@@ -199,14 +199,14 @@ export function detectorCheck(note) {
 }
 
 // A threat verdict's evidence as short items for the Detected Threats
-// table: the server joins notes with new lines (and a feed listing with
-// ", listed by "), which a table cell runs together into one paragraph.
+// and Classifications tables: the server joins notes with new lines, and
+// clauses with "; " (a feed listing with ", listed by "), which a table cell runs together into one paragraph.
 // Each item keeps its whole text for a tooltip.
 export function evidenceItems(text) {
   if (!text) return [];
   return String(text)
     .split(/\n+/)
-    .flatMap((note) => note.split(/, (?=listed by )/))
+    .flatMap((note) => note.split(/; |, (?=listed by )/))
     .map((note) => note.trim())
     .filter(Boolean)
     .map((full) => ({ short: shortEvidence(full), full }));

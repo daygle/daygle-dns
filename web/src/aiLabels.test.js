@@ -71,6 +71,10 @@ test('evidence splits into short items with the whole note kept', () => {
   ]);
   assert.match(items[2].full, /failed to lookup address/);
   assert.equal(evidenceItems('page not read: TLS handshake failed: bad certificate')[0].short, 'Page not read: TLS handshake failed');
+  assert.deepEqual(
+    evidenceItems("keyword 'bet'; the model scored 'gambling' 91% although it labelled this 'sports'").map((i) => i.short),
+    ['Keyword \'bet\'', "The model scored 'gambling' 91% although it labelled this 'sports'"],
+  );
   assert.deepEqual(evidenceItems(''), []);
 });
 
