@@ -89,7 +89,11 @@
     api.securityCategories().then((data) => { securityCategories = data.categories || []; }).catch(() => {});
     api.aiStatus()
       .then((data) => {
-        aiCategories = [...new Set(data?.backend_categories || [])].sort();
+        // Binary Threat is a threat finding, never a site category a group
+        // can block (it blocks from the Threats tab), so it is not offered.
+        aiCategories = [...new Set(data?.backend_categories || [])]
+          .filter((category) => category !== 'binary-threat')
+          .sort();
         aiGlobalMode = data?.mode || 'train';
       })
       .catch(() => { aiCategories = []; });
