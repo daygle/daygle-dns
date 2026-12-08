@@ -435,6 +435,15 @@ impl AdvancedBlocking {
         })
     }
 
+    /// Every AI category some enabled group blocks, lowercased.
+    pub fn blocked_categories(&self) -> std::collections::HashSet<String> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.blocked_categories.iter())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
     /// The names of the enabled groups that block the AI category `category`,
     /// in policy order: the console shows who a category block applies to.
     pub fn groups_blocking_category(&self, category: &str) -> Vec<&str> {
@@ -1012,6 +1021,18 @@ mod tests {
     /// The first enabled group a client belongs to can override the global
     /// enforcement mode; listener groups match by listener, and clients in no
     /// group follow the global mode.
+    #[test]
+    fn blocked_categories_lists_every_groups_categories_lowercased() {
+        let mut kids = group("kids");
+        kids.blocked_categories = vec!["Dating".to_string(), "gambling".to_string()];
+        let mut office = group("office");
+        office.blocked_categories = vec!["gambling".to_string(), "remote-access".to_string()];
+        let ab = AdvancedBlocking::build(&[kids, office], Arc::default());
+        let mut blocked: Vec<String> = ab.blocked_categories().into_iter().collect();
+        blocked.sort();
+        assert_eq!(blocked, ["dating", "gambling", "remote-access"]);
+    }
+
     #[test]
     fn first_matching_group_decides_ai_mode() {
         let mut kids = group("kids");

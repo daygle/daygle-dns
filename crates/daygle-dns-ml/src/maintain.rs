@@ -615,6 +615,10 @@ pub struct Retrainer {
     /// Threat feeds and this network's usage: confirmation, probes and trial
     /// truths that do not depend on the operator.
     evidence: OnceLock<Arc<NetworkEvidence>>,
+    /// The filtering groups: a category one of them blocks needs independent
+    /// confirmation before the classifier learns it (see
+    /// [`Sources::blocked`]).
+    client_groups: OnceLock<Arc<ArcSwap<daygle_dns_policy::AdvancedBlocking>>>,
 }
 
 impl Retrainer {
@@ -639,7 +643,14 @@ impl Retrainer {
             shadow_scoring: OnceLock::new(),
             activation: OnceLock::new(),
             evidence: OnceLock::new(),
+            client_groups: OnceLock::new(),
         }
+    }
+
+    /// Hand the retrainer the filtering groups, so it knows which categories
+    /// block.
+    pub fn set_client_groups(&self, groups: Arc<ArcSwap<daygle_dns_policy::AdvancedBlocking>>) {
+        let _ = self.client_groups.set(groups);
     }
 
     /// Hand the retrainer the network evidence (threat feeds, established
@@ -730,6 +741,10 @@ impl Retrainer {
         let anchor = self.anchor_model(settings);
         let corpus = bundled_starter_corpus(&self.configured_model(settings));
         let confirmations = self.store.independent_labels().unwrap_or_default();
+        let blocked = self
+            .client_groups
+            .get()
+            .map(|groups| groups.load().blocked_categories());
         let evidence = self.evidence.get().cloned();
         let intel = evidence.as_ref().map(|e| e.intel());
         let established = evidence
@@ -753,6 +768,7 @@ impl Retrainer {
                 anchor: Some(anchor.as_ref().map_or(Anchor::Rules, Anchor::Model)),
                 confirmations: Some(&confirmations),
                 intel: intel.as_deref(),
+                blocked: blocked.as_ref(),
             },
         )?;
         // The starter corpus is always there, so what decides whether a

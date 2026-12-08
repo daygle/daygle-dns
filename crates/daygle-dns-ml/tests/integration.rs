@@ -4826,6 +4826,73 @@ fn without_a_model_the_rules_anchor_self_training() {
     assert_eq!(dataset.stats.unconfirmed, 1);
 }
 
+/// A category a filtering group blocks needs more than the reference
+/// model's agreement to train: the page (or another independent source) or
+/// a known label. Unblocked categories keep the reference's word.
+#[test]
+fn a_blocked_category_trains_only_on_independent_confirmation() {
+    let dir = TempDir::new().unwrap();
+    let store = tmp_store(&dir);
+    let verdict = |domain: &str, label: &str| {
+        store.observe(domain).unwrap();
+        store
+            .save_verdict(
+                Channel::Content,
+                domain,
+                label,
+                "info",
+                "classified",
+                0.95,
+                "fasttext",
+                "ev",
+                3600,
+            )
+            .unwrap();
+    };
+    verdict("casino-royale.example", "gambling"); // only the rules agree
+    verdict("casino-palace.example", "gambling"); // its page agrees too
+    verdict("account.microsoft.com", "remote-access"); // a known service
+    verdict("bigshop-store1.example", "shopping"); // not blocked
+
+    let cfg = settings(AiMode::Train);
+    let blocked: std::collections::HashSet<String> =
+        ["gambling", "remote-access"].map(String::from).into();
+    let pages: std::collections::HashMap<String, String> =
+        [("casino-palace.example".to_string(), "gambling".to_string())].into();
+    let dataset = daygle_dns_ml::learn::collect_dataset_with(
+        &store,
+        &cfg,
+        &daygle_dns_ml::learn::Sources {
+            anchor: Some(daygle_dns_ml::learn::Anchor::Rules),
+            confirmations: Some(&pages),
+            blocked: Some(&blocked),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let has =
+        |label: &str, domain: &str| dataset.pairs.iter().any(|(l, d)| l == label && d == domain);
+    assert!(!has("gambling", "casino-royale.example"));
+    assert!(has("gambling", "casino-palace.example"));
+    assert!(has("business", "account.microsoft.com"));
+    assert!(!has("remote-access", "account.microsoft.com"));
+
+    // Without groups (offline tools) the reference still confirms it.
+    let dataset = daygle_dns_ml::learn::collect_dataset_with(
+        &store,
+        &cfg,
+        &daygle_dns_ml::learn::Sources {
+            anchor: Some(daygle_dns_ml::learn::Anchor::Rules),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dataset
+        .pairs
+        .iter()
+        .any(|(l, d)| l == "gambling" && d == "casino-royale.example"));
+}
+
 /// A known service trains its right label with no anchor needed, and a
 /// content guess on infrastructure never trains.
 #[test]

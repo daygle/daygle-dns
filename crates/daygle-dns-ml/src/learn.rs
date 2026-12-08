@@ -465,6 +465,15 @@ pub struct Sources<'a> {
     /// threat verdicts and a held-out probe. Never training material for
     /// the classifier (see [`collect_dataset_with`]).
     pub intel: Option<&'a crate::intel::IntelIndex>,
+    /// The categories a filtering group blocks, lowercased. The reference
+    /// model alone does not confirm one of these: it is a similar model and
+    /// shares the classifier's mistakes (both read ad and Google download
+    /// hosts as "dating", Microsoft's account pages as "remote-access"), so
+    /// its agreement trained them back in ever surer, and a group blocking
+    /// the category cut the service off. The page, the verifier, a feed or
+    /// a known label still confirm it. `None` (offline tools) keeps the
+    /// reference's word for every category.
+    pub blocked: Option<&'a HashSet<String>>,
 }
 
 /// [`collect_dataset`] with the extra [`Sources`] a live retrain uses.
@@ -636,9 +645,13 @@ pub fn collect_dataset_with(
             let paged = sources.confirmations.and_then(|pages| pages.get(&domain));
             let listed = sources.intel.and_then(|index| index.label_for(&domain));
             let threat = is_threat_label(settings, &label);
-            let confirmed = (!threat && anchored.as_deref().is_some_and(|a| agrees(a, &label)))
-                || paged.is_some_and(|p| agrees(p, &label))
-                || listed.is_some_and(|l| agrees(l, &label));
+            let blocking = sources
+                .blocked
+                .is_some_and(|blocked| blocked.contains(&label.to_ascii_lowercase()));
+            let confirmed =
+                (!threat && !blocking && anchored.as_deref().is_some_and(|a| agrees(a, &label)))
+                    || paged.is_some_and(|p| agrees(p, &label))
+                    || listed.is_some_and(|l| agrees(l, &label));
             if !confirmed {
                 stats.unconfirmed += 1;
                 continue;
