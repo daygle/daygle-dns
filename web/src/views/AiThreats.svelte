@@ -2,7 +2,7 @@
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
-  import { formatDate } from '../datetime.svelte.js';
+  import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { backendLabel, foundBy, pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
@@ -22,6 +22,7 @@
     { key: 'reason', label: 'Why' },
     { key: 'seen', label: 'Seen' },
     { key: 'evidence', label: 'Evidence' },
+    { key: 'classified', label: 'Classified' },
     { key: 're-check', label: 'Re-Check' },
   ];
   const show = (key) => !isHidden('ai-threats', key);
@@ -651,6 +652,7 @@
           {#if show('reason')}<th title="Why the domain was judged a threat">Why</th>{/if}
           {#if show('seen')}<th class="num" title="In how many scans the domain showed up in your DNS traffic">Seen</th>{/if}
           {#if show('evidence')}<th>Evidence</th>{/if}
+          {#if show('classified')}<th title="When the domain was last classified: when it was found, or its latest re-check">Classified</th>{/if}
           {#if show('re-check')}<th title="When the threat expires: it is checked again if the domain is still being queried, and dropped otherwise">Re-Check</th>{/if}
           {#if isAdmin}<th class="num">Actions</th>{/if}
         </tr>
@@ -734,6 +736,7 @@
             {#if show('evidence')}
               <td class="muted evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>
             {/if}
+            {#if show('classified')}<td class="muted nowrap"><span class="stack-label">Classified</span>{stampTime(r.classified_at, formatDateTime)}</td>{/if}
             {#if show('re-check')}<td class="muted nowrap"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
               <td class="num actions-cell">

@@ -380,5 +380,34 @@ async fn allow_in_group_keeps_the_default_rules() {
         .unwrap();
     assert_eq!(saved["allow"], json!(["a.games.test"]));
     assert_eq!(allow("a.games.test", "nope".into()).await.status(), 404);
+
+    // A group that already holds the entry but inherits the Default's rules
+    // ignores it: allowing it again switches the rules on.
+    let resp = client
+        .post(format!("{api}/policy/blocking"))
+        .json(&json!({
+            "name": "teens",
+            "clients": ["127.0.0.3/32"],
+            "allow": ["c.games.test"],
+            "sections": { "rules": "default" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let teens: Value = resp.json().await.unwrap();
+    assert_eq!(teens["sections"]["rules"], "default");
+    let teens_id = teens["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        rcode_from(udp, [127, 0, 0, 3], "c.games.test.").await,
+        ResponseCode::NXDomain
+    );
+    let saved: Value = allow("c.games.test", teens_id).await.json().await.unwrap();
+    assert_eq!(saved["allow"], json!(["c.games.test"]));
+    assert_eq!(saved["sections"]["rules"], "add");
+    assert_ne!(
+        rcode_from(udp, [127, 0, 0, 3], "c.games.test.").await,
+        ResponseCode::NXDomain
+    );
     assert_eq!(allow("not a name", id).await.status(), 400);
 }

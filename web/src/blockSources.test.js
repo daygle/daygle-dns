@@ -25,7 +25,8 @@ test('blockGroup reads the real group of AI blocks logged with the placeholder',
 });
 
 test('matchedLabel names what matched', () => {
-  assert.equal(matchedLabel('ai', 'ads'), 'category ads');
+  assert.equal(matchedLabel('ai', 'ads'), 'category Ads');
+  assert.equal(matchedLabel('ai', 'real-estate'), 'category Real Estate');
   assert.equal(matchedLabel('blocklist_source', 'OISD'), 'list OISD');
   assert.equal(matchedLabel('plugin', 'x'), 'x');
   assert.equal(matchedLabel('ai', null), '');

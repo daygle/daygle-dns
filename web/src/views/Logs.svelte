@@ -10,7 +10,7 @@
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import BlockDetails from '../BlockDetails.svelte';
-  import { BLOCK_SOURCES, blockSourceLabel, blockGroup } from '../blockSources.js';
+  import { BLOCK_SOURCES, blockSourceLabel, blockGroup, matchedValue } from '../blockSources.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
   let { initialClient = null } = $props();
@@ -628,7 +628,7 @@
                 <span class="stack-value">
                   {#if entry.outcome === 'blocked'}
                     <span title={entry.block?.reason || 'Logged before reasons were kept'}>
-                      {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{entry.block.matched}</code>{/if}{#if blockGroup(entry.block)} <span class="muted">({blockGroup(entry.block)})</span>{/if}
+                      {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{matchedValue(entry.block.source, entry.block.matched)}</code>{/if}{#if blockGroup(entry.block)} <span class="muted">({blockGroup(entry.block)})</span>{/if}
                     </span>
                     <button type="button" class="link details-btn" onclick={() => (details = entry)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
                       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={actionIcons.info} /></svg>

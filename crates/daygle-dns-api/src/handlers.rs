@@ -6087,7 +6087,14 @@ pub async fn allow_in_blocking_group(
             Ok(None) => return error_response(StatusCode::NOT_FOUND, "filtering group not found"),
             Err(e) => return map_err(e),
         };
-        if group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain)) {
+        let held = group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain));
+        let inherits_rules = !group.is_default()
+            && daygle_dns_policy::defaults::section_mode(&group, GroupSection::Rules)
+                == SectionMode::Default;
+        // Already allowed and in effect: nothing to change. A group that
+        // inherits the Default's rules ignores its own entries, so one it
+        // already holds still needs the section switched on.
+        if held && !inherits_rules {
             return Json(listed_groups(vec![group]).pop()).into_response();
         }
         let mut next = group.to_input();
@@ -6102,7 +6109,9 @@ pub async fn allow_in_blocking_group(
             }
         }
         next.sections = sections;
-        next.allow.push(domain);
+        if !held {
+            next.allow.push(domain);
+        }
         match state.catalog.store().upsert_blocking_group(&next) {
             Ok(group) => {
                 rebuild_advanced_blocking(&state);

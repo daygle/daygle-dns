@@ -1,3 +1,5 @@
+import { titleCase } from './aiLabels.js';
+
 // What can block a query, as the query log and the Domain Check tool name
 // it (the server's `block.source` / check `source` values).
 export const BLOCK_SOURCES = [
@@ -46,11 +48,19 @@ const MATCHED_KINDS = {
   local_address: 'address',
 };
 
+// What matched, as shown: AI categories in the category lists' casing.
+export function matchedValue(source, matched) {
+  return source === 'ai' && matched ? titleCase(matched) : matched;
+}
+
 // "category ads", "list OISD", or the bare value when the kind is unknown.
 export function matchedLabel(source, matched) {
   if (!matched) return '';
+  // AI categories are stored lower-case ("ads", "real-estate"); show them
+  // as the category lists name them ("Ads", "Real Estate").
+  const value = matchedValue(source, matched);
   const kind = MATCHED_KINDS[source];
-  return kind ? `${kind} ${matched}` : matched;
+  return kind ? `${kind} ${value}` : value;
 }
 
 // The filtering group a block names. AI blocks logged by earlier versions

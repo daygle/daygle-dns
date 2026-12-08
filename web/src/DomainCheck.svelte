@@ -73,6 +73,8 @@
     account: entry?.account || '',
   })));
   let result = $state(null);
+  // What the shown result was asked with (the form as submitted).
+  let asked = $state(null);
   let error = $state(null);
   let busy = $state(false);
   let showHelp = $state(false);
@@ -107,8 +109,10 @@
       if (form.listener) params.listener = form.listener;
       if (form.account.trim()) params.account = form.account.trim();
       result = await api.explainBlocking(params);
+      asked = { qtype: params.qtype, listener: params.listener || '', account: params.account || '' };
     } catch (e) {
       result = null;
+      asked = null;
       error = formatApiError(e);
     } finally {
       busy = false;
@@ -117,10 +121,18 @@
 
   const norm = (d) => (d || '').trim().toLowerCase().replace(/\.$/, '');
 
-  // Whether the result answers the logged query itself (not another domain
-  // or device typed into the form since).
+  // Whether the result answers the logged query itself: the same domain,
+  // device, type, transport and DNS account, not something typed into the
+  // form since.
   const aboutEntry = $derived(
-    Boolean(block && result && norm(result.domain) === norm(entry.qname) && result.client === entry.client),
+    Boolean(
+      block && result && asked &&
+        norm(result.domain) === norm(entry.qname) &&
+        result.client === entry.client &&
+        asked.qtype === (entry.qtype || 'A') &&
+        asked.listener === (LISTENER_OF_PROTOCOL[entry.protocol] || '') &&
+        asked.account.toLowerCase() === (entry.account || '').toLowerCase(),
+    ),
   );
 
   // How the logged block compares with what the server decides now, for
