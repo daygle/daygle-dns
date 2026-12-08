@@ -307,3 +307,78 @@ async fn blocks_say_why() {
     assert_eq!(status, 400);
     shutdown(server).await;
 }
+
+/// Block Details' "Allow in <group>": `POST /api/policy/blocking/{id}/allow`
+/// adds one domain to a group's own allow entries. A group that used the
+/// Default group's allow and block entries keeps them and adds its own, so
+/// only the allowed name gets through.
+#[tokio::test]
+async fn allow_in_group_keeps_the_default_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.policy.enabled = true;
+    let server = spawn(config).await;
+    let udp = server.udp_addr.unwrap();
+    let api = format!("http://{}/api", server.api_addr);
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{api}/policy/blocking"))
+        .json(&json!({ "id": "default", "name": "Default", "block": ["*.games.test"] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let resp = client
+        .post(format!("{api}/policy/blocking"))
+        .json(&json!({ "name": "kids", "clients": ["127.0.0.2/32"] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let kids: Value = resp.json().await.unwrap();
+    let id = kids["id"].as_str().unwrap().to_string();
+    assert_eq!(kids["sections"]["rules"], "default");
+    for name in ["a.games.test.", "b.games.test."] {
+        assert_eq!(rcode_from(udp, KIDS, name).await, ResponseCode::NXDomain);
+    }
+
+    let allow = |domain: &'static str, id: String| {
+        let client = client.clone();
+        let api = api.clone();
+        async move {
+            client
+                .post(format!("{api}/policy/blocking/{id}/allow"))
+                .json(&json!({ "domain": domain }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let resp = allow("A.Games.Test.", id.clone()).await;
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let saved: Value = resp.json().await.unwrap();
+    assert_eq!(saved["allow"], json!(["a.games.test"]));
+    assert_eq!(saved["sections"]["rules"], "add");
+    // The other sections keep what they were.
+    assert_eq!(saved["sections"]["services"], kids["sections"]["services"]);
+    assert_ne!(
+        rcode_from(udp, KIDS, "a.games.test.").await,
+        ResponseCode::NXDomain
+    );
+    assert_eq!(
+        rcode_from(udp, KIDS, "b.games.test.").await,
+        ResponseCode::NXDomain
+    );
+
+    // Allowing it again changes nothing; an unknown group or a non-name is
+    // refused.
+    let saved: Value = allow("a.games.test", id.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["allow"], json!(["a.games.test"]));
+    assert_eq!(allow("a.games.test", "nope".into()).await.status(), 404);
+    assert_eq!(allow("not a name", id).await.status(), 400);
+}

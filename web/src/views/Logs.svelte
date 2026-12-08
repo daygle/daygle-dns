@@ -1,5 +1,4 @@
 <script>
-  import Modal from '../Modal.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { api, CONSOLE_HEADERS, formatApiError, getStoredUser } from '../api.js';
   import PageTabs from '../PageTabs.svelte';
@@ -10,8 +9,8 @@
   import { addressFor, deviceName, loadDeviceNames } from '../devices.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
-  import WhyBlocked from '../WhyBlocked.svelte';
-  import { BLOCK_SOURCES, blockSourceLabel } from '../blockSources.js';
+  import BlockDetails from '../BlockDetails.svelte';
+  import { BLOCK_SOURCES, blockSourceLabel, blockGroup } from '../blockSources.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
   let { initialClient = null } = $props();
@@ -206,8 +205,8 @@
   let fOutcome = $state('');
   let fRcode = $state('');
   let fBlockSource = $state('');
-  // The query log row whose "why blocked" info was opened, or null.
-  let why = $state(null);
+  // The blocked query log row whose Block Details are open, or null.
+  let details = $state(null);
   let fFrom = $state('');
   let fTo = $state('');
   let perPage = $state(50);
@@ -629,9 +628,9 @@
                 <span class="stack-value">
                   {#if entry.outcome === 'blocked'}
                     <span title={entry.block?.reason || 'Logged before reasons were kept'}>
-                      {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{entry.block.matched}</code>{/if}{#if entry.block?.group} <span class="muted">({entry.block.group})</span>{/if}
+                      {entry.block ? blockSourceLabel(entry.block.source) : 'Unknown'}{#if entry.block?.matched}: <code>{entry.block.matched}</code>{/if}{#if blockGroup(entry.block)} <span class="muted">({blockGroup(entry.block)})</span>{/if}
                     </span>
-                    <button type="button" class="link why" onclick={() => (why = entry)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
+                    <button type="button" class="link details-btn" onclick={() => (details = entry)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
                       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={actionIcons.info} /></svg>
                     </button>
                   {:else}<span class="muted">-</span>{/if}
@@ -666,18 +665,8 @@
   </div>
 {/if}
 
-{#if why}
-  <Modal labelledBy="why-title" width={980} onDismiss={() => (why = null)}>
-    <div class="spread" style="margin-bottom: 10px">
-      <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
-      <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
-    </div>
-    {#if why.block}
-      <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
-    {/if}
-    <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
-    <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={true} />
-  </Modal>
+{#if details}
+  <BlockDetails entry={details} onClose={() => (details = null)} />
 {/if}
 </PageTabs>
 
@@ -705,7 +694,7 @@
   }
   .small { font-size: 0.78rem; margin-top: 2px; }
   .reason { max-width: 340px; }
-  .why { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
+  .details-btn { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
   .filter-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));

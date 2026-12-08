@@ -185,9 +185,16 @@ impl PolicyPlugin for AiBlockPlugin {
                 live_threat.is_some() || live_category.is_some(),
             );
         }
+        // The filtering group whose AI settings applied, kept as the
+        // decision's group (the console shows it apart from the reason);
+        // none when the device is in no group.
+        let with_group = |decision: Decision| match policy.group() {
+            Some(group) => decision.with_group(group),
+            None => decision,
+        };
         if let Some(threat) = live_threat {
             let category = &threat.category;
-            return Some(
+            return Some(with_group(
                 Decision::new(
                     format!(
                         "'{}' auto-blocked by AI threat detection (category '{}')",
@@ -195,12 +202,11 @@ impl PolicyPlugin for AiBlockPlugin {
                     ),
                     Action::Block,
                 )
-                .with_group("ai")
                 .with_source(daygle_dns_policy::source::AI, Some(category.to_string())),
-            );
+            ));
         }
         let category = live_category?;
-        Some(
+        Some(with_group(
             Decision::new(
                 format!(
                     "'{}' blocked by category policy (category '{}', group '{}')",
@@ -210,9 +216,8 @@ impl PolicyPlugin for AiBlockPlugin {
                 ),
                 Action::Block,
             )
-            .with_group("ai")
             .with_source(daygle_dns_policy::source::AI, Some(category.to_string())),
-        )
+        ))
     }
 }
 
@@ -395,7 +400,8 @@ mod tests {
 
         let d = p.evaluate(&ctx("bad.example.com")).await.unwrap();
         assert_eq!(d.action, Action::Block);
-        assert_eq!(d.group.as_deref(), Some("ai"));
+        // No filtering group covers the client: the decision names none.
+        assert_eq!(d.group, None);
 
         let d = p.evaluate(&ctx("www.bad.example.com")).await.unwrap();
         assert_eq!(d.action, Action::Block);
@@ -533,7 +539,11 @@ mod tests {
         exempting(&p, &["help.casino.example"]);
 
         assert!(p.evaluate(&ctx("help.casino.example")).await.is_none());
-        assert!(p.evaluate(&ctx("www.casino.example")).await.is_some());
+        let d = p.evaluate(&ctx("www.casino.example")).await.unwrap();
+        // The decision names the filtering group that blocks the category,
+        // and the category as what matched.
+        assert_eq!(d.group.as_deref(), Some("kids"));
+        assert_eq!(d.matched.as_deref(), Some("gambling"));
     }
 
     #[tokio::test]

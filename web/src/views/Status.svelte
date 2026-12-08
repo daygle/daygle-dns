@@ -1,12 +1,11 @@
 <script>
-  import Modal from '../Modal.svelte';
   import { onMount } from 'svelte';
   import { api, formatApiError, formatUptime, getStoredUser } from '../api.js';
   import PageHeader from '../PageHeader.svelte';
   import ResolverDashboard from './ResolverDashboard.svelte';
   import { icons, actionIcons } from '../icons.svelte.js';
   import { formatTime, formatTimeShort, formatDateTime } from '../datetime.svelte.js';
-  import WhyBlocked from '../WhyBlocked.svelte';
+  import BlockDetails from '../BlockDetails.svelte';
   import ClientLabel from '../ClientLabel.svelte';
 
   // Navigate to the Update page (passed by the app shell).
@@ -20,22 +19,20 @@
   let host = $state(null);
   // Why the host stats could not be fetched (shown on the Server card).
   let hostError = $state(null);
-  // The Top Blocked row being explained: after a lookup of that domain's
-  // newest blocked query-log row, the same Block Details modal the Query
-  // Log shows ({ qname, client, qtype, ts, block, note }).
-  let why = $state(null);
+  // The Top Blocked row whose Block Details are open: that domain's newest
+  // blocked query-log row, shown in the same dialog as the Query Log
+  // ({ entry, domain, note }; entry is null when none was found).
+  let details = $state(null);
 
-  async function openWhyBlocked(row) {
+  async function openBlockDetails(row) {
     try {
       const data = await api.queryLogs(
         `qname=${encodeURIComponent(row.key)}&outcome=blocked&per_page=1`,
       );
-      const entry = (data.entries || [])[0];
-      why = entry
-        ? { qname: entry.qname, client: entry.client, qtype: entry.qtype, ts: entry.ts, block: entry.block, protocol: entry.protocol }
-        : { qname: row.key, client: '', qtype: 'A', ts: null, block: null, note: 'No blocked query for this domain in the kept query log.' };
+      const entry = (data.entries || [])[0] || null;
+      details = { entry, domain: row.key, note: entry ? '' : 'No blocked query for this domain in the kept query log.' };
     } catch (e) {
-      why = { qname: row.key, client: '', qtype: 'A', ts: null, block: null, note: formatApiError(e) };
+      details = { entry: null, domain: row.key, note: formatApiError(e) };
     }
   }
   // Host stats are admin-only; a viewer's request would only ever be refused.
@@ -498,7 +495,7 @@
                 <td class="muted">#{i + 1}</td>
                 <td>
                   <code>{row.key}</code>
-                  <button type="button" class="link why" onclick={() => openWhyBlocked(row)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
+                  <button type="button" class="link details-btn" onclick={() => openBlockDetails(row)} title="Block details: every check this domain meets for this device, and which one decides the block" aria-label="Block details">
                     <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={actionIcons.info} /></svg>
                   </button>
                 </td>
@@ -533,20 +530,8 @@
   </div>
 {/if}
 
-{#if why}
-  <Modal labelledBy="why-title" width={980} onDismiss={() => (why = null)}>
-    <div class="spread" style="margin-bottom: 10px">
-      <h3 id="why-title" style="margin: 0">Block Details: {why.qname}</h3>
-      <button class="secondary" style="padding: 2px 10px" onclick={() => (why = null)} aria-label="Close">✕</button>
-    </div>
-    {#if why.block}
-      <p style="margin-top: 0">At {formatDateTime(why.ts)}: {why.block.reason}.</p>
-    {:else if why.note}
-      <p class="muted" style="margin-top: 0">{why.note}</p>
-    {/if}
-    <p class="muted help" style="margin-top: 0">How the server treats it now:</p>
-    <WhyBlocked domain={why.qname} client={why.client} qtype={why.qtype} block={why.block} protocol={why.protocol} auto={Boolean(why.client)} />
-  </Modal>
+{#if details}
+  <BlockDetails entry={details.entry} domain={details.domain} note={details.note} onClose={() => (details = null)} />
 {/if}
 
 <style>
@@ -562,7 +547,7 @@
     cursor: pointer;
     text-align: left;
   }
-  .why { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
+  .details-btn { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
   .help { margin-bottom: 0; }
 
   /* Five tiles: one row, or rows of three and two, or (on phones) Total

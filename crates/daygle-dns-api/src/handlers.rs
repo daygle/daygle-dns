@@ -6058,6 +6058,62 @@ pub async fn upsert_blocking_group(
     }).await
 }
 
+/// `POST /api/policy/blocking/{id}/allow` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowInGroupInput {
+    /// The domain to add to the group's own allow entries.
+    pub domain: String,
+}
+
+/// `POST /api/policy/blocking/{id}/allow` - add one domain to a group's own
+/// allow entries (Block Details' "Allow in this group"), leaving the rest of
+/// the group as it is. A group that used the Default group's allow and block
+/// entries keeps them and adds its own, so the new entry takes effect without
+/// dropping the Default's. Answers the saved group.
+pub async fn allow_in_blocking_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<AllowInGroupInput>,
+) -> Response {
+    use daygle_dns_core::blocking::{GroupSection, SectionMode};
+    run_blocking(move || {
+        let domain = daygle_dns_core::config::normalize_query_name(&input.domain);
+        if domain.is_empty() || domain.contains(char::is_whitespace) {
+            return error_response(StatusCode::BAD_REQUEST, "domain must be a domain name");
+        }
+        let group = match state.catalog.store().get_blocking_group(&id) {
+            Ok(Some(group)) => group,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "filtering group not found"),
+            Err(e) => return map_err(e),
+        };
+        if group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain)) {
+            return Json(listed_groups(vec![group]).pop()).into_response();
+        }
+        let mut next = group.to_input();
+        // Spell out every section's mode before the change: a section with
+        // no stored mode follows whether the group's own entries are empty,
+        // and adding one would otherwise silently swap the Default's rules
+        // for the group's.
+        let mut sections = daygle_dns_policy::defaults::explicit_sections(&group);
+        if let Some(sections) = sections.as_mut() {
+            if sections.get(&GroupSection::Rules) == Some(&SectionMode::Default) {
+                sections.insert(GroupSection::Rules, SectionMode::Add);
+            }
+        }
+        next.sections = sections;
+        next.allow.push(domain);
+        match state.catalog.store().upsert_blocking_group(&next) {
+            Ok(group) => {
+                rebuild_advanced_blocking(&state);
+                Json(listed_groups(vec![group]).pop()).into_response()
+            }
+            Err(e) => map_err(e),
+        }
+    })
+    .await
+}
+
 /// `POST /api/policy/blocking/{id}/move` body.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

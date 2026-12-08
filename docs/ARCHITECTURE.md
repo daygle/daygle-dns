@@ -374,7 +374,8 @@ see [AI.md](AI.md).
   rest record, or the reverse. The plugin suffix-matches at label
   boundaries (a verdict on `bad.example.com` also blocks
   `www.bad.example.com`) and returns NXDOMAIN via `Action::Block`, tagged
-  with group `ai`.
+  with the filtering group whose AI settings applied (none when no group
+  covers the client; blocks logged by earlier versions carry `ai`).
 - **Category blocking (operator policy).** The same plugin also consults a
   second, independently-published snapshot mapping each domain to its
   current *content* category. A client group's `blocked_categories` list

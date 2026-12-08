@@ -463,7 +463,9 @@ is the `*.tld` entry), `privacy` (a group's privacy category; `matched` is
 its name), `local_address` (the answer gave a public name a
 local network address; `matched` is the address), `payload` (the answer
 was over a group's DNS payload limit; `matched` says how), `group_blocklist` (a source from Blocklists
-selected by a group), `ai` (`matched` is the category), `rpz` (`matched` is
+selected by a group), `ai` (`matched` is the category, and `group` the
+filtering group whose AI settings applied; blocks logged by earlier versions
+have `ai` there), `rpz` (`matched` is
 the zone), `cname` (the answer led through a CNAME to a blocked name;
 `matched` is that name), `denied_network`, `listener` (the client may not
 use that encrypted listener), `aaaa_filter`, `client_rule` or `plugin`.
@@ -2236,6 +2238,7 @@ GET    /api/policy/blocking
 POST   /api/policy/blocking
 DELETE /api/policy/blocking/{id}
 POST   /api/policy/blocking/{id}/move
+POST   /api/policy/blocking/{id}/allow
 POST   /api/policy/blocking/test
 ```
 
@@ -2392,6 +2395,11 @@ dispatcher's blocking engine is rebuilt immediately. Group objects carry
 Reordering with `move` does not change it, and rows written before the
 field existed read `null` until their next edit.
 `DELETE /api/policy/blocking/{id}` removes a group.
+`POST /api/policy/blocking/{id}/allow` with `{"domain": "example.com"}` adds
+one domain to the group's own allow entries and returns the saved group; the
+rest of the group is unchanged. A group that used the Default group's allow
+and block entries switches that section to "add", so it keeps the Default's
+entries and gains the new one.
 `POST /api/policy/blocking/{id}/move` with `{"direction": "up"}` or
 `{"direction": "down"}` swaps the group with its neighbour and returns the
 reordered list. Groups are evaluated in this order, and only the first
