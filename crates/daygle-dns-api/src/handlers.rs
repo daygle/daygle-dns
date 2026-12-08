@@ -1852,7 +1852,6 @@ pub async fn ai_verdicts(
                         "overridden",
                         "backend",
                         "evidence",
-                        "first_detected_at",
                         "classified_at",
                         "expires_at",
                     ],
