@@ -67,7 +67,15 @@ export function blockGroup(block) {
 // already show the domain: "'x.com' blocked by ..." reads "Blocked by ...".
 export function withoutDomain(text, domain) {
   if (!text || !domain) return text || '';
-  const escaped = domain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const out = text.replace(new RegExp(`^'?${escaped}'?\\s+`, 'i'), '');
-  return out === text ? text : out.charAt(0).toUpperCase() + out.slice(1);
+  const lower = text.toLowerCase();
+  const name = domain.toLowerCase();
+  for (const prefix of [`'${name}'`, name]) {
+    if (!lower.startsWith(prefix)) continue;
+    const rest = text.slice(prefix.length);
+    const out = rest.trimStart();
+    // Only a whole name followed by a space: not a longer name it begins.
+    if (out === rest || !out) continue;
+    return out.charAt(0).toUpperCase() + out.slice(1);
+  }
+  return text;
 }
