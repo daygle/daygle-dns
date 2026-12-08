@@ -3,7 +3,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
-  import { backendLabel, foundBy, pageRuleLabel, percent, stampTime, titleCase } from '../aiLabels.js';
+  import { backendLabel, evidenceItems, foundBy, pageRuleLabel, percent, stampTime, threatVerdict, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import AiExemptionDialog from './AiExemptionDialog.svelte';
@@ -21,7 +21,7 @@
     { key: 'signals', label: 'Signals' },
     { key: 'reason', label: 'Why' },
     { key: 'seen', label: 'Seen' },
-    { key: 'evidence', label: 'Evidence' },
+    { key: 'detected', label: 'Detected' },
     { key: 'classified', label: 'Classified' },
     { key: 're-check', label: 'Re-Check' },
   ];
@@ -649,10 +649,10 @@
           {#if show('confidence')}<th class="num">Confidence</th>{/if}
           {#if show('score')}<th class="num" title="The model's threat score before evidence and the block threshold">Threat Score</th>{/if}
           {#if show('signals')}<th title="Each input scored on its own, for inspection only: none of them decides">Signals</th>{/if}
-          {#if show('reason')}<th title="Why the domain was judged a threat">Why</th>{/if}
+          {#if show('reason')}<th title="Why the domain was judged a threat, and the evidence the scanner weighed (hover an item for its full text)">Why</th>{/if}
           {#if show('seen')}<th class="num" title="In how many scans the domain showed up in your DNS traffic">Seen</th>{/if}
-          {#if show('evidence')}<th>Evidence</th>{/if}
-          {#if show('classified')}<th title="When the domain was last classified: when it was found, or its latest re-check">Classified</th>{/if}
+          {#if show('detected')}<th title="When the domain was first found a threat (kept across re-checks)">Detected</th>{/if}
+          {#if show('classified')}<th title="When the domain was last classified: its latest scan or re-check">Classified</th>{/if}
           {#if show('re-check')}<th title="When the threat expires: it is checked again if the domain is still being queried, and dropped otherwise">Re-Check</th>{/if}
           {#if isAdmin}<th class="num">Actions</th>{/if}
         </tr>
@@ -730,13 +730,20 @@
               </td>
             {/if}
             {#if show('reason')}
-              <td class="muted evidence" title={r.reason}><span class="stack-label">Why</span>{r.reason || '-'}</td>
+              <td class="why"><span class="stack-label">Why</span>
+                <div class="why-verdict" title={r.reason}>{threatVerdict(r)}</div>
+                {#if evidenceItems(r.evidence).length}
+                  <ul class="why-evidence">
+                    {#each evidenceItems(r.evidence) as item, i (i)}
+                      <li title={item.full}>{item.short}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </td>
             {/if}
             {#if show('seen')}<td class="num"><span class="stack-label">Seen</span>{fmt(r.observations)}</td>{/if}
-            {#if show('evidence')}
-              <td class="muted evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>
-            {/if}
-            {#if show('classified')}<td class="muted nowrap"><span class="stack-label">Classified</span>{stampTime(r.classified_at, formatDateTime)}</td>{/if}
+            {#if show('detected')}<td class="muted nowrap" title={stampTime(r.first_detected_at, formatDateTime)}><span class="stack-label">Detected</span>{stampTime(r.first_detected_at, formatDate)}</td>{/if}
+            {#if show('classified')}<td class="muted nowrap" title={stampTime(r.classified_at, formatDateTime)}><span class="stack-label">Classified</span>{stampTime(r.classified_at, formatDate)}</td>{/if}
             {#if show('re-check')}<td class="muted nowrap"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
               <td class="num actions-cell">
@@ -809,6 +816,10 @@
   .explain ul { margin: 8px 0; padding-left: 18px; font-size: 0.85rem; }
   .explain li { margin: 2px 0; }
   .explain .small { font-size: 0.78rem; }
+  .why { min-inline-size: 11rem; max-inline-size: 18rem; font-size: 0.8rem; }
+  .why-verdict { font-weight: 500; }
+  .why-evidence { margin: 4px 0 0; padding-left: 1.1em; color: var(--muted); }
+  .why-evidence li { margin: 1px 0; }
   .evidence-line { display: block; margin: 2px 0; word-break: break-word; }
   .warn { color: var(--danger); font-size: 0.85rem; margin: 0 0 8px; }
   /* The label-editor and Check a Domain errors use this class too; without a
@@ -832,19 +843,17 @@
   .signals-cell .tag { margin: 1px 3px 1px 0; }
   dl.signals { display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; align-items: baseline; margin: 6px 0 8px; }
   dl.signals dt, dl.signals dd { margin: 0; }
-  .evidence { max-width: 200px; font-size: 0.78rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .detected-threats-table .evidence { min-inline-size: 5rem; max-inline-size: 11rem; white-space: normal; }
   /* A card too narrow for the table gets one labelled block per threat
      (.stacked-rows in app.css) instead of twelve columns to scroll through. The
-     domain and the two prose columns take a full line, so nothing has to break
+     domain and the Why column take a full line, so nothing has to break
      mid-word. */
   :global(.detected-threats-table.is-stacked) td.threat-domain,
-  :global(.detected-threats-table.is-stacked) td.evidence { display: block; }
+  :global(.detected-threats-table.is-stacked) td.why { display: block; }
   :global(.detected-threats-table.is-stacked) td.threat-domain > .stack-label,
-  :global(.detected-threats-table.is-stacked) td.evidence > .stack-label { display: block; margin-bottom: 2px; }
+  :global(.detected-threats-table.is-stacked) td.why > .stack-label { display: block; margin-bottom: 2px; }
   /* The floors and caps that kept the scrolled columns readable are moot. */
   :global(.detected-threats-table.is-stacked) td.threat-domain { min-inline-size: 0; max-inline-size: none; }
-  :global(.detected-threats-table.is-stacked) td.evidence { min-inline-size: 0; max-inline-size: none; }
+  :global(.detected-threats-table.is-stacked) td.why { min-inline-size: 0; max-inline-size: none; }
   :global(.detected-threats-table.is-stacked) .signals-cell { min-width: 0; max-width: none; }
   /* The chips need the whole line: sharing it with the label squeezed their
      text into two letters a line. */

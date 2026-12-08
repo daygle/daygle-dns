@@ -197,3 +197,41 @@ export function detectorCheck(note) {
   if (m) return `That is within the 3% target (at most ${n(m[1])} of ${n(m[2])}).`;
   return sentence(text);
 }
+
+// A threat verdict's evidence as short items for the Detected Threats
+// table: the server joins notes with new lines (and a feed listing with
+// ", listed by "), which a table cell runs together into one paragraph.
+// Each item keeps its whole text for a tooltip.
+export function evidenceItems(text) {
+  if (!text) return [];
+  return String(text)
+    .split(/\n+/)
+    .flatMap((note) => note.split(/, (?=listed by )/))
+    .map((note) => note.trim())
+    .filter(Boolean)
+    .map((full) => ({ short: shortEvidence(full), full }));
+}
+
+function shortEvidence(note) {
+  const pageError = /^page not read:\s*(.*)$/i.exec(note);
+  if (pageError) {
+    const why = pageError[1];
+    if (/cannot resolve|lookup address|name or service not known|nxdomain|no answer/i.test(why)) {
+      return 'Page not read: the name does not resolve';
+    }
+    return `Page not read: ${clip(why.split(/:\s/)[0])}`;
+  }
+  return clip(note.charAt(0).toUpperCase() + note.slice(1));
+}
+
+function clip(s, max = 70) {
+  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+}
+
+// The one-line verdict above the evidence: "Judged a Phishing threat".
+export function threatVerdict(row) {
+  const label = titleCase(row.category || '');
+  if (row.severity === 'disputed') return `Judged a ${label} threat, disputed`;
+  if (row.label_role && row.label_role !== 'threat') return `Scored ${label}, a ${row.label_role} label`;
+  return `Judged a ${label} threat`;
+}

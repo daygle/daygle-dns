@@ -2926,7 +2926,11 @@ fn ai_schemas() -> Value {
                     "type": "boolean",
                     "description": "The category is the operator's label, not the model's."
                 },
-                "classified_at": { "type": ["string", "null"], "description": "RFC 3339." },
+                "first_detected_at": {
+                    "type": ["string", "null"],
+                    "description": "RFC 3339: when the domain was first found a threat, kept across re-checks; null when it is not one."
+                },
+                "classified_at": { "type": ["string", "null"], "description": "RFC 3339: the latest classification." },
                 "expires_at": { "type": ["string", "null"], "description": "RFC 3339." }
             }
         },

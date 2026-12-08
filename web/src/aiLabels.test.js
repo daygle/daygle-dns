@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectorCheck, foundBy, retrainDeclined, sentence } from './aiLabels.js';
+import { detectorCheck, evidenceItems, foundBy, retrainDeclined, sentence, threatVerdict } from './aiLabels.js';
 
 test('server fragments read as sentences', () => {
   assert.equal(
@@ -58,4 +58,23 @@ test('detectorCheck rewords the detector checks in plain words', () => {
     `That is within the 3% target (at most 34 of ${(1160).toLocaleString()}).`,
   );
   assert.equal(detectorCheck('something else'), 'Something else.');
+});
+
+test('evidence splits into short items with the whole note kept', () => {
+  const items = evidenceItems(
+    'no threat in the name, listed by Phishing Army as phishing\npage not read: cannot resolve x.example: failed to lookup address information: Name or service not known',
+  );
+  assert.deepEqual(items.map((i) => i.short), [
+    'No threat in the name',
+    'Listed by Phishing Army as phishing',
+    'Page not read: the name does not resolve',
+  ]);
+  assert.match(items[2].full, /failed to lookup address/);
+  assert.equal(evidenceItems('page not read: TLS handshake failed: bad certificate')[0].short, 'Page not read: TLS handshake failed');
+  assert.deepEqual(evidenceItems(''), []);
+});
+
+test('threat verdict reads as one line', () => {
+  assert.equal(threatVerdict({ category: 'phishing', severity: 'threat', label_role: 'threat' }), 'Judged a Phishing threat');
+  assert.equal(threatVerdict({ category: 'phishing', severity: 'disputed', label_role: 'threat' }), 'Judged a Phishing threat, disputed');
 });

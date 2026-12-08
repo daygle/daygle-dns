@@ -1834,6 +1834,7 @@ pub async fn ai_verdicts(
                     "category_overridden": r.category_overridden,
                     "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                         .map(|t| t.to_rfc3339()),
+                    "first_detected_at": first_detected(r.first_detected_at),
                     "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
                         .map(|t| t.to_rfc3339()),
                 }))
@@ -1851,6 +1852,7 @@ pub async fn ai_verdicts(
                         "overridden",
                         "backend",
                         "evidence",
+                        "first_detected_at",
                         "classified_at",
                         "expires_at",
                     ],
@@ -2050,6 +2052,7 @@ pub async fn ai_threats(
                         "decision_scope": "global_eligibility",
                         "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                             .map(|t| t.to_rfc3339()),
+                        "first_detected_at": first_detected(r.first_detected_at),
                         "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
                             .map(|t| t.to_rfc3339()),
                     })
@@ -2075,6 +2078,7 @@ pub async fn ai_threats(
                         "observations",
                         "backend",
                         "reason",
+                        "first_detected_at",
                         "classified_at",
                         "expires_at",
                         "decision_scope",
@@ -2326,6 +2330,15 @@ fn threat_block_entry<'a>(
 /// A confidence as the console shows it: one decimal only when it has one
 /// (0.995 -> "99.5", 0.99 -> "99"), so an explanation never rounds a 99.5%
 /// detection up to "100%" beside a table that says 99.5%.
+/// When a verdict was first found a threat, in RFC 3339; null when it is
+/// not one (the column reads 0).
+fn first_detected(epoch: i64) -> Option<String> {
+    (epoch > 0)
+        .then(|| chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0))
+        .flatten()
+        .map(|t| t.to_rfc3339())
+}
+
 fn explain_pct(value: f32) -> String {
     let pct = (f64::from(value) * 1000.0).round() / 10.0;
     if pct.fract() == 0.0 {

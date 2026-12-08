@@ -1856,7 +1856,11 @@ category, severity, status, confidence, backend, evidence, observation count
 (scan cycles the domain appeared in), `overridden` (the domain is exempt) and
 `classified_at`/`expires_at` in RFC 3339 (at expiry the verdict is
 re-checked if the domain has been queried since; otherwise it is dropped,
-and the domain starts over if it is queried again). `per_page` is capped at 500.
+and the domain starts over if it is queried again). `first_detected_at` is
+when the domain was first found a threat (`threat` or `disputed`), kept
+across re-checks; it is `null` for other verdicts and cleared when a
+re-check finds no threat, so a later detection starts afresh. Rows from
+before the field take their latest classification. `per_page` is capped at 500.
 
 `GET /api/ai/threats` is the same paging with the same row shape, restricted
 to classified threats: verdicts with severity `threat` or `disputed`,
