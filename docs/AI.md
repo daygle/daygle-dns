@@ -71,8 +71,12 @@ and verdict TTL.
   unaffected.
   Some services the model misreads carry a built-in label instead, which
   is shown and blocks like your own: Netflix's video servers are
-  "streaming", Minecraft and Xbox are "gaming", and a few CDN, cloud and
-  developer hosts are labelled as such. A group blocking "gaming" still
+  "streaming", Minecraft and Xbox are "gaming", Microsoft's and HP's sites
+  are "business", common advertising and audience-sync hosts are "ads",
+  Microsoft Clarity and similar analytics are "telemetry", and a few CDN,
+  cloud and developer hosts are labelled as such. Infrastructure named more
+  specifically stays infrastructure: Windows Update and SmartScreen under
+  `microsoft.com` still never block. A group blocking "gaming" still
   blocks Minecraft; your own relabel still wins. Retraining learns these
   labels too, so the model stops misreading those names itself, and it never
   trains on its own content label for an infrastructure name.
@@ -332,7 +336,12 @@ With `ai.auto_retrain` on, the scanner periodically rebuilds its model from:
   independent source agrees with, so a mistake cannot reinforce itself. The
   fixed reference is the configured model, or the built-in keyword rules
   when no model file is configured (never the model being retrained); the
-  independent sources are the verifier, the page and the threat feeds, and
+  independent sources are the verifier, the page and the threat feeds. A
+  category one of your filtering groups blocks needs an independent source
+  or a built-in label: the fixed reference is a similar model that shares
+  the classifier's mistakes (both read ad hosts as "dating" and Microsoft's
+  account pages as "remote-access"), so its agreement alone trained those
+  back in, surer each time, and
 - the shipped starter corpus, so labels this network has not seen lately
   are not forgotten.
 

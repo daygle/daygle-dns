@@ -98,6 +98,8 @@ const SUFFIXES: &[&str] = &[
     "settings.services.mozilla.com",
     "firefox-settings-attachments.cdn.mozilla.net",
     "mitmdetection.services.mozilla.com",
+    // Windows and Edge download and site reputation checks.
+    "smartscreen.microsoft.com",
     // Device management and parental controls.
     "manage.microsoft.com",
     "family.microsoft.com",
@@ -146,6 +148,39 @@ const KNOWN_LABELS: &[(&str, &str)] = &[
     ("astral.sh", "developer"),
     ("gradle.org", "developer"),
     ("tfhub.dev", "developer"),
+    // Company sites read as remote access (Microsoft's account, support
+    // and Store pages) or dating (HP's driver downloads). The update and
+    // device-management hosts under them stay infrastructure.
+    ("microsoft.com", "business"),
+    ("hp.com", "business"),
+    // Advertising and audience sync hosts read as dating, adult, file
+    // sharing, remote access or dynamic DNS.
+    ("dotomi.com", "ads"),
+    ("mgid.com", "ads"),
+    ("adform.net", "ads"),
+    ("gumgum.com", "ads"),
+    ("id5-sync.com", "ads"),
+    ("eu-3-id5-sync.com", "ads"),
+    ("eu-4-id5-sync.com", "ads"),
+    ("media.net", "ads"),
+    ("demdex.net", "ads"),
+    ("tapad.com", "ads"),
+    ("rfihub.com", "ads"),
+    ("e-planning.net", "ads"),
+    ("deepintent.com", "ads"),
+    ("adrta.com", "ads"),
+    ("jampp.com", "ads"),
+    ("tynt.com", "ads"),
+    ("sharethis.com", "ads"),
+    ("360yield.com", "ads"),
+    ("contextweb.com", "ads"),
+    ("useinsider.com", "ads"),
+    // Analytics and session recording read as URL shorteners or adult.
+    ("clarity.ms", "telemetry"),
+    ("heatmap.com", "telemetry"),
+    ("hotjar.com", "telemetry"),
+    ("omtrdc.net", "telemetry"),
+    ("nelreports.net", "telemetry"),
 ];
 
 /// First labels that name a certificate service on any authority's domain
@@ -155,17 +190,18 @@ const SERVICE_LABELS: &[&str] = &["ocsp", "crl"];
 /// Whether `domain` is infrastructure a category block must not cut off.
 pub fn is_infrastructure(domain: &str) -> bool {
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    has_service_label(&domain) || SUFFIXES.iter().any(|suffix| under(&domain, suffix))
+}
+
+/// Whether `domain` (lowercased) starts with a certificate service label.
+fn has_service_label(domain: &str) -> bool {
     let first = domain.split('.').next().unwrap_or_default();
-    if domain.contains('.')
+    domain.contains('.')
         && SERVICE_LABELS.iter().any(|label| {
             first
                 .strip_prefix(label)
                 .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
         })
-    {
-        return true;
-    }
-    SUFFIXES.iter().any(|suffix| under(&domain, suffix))
 }
 
 /// Whether `domain` is `suffix` or a name under it.
@@ -178,13 +214,21 @@ fn under(domain: &str, suffix: &str) -> bool {
 
 /// The label a known service carries in place of the classifier's (see
 /// [`KNOWN_LABELS`]), when `domain` is one.
+///
+/// Infrastructure named more specifically than the known service stays
+/// infrastructure: `microsoft.com` is business, but its update and
+/// device-management hosts keep never blocking.
 pub fn known_category(domain: &str) -> Option<&'static str> {
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    KNOWN_LABELS
+    let (suffix, category) = KNOWN_LABELS
         .iter()
         .filter(|(suffix, _)| under(&domain, suffix))
-        .max_by_key(|(suffix, _)| suffix.len())
-        .map(|(_, category)| *category)
+        .max_by_key(|(suffix, _)| suffix.len())?;
+    let infrastructure_below = has_service_label(&domain)
+        || SUFFIXES
+            .iter()
+            .any(|infra| infra.len() > suffix.len() && under(&domain, infra));
+    (!infrastructure_below).then_some(*category)
 }
 
 #[cfg(test)]
@@ -267,6 +311,12 @@ mod tests {
             ("cdn.ampproject.org", "cdn"),
             ("vscode-sync.trafficmanager.net", "cloud"),
             ("sh.rustup.rs", "developer"),
+            ("account.microsoft.com", "business"),
+            ("support.microsoft.com", "business"),
+            ("ftp.hp.com", "business"),
+            ("dclk-match.dotomi.com", "ads"),
+            ("eu-4-id5-sync.com", "ads"),
+            ("c.clarity.ms", "telemetry"),
         ] {
             assert_eq!(known_category(name), Some(label), "{name}");
         }
@@ -276,8 +326,15 @@ mod tests {
             "metrics.roblox.com",
             "notnflxvideo.net",
             "nflxvideo.net.example",
+            // Infrastructure under a known service stays infrastructure.
+            "update.microsoft.com",
+            "fe2.update.microsoft.com",
+            "agentsnprim.manage.microsoft.com",
+            "data-edge.smartscreen.microsoft.com",
+            "ocsp.microsoft.com",
         ] {
             assert_eq!(known_category(name), None, "{name}");
         }
+        assert!(is_infrastructure("data-edge.smartscreen.microsoft.com"));
     }
 }
