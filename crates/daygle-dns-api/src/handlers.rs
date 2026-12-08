@@ -1834,6 +1834,7 @@ pub async fn ai_verdicts(
                     "category_overridden": r.category_overridden,
                     "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                         .map(|t| t.to_rfc3339()),
+                    "first_detected_at": first_detected(r.first_detected_at),
                     "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
                         .map(|t| t.to_rfc3339()),
                 }))
@@ -2050,6 +2051,7 @@ pub async fn ai_threats(
                         "decision_scope": "global_eligibility",
                         "classified_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.classified_at, 0)
                             .map(|t| t.to_rfc3339()),
+                        "first_detected_at": first_detected(r.first_detected_at),
                         "expires_at": chrono::DateTime::<chrono::Utc>::from_timestamp(r.expires_at, 0)
                             .map(|t| t.to_rfc3339()),
                     })
@@ -2075,6 +2077,7 @@ pub async fn ai_threats(
                         "observations",
                         "backend",
                         "reason",
+                        "first_detected_at",
                         "classified_at",
                         "expires_at",
                         "decision_scope",
@@ -2326,6 +2329,15 @@ fn threat_block_entry<'a>(
 /// A confidence as the console shows it: one decimal only when it has one
 /// (0.995 -> "99.5", 0.99 -> "99"), so an explanation never rounds a 99.5%
 /// detection up to "100%" beside a table that says 99.5%.
+/// When a verdict was first found a threat, in RFC 3339; null when it is
+/// not one (the column reads 0).
+fn first_detected(epoch: i64) -> Option<String> {
+    (epoch > 0)
+        .then(|| chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0))
+        .flatten()
+        .map(|t| t.to_rfc3339())
+}
+
 fn explain_pct(value: f32) -> String {
     let pct = (f64::from(value) * 1000.0).round() / 10.0;
     if pct.fract() == 0.0 {
@@ -6056,6 +6068,71 @@ pub async fn upsert_blocking_group(
             Err(e) => map_err(e),
         }
     }).await
+}
+
+/// `POST /api/policy/blocking/{id}/allow` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowInGroupInput {
+    /// The domain to add to the group's own allow entries.
+    pub domain: String,
+}
+
+/// `POST /api/policy/blocking/{id}/allow` - add one domain to a group's own
+/// allow entries (Block Details' "Allow in this group"), leaving the rest of
+/// the group as it is. A group that used the Default group's allow and block
+/// entries keeps them and adds its own, so the new entry takes effect without
+/// dropping the Default's. Answers the saved group.
+pub async fn allow_in_blocking_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<AllowInGroupInput>,
+) -> Response {
+    use daygle_dns_core::blocking::{GroupSection, SectionMode};
+    run_blocking(move || {
+        let domain = daygle_dns_core::config::normalize_query_name(&input.domain);
+        if domain.is_empty() || domain.contains(char::is_whitespace) {
+            return error_response(StatusCode::BAD_REQUEST, "domain must be a domain name");
+        }
+        let group = match state.catalog.store().get_blocking_group(&id) {
+            Ok(Some(group)) => group,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "filtering group not found"),
+            Err(e) => return map_err(e),
+        };
+        let held = group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain));
+        let inherits_rules = !group.is_default()
+            && daygle_dns_policy::defaults::section_mode(&group, GroupSection::Rules)
+                == SectionMode::Default;
+        // Already allowed and in effect: nothing to change. A group that
+        // inherits the Default's rules ignores its own entries, so one it
+        // already holds still needs the section switched on.
+        if held && !inherits_rules {
+            return Json(listed_groups(vec![group]).pop()).into_response();
+        }
+        let mut next = group.to_input();
+        // Spell out every section's mode before the change: a section with
+        // no stored mode follows whether the group's own entries are empty,
+        // and adding one would otherwise silently swap the Default's rules
+        // for the group's.
+        let mut sections = daygle_dns_policy::defaults::explicit_sections(&group);
+        if let Some(sections) = sections.as_mut() {
+            if sections.get(&GroupSection::Rules) == Some(&SectionMode::Default) {
+                sections.insert(GroupSection::Rules, SectionMode::Add);
+            }
+        }
+        next.sections = sections;
+        if !held {
+            next.allow.push(domain);
+        }
+        match state.catalog.store().upsert_blocking_group(&next) {
+            Ok(group) => {
+                rebuild_advanced_blocking(&state);
+                Json(listed_groups(vec![group]).pop()).into_response()
+            }
+            Err(e) => map_err(e),
+        }
+    })
+    .await
 }
 
 /// `POST /api/policy/blocking/{id}/move` body.

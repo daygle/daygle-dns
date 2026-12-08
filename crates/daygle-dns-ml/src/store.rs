@@ -126,6 +126,10 @@ pub struct VerdictRow {
     pub classified_at: i64,
     /// Unix epoch seconds at which the verdict expires (0 when pending).
     pub expires_at: i64,
+    /// Unix epoch seconds at which the domain was first found a threat (a
+    /// threat or disputed verdict), kept across re-checks; 0 when it is
+    /// not one.
+    pub first_detected_at: i64,
     /// The domain itself has an operator `allow` override (it is exempt).
     pub overridden: bool,
     /// The operator relabelled this domain: `category` is their label, not
@@ -255,6 +259,7 @@ const VERDICTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ai_verdicts (
     observations  INTEGER NOT NULL DEFAULT 0,
     classified_at INTEGER NOT NULL DEFAULT 0,
     expires_at    INTEGER NOT NULL DEFAULT 0,
+    first_detected_at INTEGER NOT NULL DEFAULT 0,
     last_seen     INTEGER NOT NULL DEFAULT 0,
     page_fetched_at INTEGER NOT NULL DEFAULT 0,
     llm_checked_at INTEGER NOT NULL DEFAULT 0,
@@ -348,6 +353,7 @@ const VERDICT_COLUMNS: &str = concat!(
     "v.severity, v.status, v.confidence, ",
     "v.backend, v.evidence, v.observations, v.classified_at, v.expires_at, ",
     "v.threat_score, ",
+    "v.first_detected_at, ",
     "EXISTS (SELECT 1 FROM ai_overrides o ",
     "WHERE o.domain = v.domain AND o.action = 'allow'), ",
     // Only a categorization carries the relabel (see above).
@@ -374,9 +380,10 @@ fn verdict_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerdictRow> {
         classified_at: r.get(9)?,
         expires_at: r.get(10)?,
         threat_score: r.get::<_, f64>(11)? as f32,
-        overridden: r.get(12)?,
-        category_overridden: r.get(13)?,
-        classification: r.get(14)?,
+        first_detected_at: r.get(12)?,
+        overridden: r.get(13)?,
+        category_overridden: r.get(14)?,
+        classification: r.get(15)?,
     })
 }
 
@@ -565,6 +572,49 @@ impl AiStore {
         // migration rebuilds `ai_verdicts` from an older schema, so adding
         // them first would drop them with the old table.
         assessment::upgrade(&conn)?;
+        // When a threat verdict was first made, kept across re-checks (the
+        // console's Detected column; `classified_at` is the latest one).
+        // Added after the channel migration, which rebuilds the table. Rows
+        // from before the column take their latest classification.
+        let has_first_detected: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_verdicts')
+             WHERE name = 'first_detected_at')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_first_detected {
+            conn.execute(
+                "ALTER TABLE ai_verdicts ADD COLUMN first_detected_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute(
+            "UPDATE ai_verdicts SET first_detected_at = classified_at
+             WHERE first_detected_at = 0 AND channel = 'threat' AND status = 'classified'
+               AND severity IN ('threat', 'disputed') AND classified_at > 0",
+            [],
+        )?;
+        // Kept in step by a trigger, so every path that changes a threat
+        // verdict (scans, re-checks, page reads, relabels) agrees: set once
+        // when the row becomes a threat, kept while it stays one (a re-check
+        // passes through `pending` and keeps it), and cleared when it is
+        // classified as no threat, so a later detection starts afresh. A row
+        // dropped on expiry is deleted, and a new one starts from 0.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS ai_verdicts_first_detected
+                AFTER UPDATE OF severity, status ON ai_verdicts
+                WHEN NEW.channel = 'threat'
+             BEGIN
+                UPDATE ai_verdicts SET first_detected_at = CASE
+                    WHEN NEW.status = 'classified' AND NEW.severity IN ('threat', 'disputed')
+                        THEN CASE WHEN OLD.first_detected_at > 0 THEN OLD.first_detected_at
+                                  WHEN NEW.classified_at > 0 THEN NEW.classified_at
+                                  ELSE CAST(strftime('%s', 'now') AS INTEGER) END
+                    WHEN NEW.status IN ('classified', 'skipped') THEN 0
+                    ELSE OLD.first_detected_at END
+                WHERE domain = NEW.domain AND channel = NEW.channel;
+             END;",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_ai_verdicts_status
                 ON ai_verdicts (status);
@@ -2176,5 +2226,104 @@ impl AiStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(collected)
+    }
+}
+
+#[cfg(test)]
+mod first_detected_tests {
+    use super::*;
+
+    fn save(store: &AiStore, severity: &str) {
+        store
+            .save_verdict(
+                Channel::Threat,
+                "bad.example",
+                "phishing",
+                severity,
+                "classified",
+                0.9,
+                "test",
+                "",
+                3600,
+            )
+            .unwrap();
+    }
+
+    /// Put the row back in the queue, as a re-check does.
+    fn requeue(store: &AiStore) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE ai_verdicts SET status = 'pending', category = '', severity = ''
+                 WHERE domain = 'bad.example' AND channel = 'threat'",
+                [],
+            )
+            .unwrap();
+    }
+
+    fn set_first(store: &AiStore, epoch: i64) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE ai_verdicts SET first_detected_at = ?1
+                 WHERE domain = 'bad.example' AND channel = 'threat'",
+                params![epoch],
+            )
+            .unwrap();
+    }
+
+    fn first(store: &AiStore) -> i64 {
+        store
+            .verdict("bad.example", "threat")
+            .unwrap()
+            .unwrap()
+            .first_detected_at
+    }
+
+    #[test]
+    fn first_detection_is_kept_across_rechecks_and_cleared_when_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiStore::open(&dir.path().join("ai.db")).unwrap();
+        store.observe("bad.example").unwrap();
+        assert_eq!(first(&store), 0, "pending rows are not detections");
+
+        save(&store, "threat");
+        let row = store.verdict("bad.example", "threat").unwrap().unwrap();
+        assert!(row.first_detected_at > 0);
+        assert_eq!(row.first_detected_at, row.classified_at);
+
+        // A re-check that still finds a threat keeps the first time.
+        set_first(&store, 1_000);
+        requeue(&store);
+        assert_eq!(first(&store), 1_000, "kept while waiting in the queue");
+        save(&store, "disputed");
+        assert_eq!(first(&store), 1_000);
+
+        // A re-check that finds no threat clears it, and a later detection
+        // starts afresh.
+        requeue(&store);
+        save(&store, "info");
+        assert_eq!(first(&store), 0);
+        requeue(&store);
+        save(&store, "threat");
+        assert!(first(&store) > 1_000);
+    }
+
+    #[test]
+    fn rows_from_before_the_column_take_their_latest_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai.db");
+        {
+            let store = AiStore::open(&path).unwrap();
+            store.observe("bad.example").unwrap();
+            save(&store, "threat");
+            // As an older version left it: no first-detection time.
+            set_first(&store, 0);
+        }
+        let store = AiStore::open(&path).unwrap();
+        let row = store.verdict("bad.example", "threat").unwrap().unwrap();
+        assert_eq!(row.first_detected_at, row.classified_at);
     }
 }

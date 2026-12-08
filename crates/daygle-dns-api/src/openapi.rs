@@ -309,6 +309,10 @@ const PATHS: &[(&str, &[Operation])] = &[
         "/policy/blocking/{id}/move",
         &[("post", "Move blocking group")],
     ),
+    (
+        "/policy/blocking/{id}/allow",
+        &[("post", "Allow in blocking group")],
+    ),
     ("/backup", &[("get", "Download backup")]),
     (
         "/backup/restore",
@@ -2532,6 +2536,14 @@ fn policy_schemas() -> Value {
                 }
             }
         },
+        "AllowInGroupInput": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["domain"],
+            "properties": {
+                "domain": { "type": "string", "description": "The domain to add to the group's own allow entries." }
+            }
+        },
         "MoveGroupInput": {
             "type": "object",
             "additionalProperties": false,
@@ -2914,7 +2926,11 @@ fn ai_schemas() -> Value {
                     "type": "boolean",
                     "description": "The category is the operator's label, not the model's."
                 },
-                "classified_at": { "type": ["string", "null"], "description": "RFC 3339." },
+                "first_detected_at": {
+                    "type": ["string", "null"],
+                    "description": "RFC 3339: when the domain was first found a threat, kept across re-checks; null when it is not one."
+                },
+                "classified_at": { "type": ["string", "null"], "description": "RFC 3339: the latest classification." },
                 "expires_at": { "type": ["string", "null"], "description": "RFC 3339." }
             }
         },
@@ -3571,6 +3587,22 @@ fn policy_operation(path: &str, method: &str) -> Option<Value> {
         ("delete", "/policy/blocking/{id}") => Some(json!({
             "responses": {
                 "204": empty_response("The group is gone and the engine rebuilt."),
+                "404": json!({
+                    "description": "No such group.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("post", "/policy/blocking/{id}/allow") => Some(json!({
+            "requestBody": request_body(
+                schema_ref("AllowInGroupInput"),
+                "The domain to allow for the group's devices. A group that used the \
+                    Default group's allow and block entries keeps them and adds its own.",
+                true,
+            ),
+            "responses": {
+                "200": json_response("The group as stored.", schema_ref("BlockingGroup")),
+                "400": { "$ref": "#/components/responses/BadRequest" },
                 "404": json!({
                     "description": "No such group.",
                     "content": { "application/json": { "schema": error } }

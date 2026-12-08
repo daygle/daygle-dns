@@ -3,7 +3,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
-  import { backendLabel, percent, stampTime, STATUS_LABELS, titleCase } from '../aiLabels.js';
+  import { backendLabel, evidenceItems, percent, stampTime, STATUS_LABELS, titleCase } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import AiExemptionDialog from './AiExemptionDialog.svelte';
@@ -15,6 +15,7 @@
     { key: 'confidence', label: 'Confidence' },
     { key: 'seen', label: 'Seen' },
     { key: 'evidence', label: 'Evidence' },
+    { key: 'classified', label: 'Classified' },
     { key: 're-check', label: 'Re-Check' },
   ];
   const show = (key) => !isHidden('ai-verdicts', key);
@@ -325,6 +326,7 @@
           {#if show('confidence')}<th class="num">Confidence</th>{/if}
           {#if show('seen')}<th class="num" title="In how many scans the domain showed up in your DNS traffic">Seen</th>{/if}
           {#if show('evidence')}<th>Evidence</th>{/if}
+          {#if show('classified')}<th title="When the domain was last classified: its latest scan or re-check">Classified</th>{/if}
           {#if show('re-check')}<th title="When the classification expires: it is checked again if the domain is still being queried, and dropped otherwise">Re-Check</th>{/if}
           {#if isAdmin}<th class="num">Actions</th>{/if}
         </tr>
@@ -379,7 +381,16 @@
               </td>
             {/if}
             {#if show('seen')}<td class="num"><span class="stack-label">Seen</span>{fmt(r.observations)}</td>{/if}
-            {#if show('evidence')}<td class="muted evidence" title={r.evidence}><span class="stack-label">Evidence</span>{r.evidence || '-'}</td>{/if}
+            {#if show('evidence')}
+              <td class="muted evidence"><span class="stack-label">Evidence</span>
+                {#if evidenceItems(r.evidence).length}
+                  <ul class="evidence-list">
+                    {#each evidenceItems(r.evidence) as item, i (i)}<li title={item.full}>{item.short}</li>{/each}
+                  </ul>
+                {:else}-{/if}
+              </td>
+            {/if}
+            {#if show('classified')}<td class="muted nowrap" title={stampTime(r.classified_at, formatDateTime)}><span class="stack-label">Classified</span>{stampTime(r.classified_at, formatDate)}</td>{/if}
             {#if show('re-check')}<td class="muted nowrap"><span class="stack-label">Re-Check</span>{stampTime(r.expires_at, formatDate)}</td>{/if}
             {#if isAdmin}
               <td class="num actions-cell">
@@ -437,12 +448,13 @@
      so its share of the width follows the window: 160px when the table is
      tight around 1254px, widening to the old 200px once there is room. */
   .evidence {
-    max-width: clamp(160px, calc(15vw - 28px), 200px);
+    min-inline-size: 10rem;
+    max-width: clamp(180px, calc(18vw - 28px), 260px);
     font-size: 0.78rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
+  /* One short line per note; the whole note shows on hover. */
+  .evidence-list { margin: 0; padding-left: 1.1em; }
+  .evidence-list li { margin: 1px 0; }
   /* Dotted domain segments offer no break opportunity, so one long name could
      force the whole table to scroll. This cell alone may break inside a
      segment, and the floor stops that permission from collapsing the column

@@ -959,6 +959,10 @@ pub fn router(state: AppState) -> Router {
             "/policy/blocking/{id}/move",
             post(handlers::move_blocking_group),
         )
+        .route(
+            "/policy/blocking/{id}/allow",
+            post(handlers::allow_in_blocking_group),
+        )
         .route("/backup", get(handlers::download_backup))
         .route(
             "/backup/restore",

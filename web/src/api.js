@@ -269,6 +269,7 @@ export const api = {
   saveBlockingGroup: (body) => request('POST', '/policy/blocking', body),
   deleteBlockingGroup: (id) => request('DELETE', `/policy/blocking/${encodeURIComponent(id)}`),
   moveBlockingGroup: (id, direction) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }),
+  allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
   testAlert: (alerts) => request('POST', '/alerts/test', { alerts }),
   logExportStatus: () => request('GET', '/log-export'),
   // Query log size: { rows, oldest, database_bytes }.
