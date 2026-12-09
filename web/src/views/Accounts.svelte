@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
+  import NetworkPicker from '../NetworkPicker.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
@@ -12,8 +13,10 @@
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
   let accounts = $state([]);
-  let settings = $state({ domain: '', require: false, log_refusals: false });
-  let saved = $state({ domain: '', require: false, log_refusals: false });
+  let settings = $state({ domain: '', require: false, exempt_networks: [], log_refusals: false });
+  let saved = $state({ domain: '', require: false, exempt_networks: [], log_refusals: false });
+  // Named networks (Clients -> Networks) for the exemption picker.
+  let networks = $state([]);
   let dohPort = $state(443);
   let dohEnabled = $state(false);
   let dotEnabled = $state(false);
@@ -29,6 +32,7 @@
   const dirty = $derived(
     settings.domain.trim() !== saved.domain.trim() ||
     !!settings.require !== !!saved.require ||
+    JSON.stringify(settings.exempt_networks) !== JSON.stringify(saved.exempt_networks) ||
     !!settings.log_refusals !== !!saved.log_refusals,
   );
 
@@ -41,9 +45,11 @@
       saved = {
         domain: data.settings?.domain || '',
         require: !!data.settings?.require,
+        exempt_networks: [...(data.settings?.exempt_networks || [])],
         log_refusals: !!data.settings?.log_refusals,
       };
-      if (!loaded) settings = { ...saved };
+      if (!loaded) settings = { ...saved, exempt_networks: [...saved.exempt_networks] };
+      api.networks().then((d) => { networks = d.networks || []; }).catch(() => {});
       const config = await api.config().catch(() => null);
       if (config) {
         dohPort = config.doh?.port || 443;
@@ -80,11 +86,12 @@
     const accountsSettings = {
       domain: domainValue,
       require: !!settings.require && !!domainValue,
+      exempt_networks: [...settings.exempt_networks],
       log_refusals: !!settings.log_refusals,
     };
     run(async () => {
       await api.updateSettings({ accounts: accountsSettings });
-      settings = { ...accountsSettings };
+      settings = { ...accountsSettings, exempt_networks: [...accountsSettings.exempt_networks] };
     }, 'Account settings saved.');
   }
 
@@ -165,6 +172,28 @@
       <input type="checkbox" bind:checked={settings.require} disabled={!isAdmin || (!settings.domain.trim() && !settings.require)} />
       <span>Require an account: refuse DoT, DoH and DoQ queries that name no known, enabled account (plain DNS is not affected)</span>
     </label>
+    {#if settings.require}
+      <div class="exempt">
+        <span class="label">Don't Require an Account From</span>
+        {#if isAdmin}
+          <NetworkPicker {networks} bind:value={settings.exempt_networks} placeholder="192.168.20.0/24" />
+        {:else}
+          <span>{settings.exempt_networks.length ? settings.exempt_networks.join(', ') : 'Nobody'}</span>
+        {/if}
+        <p class="note">
+          Devices in these networks may use DoT, DoH and DoQ without an
+          account, as they could before accounts were required. Use it for
+          your own LAN: Android devices with Private DNS set to Automatic
+          (the default, including most Android TVs) try DoT on the DNS server
+          their network gives them, cannot send a client ID, and are otherwise
+          refused for every query. A client ID that names no enabled account
+          is still refused. Clients behind a load balancer that sends PROXY
+          headers are judged by the address in the header, so remote devices
+          still need an account. Ticking Private exempts every private
+          address.
+        </p>
+      </div>
+    {/if}
     <label class="check">
       <input type="checkbox" bind:checked={settings.log_refusals} disabled={!isAdmin || !settings.require} />
       <span>Log DNS account refusals (for troubleshooting). Queries are still refused when this is off.</span>
@@ -279,6 +308,8 @@
   .panel + .panel { margin-top: 16px; }
   .panel form { display: flex; flex-direction: column; gap: 10px; }
   .note { margin: 0; font-size: 0.85rem; color: var(--muted); line-height: 1.45; }
+  .exempt { display: flex; flex-direction: column; gap: 6px; padding-left: 24px; }
+  .exempt .label { color: var(--muted); font-size: 0.85rem; }
   .warn { margin: 0; font-size: 0.85rem; color: var(--warn, var(--danger)); }
   .notice { font-size: 0.85rem; color: var(--ok); }
   .form-error { color: var(--danger); font-size: 0.85rem; }
