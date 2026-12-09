@@ -124,8 +124,13 @@
     return [...new Set([...l, ...a, ...n, ...(e ? EVERYONE : []), ...typedEntries()])];
   }
 
+  // The chip takes over any 0.0.0.0/0 or ::/0 in the typed text, either
+  // way: left there, a wildcard hidden while the chip was on came back
+  // into `value` with the next chip toggle after unticking Everyone.
   function toggleEveryone() {
-    value = compose({ e: !everyoneOn });
+    const next = !everyoneOn;
+    extra = others(extra).filter((v) => !isEveryone(v)).join(', ');
+    value = compose({ e: next });
   }
 
   function others(text) {
