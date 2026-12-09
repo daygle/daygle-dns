@@ -86,6 +86,12 @@ pub struct ManagedKey {
     pub state: KeyState,
     /// When the key entered its current state (Unix seconds).
     pub since: i64,
+    /// For a pending key: the trusted keys (base64 public keys) that
+    /// authenticated the RRset when its hold-down started. Should they all
+    /// be revoked before it ends, the hold-down starts over (RFC 5011
+    /// section 2.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<String>,
 }
 
 impl ManagedKey {
@@ -97,6 +103,7 @@ impl ManagedKey {
             key_tag: dnskey.calculate_key_tag().unwrap_or_default(),
             state,
             since: now,
+            signers: Vec::new(),
         }
     }
 
@@ -171,9 +178,10 @@ impl AnchorState {
     }
 
     /// Apply one fetched root DNSKEY response (its DNSKEY and RRSIG
-    /// records) at `now`. The RRset must be signed by a trusted key, or
-    /// nothing changes. Returns the changes and the original TTL and latest
-    /// signature expiry, which set the next refresh.
+    /// records) at `now`, and return what changed. A trusted key's
+    /// self-signed revocation is applied on its own; everything else needs
+    /// the RRset signed by a trusted key that is not revoked, or nothing
+    /// changes.
     pub fn observe(&mut self, records: &[Record], now: i64) -> Result<Vec<KeyChange>, String> {
         let root = Name::root();
         let dnskey_records: Vec<&Record> = records
@@ -203,17 +211,6 @@ impl AnchorState {
             })
             .collect();
 
-        // RFC 5011 section 2.2: only an RRset signed by a trust anchor
-        // counts, a revoked key's self-signature included.
-        let trusted: Vec<&DNSKEY> = dnskeys
-            .iter()
-            .copied()
-            .filter(|key| self.keys.iter().any(|k| k.state.trusted() && k.is(key)))
-            .collect();
-        if !signed_by(&dnskey_records, &signatures, &trusted, now) {
-            return Err("the root DNSKEY RRset is not signed by a trusted key".to_string());
-        }
-
         let mut changes = Vec::new();
         let set = |key: &mut ManagedKey, to: KeyState, changes: &mut Vec<KeyChange>| {
             if key.state != to {
@@ -227,23 +224,83 @@ impl AnchorState {
             }
         };
 
-        // Published key-signing keys.
-        for dnskey in dnskeys.iter().filter(|k| k.secure_entry_point()) {
-            let known = self.keys.iter().position(|k| k.is(dnskey));
-            if dnskey.revoke() {
-                // Section 2.1: a revocation counts only when the revoked
-                // key signs the RRset itself. An unknown revoked key is
-                // nothing to us.
-                if let Some(i) = known {
-                    if signed_by(&dnskey_records, &signatures, &[dnskey], now) {
-                        set(&mut self.keys[i], KeyState::Revoked, &mut changes);
-                    }
-                }
+        // Revocations (section 2.1): a known key published with the REVOKE
+        // bit that signs the RRset itself. That signature proves its own
+        // revocation and nothing else. An unknown revoked key is nothing to
+        // us.
+        for dnskey in dnskeys
+            .iter()
+            .filter(|k| k.secure_entry_point() && k.revoke())
+        {
+            let Some(i) = self.keys.iter().position(|k| k.is(dnskey)) else {
                 continue;
+            };
+            if signed_by(&dnskey_records, &signatures, &[dnskey], now) {
+                set(&mut self.keys[i], KeyState::Revoked, &mut changes);
             }
-            match known {
+        }
+
+        // Section 2.2: anything else needs the RRset signed by a trust
+        // anchor that is not revoking itself.
+        let authenticators: Vec<&DNSKEY> = dnskeys
+            .iter()
+            .copied()
+            .filter(|key| !key.revoke())
+            .filter(|key| self.keys.iter().any(|k| k.state.trusted() && k.is(key)))
+            .filter(|key| signed_by(&dnskey_records, &signatures, &[key], now))
+            .collect();
+        if authenticators.is_empty() {
+            if changes.is_empty() {
+                return Err("the root DNSKEY RRset is not signed by a trusted key".to_string());
+            }
+            self.last_error = Some(
+                "the root DNSKEY RRset is signed only by keys revoking themselves; \
+                 only their revocations were applied"
+                    .to_string(),
+            );
+            return Ok(changes);
+        }
+        let signers: Vec<String> = authenticators
+            .iter()
+            .map(|k| data_encoding::BASE64.encode(k.public_key().public_bytes()))
+            .collect();
+
+        // Section 2.2: a pending key whose original signers have all been
+        // revoked (or forgotten) restarts its hold-down under the keys that
+        // vouch for it now.
+        let revoked = |keys: &[ManagedKey], public: &String| {
+            keys.iter()
+                .find(|k| &k.public_key == public)
+                .is_none_or(|k| k.state == KeyState::Revoked)
+        };
+        let restart: Vec<usize> = (0..self.keys.len())
+            .filter(|&i| {
+                let key = &self.keys[i];
+                key.state == KeyState::AddPend
+                    && !key.signers.is_empty()
+                    && key.signers.iter().all(|s| revoked(&self.keys, s))
+            })
+            .collect();
+        for i in restart {
+            let key = &mut self.keys[i];
+            key.since = now;
+            key.signers = signers.clone();
+            changes.push(KeyChange {
+                key_tag: key.key_tag,
+                from: Some(KeyState::AddPend),
+                to: Some(KeyState::AddPend),
+            });
+        }
+
+        // Published key-signing keys.
+        for dnskey in dnskeys
+            .iter()
+            .filter(|k| k.secure_entry_point() && !k.revoke())
+        {
+            match self.keys.iter().position(|k| k.is(dnskey)) {
                 None => {
-                    let key = ManagedKey::new(dnskey.public_key(), KeyState::AddPend, now);
+                    let mut key = ManagedKey::new(dnskey.public_key(), KeyState::AddPend, now);
+                    key.signers = signers.clone();
                     changes.push(KeyChange {
                         key_tag: key.key_tag,
                         from: None,
@@ -255,7 +312,8 @@ impl AnchorState {
                     let key = &mut self.keys[i];
                     match key.state {
                         KeyState::AddPend if now - key.since >= ADD_HOLD_DOWN => {
-                            set(key, KeyState::Valid, &mut changes)
+                            set(key, KeyState::Valid, &mut changes);
+                            key.signers.clear();
                         }
                         KeyState::Missing => set(key, KeyState::Valid, &mut changes),
                         _ => {}
@@ -684,6 +742,10 @@ impl TrustAnchorManager {
 fn log_change(change: &KeyChange) {
     let tag = change.key_tag;
     match (change.from, change.to) {
+        (Some(KeyState::AddPend), Some(KeyState::AddPend)) => warn!(
+            key_tag = tag,
+            "the keys that vouched for a pending root key-signing key were revoked; its 30-day hold-down starts over"
+        ),
         (None, Some(KeyState::AddPend)) => info!(
             key_tag = tag,
             "new root key-signing key seen; trusted after the 30-day hold-down if it stays published"
@@ -1000,6 +1062,118 @@ mod tests {
             .unwrap();
         assert_eq!(state_of(&state, &old), Some(KeyState::Valid));
         assert!(state.trusted().contains(&old.public));
+    }
+
+    #[test]
+    fn a_self_revoking_signature_proves_only_its_own_revocation() {
+        let (old, pending, rogue) = (Key::new(), Key::new(), Key::new());
+        let mut state = state_trusting(&old);
+        state
+            .keys
+            .push(ManagedKey::new(&pending.public, KeyState::AddPend, START));
+        // Long past the pending key's hold-down, an RRset signed only by
+        // `old`, which revokes itself, also lists a new key.
+        let now = START + 40 * DAY;
+        let changes = state
+            .observe(
+                &answer(
+                    &[(&old, true), (&pending, false), (&rogue, false)],
+                    &[(&old, true)],
+                    now,
+                ),
+                now,
+            )
+            .unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(state_of(&state, &old), Some(KeyState::Revoked));
+        // Neither promoted nor added on that signature alone.
+        assert_eq!(state_of(&state, &pending), Some(KeyState::AddPend));
+        assert_eq!(state_of(&state, &rogue), None);
+        assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn a_pending_key_restarts_its_hold_down_when_its_signers_are_revoked() {
+        let (a, b, new) = (Key::new(), Key::new(), Key::new());
+        let mut state = state_trusting(&a);
+        state
+            .keys
+            .push(ManagedKey::new(&b.public, KeyState::Valid, START));
+        // Day 0: `new` appears, vouched for by `a` alone.
+        state
+            .observe(
+                &answer(
+                    &[(&a, false), (&b, false), (&new, false)],
+                    &[(&a, false)],
+                    START,
+                ),
+                START,
+            )
+            .unwrap();
+        assert_eq!(state_of(&state, &new), Some(KeyState::AddPend));
+        // Day 10: `a` revokes itself; `b` signs.
+        let day10 = START + 10 * DAY;
+        let changes = state
+            .observe(
+                &answer(
+                    &[(&a, true), (&b, false), (&new, false)],
+                    &[(&a, true), (&b, false)],
+                    day10,
+                ),
+                day10,
+            )
+            .unwrap();
+        assert!(changes
+            .iter()
+            .any(|c| c.from == Some(KeyState::AddPend) && c.to == Some(KeyState::AddPend)));
+        // Day 31: 30 days after it appeared, but not after the restart.
+        let published = [(&b, false), (&new, false)];
+        let day31 = START + 31 * DAY;
+        state
+            .observe(&answer(&published, &[(&b, false)], day31), day31)
+            .unwrap();
+        assert_eq!(state_of(&state, &new), Some(KeyState::AddPend));
+        let day40 = day10 + ADD_HOLD_DOWN;
+        state
+            .observe(&answer(&published, &[(&b, false)], day40), day40)
+            .unwrap();
+        assert_eq!(state_of(&state, &new), Some(KeyState::Valid));
+    }
+
+    #[test]
+    fn a_pending_key_keeps_its_hold_down_while_a_signer_stands() {
+        let (a, b, new) = (Key::new(), Key::new(), Key::new());
+        let mut state = state_trusting(&a);
+        state
+            .keys
+            .push(ManagedKey::new(&b.public, KeyState::Valid, START));
+        let published = [(&a, false), (&b, false), (&new, false)];
+        state
+            .observe(
+                &answer(&published, &[(&a, false), (&b, false)], START),
+                START,
+            )
+            .unwrap();
+        // `a` revokes itself, `b` (an original signer too) still stands.
+        let day10 = START + 10 * DAY;
+        state
+            .observe(
+                &answer(
+                    &[(&a, true), (&b, false), (&new, false)],
+                    &[(&a, true), (&b, false)],
+                    day10,
+                ),
+                day10,
+            )
+            .unwrap();
+        let day30 = START + ADD_HOLD_DOWN;
+        state
+            .observe(
+                &answer(&[(&b, false), (&new, false)], &[(&b, false)], day30),
+                day30,
+            )
+            .unwrap();
+        assert_eq!(state_of(&state, &new), Some(KeyState::Valid));
     }
 
     #[test]
