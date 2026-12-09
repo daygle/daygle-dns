@@ -59,13 +59,13 @@
   }
 
   async function reset() {
-    if (!confirm('Reset the cache settings to their defaults? Nothing is saved until you click Save Changes.')) return;
+    if (!confirm('Restore the default cache settings? Nothing is saved until you click Save Changes.')) return;
     notice = null;
     error = null;
     try {
       const d = await api.configDefaults();
       recursive = Object.fromEntries(KEYS.map((k) => [k, d.recursive[k]]));
-      notice = 'Cache settings reset to their defaults. Click Save Changes to apply them.';
+      notice = 'Default cache settings restored. Click Save Changes to apply them.';
     } catch (e) {
       error = formatApiError(e);
     }
