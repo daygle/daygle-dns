@@ -181,7 +181,7 @@
     <label
       class="chip"
       class:on={everyoneOn}
-      title="0.0.0.0/0 and ::/0: anyone may connect and use recursion on this listener, whatever Recursion Access says"
+      title="0.0.0.0/0 and ::/0: anyone may connect and use recursion on this listener, whatever Recursion Access says. Pair with Require an account (Clients → DNS Accounts)."
     >
       <input type="checkbox" checked={everyoneOn} onchange={toggleEveryone} />
       Everyone (May Use Recursion)
