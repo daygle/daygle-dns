@@ -273,6 +273,8 @@ export const api = {
   allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
   testAlert: (alerts) => request('POST', '/alerts/test', { alerts }),
   logExportStatus: () => request('GET', '/log-export'),
+  // OpenTelemetry export: { spans_sent, spans_dropped, metric_exports, last_error }.
+  telemetryStatus: () => request('GET', '/telemetry'),
   // Query log size: { rows, oldest, database_bytes }.
   queryLogStats: () => request('GET', '/querylogs/stats'),
   testLogExport: (log_export) => request('POST', '/log-export/test', { log_export }),

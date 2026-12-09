@@ -87,6 +87,17 @@ Also composed by the binary:
   exact response bytes it produced are streamed as dnstap events over
   Frame Streams to a collector, through a bounded queue that drops rather
   than ever slowing a query.
+- **OpenTelemetry** (`[telemetry]`): `daygle-dns-core::telemetry` decides
+  sampling and buffers finished spans (8192 at most); the exporter
+  (`daygle-dns-api::otel`) re-reads the settings every 5 seconds, sets the
+  sampling ratio (0 while off, so an unsampled query costs one atomic load),
+  and POSTs the spans and, every `metrics_interval_secs`, the Prometheus
+  metrics converted to OTLP, as OTLP/HTTP JSON. The dispatcher samples each
+  query in `handle_request` and keeps the trace in a task-local
+  (`daygle_dns_recursive::with_trace`), carried into the spawned recursive
+  lookup; `TrackedConn::send` makes a client span of each upstream query,
+  and `observe_with` (where every query is logged) records the query's
+  server span.
 
 ## Query flow
 

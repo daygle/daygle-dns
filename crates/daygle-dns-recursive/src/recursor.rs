@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use daygle_dns_core::config::{IpVersions, RecursiveSettings, RECURSOR_MAX_TIMEOUT_SECS};
 use daygle_dns_core::error::{DaygleError, Result};
+use daygle_dns_core::telemetry::{self, TraceContext};
 use daygle_dns_core::Metrics;
 use futures_util::stream::{BoxStream, StreamExt};
 use hickory_proto::dnssec::Proof;
@@ -196,6 +197,70 @@ tokio::task_local! {
     /// answer itself) then ran past the pool's budget for the walk and
     /// failed even though the zone's other server was answering.
     static SILENT_SERVERS: std::cell::RefCell<std::collections::HashSet<IpAddr>>;
+    /// The trace of the client query this lookup is for, when it is
+    /// sampled for OpenTelemetry: each query sent upstream becomes a span
+    /// in it.
+    static TRACE: Option<TraceContext>;
+}
+
+/// Run a lookup as part of the trace `context` (see [`TRACE`]).
+pub async fn with_trace<F: Future>(context: Option<TraceContext>, lookup: F) -> F::Output {
+    TRACE.scope(context, lookup).await
+}
+
+/// The trace the task is part of, if any.
+pub fn current_trace() -> Option<TraceContext> {
+    TRACE.try_with(|t| *t).ok().flatten()
+}
+
+/// The OpenTelemetry span of one query sent upstream: recorded when the
+/// first reply (or error) arrives, or as unanswered when the reply stream
+/// is dropped first (a server that never answered).
+struct UpstreamSpan {
+    parent: TraceContext,
+    start: std::time::SystemTime,
+    server: IpAddr,
+    query: Option<Query>,
+    done: bool,
+}
+
+impl UpstreamSpan {
+    fn finish(&mut self, outcome: std::result::Result<ResponseCode, String>) {
+        self.done = true;
+        let mut attributes: Vec<(&'static str, telemetry::Value)> = vec![
+            ("server.address", self.server.to_string().into()),
+            ("server.port", 53i64.into()),
+        ];
+        if let Some(query) = &self.query {
+            attributes.push(("dns.question.name", query.name().to_ascii().into()));
+            attributes.push(("dns.question.type", query.query_type().to_string().into()));
+        }
+        let error = match outcome {
+            Ok(code) => {
+                attributes.push(("dns.response_code", crate::rcode_label(code).into()));
+                None
+            }
+            Err(e) => Some(e),
+        };
+        telemetry::record(telemetry::Span {
+            context: self.parent.child(),
+            parent: Some(self.parent.span_id),
+            name: "DNS upstream".to_string(),
+            kind: telemetry::SpanKind::Client,
+            start: self.start,
+            end: std::time::SystemTime::now(),
+            attributes,
+            error,
+        });
+    }
+}
+
+impl Drop for UpstreamSpan {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(Err("no reply".to_string()));
+        }
+    }
 }
 
 /// The most queries [`trace_queries`] records for one lookup.
@@ -542,8 +607,10 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
             }
         }
         let traced = QUERY_TRACE.try_with(|_| ()).is_ok();
+        let trace = current_trace();
         let reporting = crate::error_reporting::enabled();
         if !traced
+            && trace.is_none()
             && !reporting
             && !self.glue_answers
             && !self.skip_lame_servers
@@ -562,11 +629,24 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
             crate::error_reporting::note_asked(query);
         }
         let slot = begin_trace(server, traced_query.as_ref(), timeout);
+        let mut span = trace.map(|parent| UpstreamSpan {
+            parent,
+            start: std::time::SystemTime::now(),
+            server,
+            query: traced_query.clone(),
+            done: false,
+        });
         let replies = self
             .conn
             .send(request)
             .map(move |response| {
                 finish_trace(slot, &response, sent.elapsed());
+                if let Some(mut span) = span.take() {
+                    span.finish(match &response {
+                        Ok(reply) => Ok(reply.metadata.response_code),
+                        Err(e) => Err(e.to_string()),
+                    });
+                }
                 if let (Some(broken), Some(query), Err(error)) =
                     (&broken_ns, traced_query.as_ref(), &response)
                 {

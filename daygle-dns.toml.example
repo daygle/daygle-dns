@@ -610,6 +610,26 @@ query_db_retention_days = 0
 # identity = "daygle-dns"           # empty: this host's name
 # version = ""                      # empty: this build's version
 
+# ── OpenTelemetry: query traces and metrics to an OTLP collector ─────────
+#
+# Sends OTLP over HTTP with JSON encoding (the OpenTelemetry Collector's
+# otlphttp receiver, port 4318; Grafana Alloy, Jaeger, Honeycomb...):
+# traces to <endpoint>/v1/traces, metrics to <endpoint>/v1/metrics. A traced
+# query is a span with its name, type, client, protocol, outcome and
+# response code, and each query recursion sends upstream for it is a span
+# below it. Metrics are those of /api/metrics/prometheus. Applied within 5
+# seconds. Settable in Settings -> Logging.
+#
+# [telemetry]
+# enabled = true
+# endpoint = "http://127.0.0.1:4318"
+# headers = "Authorization: Bearer abc123"   # one "Name: value" per line
+# service_name = ""                # empty: daygle-dns
+# traces = true
+# trace_sample_ratio = 0.01        # 0 to 1: the share of queries traced
+# metrics = true
+# metrics_interval_secs = 60       # 10 to 3600
+
 # ── AI scanner: CPU-only background classification of observed domains ─────
 #
 # The scanner harvests domains from the query log, classifies them with a

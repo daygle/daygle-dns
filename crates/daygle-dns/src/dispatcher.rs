@@ -610,6 +610,19 @@ impl DnsDispatcher {
         block: Option<BlockReason>,
     ) {
         self.record_stats(client, qname, outcome);
+        if let Some(context) = daygle_dns_recursive::current_trace() {
+            record_query_span(
+                context,
+                client,
+                qname,
+                qtype,
+                protocol,
+                outcome,
+                rcode,
+                started,
+                block.as_ref(),
+            );
+        }
         if let Some(syslog) = &self.syslog {
             syslog.query(crate::syslog::QueryLine {
                 client,
@@ -1119,6 +1132,23 @@ fn transfer_client_allowed(networks: &[String], client: IpAddr) -> bool {
 #[async_trait]
 impl RequestHandler for DnsDispatcher {
     async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        // OpenTelemetry: a sampled query is traced; its span is recorded
+        // with the query log entry (`observe_with`), and the upstream
+        // queries recursion sends for it are spans below it.
+        daygle_dns_recursive::with_trace(
+            daygle_dns_core::telemetry::TraceContext::sample(),
+            self.handle_traced(request, response_handle),
+        )
+        .await
+    }
+}
+
+impl DnsDispatcher {
+    async fn handle_traced<R: ResponseHandler>(
         &self,
         request: &Request,
         response_handle: R,
@@ -2013,13 +2043,19 @@ impl DnsDispatcher {
             let name = qname.clone();
             let rtype = info.query.query_type();
             let subnet = self.client_subnet(client);
+            let trace = daygle_dns_recursive::current_trace();
             tokio::spawn(async move {
                 let _permit = permit;
-                daygle_dns_recursive::with_client_subnet(
-                    subnet,
-                    daygle_dns_recursive::track_negative_soa(daygle_dns_recursive::track_stale(
-                        async move { resolver.lookup_for_client(client, &name, rtype).await },
-                    )),
+                daygle_dns_recursive::with_trace(
+                    trace,
+                    daygle_dns_recursive::with_client_subnet(
+                        subnet,
+                        daygle_dns_recursive::track_negative_soa(
+                            daygle_dns_recursive::track_stale(async move {
+                                resolver.lookup_for_client(client, &name, rtype).await
+                            }),
+                        ),
+                    ),
                 )
                 .await
             })
@@ -2452,6 +2488,55 @@ impl Ede {
         }
         Self { code, text }
     }
+}
+
+/// Record the OpenTelemetry span of one traced query.
+#[allow(clippy::too_many_arguments)]
+fn record_query_span(
+    context: daygle_dns_core::telemetry::TraceContext,
+    client: IpAddr,
+    qname: &str,
+    qtype: &str,
+    protocol: &str,
+    outcome: Outcome,
+    rcode: Option<&str>,
+    started: Instant,
+    block: Option<&BlockReason>,
+) {
+    use daygle_dns_core::telemetry::{record, Span, SpanKind, Value};
+    let end = std::time::SystemTime::now();
+    let mut attributes: Vec<(&'static str, Value)> = vec![
+        (
+            "dns.question.name",
+            if qname.is_empty() { "." } else { qname }.into(),
+        ),
+        ("dns.question.type", qtype.into()),
+        ("client.address", client.to_string().into()),
+        ("network.protocol.name", protocol.into()),
+        ("daygle.outcome", outcome_label(outcome).into()),
+    ];
+    if let Some(rcode) = rcode {
+        attributes.push(("dns.response_code", rcode.into()));
+    }
+    if let Some(block) = block {
+        attributes.push(("daygle.block.source", block.source.as_str().into()));
+        attributes.push(("daygle.block.reason", block.reason.as_str().into()));
+    }
+    let failed = matches!(rcode, Some("SERVFAIL"));
+    record(Span {
+        context,
+        parent: None,
+        name: if qtype.is_empty() {
+            "DNS query".to_string()
+        } else {
+            format!("DNS {qtype}")
+        },
+        kind: SpanKind::Server,
+        start: end - started.elapsed(),
+        end,
+        attributes,
+        error: failed.then(|| "SERVFAIL".to_string()),
+    });
 }
 
 /// The EDE for a recursive lookup that failed without an answer.
@@ -3770,15 +3855,7 @@ async fn send_negative<R: ResponseHandler>(
 
 /// Upper-case DNS name for a response code, for the persistent query log.
 fn rcode_label(code: ResponseCode) -> String {
-    match code {
-        ResponseCode::NoError => "NOERROR".to_string(),
-        ResponseCode::NXDomain => "NXDOMAIN".to_string(),
-        ResponseCode::ServFail => "SERVFAIL".to_string(),
-        ResponseCode::Refused => "REFUSED".to_string(),
-        ResponseCode::FormErr => "FORMERR".to_string(),
-        ResponseCode::NotImp => "NOTIMP".to_string(),
-        other => format!("{other:?}").to_uppercase(),
-    }
+    daygle_dns_recursive::rcode_label(code)
 }
 
 /// Transport label for a query, recorded in the SQLite query log.

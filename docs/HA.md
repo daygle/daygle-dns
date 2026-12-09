@@ -151,7 +151,7 @@ was and shows the error on the HA page.
 
 | Synced from the primary | Never synced (each node's own) |
 |---|---|
-| Recursion, encrypted DNS, policy and blocklists, RPZ, DNS64, ECS, RRL, rate limits, DDR, block page, alerts, reports, syslog, log export, dnstap, display, networks | `[ha]` itself |
+| Recursion, encrypted DNS, policy and blocklists, RPZ, DNS64, ECS, RRL, rate limits, DDR, block page, alerts, reports, syslog, log export, OpenTelemetry export, dnstap, display, networks | `[ha]` itself |
 | DNS accounts, blocking groups, split horizon, device names | `[ai]` (each node runs its own model, or none) |
 | Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]`, `[dhcp]` |
 | AI results (see below) | Ports, certificate file paths and anything else only in the TOML file |
