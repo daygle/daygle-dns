@@ -112,6 +112,11 @@
   const EXPORT_DEFAULTS = { enabled: false, url: '', format: 'ndjson', authorization: '', batch_size: 500, flush_secs: 5 };
   let export_ = $state({ ...EXPORT_DEFAULTS });
   let exportStatus = $state(null);
+  const TELEMETRY_DEFAULTS = { enabled: false, endpoint: '', headers: '', service_name: '', traces: true, trace_sample_ratio: 0.01, metrics: true, metrics_interval_secs: 60 };
+  let telemetry_ = $state({ ...TELEMETRY_DEFAULTS });
+  // The sampling ratio as a percentage on the form.
+  let tracePercent = $state(1);
+  let telemetryStatus = $state(null);
   let exportTest = $state(null);
   let exportTesting = $state(false);
   // dnstap: every query and its response, streamed to a collector.
@@ -136,6 +141,7 @@
   $effect(() => {
     if (tab !== 'logging') return;
     api.logExportStatus().then((s) => { exportStatus = s; }).catch(() => {});
+    api.telemetryStatus().then((s) => { telemetryStatus = s; }).catch(() => {});
     api.queryLogStats().then((s) => { queryLogStats = s; }).catch(() => {});
   });
   function fmtBytes(n) {
@@ -363,6 +369,8 @@
       };
       syslog_ = { enabled: false, server: '', facility: 'daemon', level: 'info', queries: false, ...config.syslog };
       export_ = { ...EXPORT_DEFAULTS, ...config.log_export };
+      telemetry_ = { ...TELEMETRY_DEFAULTS, ...config.telemetry };
+      tracePercent = Math.round(Number(telemetry_.trace_sample_ratio) * 100000) / 1000;
       dnstap_ = { ...DNSTAP_DEFAULTS, ...config.dnstap };
       logging_ = Object.fromEntries(
         Object.entries(LOGGING_DEFAULTS).map(([k, v]) => [k, config.logging?.[k] ?? v]),
@@ -622,6 +630,16 @@
         queries: !!syslog_.queries,
       },
       log_export: exportBody(),
+      telemetry: {
+        enabled: !!telemetry_.enabled,
+        endpoint: (telemetry_.endpoint || '').trim(),
+        headers: telemetry_.headers || '',
+        service_name: (telemetry_.service_name || '').trim(),
+        traces: !!telemetry_.traces,
+        trace_sample_ratio: Math.min(1, Math.max(0, Number(tracePercent) / 100)),
+        metrics: !!telemetry_.metrics,
+        metrics_interval_secs: Number(telemetry_.metrics_interval_secs),
+      },
       dnstap: dnstapBody(),
       logging: {
         query_db_enabled: !!logging_.query_db_enabled,
@@ -1342,6 +1360,45 @@
       (leave it as is to keep it). A batch the endpoint does not accept is
       retried twice, then dropped; Send Test Query uses the settings on this
       page, saved or not.
+    </p>
+  </div>
+  <div class="card" style="margin-bottom: 14px">
+    <h3 style="margin: 0 0 10px">OpenTelemetry</h3>
+    <div class="form-grid">
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.enabled} /> <span>Send Traces and Metrics to a Collector</span></label>
+      <label>
+        <span>Collector URL (OTLP/HTTP)</span>
+        <input placeholder="http://collector.example.com:4318" bind:value={telemetry_.endpoint} disabled={!telemetry_.enabled} spellcheck="false" />
+      </label>
+      <label>
+        <span>Service Name</span>
+        <input placeholder="daygle-dns" bind:value={telemetry_.service_name} disabled={!telemetry_.enabled} spellcheck="false" />
+      </label>
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.traces} disabled={!telemetry_.enabled} /> <span>Send Query Traces</span></label>
+      <label><span>Queries Traced (%)</span><input type="number" min="0" max="100" step="any" bind:value={tracePercent} disabled={!telemetry_.enabled || !telemetry_.traces} /></label>
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.metrics} disabled={!telemetry_.enabled} /> <span>Send Metrics</span></label>
+      <label><span>Send Metrics Every (Seconds)</span><input type="number" min="10" max="3600" bind:value={telemetry_.metrics_interval_secs} disabled={!telemetry_.enabled || !telemetry_.metrics} /></label>
+      <label style="grid-column: 1 / -1">
+        <span>Request Headers (One <code>Name: value</code> per Line)</span>
+        <textarea rows="2" placeholder="Authorization: Bearer abc123" bind:value={telemetry_.headers} disabled={!telemetry_.enabled} spellcheck="false"></textarea>
+      </label>
+    </div>
+    {#if telemetryStatus && (telemetryStatus.spans_sent || telemetryStatus.spans_dropped || telemetryStatus.metric_exports || telemetryStatus.last_error)}
+      <p class="muted help">
+        Since the server started: {telemetryStatus.spans_sent.toLocaleString()} spans sent, {telemetryStatus.spans_dropped.toLocaleString()} dropped; metrics sent {telemetryStatus.metric_exports.toLocaleString()} times.
+        {#if telemetryStatus.last_error}<span style="color: var(--danger)">Last error: {telemetryStatus.last_error}</span>{/if}
+      </p>
+    {/if}
+    <p class="muted help">
+      Sends OpenTelemetry data as OTLP over HTTP (JSON) to a collector such as
+      the OpenTelemetry Collector, Grafana Alloy, Jaeger or Honeycomb (the
+      URL is the base: traces go to <code>/v1/traces</code>, metrics to
+      <code>/v1/metrics</code>). A traced query is a span with its name, type,
+      client, protocol, outcome and response code, and each query recursion
+      sends upstream for it is a span below it. Metrics are those of
+      <code>/api/metrics/prometheus</code>. Tracing every query costs CPU on a
+      busy server; 1% or less is usual. The headers are never shown again
+      (leave them as they are to keep them). Changes apply within seconds.
     </p>
   </div>
   <div class="card" style="margin-bottom: 14px">

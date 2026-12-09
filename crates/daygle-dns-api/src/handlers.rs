@@ -137,6 +137,16 @@ fn redacted_config_json(
             serde_json::json!(if set { REDACTED } else { "" }),
         );
     }
+    if let Some(telemetry) = value.get_mut("telemetry").and_then(|a| a.as_object_mut()) {
+        let set = telemetry
+            .get("headers")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.trim().is_empty());
+        telemetry.insert(
+            "headers".to_string(),
+            serde_json::json!(if set { REDACTED } else { "" }),
+        );
+    }
     if let Some(policy) = value.get_mut("policy").and_then(|a| a.as_object_mut()) {
         let set = policy
             .get("safe_browsing_key")
@@ -186,6 +196,25 @@ fn normalize_alerts(
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty())
             .collect(),
+        ..input.clone()
+    }
+}
+
+/// Telemetry settings as submitted, trimmed, with the redaction
+/// placeholder standing for the stored headers.
+fn normalize_telemetry(
+    input: &daygle_dns_core::config::TelemetrySettings,
+    stored: &daygle_dns_core::config::TelemetrySettings,
+) -> daygle_dns_core::config::TelemetrySettings {
+    let headers = if input.headers == REDACTED {
+        stored.headers.clone()
+    } else {
+        input.headers.trim().to_string()
+    };
+    daygle_dns_core::config::TelemetrySettings {
+        endpoint: input.endpoint.trim().to_string(),
+        service_name: input.service_name.trim().to_string(),
+        headers,
         ..input.clone()
     }
 }
@@ -561,6 +590,13 @@ pub async fn log_export_status(State(state): State<AppState>) -> Response {
     Json(status).into_response()
 }
 
+/// `GET /api/telemetry` - spans and metric exports sent since start, and
+/// the last delivery error.
+pub async fn telemetry_status(State(state): State<AppState>) -> Response {
+    let status = state.otel.as_ref().map(|e| e.status()).unwrap_or_default();
+    Json(status).into_response()
+}
+
 /// Body of `POST /api/dnstap/test`: the settings to try (as on the form,
 /// saved or not); omitted, the saved ones.
 #[derive(Deserialize, Default)]
@@ -738,28 +774,33 @@ pub async fn host_stats() -> Response {
     Json(crate::host_stats::snapshot()).into_response()
 }
 
+/// Every metric in the Prometheus text format, with the uptime and zone
+/// gauges (also what the OpenTelemetry exporter sends).
+pub fn prometheus_text(
+    catalog: &daygle_dns_authoritative::AuthorityCatalog,
+    metrics: &daygle_dns_core::Metrics,
+    started_at: std::time::Instant,
+) -> String {
+    let zones = catalog.store().list_zones().map(|z| z.len()).unwrap_or(0);
+    metrics.render_prometheus(&[
+        daygle_dns_core::metrics::Gauge {
+            name: "uptime_seconds",
+            help: "Seconds since the server started.",
+            value: started_at.elapsed().as_secs_f64().floor(),
+        },
+        daygle_dns_core::metrics::Gauge {
+            name: "zones",
+            help: "Zones served by this server.",
+            value: zones as f64,
+        },
+    ])
+}
+
 /// `GET /api/metrics/prometheus` - every counter in the Prometheus text
 /// format, for scraping (authorize with a read-only API token).
 pub async fn metrics_prometheus(State(state): State<AppState>) -> Response {
     run_blocking(move || {
-        let zones = state
-            .catalog
-            .store()
-            .list_zones()
-            .map(|z| z.len())
-            .unwrap_or(0);
-        let text = state.metrics.render_prometheus(&[
-            daygle_dns_core::metrics::Gauge {
-                name: "uptime_seconds",
-                help: "Seconds since the server started.",
-                value: state.started_at.elapsed().as_secs_f64().floor(),
-            },
-            daygle_dns_core::metrics::Gauge {
-                name: "zones",
-                help: "Zones served by this server.",
-                value: zones as f64,
-            },
-        ]);
+        let text = prometheus_text(&state.catalog, &state.metrics, state.started_at);
         (
             [(
                 header::CONTENT_TYPE,
@@ -8592,6 +8633,9 @@ pub struct SettingsUpdate {
     pub log_export: Option<daygle_dns_core::config::LogExportSettings>,
     /// Replaces the whole `[dnstap]` section.
     pub dnstap: Option<daygle_dns_core::config::DnstapSettings>,
+    /// Replaces the whole `[telemetry]` section; `headers` of
+    /// `[redacted]` keeps the stored ones.
+    pub telemetry: Option<daygle_dns_core::config::TelemetrySettings>,
     /// Replaces the whole `[rrl]` section (response rate limiting).
     pub rrl: Option<daygle_dns_core::config::RrlSettings>,
     /// Replaces the whole `[rate_limit]` section (per-client and per-domain
@@ -9507,6 +9551,13 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             return error_response(StatusCode::BAD_REQUEST, format!("log_export: {msg}"));
         }
         config.log_export = export;
+    }
+    if let Some(telemetry) = &update.telemetry {
+        let telemetry = normalize_telemetry(telemetry, &config.telemetry);
+        if let Err(msg) = telemetry.check() {
+            return error_response(StatusCode::BAD_REQUEST, format!("telemetry: {msg}"));
+        }
+        config.telemetry = telemetry;
     }
     if let Some(dnstap) = &update.dnstap {
         let dnstap = normalize_dnstap(dnstap);
@@ -10775,6 +10826,7 @@ mod settings_persistence_tests {
         "syslog",
         "log_export",
         "dnstap",
+        "telemetry",
         "rrl",
         "rate_limit",
         "rpz",

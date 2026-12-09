@@ -890,6 +890,17 @@ pub async fn bind_with(
     // is saved, so an alert raised before delivery was installed would be
     // lost for good.
     tokio::spawn(trust_anchors.run_forever(shutdown.clone()));
+    // OpenTelemetry (Settings -> Logging): sampled query traces and the
+    // metrics, to an OTLP collector when `[telemetry]` is on.
+    let otel = daygle_dns_api::otel::OtelExporter::start(
+        shared.config.clone(),
+        {
+            let (catalog, metrics) = (catalog.clone(), metrics.clone());
+            Arc::new(move || daygle_dns_api::prometheus_text(&catalog, &metrics, started_at))
+        },
+        logs.clone(),
+        shutdown.clone(),
+    );
     let app_state = AppState {
         catalog: catalog.clone(),
         resolver: shared.resolver.clone(),
@@ -937,6 +948,7 @@ pub async fn bind_with(
         dhcp: Some(dhcp.clone()),
         devices: Arc::default(),
         log_export: shared.log_export.clone(),
+        otel: Some(otel),
         accounts: accounts.clone(),
         ha: ha.clone(),
     };

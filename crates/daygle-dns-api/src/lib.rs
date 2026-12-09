@@ -104,10 +104,12 @@ pub mod dnstap;
 pub mod ha;
 pub mod ha_sync;
 mod handlers;
+pub use handlers::prometheus_text;
 pub mod host_stats;
 pub mod log_export;
 mod networks;
 pub mod openapi;
+pub mod otel;
 pub mod reports;
 pub mod reverse;
 mod update;
@@ -613,6 +615,8 @@ pub struct AppState {
     /// Query export to an HTTP endpoint; `None` when the API runs without a
     /// server.
     pub log_export: Option<Arc<log_export::LogExporter>>,
+    /// OpenTelemetry export; `None` when the API runs without a server.
+    pub otel: Option<Arc<otel::OtelExporter>>,
     /// DNS accounts the encrypted listeners recognise (shared with them).
     pub accounts: Arc<daygle_dns_policy::identity::AccountDirectory>,
     /// High Availability: sync state and the AI results synced from the
@@ -666,6 +670,7 @@ impl AppState {
             dhcp: None,
             devices: Arc::default(),
             log_export: None,
+            otel: None,
             accounts: Arc::new(daygle_dns_policy::identity::AccountDirectory::with_config(
                 config,
             )),
@@ -941,6 +946,7 @@ pub fn router(state: AppState) -> Router {
         .route("/alerts/test", post(handlers::test_alert))
         .route("/log-export", get(handlers::log_export_status))
         .route("/log-export/test", post(handlers::test_log_export))
+        .route("/telemetry", get(handlers::telemetry_status))
         .route("/dnstap/test", post(handlers::test_dnstap))
         .route("/reports", get(handlers::report))
         .route("/reports/send", post(handlers::send_report))

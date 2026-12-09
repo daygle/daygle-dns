@@ -60,8 +60,22 @@ use hickory_resolver::Resolver;
 use name_text::parse_name;
 use tracing::{debug, info, warn};
 
-pub use recursor::{with_client_subnet, EcsSubnet};
+pub use recursor::{current_trace, with_client_subnet, with_trace, EcsSubnet};
 pub use upstream::{parse_upstreams, parse_upstreams_for};
+
+/// A response code as written in logs and traces: `NOERROR`, `NXDOMAIN`,
+/// `SERVFAIL`...
+pub fn rcode_label(code: ResponseCode) -> String {
+    match code {
+        ResponseCode::NoError => "NOERROR".to_string(),
+        ResponseCode::NXDomain => "NXDOMAIN".to_string(),
+        ResponseCode::ServFail => "SERVFAIL".to_string(),
+        ResponseCode::Refused => "REFUSED".to_string(),
+        ResponseCode::FormErr => "FORMERR".to_string(),
+        ResponseCode::NotImp => "NOTIMP".to_string(),
+        other => format!("{other:?}").to_uppercase(),
+    }
+}
 
 tokio::task_local! {
     /// Set when the lookup running in this task was answered from the

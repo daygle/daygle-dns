@@ -78,7 +78,7 @@ below carry full JSON Schemas:
 - **Audit** - `GET /api/audit` with its paging and filter parameters and the
   `AuditEntry` shape.
 - **Diagnostics and sinks** - `/health`, `/status`, `/metrics/prometheus`,
-  `/log-export`, `/log-export/test`, `/dnstap/test`, `/backup` and this
+  `/log-export`, `/log-export/test`, `/telemetry`, `/dnstap/test`, `/backup` and this
   document itself.
 
 Every path and method is therefore in the document, and the groups above name
@@ -731,6 +731,47 @@ once one succeeds). `POST /api/log-export/test` sends one sample query
 settings, or with `{"log_export": {...}}` from the body (unsaved form
 values), whether or not export is enabled. It answers `{"sent": true}`,
 `400` for invalid settings, or `502` with why the endpoint refused it.
+
+`telemetry` (`{enabled, endpoint, headers, service_name, traces,
+trace_sample_ratio, metrics, metrics_interval_secs}`, replaced whole) sends
+OpenTelemetry data to a collector as OTLP/HTTP with JSON encoding:
+`endpoint` is the collector's base URL (e.g. `http://collector:4318`), and
+traces are POSTed to `<endpoint>/v1/traces`, metrics to
+`<endpoint>/v1/metrics`. `headers` (one `Name: value` per line, e.g.
+`Authorization: Bearer abc` or `x-honeycomb-team: <key>`) is sent with each
+request; it reads back as `[redacted]`, and sending `[redacted]` keeps the
+stored one. `service_name` (default `daygle-dns`) is the `service.name` of
+the resource, which also carries `service.version` and `host.name`.
+
+- **Traces** (`traces`, default on): `trace_sample_ratio` (0-1, default
+  0.01) of queries are traced. A traced query is a server span named
+  `DNS <type>` with `dns.question.name`, `dns.question.type`,
+  `client.address`, `network.protocol.name` (`udp`, `tcp`, `tls`,
+  `https`, `quic`, `h3`), `daygle.outcome`, `dns.response_code` and, when
+  blocked, `daygle.block.source` and `daygle.block.reason`; a SERVFAIL
+  sets its status to error. Each query recursion sends upstream for it is
+  a client span (`DNS upstream`) below it, with `server.address`,
+  `server.port`, the question and the response code, or an error status
+  (`no reply` for a server that never answered). Spans are buffered (8192
+  at most; more are dropped and counted) and sent every 5 seconds, 512 a
+  request.
+- **Metrics** (`metrics`, default on): every `metrics_interval_secs`
+  (10-3600, default 60), the metrics of `/api/metrics/prometheus`, converted:
+  counters as cumulative monotonic sums (from the server's start), gauges as
+  gauges, and the lookup-duration histogram as an explicit-bucket histogram.
+  Names keep their Prometheus form (`daygle_dns_queries_total`...).
+
+A request the collector does not accept is not retried: its spans are
+dropped (and counted) and the failure is noted in the server log once, until
+the collector answers again. Settings apply within 5 seconds.
+
+```
+GET /api/telemetry
+```
+
+answers `{"spans_sent", "spans_dropped", "metric_exports", "last_error"}`:
+spans delivered and dropped, metric exports delivered since start, and why
+the last export failed (`null` once one succeeds).
 
 `dnstap` (`{enabled, server, identity, version}`, replaced whole)
 streams every client query and response to a dnstap collector as

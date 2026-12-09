@@ -50,6 +50,8 @@ pub struct DaygleConfig {
     pub log_export: LogExportSettings,
     /// Sending query/response events to a dnstap collector (Frame Streams).
     pub dnstap: DnstapSettings,
+    /// OpenTelemetry: traces and metrics sent to an OTLP collector.
+    pub telemetry: TelemetrySettings,
     /// DNS64 (RFC 6147): AAAA answers made from A records for IPv6-only
     /// clients behind NAT64.
     pub dns64: Dns64Settings,
@@ -935,6 +937,119 @@ impl Default for LogExportSettings {
             batch_size: 500,
             flush_secs: 5,
         }
+    }
+}
+
+/// OpenTelemetry export: traces of a sample of queries (with the upstream
+/// queries recursion sent for them) and the server's metrics, sent to an
+/// OTLP/HTTP collector (the OpenTelemetry Collector, Grafana Alloy, Jaeger,
+/// Honeycomb...) as JSON. Edited in Settings -> Logging and stored in the
+/// database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetrySettings {
+    pub enabled: bool,
+    /// The collector's OTLP/HTTP base URL, e.g. `http://collector:4318`;
+    /// traces go to `/v1/traces` and metrics to `/v1/metrics` under it.
+    pub endpoint: String,
+    /// Extra request headers, one `Name: value` per line, for collectors
+    /// that need a key (`Authorization: Bearer ...`,
+    /// `x-honeycomb-team: ...`). Write-only: the API never shows it.
+    pub headers: String,
+    /// `service.name` of the exported data (empty: `daygle-dns`).
+    pub service_name: String,
+    /// Whether query traces are sent.
+    pub traces: bool,
+    /// The share of queries traced, 0 to 1 (0.01: one in a hundred).
+    pub trace_sample_ratio: f64,
+    /// Whether metrics are sent.
+    pub metrics: bool,
+    /// Seconds between metric exports.
+    pub metrics_interval_secs: u32,
+}
+
+impl Default for TelemetrySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            headers: String::new(),
+            service_name: String::new(),
+            traces: true,
+            trace_sample_ratio: 0.01,
+            metrics: true,
+            metrics_interval_secs: 60,
+        }
+    }
+}
+
+impl TelemetrySettings {
+    /// The `service.name` reported.
+    pub fn service(&self) -> &str {
+        match self.service_name.trim() {
+            "" => "daygle-dns",
+            name => name,
+        }
+    }
+
+    /// The extra headers as (name, value) pairs.
+    pub fn header_pairs(&self) -> std::result::Result<Vec<(String, String)>, String> {
+        let mut pairs = Vec::new();
+        for line in self
+            .headers
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("header '{line}' is not 'Name: value'"))?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return Err(format!("'{name}' is not a header name"));
+            }
+            pairs.push((name.to_string(), value.trim().to_string()));
+        }
+        Ok(pairs)
+    }
+
+    /// The URL `path` (`v1/traces`, `v1/metrics`) is sent to.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.endpoint.trim().trim_end_matches('/'))
+    }
+
+    /// Whether query traces are being collected.
+    pub fn tracing(&self) -> bool {
+        self.enabled && self.traces && self.trace_sample_ratio > 0.0
+    }
+
+    /// Problems that stop the settings being used.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let endpoint = self.endpoint.trim();
+        if self.enabled && endpoint.is_empty() {
+            return Err("endpoint must name a collector when telemetry is enabled".to_string());
+        }
+        if !endpoint.is_empty() {
+            let parsed =
+                url::Url::parse(endpoint).map_err(|_| format!("'{endpoint}' is not a URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!("'{endpoint}' is not an http:// or https:// URL"));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.trace_sample_ratio) {
+            return Err("trace_sample_ratio must be 0 to 1".to_string());
+        }
+        if !(10..=3600).contains(&self.metrics_interval_secs) {
+            return Err("metrics_interval_secs must be 10 to 3600".to_string());
+        }
+        if self.service_name.contains(['\r', '\n']) || self.service_name.len() > 255 {
+            return Err("service_name must be one line of at most 255 bytes".to_string());
+        }
+        self.header_pairs().map(|_| ())
     }
 }
 
@@ -1961,6 +2076,8 @@ pub struct RuntimeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnstap: Option<DnstapSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetrySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<UpdateCheckSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns64: Option<Dns64Settings>,
@@ -2288,6 +2405,7 @@ impl DaygleConfig {
                 &policy.peeringdb_url,
                 &self.alerts.webhook_url,
                 &self.log_export.url,
+                &self.telemetry.endpoint,
             ])
             .map(|url| url.trim().to_string())
             .filter(|url| !url.is_empty())
@@ -3309,6 +3427,7 @@ impl RuntimeSettings {
             && self.syslog.is_none()
             && self.log_export.is_none()
             && self.dnstap.is_none()
+            && self.telemetry.is_none()
             && self.updates.is_none()
             && self.dns64.is_none()
             && self.ecs.is_none()
@@ -3563,6 +3682,9 @@ impl RuntimeSettings {
         }
         if let Some(e) = &self.log_export {
             config.log_export = e.clone();
+        }
+        if let Some(t) = &self.telemetry {
+            config.telemetry = t.clone();
         }
         if let Some(d) = &self.dnstap {
             config.dnstap = d.clone();
@@ -3842,6 +3964,7 @@ impl RuntimeSettings {
             syslog: Some(config.syslog.clone()),
             log_export: Some(config.log_export.clone()),
             dnstap: Some(config.dnstap.clone()),
+            telemetry: Some(config.telemetry.clone()),
             dns64: Some(config.dns64.clone()),
             ecs: Some(config.ecs.clone()),
             networks: Some(config.networks.clone()),
@@ -4973,6 +5096,9 @@ impl DaygleConfig {
         self.dnstap
             .check()
             .map_err(|e| DaygleError::Config(format!("dnstap: {e}")))?;
+        self.telemetry
+            .check()
+            .map_err(|e| DaygleError::Config(format!("telemetry: {e}")))?;
         self.alerts
             .check()
             .map_err(|e| DaygleError::Config(format!("alerts: {e}")))?;
@@ -7084,6 +7210,10 @@ mod tests {
         c.log_export.url = s("https://logs.example/ingest");
         c.log_export.format = s("json");
         c.log_export.authorization = s("Bearer abc");
+        c.telemetry.enabled = true;
+        c.telemetry.endpoint = s("http://collector.example:4318");
+        c.telemetry.headers = s("x-api-key: abc");
+        c.telemetry.trace_sample_ratio = 0.25;
         c.dns64.enabled = true;
         c.dns64.prefix = s("64:ff9b::/96");
         c.dns64.clients = vec![s("2001:db8::/64")];
@@ -7181,6 +7311,7 @@ mod tests {
         assert_eq!(restored.updates, c.updates, "updates");
         assert_eq!(restored.syslog, c.syslog, "syslog");
         assert_eq!(restored.log_export, c.log_export, "log_export");
+        assert_eq!(restored.telemetry, c.telemetry, "telemetry");
         assert_eq!(restored.dns64, c.dns64, "dns64");
         assert_eq!(restored.ecs, c.ecs, "ecs");
         assert_eq!(restored.networks, c.networks, "networks");
@@ -7709,6 +7840,42 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
         s.level = "warn".into();
         s.enabled = true;
         assert!(s.check().is_err(), "enabled needs a server");
+    }
+
+    #[test]
+    fn telemetry_checks() {
+        let mut t = TelemetrySettings::default();
+        assert!(t.check().is_ok(), "off and empty is fine");
+        assert!(!t.tracing());
+        t.enabled = true;
+        assert!(t.check().is_err(), "enabled needs an endpoint");
+        t.endpoint = "grpc://collector:4317".into();
+        assert!(t.check().is_err(), "only http(s)");
+        t.endpoint = "http://collector:4318/".into();
+        assert!(t.check().is_ok());
+        assert!(t.tracing());
+        assert_eq!(t.url("v1/traces"), "http://collector:4318/v1/traces");
+        assert_eq!(t.service(), "daygle-dns");
+        t.trace_sample_ratio = 1.5;
+        assert!(t.check().is_err());
+        t.trace_sample_ratio = 0.0;
+        assert!(t.check().is_ok());
+        assert!(!t.tracing(), "a zero ratio traces nothing");
+        t.metrics_interval_secs = 5;
+        assert!(t.check().is_err());
+        t.metrics_interval_secs = 30;
+        t.headers = "Authorization: Bearer abc\n\nx-honeycomb-team:key ".into();
+        assert_eq!(
+            t.header_pairs().unwrap(),
+            vec![
+                ("Authorization".to_string(), "Bearer abc".to_string()),
+                ("x-honeycomb-team".to_string(), "key".to_string()),
+            ]
+        );
+        t.headers = "no colon here".into();
+        assert!(t.check().is_err());
+        t.headers = "bad name: x".into();
+        assert!(t.check().is_err());
     }
 
     #[test]

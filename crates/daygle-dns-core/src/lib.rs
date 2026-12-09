@@ -22,6 +22,7 @@ pub mod rate_limit;
 pub mod rrl;
 pub mod schedule;
 pub mod stats;
+pub mod telemetry;
 pub mod totp;
 
 pub use auth::{hash_password, verify_password};

@@ -104,7 +104,8 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 - A **dashboard**, a searchable **query log** in SQLite, and **reports** by
   period or device, with a daily or weekly summary by email or webhook.
 - **Prometheus metrics**, **syslog** (RFC 5424), **query export** over
-  HTTP(S) (NDJSON or JSON) and **dnstap**.
+  HTTP(S) (NDJSON or JSON), **dnstap** and **OpenTelemetry** (sampled query
+  traces with their upstream queries, and the metrics, over OTLP/HTTP).
 - An **audit log** of every change and sign-in.
 - **Backup and restore** of everything as one file, from the console or the
   command line.

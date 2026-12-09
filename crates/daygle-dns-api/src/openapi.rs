@@ -279,6 +279,7 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/alerts/test", &[("post", "Test alert")]),
     ("/log-export", &[("get", "Log export status")]),
     ("/log-export/test", &[("post", "Test log export")]),
+    ("/telemetry", &[("get", "Telemetry status")]),
     ("/dnstap/test", &[("post", "Test dnstap")]),
     ("/reports", &[("get", "Report")]),
     ("/reports/send", &[("post", "Send report")]),
@@ -378,7 +379,7 @@ fn tag_for(path: &str) -> &'static str {
         "split-horizon" | "networks" => "split horizon",
         "ai" => "ai",
         "config" => "settings",
-        "log-export" | "dnstap" | "querylogs" | "logs" => "logging",
+        "log-export" | "dnstap" | "telemetry" | "querylogs" | "logs" => "logging",
         "status" | "health" | "host-stats" | "metrics" | "stats" | "openapi.json" => "diagnostics",
         "certificates" | "acme" => "certificates",
         "accounts" => "accounts",
@@ -632,6 +633,22 @@ fn logging_schemas() -> Value {
             "type": "object",
             "properties": {
                 "log_export": { "$ref": "#/components/schemas/LogExportSettings" }
+            }
+        },
+        "TelemetryStatus": {
+            "type": "object",
+            "required": ["spans_sent", "spans_dropped", "metric_exports"],
+            "properties": {
+                "spans_sent": { "type": "integer", "description": "Spans delivered since start." },
+                "spans_dropped": {
+                    "type": "integer",
+                    "description": "Spans dropped since start (buffer full or collector unreachable)."
+                },
+                "metric_exports": { "type": "integer", "description": "Metric exports delivered since start." },
+                "last_error": {
+                    "type": ["string", "null"],
+                    "description": "Why the last export failed; null once one succeeds."
+                }
             }
         },
         "LogExportStatus": {
@@ -1113,6 +1130,7 @@ fn settings_schemas() -> Value {
             "web",
             "updates",
             "syslog",
+            "telemetry",
             "ecs",
             "alerts",
             "rrl",
@@ -1172,7 +1190,7 @@ fn settings_schemas() -> Value {
             "type": "object",
             "description": "The whole running configuration, in the shape of the TOML \
                 file. Secrets read back as `[redacted]`: TSIG key secrets, the alert \
-                SMTP password and the log-export authorization.",
+                SMTP password, the log-export authorization and the telemetry headers.",
             "properties": config
         },
         "SettingsUpdate": {
@@ -1180,10 +1198,10 @@ fn settings_schemas() -> Value {
             "description": "A runtime settings update: only the sections and fields \
                 present are changed. Most sections are partial (omitted fields keep \
                 their value), but a whole-section payload - `syslog`, `log_export`, \
-                `dnstap`, `rrl`, `block_page`, `ddr`, `accounts`, `reports`, `alerts`, \
+                `dnstap`, `telemetry`, `rrl`, `block_page`, `ddr`, `accounts`, `reports`, `alerts`, \
                 `dns64`, `ecs`, `updates`, `dhcp` - replaces that section. \
-                `authorization: [redacted]` and `smtp_password: [redacted]` keep the \
-                stored secrets. An unknown section name is refused with `400`.",
+                `authorization: [redacted]`, `headers: [redacted]` and \
+                `smtp_password: [redacted]` keep the stored secrets. An unknown section name is refused with `400`.",
             "additionalProperties": false,
             "properties": update
         },
@@ -6330,6 +6348,14 @@ fn diagnostics_operation(path: &str, method: &str) -> Option<Value> {
                     "description": "Prometheus text exposition format.",
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 }
+            }
+        })),
+        ("get", "/telemetry") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "Counters since the server started.",
+                    schema_ref("TelemetryStatus"),
+                )
             }
         })),
         ("get", "/log-export") => Some(json!({
