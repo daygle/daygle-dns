@@ -544,8 +544,8 @@ impl ZoneStore {
     /// the writer for an in-memory database.
     fn read_conn(&self) -> std::result::Result<ConnGuard<'_>, DaygleError> {
         match &self.readers {
-            Some(pool) => pool.get().map(ConnGuard),
-            None => self.lock_conn().map(ConnGuard),
+            Some(pool) => ConnGuard::reader(pool.get()?),
+            None => self.lock_conn().map(ConnGuard::writer),
         }
     }
 
@@ -5597,21 +5597,66 @@ fn migrate_dnssec_keys(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Make the database file readable by its owner only. It holds console
-/// password hashes, TLS and DNSSEC private keys and TSIG secrets, and SQLite
-/// otherwise creates it (and its journals, which inherit the file's mode)
-/// with the process umask - typically world-readable.
 /// A locked connection, from the read pool or the writer.
-struct ConnGuard<'a>(std::sync::MutexGuard<'a, Connection>);
+///
+/// A pooled read connection holds a read transaction for as long as the
+/// guard lives, so a method that runs several SELECTs (a report's totals
+/// and its breakdowns, a search's count and its page) sees one snapshot,
+/// not a log batch or retention trim that commits between them. In WAL
+/// mode the snapshot does not block the writer.
+struct ConnGuard<'a> {
+    conn: std::sync::MutexGuard<'a, Connection>,
+    snapshot: bool,
+}
+
+impl<'a> ConnGuard<'a> {
+    /// The writer (in-memory databases): its lock already keeps writes out.
+    fn writer(conn: std::sync::MutexGuard<'a, Connection>) -> Self {
+        Self {
+            conn,
+            snapshot: false,
+        }
+    }
+
+    /// A read connection, inside a read transaction of its own.
+    fn reader(
+        conn: std::sync::MutexGuard<'a, Connection>,
+    ) -> std::result::Result<Self, DaygleError> {
+        // A transaction left open (its end failed) would pin an old
+        // snapshot: close it before starting this one.
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+        }
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self {
+            conn,
+            snapshot: true,
+        })
+    }
+}
 
 impl std::ops::Deref for ConnGuard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        &self.0
+        &self.conn
     }
 }
 
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        if self.snapshot && !self.conn.is_autocommit() {
+            // Nothing to keep: a read transaction just releases its
+            // snapshot. A failure is cleared by the next `reader`.
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Make the database file readable by its owner only. It holds console
+/// password hashes, TLS and DNSSEC private keys and TSIG secrets, and SQLite
+/// otherwise creates it (and its journals, which inherit the file's mode)
+/// with the process umask - typically world-readable.
 fn restrict_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -5702,6 +5747,36 @@ mod tests {
         // Answered from the last commit, without waiting for the writer.
         assert_eq!(read.join().unwrap(), 1);
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_read_keeps_one_snapshot_across_its_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::open(dir.path().join("snap.db").to_str().unwrap()).unwrap();
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM zones", [], |r| r.get(0))
+                .unwrap()
+        };
+        let reader = store.read_conn().unwrap();
+        assert_eq!(count(&reader), 0);
+        // A write commits between two statements of the same read...
+        store
+            .create_zone(&ZoneInput {
+                name: "snap.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        // ...and that read still sees the state it started from.
+        assert_eq!(count(&reader), 0);
+        drop(reader);
+        // The next read sees the commit, and the connection is back out
+        // of its transaction.
+        let reader = store.read_conn().unwrap();
+        assert_eq!(count(&reader), 1);
+        drop(reader);
+        for conn in &store.readers.as_ref().unwrap().conns {
+            assert!(conn.lock().unwrap().is_autocommit());
+        }
     }
 
     fn store() -> ZoneStore {
