@@ -8788,6 +8788,12 @@ pub struct ServerUpdate {
     pub tcp_max_connections: Option<usize>,
     /// DNS cookies (RFC 7873). Rebinds the listeners.
     pub dns_cookies: Option<bool>,
+    /// Minimal answers to UDP `ANY` queries (RFC 8482). Rebinds the
+    /// listeners.
+    pub minimal_any: Option<bool>,
+    /// UDP sockets per listen address (0 = one per CPU core). Rebinds the
+    /// listeners.
+    pub udp_sockets: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -8817,6 +8823,8 @@ pub struct RecursiveUpdate {
     pub recursion_access: Option<daygle_dns_core::config::RecursionAccess>,
     pub recursion_networks: Option<Vec<String>>,
     pub root_hints: Option<Vec<String>>,
+    /// Replaces the whole negative trust anchor list (RFC 7646).
+    pub negative_trust_anchors: Option<Vec<daygle_dns_core::config::NegativeTrustAnchor>>,
     pub case_randomization: Option<bool>,
     pub rebinding_protection: Option<bool>,
     /// Local root zone (RFC 8806): `enabled` and `sources`.
@@ -9009,6 +9017,14 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             config.server.dns_cookies = v;
             listeners_affected = true;
         }
+        if let Some(v) = s.minimal_any {
+            config.server.minimal_any = v;
+            listeners_affected = true;
+        }
+        if let Some(v) = s.udp_sockets {
+            config.server.udp_sockets = v;
+            listeners_affected = true;
+        }
     }
     if let Some(r) = &update.recursive {
         if let Some(v) = r.enabled {
@@ -9066,6 +9082,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             recursion_access: r.recursion_access,
             recursion_networks: r.recursion_networks.clone(),
             root_hints: r.root_hints.clone(),
+            negative_trust_anchors: r.negative_trust_anchors.clone(),
             case_randomization: r.case_randomization,
             rebinding_protection: r.rebinding_protection,
             local_root: r.local_root.clone(),

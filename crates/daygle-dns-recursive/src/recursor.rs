@@ -968,14 +968,37 @@ enum Resolved {
 /// `NoError`), matching the forwarding path; transport failures carry no
 /// code so serve-stale can cover them.
 pub async fn lookup(slot: &RecursorSlot, name: Name, record_type: RecordType) -> Result<Lookup> {
+    lookup_anchored(slot, name, record_type, false).await
+}
+
+/// [`lookup`] for a name that may be under a negative trust anchor (RFC
+/// 7646): with `anchored`, a negative answer whose DNSSEC denial did not
+/// validate is served as the plain NXDOMAIN or NODATA it is, instead of
+/// failing.
+pub async fn lookup_anchored(
+    slot: &RecursorSlot,
+    name: Name,
+    record_type: RecordType,
+    anchored: bool,
+) -> Result<Lookup> {
     // A silent name server is asked once per lookup, not once per question
     // it is asked (see [`SILENT_SERVERS`]).
     SILENT_SERVERS
         .scope(
             Default::default(),
-            lookup_asking_once(slot, name, record_type),
+            lookup_asking_once(slot, name, record_type, anchored),
         )
         .await
+}
+
+/// The plain negative answer behind an unproven denial, for a name under a
+/// negative trust anchor: its proofs are not checked, so it stands. `None`
+/// when there is none to serve (the denial was about the end of a CNAME
+/// chain into another zone), which leaves the failure as it was.
+fn anchored_denial(denial: Option<Denial>) -> Option<DaygleError> {
+    let Denial { error, soa } = denial?;
+    crate::note_negative_soa(soa);
+    Some(error)
 }
 
 /// The body of [`lookup`], inside the scope of its per-lookup memories.
@@ -983,6 +1006,7 @@ async fn lookup_asking_once(
     slot: &RecursorSlot,
     name: Name,
     record_type: RecordType,
+    anchored: bool,
 ) -> Result<Lookup> {
     let mut name = name;
     name.set_fqdn(true);
@@ -1016,6 +1040,10 @@ async fn lookup_asking_once(
             crate::note_negative_soa(soa);
             Err(e)
         }
+        Resolved::Unproven(e, denial) if anchored => match anchored_denial(denial) {
+            Some(error) => Err(error),
+            None => Err(e),
+        },
         Resolved::Unproven(e, denial) => {
             settle_unproven(&resolve, name, record_type, e, denial).await
         }
@@ -1506,8 +1534,25 @@ mod validator_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use hickory_proto::rr::rdata::{A, CNAME};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn an_anchored_unproven_denial_is_served_as_the_plain_negative_answer() {
+        let denial = Denial {
+            error: negative(ResponseCode::NXDomain, "negative response"),
+            soa: None,
+        };
+        let error = anchored_denial(Some(denial)).expect("the denial stands");
+        assert!(matches!(
+            error,
+            DaygleError::Resolution { response_code: Some(code), .. }
+                if code == u16::from(ResponseCode::NXDomain)
+        ));
+        // Nothing to serve (a CNAME led into another zone): the failure stays.
+        assert!(anchored_denial(None).is_none());
+    }
 
     fn name(n: &str) -> Name {
         Name::from_ascii(n).unwrap()

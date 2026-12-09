@@ -18,9 +18,18 @@ listen = "0.0.0.0"
 # back, and ones whose server cookie checks out (so cannot be spoofing their
 # address) get ten times the per-client rate limit.
 # dns_cookies = true
-# dns_cookies, tcp_timeout_ms, tcp_max_connections, client_timeout_ms and
-# proxy_protocol are also on the console's Settings page: once saved there,
-# the database copy wins over this file.
+# Minimal ANY answers (RFC 8482): a UDP query of type ANY gets one record
+# set of the name instead of all of them, so ANY cannot be used to amplify a
+# reflection attack. TCP, DoT, DoH and DoQ still get the whole answer.
+# minimal_any = true
+# UDP sockets per listen address (Linux; always 1 elsewhere). Several
+# sockets share the port (SO_REUSEPORT) and the kernel spreads clients across
+# them, so queries are received on several CPU cores at once. 0 (default) is
+# one per core, up to 16; 1 is a single socket; at most 64.
+# udp_sockets = 0
+# dns_cookies, minimal_any, udp_sockets, tcp_timeout_ms, tcp_max_connections,
+# client_timeout_ms and proxy_protocol are also on the console's Settings
+# page: once saved there, the database copy wins over this file.
 #
 # PROXY protocol (HAProxy v1/v2) for load balancers in front of the TCP, DoT
 # and DoH listeners: connections from these networks must start with a PROXY
@@ -116,6 +125,14 @@ dnssec_validate = true
 # (RFC 4035), instead of handing it to the client unvalidated. Off by
 # default: a name the validator wrongly fails stops resolving.
 # dnssec_reject_bogus = false
+# Negative trust anchors (RFC 7646): DNSSEC failures of these domains, and
+# of every name below them, are ignored, so a zone whose operator broke its
+# signatures keeps resolving while everything else is still validated. Their
+# answers are never marked authenticated (AD). Give each an end time (RFC
+# 3339): an anchor stops applying by itself once it passes.
+# negative_trust_anchors = [
+#   { domain = "broken.example", expires = "2026-12-31T00:00:00Z", reason = "expired RRSIGs" },
+# ]
 # Aggressive use of the validated cache (RFC 8198): a validated NSEC
 # record proves a whole range of names absent, so NXDOMAIN and NODATA
 # answers for names inside it are synthesized locally, with the SOA and

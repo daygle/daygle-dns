@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor"]
+exclude = ["vendor", "fuzz"]
 members = [
     "crates/daygle-dns-core",
     "crates/daygle-dns-policy",
@@ -94,6 +94,8 @@ regex = "1"
 # Public Suffix List: registrable labels for model family holdout.
 psl = "2"
 tempfile = "3"
+# Benchmarks (`cargo bench -p daygle-dns`): no plots, no rayon.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 url = "2"
 lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "rustls-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "socks", "query", "form"] }

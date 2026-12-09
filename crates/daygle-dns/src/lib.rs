@@ -12,6 +12,7 @@ mod doq;
 mod dot;
 mod h3_padding;
 pub mod ha_check;
+mod minimal_any;
 mod net;
 pub mod proxy_protocol;
 pub mod query_db_log;
@@ -1166,6 +1167,7 @@ fn build_dispatcher(shared: &Shared, config: &DaygleConfig) -> DnsDispatcher {
     .with_client_timeout(Duration::from_millis(config.server.client_timeout_ms))
     .with_recursive_admission(shared.recursive_admission.clone())
     .with_cookies(config.server.dns_cookies)
+    .with_minimal_any(config.server.minimal_any)
     .with_config(shared.config.clone())
     .with_syslog(shared.syslog.clone())
     .with_log_export(shared.log_export.clone())
@@ -1441,41 +1443,55 @@ async fn bind_listeners_inner(
                 .checked_mul(1024)
                 .ok_or_else(|| DaygleError::Config("udp buffer size is too large".to_string()))
         };
+        let sockets = config.server.udp_socket_count();
         for &(addr, v6_only) in &listen {
-            // Bind through a std socket so the kernel send/receive buffers
-            // can be sized before the socket is wrapped for Tokio (the
-            // buffer sizes must be set before Windows picks them up on the
-            // first connect). These knobs use `socket2` because
-            // std::net::UdpSocket no longer exposes SO_SNDBUF/SO_RCVBUF
-            // setters.
-            let std_socket = net::bind_udp_std(addr, v6_only)?;
-            socket2::SockRef::from(&std_socket)
-                .set_send_buffer_size(buffer_bytes(config.server.udp_send_buffer_kb)?)?;
-            socket2::SockRef::from(&std_socket)
-                .set_recv_buffer_size(buffer_bytes(config.server.udp_recv_buffer_kb)?)?;
-            std_socket.set_nonblocking(true)?;
-            let socket = tokio::net::UdpSocket::from_std(std_socket)?;
-            let bound = socket.local_addr()?;
-            addrs.udp.get_or_insert(bound);
-            // Linux: answered by our own listener, from the address each
-            // query was sent to (see `udp`). Elsewhere, by Hickory's.
-            #[cfg(target_os = "linux")]
-            {
-                udp::enable_destination_info(&socket)?;
-                native_tasks.push(tokio::spawn(udp::serve_udp(
-                    socket,
-                    dispatcher.clone(),
-                    server.shutdown_token().clone(),
-                )));
+            // Several sockets share the address with SO_REUSEPORT (Linux),
+            // each with its own receive loop: the kernel spreads clients
+            // across them by address and port, so one client's queries stay
+            // on one socket and the work is received on several cores.
+            let mut bind_to = addr;
+            for index in 0..sockets {
+                // Bind through a std socket so the kernel send/receive
+                // buffers can be sized before the socket is wrapped for Tokio
+                // (the buffer sizes must be set before Windows picks them up
+                // on the first connect). These knobs use `socket2` because
+                // std::net::UdpSocket no longer exposes SO_SNDBUF/SO_RCVBUF
+                // setters.
+                let std_socket = net::bind_udp_std_shared(bind_to, v6_only, sockets > 1)?;
+                socket2::SockRef::from(&std_socket)
+                    .set_send_buffer_size(buffer_bytes(config.server.udp_send_buffer_kb)?)?;
+                socket2::SockRef::from(&std_socket)
+                    .set_recv_buffer_size(buffer_bytes(config.server.udp_recv_buffer_kb)?)?;
+                std_socket.set_nonblocking(true)?;
+                let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+                let bound = socket.local_addr()?;
+                // Port 0 (tests) picks a port with the first socket: the
+                // others join that one.
+                bind_to = bound;
+                addrs.udp.get_or_insert(bound);
+                // Linux: answered by our own listener, from the address each
+                // query was sent to (see `udp`). Elsewhere, by Hickory's.
+                #[cfg(target_os = "linux")]
+                {
+                    udp::enable_destination_info(&socket)?;
+                    native_tasks.push(tokio::spawn(udp::serve_udp(
+                        socket,
+                        dispatcher.clone(),
+                        server.shutdown_token().clone(),
+                    )));
+                }
+                #[cfg(not(target_os = "linux"))]
+                server.register_socket(socket);
+                if index == 0 {
+                    info!(
+                        addr = %bound,
+                        sockets,
+                        send_buffer_kb = config.server.udp_send_buffer_kb,
+                        recv_buffer_kb = config.server.udp_recv_buffer_kb,
+                        "plaintext UDP DNS listening"
+                    );
+                }
             }
-            #[cfg(not(target_os = "linux"))]
-            server.register_socket(socket);
-            info!(
-                addr = %bound,
-                send_buffer_kb = config.server.udp_send_buffer_kb,
-                recv_buffer_kb = config.server.udp_recv_buffer_kb,
-                "plaintext UDP DNS listening"
-            );
         }
     }
     if config.server.tcp_enabled {

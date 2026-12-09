@@ -217,6 +217,9 @@ struct Inner {
     local_root: Option<Arc<dyn LocalRootView>>,
     /// Serializes recursor rebuilds when the local root zone comes or goes.
     rebuild: std::sync::Mutex<()>,
+    /// Negative trust anchors (RFC 7646): normalized domain and expiry
+    /// (Unix seconds, `None` for none).
+    negative_trust_anchors: Vec<(String, Option<i64>)>,
 }
 
 /// A forwarding resolver (upstreams, conditional and stub zones, client
@@ -356,7 +359,10 @@ impl Route {
     /// Resolve through this route. Negative answers come back as
     /// [`DaygleError::Resolution`] with their response code (NODATA as
     /// `NoError`); transport failures carry none.
-    async fn lookup(self, name: Name, record_type: RecordType) -> Result<Lookup> {
+    ///
+    /// `anchored`: the name is under a negative trust anchor (see
+    /// [`recursor::lookup_anchored`]).
+    async fn lookup(self, name: Name, record_type: RecordType, anchored: bool) -> Result<Lookup> {
         match self {
             Route::Forward(resolver) => resolver.lookup(name, record_type).await.map_err(|e| {
                 note_negative_soa(negative_soa(&e));
@@ -365,7 +371,9 @@ impl Route {
                     response_code: negative_response_code(&e),
                 }
             }),
-            Route::Recursive(slot) => recursor::lookup(&slot, name, record_type).await,
+            Route::Recursive(slot) => {
+                recursor::lookup_anchored(&slot, name, record_type, anchored).await
+            }
             Route::NoSuchTld => Err(DaygleError::Resolution {
                 message: "top-level domain not in the root zone".to_string(),
                 response_code: Some(hickory_proto::op::ResponseCode::NXDomain.into()),
@@ -532,6 +540,12 @@ impl RecursiveResolver {
                 allowed_clients: allowed_clients(settings),
                 local_root,
                 rebuild: std::sync::Mutex::new(()),
+                negative_trust_anchors: settings
+                    .negative_trust_anchors
+                    .iter()
+                    .map(|a| (a.normalized_domain(), a.expires_at()))
+                    .filter(|(domain, _)| !domain.is_empty())
+                    .collect(),
                 default,
                 recursor,
                 policies,
@@ -542,6 +556,13 @@ impl RecursiveResolver {
                 cache_assist,
             }),
         })
+    }
+
+    /// Whether `name` is under a negative trust anchor in effect now (RFC
+    /// 7646): its answers must not be marked authenticated (AD), whatever
+    /// the upstream or the validator said.
+    pub fn negative_trust_anchor(&self, name: &str) -> bool {
+        parse_name(name).is_ok_and(|name| self.inner.under_negative_trust_anchor(&name))
     }
 
     /// Resolve `name` for `record_type`, returning the full lookup.
@@ -1047,6 +1068,18 @@ impl Inner {
         Some(stale)
     }
 
+    /// Whether `name` is covered by a negative trust anchor in effect now.
+    fn under_negative_trust_anchor(&self, name: &Name) -> bool {
+        !self.negative_trust_anchors.is_empty()
+            && negative_trust_anchor_covers(
+                &self.negative_trust_anchors,
+                // ASCII (punycode), as anchors are stored: `Name`'s display
+                // form turns punycode labels into Unicode.
+                &normalize_zone(&name.to_ascii()),
+                unix_now(),
+            )
+    }
+
     /// Prefetch refresh: re-resolve a popular name in the background so the
     /// next client query is answered from cache. Never spawns another task
     /// (no recursion), and failures are swallowed.
@@ -1063,7 +1096,12 @@ impl Inner {
         // again here (acyclic => provably `Send`).
         // Refreshes send no client subnet: they keep the shared cache.
         let (route, _, _) = self.route(&name, self.policy_for_scope(key.scope), false);
-        match reject_bogus(&self.settings, route.lookup(name, record_type).await) {
+        let nta = self.under_negative_trust_anchor(&name);
+        match reject_bogus(
+            &self.settings,
+            nta,
+            route.lookup(name, record_type, nta).await,
+        ) {
             Ok(lookup) => {
                 self.cache_assist.on_success(&key, &lookup);
             }
@@ -1091,6 +1129,7 @@ impl Inner {
         shared: bool,
     ) -> (Result<Lookup>, bool) {
         debug!(query = %name, rtype = ?record_type, route = ?kind, "lookup routing");
+        let nta = inner.under_negative_trust_anchor(&name);
         let r = &inner.metrics.resolver;
         inner.metrics.inc(match kind {
             RouteKind::Recursive => &r.route_recursive,
@@ -1101,10 +1140,11 @@ impl Inner {
             RouteKind::LocalRoot => &r.route_local_root,
         });
         let started = Instant::now();
-        let ((result, sent_upstream), aggressive_synthesized) =
-            track_aggressive_synthesis(recursor::track_upstream(route.lookup(name, record_type)))
-                .await;
-        let result = reject_bogus(&inner.settings, result);
+        let ((result, sent_upstream), aggressive_synthesized) = track_aggressive_synthesis(
+            recursor::track_upstream(route.lookup(name, record_type, nta)),
+        )
+        .await;
+        let result = reject_bogus(&inner.settings, nta, result);
         if kind != RouteKind::LocalRoot {
             r.observe_latency(started.elapsed());
             // Answered without a query leaving the server: a cache hit
@@ -1157,7 +1197,15 @@ impl Inner {
 /// nor kept for serve-stale and prefetch. The validator marks such records
 /// and hands them back; refusing them is left to the server (RFC 4035
 /// section 5.5).
-fn reject_bogus(settings: &RecursiveSettings, result: Result<Lookup>) -> Result<Lookup> {
+///
+/// `nta` is set for a name under a negative trust anchor (RFC 7646): its
+/// answer is served whatever the validator found, and the NSEC proofs of a
+/// negative answer are dropped so it is not marked authenticated either.
+fn reject_bogus(settings: &RecursiveSettings, nta: bool, result: Result<Lookup>) -> Result<Lookup> {
+    if nta {
+        let _ = NEGATIVE_PROOFS.try_with(|proofs| proofs.borrow_mut().clear());
+        return result;
+    }
     if !(settings.dnssec_validate && settings.dnssec_reject_bogus) {
         return result;
     }
@@ -1174,6 +1222,21 @@ fn reject_bogus(settings: &RecursiveSettings, result: Result<Lookup>) -> Result<
         ))),
         None => Ok(lookup),
     }
+}
+
+/// Whether `qname` (normalized) is, or is below, a negative trust anchor
+/// that is in effect at Unix time `now`.
+fn negative_trust_anchor_covers(anchors: &[(String, Option<i64>)], qname: &str, now: i64) -> bool {
+    anchors.iter().any(|(domain, expires)| {
+        expires.is_none_or(|end| now < end) && is_label_aligned_suffix(qname, domain)
+    })
+}
+
+/// The current Unix time, in seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The client networks allowed by `recursion_access` (`None` = everyone).
@@ -1444,7 +1507,7 @@ mod tests {
         };
         assert!(settings.dnssec_validate);
 
-        let refused = reject_bogus(&settings, answer_with(Proof::Bogus)).unwrap_err();
+        let refused = reject_bogus(&settings, false, answer_with(Proof::Bogus)).unwrap_err();
         assert!(matches!(refused, DaygleError::Dnssec(_)), "{refused}");
         assert!(
             refused.to_string().contains("signed.example. A"),
@@ -1453,7 +1516,7 @@ mod tests {
         // Signed and valid, unsigned, and not checked all pass.
         for proof in [Proof::Secure, Proof::Insecure, Proof::Indeterminate] {
             assert!(
-                reject_bogus(&settings, answer_with(proof)).is_ok(),
+                reject_bogus(&settings, false, answer_with(proof)).is_ok(),
                 "{proof}"
             );
         }
@@ -1465,18 +1528,92 @@ mod tests {
         // Off unless asked for.
         let lenient = RecursiveSettings::default();
         assert!(!lenient.dnssec_reject_bogus);
-        assert!(reject_bogus(&lenient, answer_with(Proof::Bogus)).is_ok());
+        assert!(reject_bogus(&lenient, false, answer_with(Proof::Bogus)).is_ok());
         let unvalidated = RecursiveSettings {
             dnssec_validate: false,
             dnssec_reject_bogus: true,
             ..RecursiveSettings::default()
         };
-        assert!(reject_bogus(&unvalidated, answer_with(Proof::Bogus)).is_ok());
+        assert!(reject_bogus(&unvalidated, false, answer_with(Proof::Bogus)).is_ok());
     }
 
     #[test]
     fn rejects_bad_upstream() {
         assert!(parse_upstreams(&["not an upstream".to_string()]).is_err());
+    }
+
+    #[test]
+    fn a_negative_trust_anchor_serves_a_bogus_answer() {
+        use hickory_proto::dnssec::Proof;
+        let settings = RecursiveSettings {
+            dnssec_reject_bogus: true,
+            ..RecursiveSettings::default()
+        };
+        assert!(reject_bogus(&settings, false, answer_with(Proof::Bogus)).is_err());
+        let served = reject_bogus(&settings, true, answer_with(Proof::Bogus)).unwrap();
+        assert_eq!(served.answers().len(), 1);
+    }
+
+    #[test]
+    fn negative_trust_anchors_cover_the_names_below_them_until_they_expire() {
+        let anchors = vec![
+            ("broken.example".to_string(), None),
+            ("lapsed.example".to_string(), Some(1_000)),
+        ];
+        let covers = |name: &str, now| negative_trust_anchor_covers(&anchors, name, now);
+        assert!(covers("broken.example", 5_000));
+        assert!(covers("www.broken.example", 5_000));
+        assert!(!covers("notbroken.example", 5_000), "label-aligned only");
+        assert!(!covers("example", 5_000), "not the parent");
+        assert!(covers("a.lapsed.example", 999));
+        assert!(!covers("a.lapsed.example", 1_000), "expired");
+    }
+
+    #[tokio::test]
+    async fn the_resolver_reports_names_under_an_active_anchor() {
+        let settings = RecursiveSettings {
+            upstreams: vec!["192.0.2.1".to_string()],
+            negative_trust_anchors: vec![
+                daygle_dns_core::config::NegativeTrustAnchor {
+                    domain: "Broken.Example.".to_string(),
+                    expires: None,
+                    reason: String::new(),
+                },
+                daygle_dns_core::config::NegativeTrustAnchor {
+                    domain: "old.example".to_string(),
+                    expires: Some("2001-01-01T00:00:00Z".to_string()),
+                    reason: String::new(),
+                },
+            ],
+            ..RecursiveSettings::default()
+        };
+        let resolver =
+            RecursiveResolver::build(&settings, Arc::new(Metrics::default()), &[], None).unwrap();
+        assert!(resolver.negative_trust_anchor("www.broken.example"));
+        assert!(resolver.negative_trust_anchor("broken.example."));
+        assert!(
+            !resolver.negative_trust_anchor("www.old.example"),
+            "expired"
+        );
+        assert!(!resolver.negative_trust_anchor("example.org"));
+    }
+
+    #[tokio::test]
+    async fn an_internationalized_anchor_matches_its_punycode_queries() {
+        let settings = RecursiveSettings {
+            upstreams: vec!["192.0.2.1".to_string()],
+            negative_trust_anchors: vec![daygle_dns_core::config::NegativeTrustAnchor {
+                domain: "bücher.de".to_string(),
+                expires: None,
+                reason: String::new(),
+            }],
+            ..RecursiveSettings::default()
+        };
+        let resolver =
+            RecursiveResolver::build(&settings, Arc::new(Metrics::default()), &[], None).unwrap();
+        assert!(resolver.negative_trust_anchor("www.xn--bcher-kva.de"));
+        let name = Name::from_ascii("www.xn--bcher-kva.de.").unwrap();
+        assert!(resolver.inner.under_negative_trust_anchor(&name));
     }
 
     #[test]
