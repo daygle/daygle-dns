@@ -1,0 +1,1519 @@
+//! One-way configuration sync, primary → backup (High Availability).
+//!
+//! **The primary** serves a versioned snapshot of everything that is
+//! synced (`GET /api/ha/sync/snapshot`) and a revision number
+//! (`GET /api/ha/sync/revision`). The revision is derived from a digest of
+//! the snapshot: whenever the digest differs from the last one stored, the
+//! revision goes up by one. No write path can forget to bump it, because
+//! none has to. After any change made through the API (and every 30 s, for
+//! changes the AI makes) the primary tells the backup
+//! (`POST /api/ha/sync/notify`) so it pulls within seconds.
+//!
+//! **The backup** polls the revision every `ha.sync_interval_secs` (and at
+//! once when notified), and when it changed, pulls the snapshot and applies
+//! it live: certificates first, then tables (accounts, filtering groups,
+//! devices, split horizon, users), then the settings (validated, persisted,
+//! published, listeners rebound only if they changed), then the AI results.
+//! No restart.
+//!
+//! **What syncs** is decided in one place: [`synced_settings`] (with
+//! [`LOCAL_SECTIONS`]), [`daygle_dns_authoritative::ha_store::SYNC_TABLES`],
+//! the certificates marked shared, and the AI's results. Never: `[ha]`,
+//! `[ai]`, the web console's listeners, DHCP, logging, update checks, the
+//! zone-replication settings, anything in the TOML file, logs, stats.
+//!
+//! **Security.** The sync endpoints take only the HA peer token (stored
+//! hashed on the primary) and only from the configured `ha.peer_address`,
+//! checked against the socket's peer (never a PROXY-protocol or
+//! `X-Forwarded-For` address). The backup pulls over HTTPS and pins the
+//! primary's certificate by its SHA-256 fingerprint. The notify call
+//! carries nothing and only triggers a poll (which is authenticated), so
+//! it is checked by address alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Query, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use daygle_dns_authoritative::ha_store::{SyncRow, SyncedAiKind, SyncedAiResult, USER_TABLES};
+use daygle_dns_core::config::{DaygleConfig, RuntimeSettings};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::ha::{self, SyncedCertMeta};
+use crate::handlers::run_blocking;
+use crate::AppState;
+
+/// The snapshot format. A backup refuses a snapshot from a newer schema
+/// (and says to upgrade it) rather than misread it.
+pub const SNAPSHOT_SCHEMA: u32 = 1;
+/// Most AI labels a backup keeps (the rest are dropped, with a warning).
+pub const MAX_SYNCED_LABELS: usize = 500_000;
+/// AI labels per page of `GET /api/ha/sync/ai-labels`.
+const LABEL_PAGE: usize = 20_000;
+/// How often the primary looks for changes nothing announced (the AI's).
+const PRIMARY_CHECK: Duration = Duration::from_secs(30);
+
+pub(crate) const REVISION_KEY: &str = "ha_revision";
+pub(crate) const SYNC_STATE_KEY: &str = "ha_sync_state";
+
+/// `RuntimeSettings` sections that stay per node.
+pub const LOCAL_SECTIONS: &[&str] = &[
+    // This node's part in the pair.
+    "ha",      // The AI's settings: the backup may not be able to run it at all.
+    "ai",      // How this node's own console is reached (its own certificate).
+    "web",     // DHCP leases are not shared; DHCP failover is out of scope.
+    "dhcp",    // Each node updates itself.
+    "updates", // Query log storage holds a local directory.
+    "logging",
+];
+
+/// `RuntimeSettings` sections the backup copies (some fields of `dot`,
+/// `doh`, `doq` and `authoritative` stay local: see [`synced_settings`]).
+pub const SYNCED_SECTIONS: &[&str] = &[
+    "recursive",
+    "dot",
+    "doh",
+    "doq",
+    "policy",
+    "authoritative",
+    "display",
+    "syslog",
+    "log_export",
+    "dnstap",
+    "dns64",
+    "ecs",
+    "networks",
+    "alerts",
+    "rrl",
+    "rpz",
+    "block_page",
+    "ddr",
+    "accounts",
+    "reports",
+    "server",
+    "api",
+    "rate_limit",
+];
+
+/// The last revision the primary handed out, and the digest it was for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct RevisionState {
+    pub revision: u64,
+    pub digest: String,
+}
+
+/// The backup's view of the sync.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncState {
+    /// The revision last applied.
+    pub revision: Option<u64>,
+    /// The primary's node name.
+    pub primary_node: String,
+    /// When the last revision was applied (unix seconds).
+    pub synced_at: i64,
+    /// When the primary was last asked.
+    pub last_attempt: i64,
+    /// When the primary last answered.
+    pub last_contact: i64,
+    pub last_error: String,
+    /// The digest of the AI labels held.
+    pub labels_digest: String,
+    /// Whether the snapshot carried the console users.
+    pub users_synced: bool,
+    pub primary_dhcp_enabled: bool,
+}
+
+/// A certificate shared with the backup, private key included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedCertificate {
+    pub name: String,
+    pub server_name: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub created_at: String,
+    /// How the primary renews it (used only if the backup takes it over).
+    #[serde(default)]
+    pub acme: Option<daygle_dns_authoritative::store::AcmeCertificate>,
+}
+
+/// What the primary's AI found (results only, never the AI itself).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AiResults {
+    /// The primary's `ai.mode` is `enforce` (else `threats` is empty).
+    pub enforce: bool,
+    /// The primary's block snapshot.
+    pub threats: Vec<SyncedAiResult>,
+    /// Operator corrections ("allow", "not a threat").
+    pub exemptions: Vec<SyncedAiResult>,
+    /// The labels are paged separately (`/api/ha/sync/ai-labels`); this
+    /// says whether they changed.
+    pub labels_digest: String,
+    pub labels_count: usize,
+}
+
+/// The synced state of the primary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub schema: u32,
+    #[serde(default)]
+    pub revision: u64,
+    pub node_name: String,
+    pub settings: RuntimeSettings,
+    pub tables: BTreeMap<String, Vec<SyncRow>>,
+    /// Whether the user tables are included (`ha.sync_users`).
+    pub users: bool,
+    pub certificates: Vec<SharedCertificate>,
+    pub ai: AiResults,
+    /// The catalog zone the primary publishes (the backup follows it).
+    pub catalog_zone: String,
+    pub dhcp_enabled: bool,
+}
+
+/// What the backup copies of `config`: [`RuntimeSettings::capture`] minus
+/// the per-node sections and fields.
+pub fn synced_settings(config: &DaygleConfig, shared: &BTreeSet<String>) -> RuntimeSettings {
+    let mut s = RuntimeSettings::capture(config);
+    s.ha = None;
+    s.ai = None;
+    s.web = None;
+    s.dhcp = None;
+    s.updates = None;
+    s.logging = None;
+    // Ports and file paths are the TOML file's; a certificate assignment
+    // syncs only when it names a shared certificate.
+    let keep_cert = |cert: &mut Option<String>| {
+        if cert.as_ref().is_some_and(|name| !shared.contains(name)) {
+            *cert = None;
+        }
+    };
+    for listener in [s.dot.as_mut(), s.doq.as_mut()].into_iter().flatten() {
+        listener.port = None;
+        listener.cert_path = None;
+        listener.key_path = None;
+        keep_cert(&mut listener.certificate);
+    }
+    if let Some(doh) = s.doh.as_mut() {
+        doh.port = None;
+        doh.cert_path = None;
+        doh.key_path = None;
+        keep_cert(&mut doh.certificate);
+    }
+    // Zone replication runs the other way on each node.
+    if let Some(a) = s.authoritative.as_mut() {
+        a.catalog_zone = None;
+        a.catalog_consumers = None;
+        a.notify_enabled = None;
+        a.notify_targets = None;
+        a.notify_listen_enabled = None;
+        a.axfr_enabled = None;
+        a.axfr_networks = None;
+        a.xot_ca_certs = None;
+    }
+    s
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub fn sync_state(state: &AppState) -> SyncState {
+    state
+        .catalog
+        .store()
+        .get_named_setting(SYNC_STATE_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn put_sync_state(state: &AppState, sync: &SyncState) {
+    if let Err(e) = state
+        .catalog
+        .store()
+        .put_named_setting(SYNC_STATE_KEY, sync)
+    {
+        tracing::warn!("cannot store the HA sync state: {e}");
+    }
+}
+
+pub(crate) fn stored_revision(state: &AppState) -> RevisionState {
+    state
+        .catalog
+        .store()
+        .get_named_setting(REVISION_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+// ---- Primary: building the snapshot -----------------------------------
+
+/// The AI's category labels, sorted (empty with the AI off).
+fn ai_labels(state: &AppState) -> Vec<SyncedAiResult> {
+    let Some(ai) = &state.ai else {
+        return Vec::new();
+    };
+    let snapshot = ai.category_snapshot();
+    let snapshot = snapshot.load();
+    let mut labels: Vec<SyncedAiResult> = snapshot
+        .iter()
+        .map(|(domain, c)| SyncedAiResult {
+            domain: domain.clone(),
+            category: c.category.clone(),
+            expires_at: c.expires_at,
+            exact_host: false,
+            can_block: c.can_block,
+        })
+        .collect();
+    labels.sort_by(|a, b| a.domain.cmp(&b.domain));
+    labels
+}
+
+fn digest_of<T: Serialize>(value: &T) -> String {
+    // Through `Value`, whose maps are sorted: the same data always digests
+    // the same, whatever order a hash map held it in.
+    let canonical = serde_json::to_value(value)
+        .and_then(|v| serde_json::to_vec(&v))
+        .unwrap_or_default();
+    ha::hex(&ha::sha256(&canonical))
+}
+
+/// Build the snapshot (revision 0) and the AI labels. Blocking.
+fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<SyncedAiResult>)> {
+    let config = state.config.load_full();
+    let store = state.catalog.store();
+    let shared = ha::shared_certificates(state);
+    let mut tables = BTreeMap::new();
+    for table in daygle_dns_authoritative::ha_store::SYNC_TABLES {
+        if !config.ha.sync_users && USER_TABLES.contains(&table.name) {
+            continue;
+        }
+        tables.insert(table.name.to_string(), store.export_sync_table(table.name)?);
+    }
+    let mut certificates = Vec::new();
+    for name in &shared {
+        if let Some(cert) = store.get_tls_certificate(name)? {
+            certificates.push(SharedCertificate {
+                name: cert.name,
+                server_name: cert.server_name,
+                cert_pem: cert.cert_pem,
+                key_pem: cert.key_pem,
+                created_at: cert.created_at,
+                acme: store.get_acme_certificate(name)?,
+            });
+        }
+    }
+    let mut ai = AiResults::default();
+    let labels = ai_labels(state);
+    if let Some(engine) = &state.ai {
+        ai.enforce = engine.settings.load().mode == daygle_dns_core::config::AiMode::Enforce;
+        if ai.enforce {
+            let blocks = engine.snapshot();
+            let blocks = blocks.load();
+            ai.threats = blocks
+                .iter()
+                .map(|(domain, b)| SyncedAiResult {
+                    domain: domain.clone(),
+                    category: b.category.clone(),
+                    expires_at: b.expires_at,
+                    exact_host: b.exact_host,
+                    can_block: true,
+                })
+                .collect();
+            ai.threats.sort_by(|a, b| a.domain.cmp(&b.domain));
+        }
+        let mut exempt: Vec<SyncedAiResult> = engine
+            .store
+            .allow_overrides()?
+            .into_iter()
+            .map(|domain| SyncedAiResult {
+                domain,
+                category: String::new(),
+                expires_at: i64::MAX,
+                exact_host: false,
+                can_block: false,
+            })
+            .collect();
+        exempt.sort_by(|a, b| a.domain.cmp(&b.domain));
+        ai.exemptions = exempt;
+    }
+    ai.labels_digest = digest_of(&labels);
+    ai.labels_count = labels.len();
+    Ok((
+        Snapshot {
+            schema: SNAPSHOT_SCHEMA,
+            revision: 0,
+            node_name: config.ha.display_name(),
+            settings: synced_settings(&config, &shared),
+            tables,
+            users: config.ha.sync_users,
+            certificates,
+            ai,
+            catalog_zone: config.authoritative.catalog_zone.clone(),
+            dhcp_enabled: config.dhcp.enabled,
+        },
+        labels,
+    ))
+}
+
+/// The snapshot with its revision: the revision goes up by one whenever
+/// the snapshot's digest is not the one last handed out.
+pub(crate) async fn current_snapshot(
+    state: &AppState,
+) -> daygle_dns_core::Result<(Snapshot, Vec<SyncedAiResult>)> {
+    let _lock = state.ha.revision_lock.lock().await;
+    let state = state.clone();
+    run_blocking(move || {
+        let (mut snapshot, labels) = build_snapshot(&state)?;
+        let digest = digest_of(&snapshot);
+        let mut stored = stored_revision(&state);
+        if stored.digest != digest {
+            stored.revision += 1;
+            stored.digest = digest;
+            state
+                .catalog
+                .store()
+                .put_named_setting(REVISION_KEY, &stored)?;
+        }
+        snapshot.revision = stored.revision;
+        Ok((snapshot, labels))
+    })
+    .await
+}
+
+// ---- Primary: endpoints ------------------------------------------------
+
+/// `GET /api/ha/sync/revision`
+pub async fn get_revision(State(state): State<AppState>) -> Response {
+    match current_snapshot(&state).await {
+        Ok((snapshot, _)) => Json(serde_json::json!({
+            "revision": snapshot.revision,
+            "schema": SNAPSHOT_SCHEMA,
+            "labels_digest": snapshot.ai.labels_digest,
+        }))
+        .into_response(),
+        Err(e) => crate::handlers::map_err(e),
+    }
+}
+
+/// `GET /api/ha/sync/snapshot`
+pub async fn get_snapshot(State(state): State<AppState>) -> Response {
+    match current_snapshot(&state).await {
+        Ok((snapshot, _)) => Json(snapshot).into_response(),
+        Err(e) => crate::handlers::map_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct LabelPage {
+    pub offset: usize,
+}
+
+/// `GET /api/ha/sync/ai-labels?offset=N`: the AI's category labels, a page
+/// at a time.
+pub async fn get_ai_labels(
+    State(state): State<AppState>,
+    Query(page): Query<LabelPage>,
+) -> Response {
+    let labels = run_blocking({
+        let state = state.clone();
+        move || ai_labels(&state)
+    })
+    .await;
+    let digest = digest_of(&labels);
+    let total = labels.len();
+    let items: Vec<SyncedAiResult> = labels
+        .into_iter()
+        .skip(page.offset)
+        .take(LABEL_PAGE)
+        .collect();
+    let next = (page.offset + items.len() < total).then_some(page.offset + items.len());
+    Json(serde_json::json!({
+        "digest": digest,
+        "total": total,
+        "offset": page.offset,
+        "next": next,
+        "items": items,
+    }))
+    .into_response()
+}
+
+/// `POST /api/ha/sync/notify` (backup): the primary changed something;
+/// poll now.
+pub async fn notify(State(state): State<AppState>) -> Response {
+    state.ha.wake.notify_one();
+    StatusCode::ACCEPTED.into_response()
+}
+
+// ---- Authorization ----------------------------------------------------
+
+/// The address the request's TCP connection came from (set before any
+/// trusted-proxy rewrite).
+fn socket_peer(req: &Request) -> Option<std::net::IpAddr> {
+    req.extensions()
+        .get::<crate::SocketPeer>()
+        .map(|p| p.0.ip().to_canonical())
+}
+
+fn is_sync_path(path: &str) -> bool {
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    path.starts_with("/ha/sync/") && path != "/ha/sync/now"
+}
+
+/// The gate for `/api/ha/sync/*`: `None` for every other path. `Some(Ok)`
+/// lets the request through without a console session; `Some(Err)` is the
+/// refusal.
+pub(crate) fn peer_gate(state: &AppState, req: &Request) -> Option<Result<(), Response>> {
+    let path = req.uri().path();
+    if !is_sync_path(path) {
+        return None;
+    }
+    let refuse = |status: StatusCode, msg: &str| {
+        Some(Err(
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
+        ))
+    };
+    let config = state.config.load();
+    if !config.ha.enabled {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "High Availability is off on this node",
+        );
+    }
+    let Some(peer) = config.ha.peer_ip() else {
+        return refuse(StatusCode::FORBIDDEN, "no HA peer address is configured");
+    };
+    // The socket's own peer: a PROXY-protocol or forwarded address is
+    // never believed here.
+    if socket_peer(req) != Some(peer.to_canonical()) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "only the configured HA peer may call the sync endpoints",
+        );
+    }
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    if path == "/ha/sync/notify" {
+        if req.method() != Method::POST {
+            return refuse(StatusCode::METHOD_NOT_ALLOWED, "POST only");
+        }
+        return if config.ha.is_backup() {
+            Some(Ok(()))
+        } else {
+            refuse(StatusCode::CONFLICT, "this node is not a backup")
+        };
+    }
+    if !config.ha.is_primary() {
+        return refuse(StatusCode::CONFLICT, "this node is not the primary");
+    }
+    let (token, from_cookie) = crate::presented_token(req.headers());
+    if from_cookie || !token.starts_with(ha::PEER_TOKEN_PREFIX) {
+        return refuse(StatusCode::UNAUTHORIZED, "the HA peer token is required");
+    }
+    let secrets = ha::secrets(state);
+    let presented = daygle_dns_core::auth::hash_token(&token);
+    if secrets.peer_token_hash.is_empty()
+        || !daygle_dns_core::auth::constant_time_eq(
+            presented.as_bytes(),
+            secrets.peer_token_hash.as_bytes(),
+        )
+    {
+        return refuse(StatusCode::UNAUTHORIZED, "wrong HA peer token");
+    }
+    Some(Ok(()))
+}
+
+/// Writes on a backup that the sync would overwrite, by path (mutating
+/// methods only). `PUT /api/config` is checked by section in its handler.
+fn synced_write(path: &str, method: &Method, users_synced: bool) -> bool {
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    if path == "/policy/blocking/test" {
+        return false;
+    }
+    if under("/accounts")
+        || under("/networks")
+        || under("/split-horizon")
+        || under("/policy/blocking")
+        || path == "/devices/name"
+        || (path == "/policy/blocklist/sources" && *method == Method::PUT)
+    {
+        return true;
+    }
+    users_synced
+        && (under("/users")
+            || path == "/auth/password"
+            || under("/auth/two-factor")
+            || under("/auth/tokens"))
+}
+
+/// Middleware (inside authorization): on a backup, refuse writes to synced
+/// data with 409; on a primary, note that something may have changed.
+pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let config = state.config.load();
+    let backup = config.ha.is_backup();
+    let primary = config.ha.is_primary();
+    drop(config);
+    let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if backup && mutating && !is_sync_path(req.uri().path()) {
+        let path = req.uri().path().to_string();
+        let users = sync_state(&state).users_synced;
+        let synced_cert = path
+            .strip_prefix("/api")
+            .unwrap_or(&path)
+            .strip_prefix("/certificates/")
+            .map(|rest| rest.trim_end_matches("/renew"))
+            .filter(|name| !name.contains('/'))
+            .is_some_and(|name| ha::synced_certificates(&state).contains_key(name));
+        if synced_write(&path, req.method(), users) || synced_cert {
+            return ha::backup_conflict(&state);
+        }
+    }
+    let response = next.run(req).await;
+    if primary && mutating && response.status().is_success() {
+        state.ha.poke();
+    }
+    response
+}
+
+/// `PUT /api/config` on a backup: only this node's own sections.
+pub(crate) fn refuse_synced_settings(
+    state: &AppState,
+    update: &crate::handlers::SettingsUpdate,
+) -> Option<Response> {
+    if !state.config.load().ha.is_backup() {
+        return None;
+    }
+    let value = serde_json::to_value(update).ok()?;
+    let touched = value
+        .as_object()?
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .any(|(k, _)| !LOCAL_SECTIONS.contains(&k.as_str()));
+    touched.then(|| ha::backup_conflict(state))
+}
+
+// ---- TLS: the pinned client ------------------------------------------
+
+#[derive(Debug)]
+struct PinnedVerifier {
+    /// Lowercase hex SHA-256 of the expected end-entity certificate; empty
+    /// accepts any certificate (probe and health checks only).
+    pin: String,
+    /// The fingerprint seen (for the probe).
+    seen: Arc<parking_lot::Mutex<Option<String>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fingerprint = ha::hex(&ha::sha256(end_entity.as_ref()));
+        *self.seen.lock() = Some(fingerprint.clone());
+        if self.pin.is_empty()
+            || daygle_dns_core::auth::constant_time_eq(fingerprint.as_bytes(), self.pin.as_bytes())
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "the primary's certificate changed: it is {} but {} was pinned when pairing",
+                ha::display_fingerprint(&fingerprint),
+                ha::display_fingerprint(&self.pin)
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn client_with(
+    pin: &str,
+    seen: Arc<parking_lot::Mutex<Option<String>>>,
+) -> Result<reqwest::Client, String> {
+    // The rest of the server builds rustls with ring.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedVerifier {
+        pin: pin.to_string(),
+        seen,
+        provider: provider.clone(),
+    });
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// A client that only talks to the server whose certificate has the
+/// pinned fingerprint.
+pub(crate) fn pinned_client(fingerprint: &str) -> Result<reqwest::Client, String> {
+    if fingerprint.is_empty() {
+        return Err("no certificate is pinned: pair with the primary first".to_string());
+    }
+    client_with(fingerprint, Arc::default())
+}
+
+/// A client that accepts any certificate: for health checks and the
+/// notify call, which send and read nothing secret.
+pub(crate) fn unverified_client() -> Result<reqwest::Client, String> {
+    client_with("", Arc::default())
+}
+
+/// The fingerprint of the certificate `url` presents.
+pub(crate) async fn probe_fingerprint(url: &str) -> Result<String, String> {
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    let client = client_with("", seen.clone())?;
+    let result = client
+        .get(format!("{url}/api/health"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    if let Some(fp) = seen.lock().clone() {
+        return Ok(fp);
+    }
+    match result {
+        Ok(_) => Err("the server did not present a certificate".to_string()),
+        Err(e) => Err(describe_error(&e)),
+    }
+}
+
+/// A reqwest error with its causes (the TLS reason is in the chain).
+pub(crate) fn describe_error(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+// ---- Backup: pulling and applying ------------------------------------
+
+/// The outcome of one sync.
+pub struct SyncOutcome {
+    pub revision: u64,
+    pub applied: bool,
+    pub primary_node: String,
+    pub catalog_zone: String,
+}
+
+async fn get_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value, String> {
+    let resp = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| describe_error(&e))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad answer from the primary: {}", describe_error(&e)))?;
+    if !status.is_success() {
+        return Err(format!(
+            "the primary refused: {} ({})",
+            body["error"].as_str().unwrap_or("no reason given"),
+            status
+        ));
+    }
+    Ok(body)
+}
+
+/// Poll the primary once; pull and apply when its revision is new (or
+/// `force`).
+pub async fn sync_once(state: &AppState, force: bool) -> Result<SyncOutcome, String> {
+    let _lock = state.ha.sync_lock.lock().await;
+    let result = sync_inner(state, force).await;
+    let mut sync = sync_state(state);
+    sync.last_attempt = now();
+    match &result {
+        Ok(_) => {
+            sync = sync_state(state);
+            sync.last_attempt = now();
+            sync.last_contact = now();
+            sync.last_error.clear();
+            state.ha.last_error.lock().clear();
+        }
+        Err(e) => {
+            sync.last_error = e.clone();
+            *state.ha.last_error.lock() = e.clone();
+        }
+    }
+    put_sync_state(state, &sync);
+    result
+}
+
+async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String> {
+    let config = state.config.load_full();
+    if !config.ha.is_backup() {
+        return Err("this node is not a backup".to_string());
+    }
+    let base = config.ha.peer_url.trim().trim_end_matches('/').to_string();
+    daygle_dns_core::ha::check_peer_url(&base)?;
+    let secrets = ha::secrets(state);
+    if secrets.peer_token.is_empty() {
+        return Err("not paired with the primary yet".to_string());
+    }
+    let client = pinned_client(&secrets.peer_fingerprint)?;
+    let previous = sync_state(state);
+    let revision = get_json(
+        &client,
+        &format!("{base}/api/ha/sync/revision"),
+        &secrets.peer_token,
+    )
+    .await?;
+    let schema = revision["schema"].as_u64().unwrap_or(0);
+    if schema > u64::from(SNAPSHOT_SCHEMA) {
+        return Err(format!(
+            "the primary sends snapshot schema {schema}, newer than this node understands ({SNAPSHOT_SCHEMA}): upgrade this backup"
+        ));
+    }
+    let rev = revision["revision"].as_u64().unwrap_or(0);
+    if !force && previous.revision == Some(rev) {
+        return Ok(SyncOutcome {
+            revision: rev,
+            applied: false,
+            primary_node: previous.primary_node,
+            catalog_zone: String::new(),
+        });
+    }
+    let value = get_json(
+        &client,
+        &format!("{base}/api/ha/sync/snapshot"),
+        &secrets.peer_token,
+    )
+    .await?;
+    let snapshot = parse_snapshot(value)?;
+    let labels = if snapshot.ai.labels_digest != previous.labels_digest {
+        Some(fetch_labels(&client, &base, &secrets.peer_token).await?)
+    } else {
+        None
+    };
+    apply_snapshot(state, &snapshot, labels).await?;
+    Ok(SyncOutcome {
+        revision: snapshot.revision,
+        applied: true,
+        primary_node: snapshot.node_name.clone(),
+        catalog_zone: snapshot.catalog_zone.clone(),
+    })
+}
+
+/// Read a snapshot, refusing one from a newer schema before anything else.
+pub fn parse_snapshot(value: serde_json::Value) -> Result<Snapshot, String> {
+    let schema = value["schema"].as_u64().unwrap_or(0);
+    if schema > u64::from(SNAPSHOT_SCHEMA) {
+        return Err(format!(
+            "the primary sends snapshot schema {schema}, newer than this node understands ({SNAPSHOT_SCHEMA}): upgrade this backup"
+        ));
+    }
+    if schema == 0 {
+        return Err("the primary's answer is not a snapshot".to_string());
+    }
+    serde_json::from_value(value).map_err(|e| format!("cannot read the primary's snapshot: {e}"))
+}
+
+async fn fetch_labels(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+) -> Result<(String, Vec<SyncedAiResult>), String> {
+    let mut offset = 0usize;
+    let mut labels = Vec::new();
+    let mut digest;
+    loop {
+        let page = get_json(
+            client,
+            &format!("{base}/api/ha/sync/ai-labels?offset={offset}"),
+            token,
+        )
+        .await?;
+        digest = page["digest"].as_str().unwrap_or_default().to_string();
+        let items: Vec<SyncedAiResult> = serde_json::from_value(page["items"].clone())
+            .map_err(|e| format!("bad AI labels from the primary: {e}"))?;
+        labels.extend(items);
+        if labels.len() >= MAX_SYNCED_LABELS {
+            labels.truncate(MAX_SYNCED_LABELS);
+            tracing::warn!(
+                "the primary has more AI labels than this backup keeps ({MAX_SYNCED_LABELS}); the rest are left out"
+            );
+            break;
+        }
+        match page["next"].as_u64() {
+            Some(next) if next as usize > offset => offset = next as usize,
+            _ => break,
+        }
+    }
+    Ok((digest, labels))
+}
+
+/// Apply a snapshot: certificates, tables, settings, AI results, in that
+/// order (settings may name a certificate or a network the earlier steps
+/// bring).
+pub async fn apply_snapshot(
+    state: &AppState,
+    snapshot: &Snapshot,
+    labels: Option<(String, Vec<SyncedAiResult>)>,
+) -> Result<(), String> {
+    if snapshot.schema > SNAPSHOT_SCHEMA {
+        return Err("snapshot schema too new: upgrade this backup".to_string());
+    }
+    let changed_certs = apply_certificates(state, snapshot).await?;
+    apply_tables(state, snapshot).await?;
+    let settings_changed = apply_settings(state, &snapshot.settings).await?;
+    if !changed_certs.is_empty() {
+        let config = state.config.load();
+        let in_use = [
+            &config.dot.certificate,
+            &config.doh.certificate,
+            &config.doq.certificate,
+        ]
+        .iter()
+        .any(|name| changed_certs.contains(*name));
+        if in_use {
+            // Hot-reload: the listeners rebind with the new certificate.
+            if let Some(rebuild) = &state.request_dns_rebuild {
+                rebuild();
+            }
+        }
+    }
+    apply_ai(state, snapshot, labels).await?;
+    let mut sync = sync_state(state);
+    sync.revision = Some(snapshot.revision);
+    sync.primary_node = snapshot.node_name.clone();
+    sync.synced_at = now();
+    sync.users_synced = snapshot.users;
+    sync.primary_dhcp_enabled = snapshot.dhcp_enabled;
+    put_sync_state(state, &sync);
+    let message = format!(
+        "Synced revision {} from {}",
+        snapshot.revision, snapshot.node_name
+    );
+    state.logs.info(
+        "ha",
+        if settings_changed {
+            format!("{message} (settings changed)")
+        } else {
+            message.clone()
+        },
+    );
+    crate::audit::record(
+        state,
+        daygle_dns_authoritative::store::AuditEntry {
+            id: 0,
+            ts: now(),
+            username: snapshot.node_name.chars().take(64).collect(),
+            via: "ha-sync".to_string(),
+            client: state.config.load().ha.peer_address.clone(),
+            action: message,
+            method: "SYNC".to_string(),
+            path: "/api/ha/sync/snapshot".to_string(),
+            status: 200,
+        },
+    );
+    Ok(())
+}
+
+/// Copy the shared certificates; returns the names whose material changed.
+async fn apply_certificates(
+    state: &AppState,
+    snapshot: &Snapshot,
+) -> Result<BTreeSet<String>, String> {
+    let state = state.clone();
+    let certs = snapshot.certificates.clone();
+    run_blocking(move || -> Result<BTreeSet<String>, String> {
+        let store = state.catalog.store();
+        let mut synced = ha::synced_certificates(&state);
+        let mut changed = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for cert in certs {
+            if crate::handlers::validate_certificate_name(&cert.name).is_err() {
+                state.logs.warn("ha", format!("skipped a shared certificate with an invalid name '{}'", cert.name));
+                continue;
+            }
+            if daygle_dns_dot::describe_certificate(&cert.cert_pem).is_err() {
+                state.logs.warn("ha", format!("skipped shared certificate '{}': it does not load", cert.name));
+                continue;
+            }
+            let existing = store.get_tls_certificate(&cert.name).map_err(|e| e.to_string())?;
+            if existing.is_some() && !synced.contains_key(&cert.name) {
+                // This node's own certificate of the same name wins.
+                state.logs.warn(
+                    "ha",
+                    format!(
+                        "this node has its own certificate named '{}'; the primary's shared one is not copied",
+                        cert.name
+                    ),
+                );
+                continue;
+            }
+            seen.insert(cert.name.clone());
+            let same = existing
+                .as_ref()
+                .is_some_and(|e| e.cert_pem == cert.cert_pem && e.key_pem == cert.key_pem);
+            if !same {
+                store
+                    .put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
+                        name: cert.name.clone(),
+                        server_name: cert.server_name.clone(),
+                        cert_pem: cert.cert_pem.clone(),
+                        key_pem: cert.key_pem.clone(),
+                        created_at: cert.created_at.clone(),
+                    })
+                    .map_err(|e| e.to_string())?;
+                changed.insert(cert.name.clone());
+            }
+            synced.insert(
+                cert.name.clone(),
+                SyncedCertMeta {
+                    acme: cert.acme.clone(),
+                    synced_at: now(),
+                },
+            );
+        }
+        // No longer shared: drop it, unless a listener here still uses it.
+        let config = state.config.load();
+        let in_use: BTreeSet<&String> = [
+            &config.dot.certificate,
+            &config.doh.certificate,
+            &config.doq.certificate,
+            &config.web.https_certificate,
+        ]
+        .into_iter()
+        .collect();
+        let gone: Vec<String> = synced.keys().filter(|n| !seen.contains(*n)).cloned().collect();
+        for name in gone {
+            if in_use.contains(&name) {
+                state.logs.warn(
+                    "ha",
+                    format!("the primary stopped sharing '{name}', which a listener here still uses; kept"),
+                );
+                continue;
+            }
+            let _ = store.delete_tls_certificate(&name);
+            synced.remove(&name);
+        }
+        store
+            .put_named_setting(ha::SYNCED_CERTS_KEY, &synced)
+            .map_err(|e| e.to_string())?;
+        Ok(changed)
+    })
+    .await
+}
+
+async fn apply_tables(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
+    let tables: Vec<(String, Vec<SyncRow>)> = snapshot
+        .tables
+        .iter()
+        .filter(|(name, _)| snapshot.users || !USER_TABLES.contains(&name.as_str()))
+        .map(|(n, r)| (n.clone(), r.clone()))
+        .collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let touches_users = tables
+        .iter()
+        .any(|(n, _)| USER_TABLES.contains(&n.as_str()));
+    // Credential changes are serialized with logins (as in the users API).
+    let _credentials = if touches_users {
+        Some(state.sessions.credential_write.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let st = state.clone();
+    let (changed, revoke) = run_blocking(move || -> Result<(Vec<String>, Vec<String>), String> {
+        let store = st.catalog.store();
+        let before: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
+            .list_console_users()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
+            .collect();
+        let changed = store
+            .import_sync_tables(&tables)
+            .map_err(|e| e.to_string())?;
+        let after: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
+            .list_console_users()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
+            .collect();
+        let revoke = before
+            .iter()
+            .filter(|(name, old)| after.get(*name) != Some(*old))
+            .map(|(name, _)| name.clone())
+            .collect();
+        Ok((changed, revoke))
+    })
+    .await?;
+    if !revoke.is_empty() {
+        state.sessions.invalidate_login_attempts();
+        for name in &revoke {
+            let _ = state.sessions.revoke_user(name);
+        }
+    }
+    let has = |t: &str| changed.iter().any(|c| c == t);
+    if has("dns_accounts") {
+        crate::accounts::load(state.catalog.store(), &state.accounts);
+    }
+    if has("dns_accounts") || has("blocking_groups") {
+        crate::handlers::rebuild_advanced_blocking(state);
+    }
+    if has("split_horizon_networks") || has("split_horizon_entries") {
+        let catalog = state.catalog.clone();
+        if let Err(e) = run_blocking(move || catalog.reload()).await {
+            state.logs.warn(
+                "ha",
+                format!("cannot reload split horizon after a sync: {e}"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Apply the synced settings over this node's own: validate first, then
+/// persist, publish, and rebuild only what changed (listeners only if
+/// their settings changed). Returns whether anything changed.
+pub(crate) async fn apply_settings(
+    state: &AppState,
+    overlay: &RuntimeSettings,
+) -> Result<bool, String> {
+    let _write = state.config_write.lock().await;
+    let old = (*state.config.load_full()).clone();
+    let mut new = old.clone();
+    let mut overlay = overlay.clone();
+    // Whatever a snapshot says, these never come from it.
+    overlay.ha = None;
+    overlay.ai = None;
+    overlay.web = None;
+    overlay.dhcp = None;
+    overlay.updates = None;
+    overlay.logging = None;
+    overlay.apply_to(&mut new);
+    if new == old {
+        return Ok(false);
+    }
+    if let Err(e) = new.validate() {
+        let pre_existing = old.validate().err().map(|o| o.to_string()) == Some(e.to_string());
+        if !pre_existing {
+            return Err(format!("the primary's settings do not validate here: {e}"));
+        }
+    }
+    for (label, name) in [
+        ("DoT", &new.dot.certificate),
+        ("DoH", &new.doh.certificate),
+        ("DoQ", &new.doq.certificate),
+    ] {
+        if !name.is_empty()
+            && state
+                .catalog
+                .store()
+                .get_tls_certificate(name)
+                .map(|c| c.is_none())
+                .unwrap_or(true)
+        {
+            return Err(format!(
+                "the primary's {label} certificate '{name}' is not here: mark it shared on the primary"
+            ));
+        }
+    }
+    let store = state.catalog.store().clone();
+    let captured = RuntimeSettings::capture(&new);
+    run_blocking(move || store.put_runtime_settings(&captured))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.config.store(Arc::new(new.clone()));
+    if let Err(e) = state.catalog.set_networks(new.all_networks()) {
+        state
+            .logs
+            .warn("ha", format!("cannot apply synced networks: {e}"));
+    }
+    // Policy, resolver, transfer/update gates, groups, PROXY listeners,
+    // RRL/RPZ/block page (as a network change does).
+    crate::networks::apply_resolved_changes(state, &old, &new).await;
+    let listeners = old.dot != new.dot || old.doh != new.doh || old.doq != new.doq;
+    if listeners && old.server == new.server {
+        if let Some(rebuild) = &state.request_dns_rebuild {
+            rebuild();
+        }
+    }
+    daygle_dns_core::schedule::set_time_zone(&new.display.time_zone);
+    state
+        .local_root
+        .set_settings(new.recursive.local_root_in_effect());
+    let auth = new.authoritative.clone();
+    let ixfr = old.authoritative.ixfr_journal_depth != auth.ixfr_journal_depth
+        || old.authoritative.ixfr_max_records != auth.ixfr_max_records;
+    let apply_state = state.clone();
+    run_blocking(move || {
+        if apply_state.catalog.update_dnssec_settings(&auth) {
+            let _ = apply_state.catalog.reload();
+        }
+        if ixfr {
+            let _ = apply_state
+                .catalog
+                .update_ixfr_settings(auth.ixfr_journal_depth, auth.ixfr_max_records);
+        }
+    })
+    .await;
+    if old.policy.blocklist_sources != new.policy.blocklist_sources {
+        if let Some(manager) = &state.blocklist_sources {
+            // Each node downloads the lists itself, on the synced schedule.
+            manager.set_sources(new.policy.blocklist_sources.clone());
+            if !new.policy.blocklist_sources.iter().any(|s| s.enabled) {
+                daygle_dns_policy::publish_source_lists(&state.policy, None, None);
+            }
+        }
+    }
+    if old.accounts != new.accounts {
+        crate::accounts::load(state.catalog.store(), &state.accounts);
+    }
+    Ok(true)
+}
+
+async fn apply_ai(
+    state: &AppState,
+    snapshot: &Snapshot,
+    labels: Option<(String, Vec<SyncedAiResult>)>,
+) -> Result<(), String> {
+    let synced = state.ha.synced_ai.clone();
+    synced.set_origin(Some(snapshot.node_name.clone()));
+    let threats = if snapshot.ai.enforce {
+        snapshot.ai.threats.clone()
+    } else {
+        Vec::new()
+    };
+    let exemptions = snapshot.ai.exemptions.clone();
+    synced.set(SyncedAiKind::Threat, &threats);
+    synced.set(SyncedAiKind::Exempt, &exemptions);
+    let labels_digest = labels.as_ref().map(|(d, _)| d.clone());
+    if let Some((_, labels)) = &labels {
+        synced.set(SyncedAiKind::Label, labels);
+    }
+    let st = state.clone();
+    run_blocking(move || -> Result<(), String> {
+        let store = st.catalog.store();
+        store
+            .replace_synced_ai_results(SyncedAiKind::Threat, &threats)
+            .map_err(|e| e.to_string())?;
+        store
+            .replace_synced_ai_results(SyncedAiKind::Exempt, &exemptions)
+            .map_err(|e| e.to_string())?;
+        if let Some((_, labels)) = labels {
+            store
+                .replace_synced_ai_results(SyncedAiKind::Label, &labels)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await?;
+    if let Some(digest) = labels_digest {
+        let mut sync = sync_state(state);
+        sync.labels_digest = digest;
+        put_sync_state(state, &sync);
+    }
+    Ok(())
+}
+
+/// Follow the primary's catalog zone (its zones become secondaries here),
+/// with the primary's own address as master. Returns the catalog followed.
+pub(crate) async fn follow_primary_catalog(state: &AppState, catalog: &str) -> Option<String> {
+    let catalog = daygle_dns_core::config::normalize_zone_name(catalog);
+    if catalog.is_empty() {
+        return None;
+    }
+    let _write = state.config_write.lock().await;
+    let old = (*state.config.load_full()).clone();
+    let master = old.ha.peer_ip()?.to_string();
+    if old
+        .authoritative
+        .catalog_consumers
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(&catalog))
+    {
+        return Some(catalog);
+    }
+    let mut config = old.clone();
+    config
+        .authoritative
+        .catalog_consumers
+        .push(daygle_dns_core::config::CatalogConsumerConfig {
+            name: catalog.clone(),
+            masters: vec![master],
+            refresh_secs: 300,
+            enabled: true,
+        });
+    config.authoritative.notify_listen_enabled = true;
+    let store = state.catalog.store().clone();
+    let captured = RuntimeSettings::capture(&config);
+    if let Err(e) = run_blocking(move || store.put_runtime_settings(&captured)).await {
+        state.logs.warn(
+            "ha",
+            format!("cannot follow the primary's catalog zone: {e}"),
+        );
+        return None;
+    }
+    state.config.store(Arc::new(config));
+    state.logs.info(
+        "ha",
+        format!(
+            "following the primary's catalog zone {catalog}: its zones appear here as secondaries"
+        ),
+    );
+    Some(catalog)
+}
+
+/// Shared certificates near expiry while the primary has been silent a
+/// long time.
+pub(crate) fn certificate_warnings(state: &AppState, sync: &SyncState) -> Vec<String> {
+    let silent = now() - sync.last_contact.max(sync.synced_at) > 24 * 3600;
+    if !silent || sync.synced_at == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in ha::synced_certificates(state).keys() {
+        let Ok(Some(cert)) = state.catalog.store().get_tls_certificate(name) else {
+            continue;
+        };
+        let Ok(details) = daygle_dns_dot::describe_certificate(&cert.cert_pem) else {
+            continue;
+        };
+        let days = (details.not_after - now()) / 86_400;
+        if days < 14 {
+            out.push(format!(
+                "Certificate '{name}' (shared by the primary) expires in {days} days and the primary has not synced for over a day. Give this node its own ACME for it (High Availability → Certificates)."
+            ));
+        }
+    }
+    out
+}
+
+// ---- Background tasks ------------------------------------------------
+
+/// Backup: poll the primary every `ha.sync_interval_secs`, or at once
+/// when notified. Primary: tell the backup when the revision changes.
+pub async fn run(state: AppState, shutdown: CancellationToken) {
+    let mut last_notified: Option<u64> = None;
+    loop {
+        let config = state.config.load_full();
+        let wait = if config.ha.is_backup() {
+            Duration::from_secs(config.ha.sync_interval_secs.max(10))
+        } else {
+            PRIMARY_CHECK
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = state.ha.wake.notified() => {}
+            _ = state.ha.changed.notified() => {
+                // Let a burst of edits settle into one notify.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let config = state.config.load_full();
+        if config.ha.is_backup() {
+            if !ha::secrets(&state).peer_token.is_empty() {
+                if let Err(e) = sync_once(&state, false).await {
+                    tracing::warn!("HA sync from the primary failed: {e}");
+                }
+            }
+        } else if config.ha.is_primary() {
+            let url = config.ha.peer_url.trim().trim_end_matches('/').to_string();
+            match current_snapshot(&state).await {
+                Ok((snapshot, _)) => {
+                    if !url.is_empty()
+                        && last_notified != Some(snapshot.revision)
+                        && notify_backup(&url).await
+                    {
+                        last_notified = Some(snapshot.revision);
+                    }
+                }
+                Err(e) => tracing::warn!("cannot compute the HA revision: {e}"),
+            }
+        }
+    }
+}
+
+/// Best-effort: tell the backup to pull now.
+async fn notify_backup(url: &str) -> bool {
+    let Ok(client) = unverified_client() else {
+        return false;
+    };
+    match client
+        .post(format!("{url}/api/ha/sync/notify"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(e) => {
+            tracing::debug!("HA notify to {url} failed: {}", describe_error(&e));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every section of the runtime settings is either synced or local: a
+    /// new section (a new settings write path) fails here until it is put
+    /// in one of the two lists.
+    #[test]
+    fn every_runtime_section_is_classified() {
+        let captured =
+            serde_json::to_value(RuntimeSettings::capture(&DaygleConfig::default())).unwrap();
+        let keys: Vec<&String> = captured.as_object().unwrap().keys().collect();
+        for key in &keys {
+            assert!(
+                SYNCED_SECTIONS.contains(&key.as_str()) ^ LOCAL_SECTIONS.contains(&key.as_str()),
+                "runtime settings section '{key}' must be in exactly one of SYNCED_SECTIONS / LOCAL_SECTIONS"
+            );
+        }
+        for listed in SYNCED_SECTIONS.iter().chain(LOCAL_SECTIONS) {
+            assert!(
+                keys.iter().any(|k| k == listed),
+                "'{listed}' is not a section"
+            );
+        }
+    }
+
+    #[test]
+    fn local_sections_never_leave() {
+        let mut config = DaygleConfig::default();
+        config.ha.enabled = true;
+        config.ai.enabled = true;
+        config.dot.certificate = "node-own".into();
+        config.doh.certificate = "service".into();
+        config.authoritative.catalog_zone = "catalog.ha.invalid".into();
+        let shared: BTreeSet<String> = ["service".to_string()].into();
+        let s = synced_settings(&config, &shared);
+        let v = serde_json::to_value(&s).unwrap();
+        for section in LOCAL_SECTIONS {
+            assert!(
+                v.get(*section).is_none_or(serde_json::Value::is_null),
+                "{section} leaked"
+            );
+        }
+        assert_eq!(s.dot.as_ref().unwrap().certificate, None);
+        assert_eq!(
+            s.doh.as_ref().unwrap().certificate.as_deref(),
+            Some("service")
+        );
+        assert_eq!(s.dot.as_ref().unwrap().port, None);
+        assert_eq!(s.authoritative.as_ref().unwrap().catalog_zone, None);
+    }
+
+    #[test]
+    fn snapshot_schema_round_trip_and_newer_is_refused() {
+        let snapshot = Snapshot {
+            schema: SNAPSHOT_SCHEMA,
+            revision: 7,
+            node_name: "dns1".into(),
+            settings: synced_settings(&DaygleConfig::default(), &BTreeSet::new()),
+            tables: BTreeMap::new(),
+            users: true,
+            certificates: vec![],
+            ai: AiResults::default(),
+            catalog_zone: String::new(),
+            dhcp_enabled: false,
+        };
+        let value = serde_json::to_value(&snapshot).unwrap();
+        let back = parse_snapshot(value.clone()).unwrap();
+        assert_eq!(back.revision, 7);
+        assert_eq!(digest_of(&back), digest_of(&snapshot));
+        let mut newer = value;
+        newer["schema"] = serde_json::json!(SNAPSHOT_SCHEMA + 1);
+        assert!(parse_snapshot(newer)
+            .unwrap_err()
+            .contains("upgrade this backup"));
+    }
+
+    #[test]
+    fn backup_write_paths() {
+        assert!(synced_write("/api/accounts", &Method::POST, false));
+        assert!(synced_write("/policy/blocking/abc", &Method::DELETE, false));
+        assert!(!synced_write("/policy/blocking/test", &Method::POST, false));
+        assert!(!synced_write("/api/accounts", &Method::GET, false));
+        assert!(!synced_write("/cache/clear", &Method::POST, false));
+        assert!(synced_write("/users/bob", &Method::PATCH, true));
+        assert!(!synced_write("/users/bob", &Method::PATCH, false));
+        assert!(!synced_write(
+            "/policy/blocklist/sources",
+            &Method::POST,
+            false
+        ));
+        assert!(synced_write(
+            "/policy/blocklist/sources",
+            &Method::PUT,
+            false
+        ));
+    }
+}

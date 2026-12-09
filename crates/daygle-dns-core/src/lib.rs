@@ -13,6 +13,7 @@ pub mod blocking;
 pub mod config;
 pub mod dhcp;
 pub mod error;
+pub mod ha;
 pub mod local_root;
 pub mod logs;
 pub mod metrics;

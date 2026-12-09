@@ -279,6 +279,20 @@ export const api = {
   testDnstap: (dnstap) => request('POST', '/dnstap/test', { dnstap }),
   rpzStatus: () => request('GET', '/rpz'),
   dhcp: () => request('GET', '/dhcp'),
+  // High availability (docs/HA.md): settings, status, pairing and sync.
+  ha: () => request('GET', '/ha'),
+  haStatus: () => request('GET', '/ha/status'),
+  saveHa: (settings) => request('PUT', '/ha', settings),
+  haPairingToken: () => request('POST', '/ha/pairing-token', {}),
+  haProbe: (url) => request('POST', '/ha/pair/probe', { url }),
+  haPair: (url, token, fingerprint) => request('POST', '/ha/pair', { url, token, fingerprint }),
+  haSyncNow: () => request('POST', '/ha/sync/now', {}),
+  haSetupZones: (catalog_zone) => request('POST', '/ha/zones', catalog_zone ? { catalog_zone } : {}),
+  haPromote: () => request('POST', '/ha/promote', {}),
+  haShareCertificate: (name, shared) =>
+    request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }),
+  haLocalizeCertificate: (name) =>
+    request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}),
   devices: (hours) => request('GET', `/devices?hours=${hours}`),
   setDeviceName: (address, mac, name) => request('PUT', '/devices/name', { address, mac, name }),
   // DNS accounts: devices recognised by the client ID in their DoT/DoQ host

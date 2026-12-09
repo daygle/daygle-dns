@@ -751,6 +751,7 @@ dependencies = [
  "rand",
  "reqwest",
  "rusqlite",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",

@@ -73,6 +73,10 @@ pub struct AiBlockPlugin {
     /// (installed once the server has built them).
     groups: arc_swap::ArcSwapOption<ArcSwap<AdvancedBlocking>>,
     shadow: std::sync::OnceLock<Arc<arc_swap::ArcSwapOption<crate::shadow::ShadowPolicy>>>,
+    /// Whose AI found these results, when they were copied from another
+    /// node (High Availability): blocks then name it, e.g. "dns1's AI
+    /// (synced)". `None` for this node's own AI.
+    origin: ArcSwap<Option<String>>,
 }
 
 impl AiBlockPlugin {
@@ -89,7 +93,13 @@ impl AiBlockPlugin {
             settings,
             groups: arc_swap::ArcSwapOption::empty(),
             shadow: std::sync::OnceLock::new(),
+            origin: ArcSwap::from_pointee(None),
         })
+    }
+
+    /// Name the node whose AI produced these results (see `origin`).
+    pub fn set_origin(&self, node: Option<String>) {
+        self.origin.store(Arc::new(node));
     }
 
     pub(crate) fn set_shadow_policy(
@@ -192,14 +202,21 @@ impl PolicyPlugin for AiBlockPlugin {
             Some(group) => decision.with_group(group),
             None => decision,
         };
+        let origin = self.origin.load();
         if let Some(threat) = live_threat {
             let category = &threat.category;
             return Some(with_group(
                 Decision::new(
-                    format!(
-                        "'{}' auto-blocked by AI threat detection (category '{}')",
-                        context.query_name, category
-                    ),
+                    match origin.as_deref() {
+                        Some(node) => format!(
+                            "'{}' blocked by {node}'s AI (synced) (category '{}')",
+                            context.query_name, category
+                        ),
+                        None => format!(
+                            "'{}' auto-blocked by AI threat detection (category '{}')",
+                            context.query_name, category
+                        ),
+                    },
                     Action::Block,
                 )
                 .with_source(daygle_dns_policy::source::AI, Some(category.to_string())),
@@ -209,10 +226,14 @@ impl PolicyPlugin for AiBlockPlugin {
         Some(with_group(
             Decision::new(
                 format!(
-                    "'{}' blocked by category policy (category '{}', group '{}')",
+                    "'{}' blocked by category policy (category '{}', group '{}'){}",
                     context.query_name,
                     category,
-                    policy.group().unwrap_or("filtering group")
+                    policy.group().unwrap_or("filtering group"),
+                    match origin.as_deref() {
+                        Some(node) => format!(", labelled by {node}'s AI (synced)"),
+                        None => String::new(),
+                    }
                 ),
                 Action::Block,
             )

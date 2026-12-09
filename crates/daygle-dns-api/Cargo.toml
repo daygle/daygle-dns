@@ -16,7 +16,7 @@ hickory-server.workspace = true
 async-trait.workspace = true
 # Host stats (`/api/host-stats`) read the kernel directly; the `fs` feature
 # brings `statvfs(2)` (CPU, load, memory come from /proc text files).
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "net"] }
 daygle-dns-dot = { path = "../daygle-dns-dot" }
 daygle-dns-policy = { path = "../daygle-dns-policy" }
 daygle-dns-recursive = { path = "../daygle-dns-recursive" }
@@ -35,6 +35,8 @@ chrono.workspace = true
 sha2.workspace = true
 instant-acme.workspace = true
 rustls-pki-types.workspace = true
+# High Availability: the backup pins the primary's console certificate.
+rustls.workspace = true
 tracing.workspace = true
 lettre.workspace = true
 reqwest.workspace = true

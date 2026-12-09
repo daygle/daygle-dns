@@ -216,6 +216,8 @@ fn normalize_log_export(
 
 /// Stands for a stored secret in what the browser sees and sends back.
 const REDACTED: &str = "[redacted]";
+/// What a redacted secret reads as in the API.
+pub(crate) const REDACTED_VALUE: &str = REDACTED;
 
 /// Query for `GET /api/reports`.
 #[derive(Deserialize)]
@@ -2348,6 +2350,51 @@ fn explain_pct(value: f32) -> String {
 }
 
 pub async fn ai_explain(
+    State(state): State<AppState>,
+    Query(query): Query<AiExplainQuery>,
+) -> Response {
+    // On a backup, results synced from the primary's AI explain a block
+    // too ("blocked by dns1's AI (synced)"), with or without an AI here.
+    let synced = query.domain.as_deref().and_then(|domain| {
+        state
+            .ha
+            .synced_ai
+            .explain(domain.trim(), chrono::Utc::now().timestamp())
+    });
+    let Some(synced) = synced else {
+        return ai_explain_local(State(state), Query(query)).await;
+    };
+    if ai_engine(&state).is_none() {
+        let domain = query.domain.unwrap_or_default();
+        return Json(serde_json::json!({
+            "domain": domain.trim().trim_matches('.').to_ascii_lowercase(),
+            "blocked": synced["blocked"],
+            "reasons": [synced["reason"]],
+            "synced": synced,
+        }))
+        .into_response();
+    }
+    let response = ai_explain_local(State(state), Query(query)).await;
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(mut value) if parts.status.is_success() && value.is_object() => {
+            if synced["blocked"].as_bool() == Some(true) {
+                value["blocked"] = serde_json::json!(true);
+            }
+            if let Some(reasons) = value.get_mut("reasons").and_then(|r| r.as_array_mut()) {
+                reasons.insert(0, synced["reason"].clone());
+            }
+            value["synced"] = synced;
+            (parts.status, Json(value)).into_response()
+        }
+        _ => Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
+async fn ai_explain_local(
     State(state): State<AppState>,
     Query(query): Query<AiExplainQuery>,
 ) -> Response {
@@ -8895,6 +8942,11 @@ pub async fn update_settings(
     State(state): State<AppState>,
     axum::Json(update): axum::Json<SettingsUpdate>,
 ) -> Response {
+    // A backup takes its settings from the primary: only its own sections
+    // (AI, web console, DHCP, logging, update checks) are edited here.
+    if let Some(refused) = crate::ha_sync::refuse_synced_settings(&state, &update) {
+        return refused;
+    }
     // Once an update starts, keep its serialization guards alive through
     // the blocking storage work even if the HTTP client disconnects.
     tokio::spawn(apply_settings_update(state, update))
@@ -10120,7 +10172,7 @@ pub struct CertificateInput {
     pub addresses: Vec<String>,
 }
 
-fn validate_certificate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_certificate_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name
@@ -10187,6 +10239,8 @@ fn certificate_json(
 pub async fn list_certificates(State(state): State<AppState>) -> Response {
     run_blocking(move || {
         let refs = certificate_references(&state.config.load_full());
+        let shared = crate::ha::shared_certificates(&state);
+        let synced = crate::ha::synced_certificates(&state);
         let store = state.catalog.store();
         let list = match store.list_tls_certificates() {
             Ok(list) => list,
@@ -10214,6 +10268,8 @@ pub async fn list_certificates(State(state): State<AppState>) -> Response {
                     .map(|(_, label)| *label)
                     .collect();
                 let mut value = certificate_json(cert, in_use);
+                value["shared"] = serde_json::json!(shared.contains(&cert.name));
+                value["synced"] = serde_json::json!(synced.contains_key(&cert.name));
                 value["acme"] = acme
                     .remove(&cert.name)
                     .as_ref()
@@ -10252,6 +10308,11 @@ pub async fn create_certificate(
     let name = input.name.trim().to_string();
     if let Err(msg) = validate_certificate_name(&name) {
         return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+    if state.config.load().ha.is_backup()
+        && crate::ha::synced_certificates(&state).contains_key(&name)
+    {
+        return crate::ha::backup_conflict(&state);
     }
     let server_name = input.server_name.unwrap_or_default().trim().to_string();
 
@@ -10666,8 +10727,8 @@ mod settings_persistence_tests {
 
     /// Overlay fields the settings API does not accept: they are saved
     /// through their own endpoints, which capture the overlay there -
-    /// `networks` from the Settings → Networks page (networks.rs).
-    const OVERLAY_ONLY_SECTIONS: &[&str] = &["networks"];
+    /// `networks` from the Settings → Networks page (networks.rs), `ha` from the High Availability page (ha.rs).
+    const OVERLAY_ONLY_SECTIONS: &[&str] = &["networks", "ha"];
 
     #[test]
     fn runtime_overlay_captures_every_settings_section() {

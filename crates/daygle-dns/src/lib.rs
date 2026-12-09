@@ -11,6 +11,7 @@ mod doh;
 mod doq;
 mod dot;
 mod h3_padding;
+pub mod ha_check;
 mod net;
 pub mod proxy_protocol;
 pub mod query_db_log;
@@ -572,6 +573,13 @@ pub async fn bind_with(
 
     // Policy.
     let mut policy = daygle_dns_policy::build_engine(&resolved.policy)?;
+    // High Availability: on a backup, what the primary's AI found blocks
+    // here too (without a model). Installed before this node's own AI
+    // plugin, so the primary's exemptions also hold against it. Empty (and
+    // free) anywhere else.
+    let ha = Arc::new(daygle_dns_api::ha::HaRuntime::default());
+    ha.load(&store, &config);
+    policy.add_plugin(ha.synced_ai.plugin());
 
     // Finish a restore: the backup's AI overrides go into the AI database
     // (whose path may come from the restored settings).
@@ -671,6 +679,7 @@ pub async fn bind_with(
     if let Some(ai) = &ai_engine {
         ai.set_client_groups(advanced_blocking.clone());
     }
+    ha.synced_ai.set_client_groups(advanced_blocking.clone());
 
     // The security and privacy categories' maintained lists, downloaded for
     // the categories some group uses and refreshed in the background.
@@ -911,9 +920,16 @@ pub async fn bind_with(
         devices: Arc::default(),
         log_export: shared.log_export.clone(),
         accounts: accounts.clone(),
+        ha: ha.clone(),
     };
     // Scheduled reports (Settings -> Notifications).
     tokio::spawn(daygle_dns_api::reports::run_reports(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
+    // High Availability: the backup pulls the primary's configuration; the
+    // primary tells the backup when it changed.
+    tokio::spawn(daygle_dns_api::ha_sync::run(
         app_state.clone(),
         shutdown.clone(),
     ));

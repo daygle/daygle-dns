@@ -101,6 +101,8 @@ mod audit;
 pub mod cloudflare;
 pub mod devices;
 pub mod dnstap;
+pub mod ha;
+pub mod ha_sync;
 mod handlers;
 pub mod host_stats;
 pub mod log_export;
@@ -384,6 +386,12 @@ pub const SESSION_COOKIE: &str = "daygle_session";
 /// even in a browser that ignores `SameSite`.
 pub const CONSOLE_HEADER: &str = "x-daygle-console";
 
+/// The address a request's TCP connection came from, recorded before any
+/// trusted-proxy rewrite of `ConnectInfo`: the HA sync endpoints check
+/// their peer against this, never against a forwarded address.
+#[derive(Debug, Clone, Copy)]
+pub struct SocketPeer(pub std::net::SocketAddr);
+
 /// Marks a request that reached the console over HTTPS (directly, or via a
 /// trusted proxy that says so), so the session cookie is made `Secure`.
 #[derive(Debug, Clone, Copy)]
@@ -607,6 +615,9 @@ pub struct AppState {
     pub log_export: Option<Arc<log_export::LogExporter>>,
     /// DNS accounts the encrypted listeners recognise (shared with them).
     pub accounts: Arc<daygle_dns_policy::identity::AccountDirectory>,
+    /// High Availability: sync state and the AI results synced from the
+    /// primary.
+    pub ha: Arc<ha::HaRuntime>,
 }
 
 #[cfg(test)]
@@ -658,6 +669,7 @@ impl AppState {
             accounts: Arc::new(daygle_dns_policy::identity::AccountDirectory::with_config(
                 config,
             )),
+            ha: Arc::default(),
         }
     }
 }
@@ -979,8 +991,33 @@ pub fn router(state: AppState) -> Router {
         .route("/update/dismiss", post(handlers::update_dismiss))
         .route("/update/preflight", get(handlers::update_preflight))
         .route("/audit", get(handlers::audit_log))
+        .route("/ha", get(ha::get_settings).put(ha::put_settings))
+        .route("/ha/status", get(ha::get_status))
+        .route("/ha/pairing-token", post(ha::new_pairing_token))
+        .route("/ha/pair/probe", post(ha::pair_probe))
+        .route("/ha/pair", post(ha::pair))
+        .route("/ha/promote", post(ha::promote))
+        .route("/ha/zones", post(ha::setup_zones))
+        .route(
+            "/ha/certificates/{name}/shared",
+            put(ha::set_certificate_shared),
+        )
+        .route(
+            "/ha/certificates/{name}/localize",
+            post(ha::localize_certificate),
+        )
+        .route("/ha/sync/now", post(ha::sync_now))
+        .route("/ha/sync/revision", get(ha_sync::get_revision))
+        .route("/ha/sync/snapshot", get(ha_sync::get_snapshot))
+        .route("/ha/sync/ai-labels", get(ha_sync::get_ai_labels))
+        .route("/ha/sync/notify", post(ha_sync::notify))
         // Inside the authorization layer: refused requests are not recorded.
         .layer(middleware::from_fn_with_state(state.clone(), audit::audit))
+        // A backup refuses writes to synced data; a primary notes changes.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ha_sync::guard,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(middleware::map_response(api_no_store))
         .with_state(state.clone());
@@ -1025,6 +1062,7 @@ async fn forwarded_client(
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0);
     if let Some(peer) = peer {
+        req.extensions_mut().insert(SocketPeer(peer));
         let config = state.config.load();
         if !config.api.trusted_proxies.is_empty() {
             let trusted: Vec<_> = config
@@ -1219,6 +1257,13 @@ async fn require_auth(
         || path == "/health";
     if is_auth_path || local_model_probe || req.method() == axum::http::Method::OPTIONS {
         return next.run(req).await;
+    }
+    // The HA sync endpoints take the HA peer token from the HA peer only,
+    // never a console session.
+    match ha_sync::peer_gate(&state, &req) {
+        Some(Ok(())) => return next.run(req).await,
+        Some(Err(refused)) => return refused,
+        None => {}
     }
 
     let config = state.config.load();

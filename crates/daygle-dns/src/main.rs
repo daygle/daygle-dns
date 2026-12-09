@@ -10,6 +10,7 @@
 //! - `reset-web-access` - put the web console back to plain HTTP on `api.port`
 //! - `backup` - write a backup of the database to a file
 //! - `restore` - stage a backup to replace the database on the next start
+//! - `ha-check` - exit 0 only if this node answers DNS (keepalived's health check)
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -33,7 +34,9 @@ struct Args {
     command: Option<Command>,
 
     /// Path to the TOML configuration file.
-    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    /// Global, so `daygle-dns ha-check --config PATH` (how keepalived runs
+    /// it) works as well as `daygle-dns --config PATH ha-check`.
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
     config: String,
 
     /// Log filter, overriding the configuration file.
@@ -92,6 +95,18 @@ enum Command {
         /// The backup file.
         file: std::path::PathBuf,
     },
+    /// Exit 0 only if this node answers DNS: keepalived's health check for
+    /// the floating address (High Availability). Asks the local listener
+    /// for the SOA of the first primary zone (or the root's NS when there
+    /// are none). Needs only the config file and the database, read-only.
+    HaCheck {
+        /// How long to wait for the answer, in milliseconds.
+        #[arg(long, default_value_t = 1000)]
+        timeout_ms: u64,
+        /// Print the outcome.
+        #[arg(long, short)]
+        verbose: bool,
+    },
 }
 
 /// Load the config file, or exit with the reason.
@@ -116,6 +131,37 @@ fn print_backup_info(info: &daygle_dns_authoritative::backup::BackupInfo) {
 
 fn main() {
     let args = Args::parse();
+
+    if let Some(Command::HaCheck {
+        timeout_ms,
+        verbose,
+    }) = &args.command
+    {
+        let config = load_config_or_exit(&args.config);
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("daygle-dns: {e}");
+                std::process::exit(2);
+            }
+        };
+        let timeout = std::time::Duration::from_millis((*timeout_ms).clamp(100, 10_000));
+        match runtime.block_on(daygle_dns::ha_check::check(&config, timeout)) {
+            Ok(what) => {
+                if *verbose {
+                    println!("ok: {what}");
+                }
+                std::process::exit(0);
+            }
+            Err(why) => {
+                eprintln!("daygle-dns ha-check failed: {why}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Some(Command::HashPassword { password }) = &args.command {
         let password = match password {

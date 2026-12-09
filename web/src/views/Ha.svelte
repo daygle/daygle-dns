@@ -1,0 +1,378 @@
+<script>
+  // High Availability (docs/HA.md): the floating address this node shares
+  // with its peer (keepalived), and the one-way settings sync from the
+  // primary to the backup.
+  import { onMount } from 'svelte';
+  import PageHeader from '../PageHeader.svelte';
+  import PageTabs from '../PageTabs.svelte';
+  import Modal from '../Modal.svelte';
+  import { icons } from '../icons.svelte.js';
+  import { api, formatApiError, getStoredUser } from '../api.js';
+  import { formatDateTime } from '../datetime.svelte.js';
+  import { copyText } from '../clipboard.js';
+  import { refreshHa } from '../ha.svelte.js';
+
+  const isAdmin = getStoredUser()?.role !== 'viewer';
+
+  const TABS = [
+    { id: 'status', label: 'Status', tagline: 'Which node holds the floating address, and how the sync is doing.' },
+    { id: 'address', label: 'Floating Address', tagline: 'The address clients use, kept by whichever node is healthy (keepalived).' },
+    { id: 'pairing', label: 'Pairing', tagline: 'Connect the backup to the primary so it copies the primary\'s settings.' },
+  ];
+  let tab = $state('status');
+  const current = $derived(TABS.find((t) => t.id === tab));
+
+  let data = $state(null);
+  let form = $state(null);
+  let error = $state(null);
+  let notice = $state(null);
+  let busy = $state(false);
+
+  // Pairing.
+  let newToken = $state(null); // { token, console_fingerprint }
+  let pair = $state({ url: '', token: '', fingerprint: '' });
+  let probed = $state(null);
+  let confirmPromote = $state(false);
+  let catalogZone = $state('');
+
+  const status = $derived(data?.status);
+  const isBackup = $derived(form?.enabled && form?.role === 'backup');
+  const isPrimary = $derived(form?.enabled && form?.role === 'primary');
+
+  async function load() {
+    error = null;
+    try {
+      data = await api.ha();
+      form = { ...data.settings };
+      if (!pair.url) pair.url = form.peer_url || '';
+    } catch (e) {
+      error = formatApiError(e);
+    }
+  }
+
+  onMount(load);
+
+  async function run(action, done) {
+    busy = true;
+    error = null;
+    notice = null;
+    try {
+      const result = await action();
+      if (done) notice = done(result);
+      await load();
+      refreshHa();
+      return result;
+    } catch (e) {
+      error = formatApiError(e);
+      return null;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function save() {
+    const settings = {
+      ...form,
+      virtual_router_id: Number(form.virtual_router_id),
+      preempt_delay_secs: Number(form.preempt_delay_secs),
+      sync_interval_secs: Number(form.sync_interval_secs),
+    };
+    return run(() => api.saveHa(settings), () => 'Saved. keepalived is being configured.');
+  }
+
+  async function createToken() {
+    const result = await run(() => api.haPairingToken());
+    if (result) newToken = result;
+  }
+
+  async function probe() {
+    probed = null;
+    const result = await run(() => api.haProbe(pair.url.trim()));
+    if (result) probed = result.fingerprint;
+  }
+
+  async function doPair() {
+    const result = await run(
+      () => api.haPair(pair.url.trim(), pair.token.trim(), pair.fingerprint.trim()),
+      (r) => `Paired with ${r.primary || 'the primary'}: revision ${r.revision} applied.`,
+    );
+    if (result) pair = { url: pair.url, token: '', fingerprint: '' };
+  }
+
+  function syncNow() {
+    return run(() => api.haSyncNow(), (r) => (r.applied ? `Revision ${r.revision} applied.` : `Already at revision ${r.revision}.`));
+  }
+
+  function setupZones() {
+    return run(
+      () => api.haSetupZones(catalogZone.trim()),
+      (r) =>
+        `Zones replicate through the catalog zone ${r.catalog_zone}.` +
+        (r.restart_needed ? ' Restart Daygle DNS on this node to start sending NOTIFY.' : ''),
+    );
+  }
+
+  async function promote() {
+    confirmPromote = false;
+    await run(() => api.haPromote(), () => 'This node is now the primary.');
+  }
+
+  function ago(ts) {
+    return ts ? formatDateTime(ts * 1000) : 'Never';
+  }
+</script>
+
+<PageHeader icon={icons.ha} title="High Availability" tagline={current.tagline} />
+
+<PageTabs label="High Availability" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
+
+{#if notice}
+  <div class="card" style="border-color: var(--ok); margin-bottom: 14px" role="status">{notice}</div>
+{/if}
+{#if error}
+  <div class="card" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px" role="alert">{error}</div>
+{/if}
+
+{#if !data || !form}
+  {#if !error}<div class="card"><p class="muted">Loading...</p></div>{/if}
+{:else if tab === 'status'}
+  <div class="card" style="margin-bottom: 14px">
+    {#if !status.enabled}
+      <p class="muted" style="margin: 0">
+        High availability is off. Two Daygle DNS servers can share one
+        floating address, with the backup copying the primary's settings.
+        Set it up under Floating Address, then Pairing.
+      </p>
+    {:else}
+      <div class="spread">
+        <h3 style="margin: 0">{status.node_name}</h3>
+        <span class="pill" class:ok={status.holds_virtual_address}>{status.badge}</span>
+      </div>
+      <div class="status-grid" style="margin-top: 10px">
+        <span class="muted">Role</span><span>{status.role === 'primary' ? 'Primary' : 'Backup'}</span>
+        <span class="muted">Floating address</span><code>{status.virtual_address}</code>
+        <span class="muted">VRRP state</span>
+        <span>{status.vrrp_state || 'Unknown'}{#if status.vrrp_since}<span class="muted"> since {ago(status.vrrp_since)}</span>{/if}</span>
+        <span class="muted">Peer</span>
+        <span>
+          <code>{status.peer.address || '-'}</code>
+          {#if status.peer.health}
+            <span class="pill" class:ok={status.peer.health.reachable} class:bad={!status.peer.health.reachable}>
+              {status.peer.health.reachable ? 'Console reachable' : 'Console unreachable'}
+            </span>
+          {/if}
+        </span>
+        {#if status.role === 'primary'}
+          <span class="muted">Revision</span><span>{status.revision ?? '-'}</span>
+        {:else}
+          <span class="muted">Synced revision</span><span>{status.sync?.revision ?? 'Not synced yet'}</span>
+          <span class="muted">Last sync</span><span>{ago(status.sync?.synced_at)}</span>
+          <span class="muted">Primary last answered</span><span>{ago(status.sync?.last_contact)}</span>
+          <span class="muted">Synced AI results</span>
+          <span>{status.synced_ai.threats} threats, {status.synced_ai.labels} labels, {status.synced_ai.exemptions} exemptions</span>
+        {/if}
+      </div>
+      {#if status.helper_error}
+        <p class="err-text">keepalived: {status.helper_error}</p>
+      {/if}
+      {#if !status.helper_installed}
+        <p class="err-text">The HA helper is not installed on this host. Re-run install.sh to manage keepalived from here.</p>
+      {/if}
+      {#if status.sync_error}
+        <p class="err-text">Sync: {status.sync_error}</p>
+      {/if}
+      {#each status.warnings as w (w)}
+        <p class="warn-text">{w}</p>
+      {/each}
+      {#if isAdmin}
+        <div class="row actions">
+          <button class="secondary" onclick={load} disabled={busy}>Reload</button>
+          {#if status.role === 'backup'}
+            <button onclick={syncNow} disabled={busy}>Sync Now</button>
+            <button class="danger" onclick={() => (confirmPromote = true)} disabled={busy}>Promote to Primary</button>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </div>
+{:else if tab === 'address'}
+  <div class="card">
+    <label class="checkbox"><input type="checkbox" bind:checked={form.enabled} disabled={!isAdmin} /><span>Enable high availability on this node</span></label>
+    <div class="grid2" style="margin-top: 10px">
+      <label>Role
+        <select bind:value={form.role} disabled={!isAdmin}>
+          <option value="primary">Primary (priority 150)</option>
+          <option value="backup">Backup (priority 100)</option>
+        </select>
+      </label>
+      <label>Node Name
+        <input bind:value={form.node_name} placeholder={data.node_name} spellcheck="false" disabled={!isAdmin} />
+      </label>
+      <label>Floating Address
+        <input bind:value={form.virtual_address} placeholder="192.168.20.5/24" spellcheck="false" disabled={!isAdmin} />
+      </label>
+      <label>Interface
+        <input bind:value={form.interface} list="ha-interfaces" placeholder={data.detected_interface || 'eth0'} spellcheck="false" disabled={!isAdmin} />
+        <datalist id="ha-interfaces">{#each data.interfaces as i (i.name + i.address)}<option value={i.name}>{i.address}</option>{/each}</datalist>
+      </label>
+      <label>Peer Address (the other node)
+        <input bind:value={form.peer_address} placeholder="192.168.20.7" spellcheck="false" disabled={!isAdmin} />
+      </label>
+      <label>Virtual Router ID
+        <input type="number" min="1" max="255" bind:value={form.virtual_router_id} disabled={!isAdmin} />
+      </label>
+      <label>VRRP Password (optional)
+        <input type="password" bind:value={form.vrrp_password} autocomplete="new-password" disabled={!isAdmin} />
+      </label>
+      <label>Wait Before Taking the Address Back (seconds)
+        <input type="number" min="0" max="1000" bind:value={form.preempt_delay_secs} disabled={!isAdmin} />
+      </label>
+      <label>{form.role === 'backup' ? "Primary's Console URL" : "Backup's Console URL (optional)"}
+        <input bind:value={form.peer_url} placeholder="https://192.168.20.7:8443" spellcheck="false" disabled={!isAdmin} />
+      </label>
+      {#if form.role === 'backup'}
+        <label>Check the Primary Every (seconds)
+          <input type="number" min="10" max="86400" bind:value={form.sync_interval_secs} disabled={!isAdmin} />
+        </label>
+      {/if}
+    </div>
+    {#if form.role === 'backup'}
+      <label class="checkbox"><input type="checkbox" bind:checked={form.sync_users} disabled={!isAdmin} /><span>Also copy console users, two-factor and API tokens</span></label>
+    {/if}
+    <label class="checkbox"><input type="checkbox" bind:checked={form.install_keepalived} disabled={!isAdmin} /><span>Install keepalived if it is missing</span></label>
+    <p class="muted help">
+      Use the same floating address, virtual router ID and password on both
+      nodes. The DNS listeners must accept queries on the floating address:
+      listening on all addresses covers it. keepalived only uses the first 8
+      characters of the password.
+    </p>
+    {#if data.keepalived_preview}
+      <details style="margin-top: 10px">
+        <summary class="muted small">keepalived configuration</summary>
+        <pre class="mono">{data.keepalived_preview}</pre>
+      </details>
+    {:else if data.keepalived_error && form.enabled}
+      <p class="err-text">{data.keepalived_error}</p>
+    {/if}
+    {#if isAdmin}
+      <div class="row actions">
+        <button onclick={save} disabled={busy}>{busy ? 'Saving...' : 'Save'}</button>
+      </div>
+    {/if}
+  </div>
+{:else if tab === 'pairing'}
+  {#if !form.enabled}
+    <div class="card"><p class="muted" style="margin: 0">Turn high availability on under Floating Address first.</p></div>
+  {:else if isPrimary}
+    <div class="card" style="margin-bottom: 14px">
+      <h3 style="margin: 0 0 10px">Pair a Backup</h3>
+      {#if !data.console_https}
+        <p class="err-text">Turn on HTTPS for the console (Settings, General) first: the backup only syncs over HTTPS.</p>
+      {/if}
+      <div class="status-grid">
+        <span class="muted">Paired</span><span>{data.paired ? `Yes${data.peer_token_created ? `, token created ${ago(data.peer_token_created)}` : ''}` : 'No'}</span>
+        <span class="muted">Console certificate</span><code class="small">{data.console_fingerprint || '-'}</code>
+      </div>
+      {#if newToken}
+        <p class="help">Paste this token into the backup's Pairing tab. It is shown only once.</p>
+        <div class="row">
+          <code class="token">{newToken.token}</code>
+          <button class="secondary" onclick={() => copyText(newToken.token)}>Copy</button>
+        </div>
+      {/if}
+      {#if isAdmin}
+        <div class="row actions">
+          <button onclick={createToken} disabled={busy}>{data.paired ? 'Replace Pairing Token' : 'New Pairing Token'}</button>
+        </div>
+        <p class="muted help">A new token replaces the old one: the backup must pair again.</p>
+      {/if}
+      <p class="muted help">
+        With the backup's console URL set under Floating Address, this node
+        tells the backup about each change so it syncs at once; otherwise the
+        backup notices within a minute.
+      </p>
+    </div>
+    <div class="card">
+      <h3 style="margin: 0 0 10px">Zones</h3>
+      <p class="muted help" style="margin-top: 0">
+        Zone records reach the backup by zone transfer. This creates a catalog
+        zone, allows transfers to the backup and sends it NOTIFY; the backup
+        then adds every zone as a secondary.
+      </p>
+      {#if isAdmin}
+        <div class="row" style="margin-top: 10px">
+          <input bind:value={catalogZone} placeholder="catalog.ha.invalid" spellcheck="false" aria-label="Catalog zone name" />
+          <button onclick={setupZones} disabled={busy}>Set Up Zone Replication</button>
+        </div>
+      {/if}
+    </div>
+  {:else if isBackup}
+    <div class="card">
+      <h3 style="margin: 0 0 10px">Pair with the Primary</h3>
+      <div class="status-grid">
+        <span class="muted">Paired</span><span>{data.paired ? 'Yes' : 'No'}</span>
+        {#if data.pinned_fingerprint}<span class="muted">Pinned certificate</span><code class="small">{data.pinned_fingerprint}</code>{/if}
+      </div>
+      {#if isAdmin}
+        <div class="grid1" style="margin-top: 10px">
+          <label>Primary's Console URL
+            <input bind:value={pair.url} placeholder="https://192.168.20.6:8443" spellcheck="false" />
+          </label>
+          <div class="row">
+            <button class="secondary" onclick={probe} disabled={busy || !pair.url}>Show Its Certificate</button>
+            {#if probed}<code class="small">{probed}</code>{/if}
+          </div>
+          <label>Pairing Token
+            <input bind:value={pair.token} placeholder="dgl_ha_..." spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Certificate Fingerprint (as the primary's Pairing tab shows it)
+            <input bind:value={pair.fingerprint} placeholder="AB:CD:..." spellcheck="false" />
+          </label>
+        </div>
+        <p class="muted help">
+          Pairing replaces this node's synced settings, accounts, groups,
+          networks, device names and console users with the primary's.
+        </p>
+        <div class="row actions">
+          <button onclick={doPair} disabled={busy || !pair.url || !pair.token || !pair.fingerprint}>Pair</button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/if}
+
+</PageTabs>
+
+{#if confirmPromote}
+  <Modal labelledBy="ha-promote-title" width={480} onDismiss={() => (confirmPromote = false)}>
+    <h3 id="ha-promote-title" style="margin: 0 0 10px">Promote to primary?</h3>
+    <p>
+      Do this only when the primary is gone for good. This node stops
+      copying from it, keeps its settings, and takes over the shared
+      certificates (renewing them itself).
+    </p>
+    <div class="row" style="justify-content: flex-end">
+      <button class="secondary" onclick={() => (confirmPromote = false)}>Cancel</button>
+      <button class="danger" onclick={promote}>Promote</button>
+    </div>
+  </Modal>
+{/if}
+
+<style>
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid1 { display: grid; gap: 10px; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; color: var(--muted); }
+  .checkbox { flex-direction: row; align-items: center; gap: 8px; margin-top: 10px; }
+  .checkbox input { width: auto; }
+  .checkbox span { color: var(--text); }
+  .actions { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .status-grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin-bottom: 6px; }
+  .err-text { color: var(--danger); }
+  .warn-text { color: var(--warn); }
+  .mono { font-family: ui-monospace, "Cascadia Code", monospace; font-size: 0.82rem; white-space: pre-wrap; }
+  .token { word-break: break-all; padding: 6px 8px; background: var(--panel-2); border-radius: 6px; }
+  code { word-break: break-all; }
+  @media (max-width: 640px) {
+    .grid2 { grid-template-columns: 1fr; }
+  }
+</style>
