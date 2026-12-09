@@ -8688,6 +8688,9 @@ pub struct AuthoritativeUpdate {
     pub stub_zones: Option<Vec<daygle_dns_core::config::StubZoneConfig>>,
     /// The catalog zone to publish; blank stops publishing it.
     pub catalog_zone: Option<String>,
+    /// The RFC 9567 error-reporting agent advertised in authoritative
+    /// answers; blank advertises none.
+    pub error_reporting_agent: Option<String>,
     /// Replaces the whole list of consumed catalog zones.
     pub catalog_consumers: Option<Vec<daygle_dns_core::config::CatalogConsumerConfig>>,
     /// Empty (SOA/NS-only) reverse zones answered authoritatively
@@ -8838,6 +8841,7 @@ pub struct RecursiveUpdate {
     pub dnssec_reject_bogus: Option<bool>,
     pub aggressive_nsec: Option<bool>,
     pub trust_anchor_updates: Option<bool>,
+    pub error_reporting: Option<bool>,
     pub prefetch_enabled: Option<bool>,
     pub prefetch_ttl_fraction_pct: Option<u32>,
     pub prefetch_min_queries: Option<u32>,
@@ -9080,6 +9084,9 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         if let Some(v) = r.trust_anchor_updates {
             config.recursive.trust_anchor_updates = v;
+        }
+        if let Some(v) = r.error_reporting {
+            config.recursive.error_reporting = v;
         }
         if let Some(v) = r.prefetch_enabled {
             config.recursive.prefetch_enabled = v;
@@ -9654,6 +9661,10 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         if let Some(v) = &a.catalog_zone {
             config.authoritative.catalog_zone = daygle_dns_core::config::normalize_zone_name(v);
+        }
+        if let Some(v) = &a.error_reporting_agent {
+            config.authoritative.error_reporting_agent =
+                daygle_dns_core::config::normalize_zone_name(v);
         }
         if let Some(v) = &a.catalog_consumers {
             config.authoritative.catalog_consumers =

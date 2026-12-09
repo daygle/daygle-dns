@@ -140,6 +140,11 @@ dnssec_validate = true
 # database. Off, the root keys built into this release are used. Requires
 # dnssec_validate. Settable in Settings -> Recursive.
 # trust_anchor_updates = true
+# DNS error reporting (RFC 9567): when a lookup fails and the domain's
+# servers named a monitoring agent, tell it with a TXT query (once an hour
+# per name, type and error). Off by default: the domain's operator then
+# learns which names this server's clients looked up. Recursive mode only.
+# error_reporting = false
 # Aggressive use of the validated cache (RFC 8198): a validated NSEC
 # record proves a whole range of names absent, so NXDOMAIN and NODATA
 # answers for names inside it are synthesized locally, with the SOA and
@@ -294,6 +299,12 @@ update_networks = []
 # masters = ["192.0.2.1", "192.0.2.2:5353"]
 # refresh_secs = 600
 # enabled = true
+
+# DNS error reporting (RFC 9567): name a monitoring domain in this server's
+# authoritative answers. Resolvers that support it report failures they see
+# in your zones as TXT queries for _er.<type>.<name>.<code>._er.<agent>,
+# which that domain's servers can log. Empty names none.
+# error_reporting_agent = "reports.example.com"
 
 # Catalog zones (RFC 9432). Publish one listing every primary zone here, so
 # secondaries that follow it add and remove zones on their own (they fetch it

@@ -542,7 +542,13 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
             }
         }
         let traced = QUERY_TRACE.try_with(|_| ()).is_ok();
-        if !traced && !self.glue_answers && !self.skip_lame_servers && self.broken_ns.is_none() {
+        let reporting = crate::error_reporting::enabled();
+        if !traced
+            && !reporting
+            && !self.glue_answers
+            && !self.skip_lame_servers
+            && self.broken_ns.is_none()
+        {
             return self.conn.send(request).boxed();
         }
         let query = request.queries.first().cloned();
@@ -552,6 +558,9 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
         let timeout = self.timeout;
         let sent = Instant::now();
         let traced_query = query.clone();
+        if let (true, Some(query)) = (reporting, query.as_ref()) {
+            crate::error_reporting::note_asked(query);
+        }
         let slot = begin_trace(server, traced_query.as_ref(), timeout);
         let replies = self
             .conn
@@ -562,6 +571,11 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
                     (&broken_ns, traced_query.as_ref(), &response)
                 {
                     broken.note(server, query, error);
+                }
+                if let (true, Some(query), Ok(reply)) =
+                    (reporting, traced_query.as_ref(), &response)
+                {
+                    crate::error_reporting::note_response(query, reply);
                 }
                 response
             })
@@ -985,10 +999,19 @@ pub async fn lookup_anchored(
 ) -> Result<Lookup> {
     // A silent name server is asked once per lookup, not once per question
     // it is asked (see [`SILENT_SERVERS`]).
+    // The queries it sends are remembered for an error report (RFC 9567)
+    // on the name where a CNAME chain failed.
+    let reported = crate::error_reporting::enabled().then(|| name.clone());
     SILENT_SERVERS
         .scope(
             Default::default(),
-            lookup_asking_once(slot, name, record_type, anchored),
+            crate::error_reporting::scope_lookup(async move {
+                let result = lookup_asking_once(slot, name, record_type, anchored).await;
+                if let (Err(_), Some(name)) = (&result, &reported) {
+                    crate::error_reporting::note_failure(name, record_type);
+                }
+                result
+            }),
         )
         .await
 }

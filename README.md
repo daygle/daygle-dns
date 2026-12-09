@@ -31,7 +31,9 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   and an optional local root zone (RFC 8806). **Negative trust anchors**
   (RFC 7646) keep a zone with broken signatures resolving, with an end date,
   while every other name is still validated. The root trust anchors follow
-  the root zone's key rollovers by themselves (**RFC 5011**).
+  the root zone's key rollovers by themselves (**RFC 5011**). **DNS error
+  reporting** (RFC 9567) both ways: hosted zones can name a monitoring
+  agent, and the resolver can report failures to the agents other zones name.
 - **Conditional forwarding** and **stub zones** for chosen domains.
 - **Prefetch** of popular names, **serve-stale** during upstream outages,
   and an optional cache snapshot that survives restarts.

@@ -2065,6 +2065,8 @@ pub struct RecursiveUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_anchor_updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_reporting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_ttl_fraction_pct: Option<u32>,
@@ -2756,6 +2758,9 @@ pub struct AuthoritativeUpdate {
     pub stub_zones: Option<Vec<StubZoneConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_zone: Option<String>,
+    /// The RFC 9567 monitoring agent (blank: none advertised).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_reporting_agent: Option<String>,
     /// Consumed catalog zones (the whole list).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_consumers: Option<Vec<CatalogConsumerConfig>>,
@@ -3346,6 +3351,9 @@ impl RuntimeSettings {
             if let Some(v) = r.trust_anchor_updates {
                 config.recursive.trust_anchor_updates = v;
             }
+            if let Some(v) = r.error_reporting {
+                config.recursive.error_reporting = v;
+            }
             if let Some(v) = r.prefetch_enabled {
                 config.recursive.prefetch_enabled = v;
             }
@@ -3665,6 +3673,9 @@ impl RuntimeSettings {
             if let Some(v) = &a.catalog_zone {
                 config.authoritative.catalog_zone = normalize_zone_name(v);
             }
+            if let Some(v) = &a.error_reporting_agent {
+                config.authoritative.error_reporting_agent = normalize_zone_name(v);
+            }
             if let Some(v) = &a.catalog_consumers {
                 config.authoritative.catalog_consumers =
                     AuthoritativeUpdate::normalize_catalog_consumers(v);
@@ -3708,6 +3719,7 @@ impl RuntimeSettings {
                 dnssec_reject_bogus: Some(config.recursive.dnssec_reject_bogus),
                 aggressive_nsec: Some(config.recursive.aggressive_nsec),
                 trust_anchor_updates: Some(config.recursive.trust_anchor_updates),
+                error_reporting: Some(config.recursive.error_reporting),
                 prefetch_enabled: Some(config.recursive.prefetch_enabled),
                 prefetch_ttl_fraction_pct: Some(config.recursive.prefetch_ttl_fraction_pct),
                 prefetch_min_queries: Some(config.recursive.prefetch_min_queries),
@@ -3809,6 +3821,7 @@ impl RuntimeSettings {
                 notify_listen_enabled: Some(config.authoritative.notify_listen_enabled),
                 stub_zones: Some(config.authoritative.stub_zones.clone()),
                 catalog_zone: Some(config.authoritative.catalog_zone.clone()),
+                error_reporting_agent: Some(config.authoritative.error_reporting_agent.clone()),
                 catalog_consumers: Some(config.authoritative.catalog_consumers.clone()),
                 empty_zones: Some(config.authoritative.empty_zones.clone()),
                 dnssec_enabled: Some(config.authoritative.dnssec_enabled),
@@ -4738,6 +4751,12 @@ impl DaygleConfig {
                 "authoritative.catalog_zone '{catalog}' is not a domain name"
             )));
         }
+        let agent = self.authoritative.error_reporting_agent.trim();
+        if !agent.is_empty() && (not_a_name(agent) || agent == ".") {
+            return Err(DaygleError::Config(format!(
+                "authoritative.error_reporting_agent '{agent}' is not a domain name"
+            )));
+        }
         for consumer in &self.authoritative.catalog_consumers {
             if not_a_name(&consumer.name) {
                 return Err(DaygleError::Config(format!(
@@ -5259,6 +5278,14 @@ pub struct RecursiveSettings {
     /// revokes stops being trusted. Off, the root keys built into this
     /// release are used. Requires `dnssec_validate`.
     pub trust_anchor_updates: bool,
+    /// DNS error reporting (RFC 9567): when a lookup fails with an Extended
+    /// DNS Error and the zone's authoritative servers named a monitoring
+    /// agent (the Report-Channel EDNS option), the failure is reported to
+    /// that agent with a TXT query for
+    /// `_er.<type>.<name>.<code>._er.<agent>`, once an hour at most per
+    /// name, type and code. Off by default: a report tells the zone's
+    /// operator which names this server's clients looked up.
+    pub error_reporting: bool,
     /// Aggressive use of DNSSEC-validated cache (RFC 8198): answer a name
     /// that a cached, validated NSEC record already proves does not exist
     /// (NXDOMAIN) or has no records of the asked type (NODATA), instead of
@@ -5760,6 +5787,7 @@ impl Default for RecursiveSettings {
             dnssec_validate: true,
             dnssec_reject_bogus: false,
             trust_anchor_updates: true,
+            error_reporting: false,
             aggressive_nsec: false,
             min_cache_ttl: 0,
             negative_cache_ttl: 3600,
@@ -5871,6 +5899,13 @@ pub struct AuthoritativeSettings {
     /// zone, so secondaries that consume it pick up new and deleted zones
     /// on their own. Empty turns it off.
     pub catalog_zone: String,
+    /// DNS error reporting (RFC 9567): the monitoring agent domain named in
+    /// the Report-Channel EDNS option of this server's authoritative
+    /// answers. Resolvers that support it then report failures they see
+    /// for these zones (DNSSEC failures, unreachable servers...) as TXT
+    /// queries for `_er.<type>.<name>.<code>._er.<agent>`, which the agent
+    /// zone's servers log. Empty advertises no agent.
+    pub error_reporting_agent: String,
     /// Catalog zones (RFC 9432) to consume: each is transferred from its
     /// masters, and every zone it lists is served here as a secondary zone
     /// from the same masters (zones it drops are removed).
@@ -5931,6 +5966,7 @@ impl Default for AuthoritativeSettings {
             update_networks: vec![],
             secondary_zones: vec![],
             catalog_zone: String::new(),
+            error_reporting_agent: String::new(),
             catalog_consumers: vec![],
             notify_enabled: false,
             notify_targets: vec![],

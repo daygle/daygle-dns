@@ -334,6 +334,17 @@ impl DnsDispatcher {
             })
     }
 
+    /// The Report-Channel option data (RFC 9567) for authoritative
+    /// answers: the live config's `authoritative.error_reporting_agent`.
+    fn report_channel(&self) -> Option<Vec<u8>> {
+        let config = self.config.as_ref()?.load();
+        let agent = config.authoritative.error_reporting_agent.as_str();
+        if agent.is_empty() {
+            return None;
+        }
+        daygle_dns_recursive::error_reporting::agent_option_data(agent)
+    }
+
     /// The Client Timeout in effect: the live config's, so a console change
     /// applies at once, else the one this dispatcher was built with.
     fn client_timeout(&self) -> Duration {
@@ -1324,7 +1335,12 @@ impl DnsDispatcher {
             self.minimal_any,
         );
         let mut response_handle =
-            crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive);
+            crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive)
+                .with_report_channel(
+                    (request.signature.is_none())
+                        .then(|| self.report_channel())
+                        .flatten(),
+                );
         if request.metadata.op_code == OpCode::Notify {
             return match &self.notify.inbound {
                 Some(inbound) => inbound.handle_from(request, client, response_handle).await,
@@ -2387,6 +2403,15 @@ impl DnsDispatcher {
                 } else {
                     None
                 };
+                if let Some(why) = &why {
+                    // RFC 9567: tell the zone's monitoring agent, if it
+                    // named one.
+                    resolver.report_error(
+                        &Name::from(info.query.name().clone()),
+                        info.query.query_type(),
+                        why.code,
+                    );
+                }
                 send_error(&mut response_handle, request, code, why).await
             }
         }

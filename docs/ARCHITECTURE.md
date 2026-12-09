@@ -289,6 +289,19 @@ same path for per-source status.
   a forwarding upstream said). Each anchor may carry an `expires` time and
   stops applying by itself once it passes; answers cached under it that the
   validator marked bogus are refused again from then on.
+- **DNS error reporting** (RFC 9567, `daygle-dns-recursive::error_reporting`):
+  with `recursive.error_reporting` on, the recursor's upstream connections
+  (`TrackedConn`) note the Report-Channel option of authoritative answers,
+  keyed by the name asked (24 hours, at most 10,000 names; DS answers,
+  served by the parent, are skipped). A client lookup that fails with
+  SERVFAIL is reported only to the agent advertised for that exact name, so
+  a parent zone's agent never hears about its children. For an alias, the
+  CNAME links of authoritative answers and the queries the failed lookup
+  sent (a task-local scoped in `recursor::lookup_anchored`) give the last
+  target it asked for, and that name is the one reported. Then `RecursiveResolver::report_error` resolves the TXT
+  report query in the background, one per name, type and EDE code an hour.
+  On the authoritative side `authoritative.error_reporting_agent` is added
+  to the OPT record of authoritative answers by the `CookieResponder`.
 - **Root trust anchors** are kept current by RFC 5011 updates
   (`daygle-dns-recursive::trust_anchors`, `recursive.trust_anchor_updates`,
   on by default). The state starts from Hickory's built-in root KSKs and is
