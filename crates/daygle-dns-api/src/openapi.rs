@@ -5422,7 +5422,7 @@ fn maintenance_schemas() -> Value {
             "required": [
                 "since", "queries", "blocked", "clients_seen", "clients", "top_domains",
                 "top_blocked", "timeline", "outcomes", "rcodes", "block_sources",
-                "block_rules", "failing", "qtypes", "protocols", "latency",
+                "block_rules", "failing", "qtypes", "protocols", "dns_accounts", "latency",
                 "latency_buckets", "slowest", "new_names_total", "new_names", "zones"
             ],
             "properties": {
@@ -5490,6 +5490,9 @@ fn maintenance_schemas() -> Value {
                         `quic`, `h3`).",
                     "items": { "$ref": "#/components/schemas/NameCount" }
                 },
+                "dns_accounts": {
+                    "$ref": "#/components/schemas/DnsAccountTraffic"
+                },
                 "latency": {
                     "description": "Response times of resolved queries, cache hits included.",
                     "$ref": "#/components/schemas/LatencySummary"
@@ -5522,6 +5525,29 @@ fn maintenance_schemas() -> Value {
                         count towards it.",
                     "items": { "$ref": "#/components/schemas/ZoneTraffic" }
                 }
+            }
+        },
+        "DnsAccountTraffic": {
+            "type": "object",
+            "description": "Logged encrypted DNS queries with and without a recognized account. Unlogged refusals are not included.",
+            "required": ["with_account", "without_account", "top_accounts"],
+            "properties": {
+                "with_account": { "type": "integer" },
+                "without_account": { "type": "integer" },
+                "top_accounts": {
+                    "type": "array",
+                    "description": "The most active recorded account names.",
+                    "items": { "$ref": "#/components/schemas/DnsAccountActivity" }
+                }
+            }
+        },
+        "DnsAccountActivity": {
+            "type": "object",
+            "required": ["account", "queries", "blocked"],
+            "properties": {
+                "account": { "type": "string" },
+                "queries": { "type": "integer" },
+                "blocked": { "type": "integer" }
             }
         },
         "ClientActivity": {

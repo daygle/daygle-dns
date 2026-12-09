@@ -2710,7 +2710,9 @@ last `hours` (default 24, at most 90 days), for every client or only
 "timeline": [{"hour", "queries", "blocked"}], "outcomes": [{"name",
 "count"}], "rcodes": [...], "block_sources": [...], "block_rules":
 [{"source", "group", "matched", "count"}], "failing": [{"name", "rcode",
-"count"}], "qtypes": [{"name", "count"}], "protocols": [...], "latency":
+"count"}], "qtypes": [{"name", "count"}], "protocols": [...],
+"dns_accounts": {"with_account", "without_account",
+"top_accounts": [{"account", "queries", "blocked"}]}, "latency":
 {"queries", "average_ms", "median_ms", "p95_ms", "max_ms"},
 "latency_buckets": [{"name", "count"}], "slowest": [{"name", "queries",
 "average_ms", "max_ms"}], "new_names_total", "new_names": [{"name",
@@ -2736,8 +2738,15 @@ busiest first.
   not counting the server's own blocks and rate limiting.
 - `qtypes`, `protocols`: every query by record type and by transport
   (`udp`, `tcp`, `tls`, `https`, `quic`, `h3`). Not cut to `top`.
+- `dns_accounts`: encrypted queries with and without a recognized account,
+  counted independently of the top-account list. Grouping uses names
+  recorded at query time, so an account rename can split its history.
+  Account-required refusals only contribute when they are logged. The
+  scheduled summary includes the aggregate counts, not account names.
 - `latency`: response times of resolved (`recursive`) queries, cache hits
-  included; the server's own answers are left out. `latency_buckets`
+  included; the server's own answers are left out. The median averages the
+  two middle samples when necessary (rounded to whole milliseconds); P95
+  uses the nearest rank. `latency_buckets`
   counts them as `under_10`, `10_50`, `50_200`, `200_1000` and
   `over_1000` milliseconds, in that order: a boundary belongs to the
   higher bucket (so `10_50` is 10 ms up to but not including 50 ms) and
