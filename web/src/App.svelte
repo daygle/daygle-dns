@@ -20,6 +20,8 @@
   import Update from './views/Update.svelte';
   import Account from './views/Account.svelte';
   import Dhcp from './views/Dhcp.svelte';
+  import Ha from './views/Ha.svelte';
+  import { ha, refreshHa, backupBanner } from './ha.svelte.js';
   import { icons } from './icons.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
 
@@ -165,6 +167,16 @@
     if (authed) loadDisplayPreferences();
   });
 
+  // High Availability: a backup shows a banner on every page, since its
+  // synced settings are edited on the primary. Rechecked every minute.
+  $effect(() => {
+    if (!authed) return;
+    refreshHa();
+    const interval = setInterval(refreshHa, 60_000);
+    return () => clearInterval(interval);
+  });
+  const haBanner = $derived(backupBanner(ha.status));
+
   const mobileViewport = window.matchMedia('(width < 900px)');
   let narrow = $state(mobileViewport.matches);
   let desktopExpanded = $state(true);
@@ -254,6 +266,7 @@
       { id: 'settings', label: 'Settings', icon: icons.settings, adminOnly: true, section: 'server' },
       { id: 'certificates', label: 'Certificates', icon: icons.certificates, section: 'server' },
       { id: 'users', label: 'Users', icon: icons.users, adminOnly: true, section: 'server' },
+      { id: 'ha', label: 'High Availability', icon: icons.ha, section: 'server' },
       { id: 'update', label: 'Update', icon: icons.update, section: 'server' },
       { id: 'about', label: 'About', icon: icons.about, section: 'info' },
       { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
@@ -284,6 +297,12 @@
         Daygle DNS has been updated with new features. Reload the console to load them.
       </span>
       <button onclick={() => location.reload()}>Reload Console</button>
+    </div>
+  {/if}
+  {#if haBanner}
+    <div class="ha-banner" inert={drawerOpen} role="status">
+      <span>{haBanner}</span>
+      <button onclick={() => navigate('ha')}>High Availability</button>
     </div>
   {/if}
   <a class="skip-link" href="#main-content" inert={drawerOpen}>Skip to content</a>
@@ -386,6 +405,8 @@
         <Clients />
       {:else if view === 'dhcp'}
         <Dhcp />
+      {:else if view === 'ha'}
+        <Ha />
       {:else if view === 'cache'}
         <Cache canEdit={!isViewer} />
       {:else if view === 'lookup'}
@@ -440,6 +461,20 @@
   .update-banner button:hover {
     background: rgba(255, 255, 255, 0.28);
   }
+
+  .ha-banner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 8px 16px;
+    flex-wrap: wrap;
+    background: var(--panel-2);
+    border-bottom: 2px solid var(--warn);
+    font-size: 0.88rem;
+    text-align: center;
+  }
+  .ha-banner button { flex: 0 0 auto; padding: 4px 12px; font-size: 0.82rem; }
 
   .shell { display: flex; min-height: 100dvh; }
 

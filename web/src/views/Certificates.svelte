@@ -6,6 +6,7 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
+  import { ha } from '../ha.svelte.js';
 
   let certs = $state([]);
   let loading = $state(true);
@@ -28,6 +29,42 @@
   const isViewer = me?.role === 'viewer';
   const DAY = 86400000;
   const SOON_DAYS = 30;
+
+  // High Availability: a primary chooses which certificates the backup
+  // gets; on a backup those arrive read-only until made local.
+  const haPrimary = $derived(ha.status?.enabled && ha.status.role === 'primary');
+
+  async function setShared(cert, shared) {
+    busy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.haShareCertificate(cert.name, shared);
+      notice = shared
+        ? `${cert.name} is shared: the backup gets it on its next sync.`
+        : `${cert.name} is no longer shared. The backup keeps its copy until it is replaced there.`;
+      await load();
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function localize(cert) {
+    busy = true;
+    error = null;
+    notice = null;
+    try {
+      await api.haLocalizeCertificate(cert.name);
+      notice = `${cert.name} is now this node's own certificate.`;
+      await load();
+    } catch (e) {
+      error = formatApiError(e);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function load() {
     error = null;
@@ -388,11 +425,23 @@
                 {:else}
                   <span class="muted">Not Used</span>
                 {/if}
+                {#if cert.synced}<span class="pill" title="Copied from the primary; renewed there">Synced from Primary</span>{/if}
+                {#if cert.shared && haPrimary}<span class="pill ok" title="Copied to the backup on each sync">Shared with Backup</span>{/if}
               </span></td>
               {#if !isViewer}
                 <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end; flex-wrap: nowrap">
-                    {#if cert.acme}
+                    {#if haPrimary}
+                      <IconButton
+                        icon="duplicate"
+                        label={cert.shared ? `Stop sharing ${cert.name} with the backup` : `Share ${cert.name} with the backup`}
+                        disabled={busy}
+                        onclick={() => setShared(cert, !cert.shared)}
+                      />
+                    {/if}
+                    {#if cert.synced}
+                      <IconButton icon="pin" label="Make local: keep this copy as this node's own certificate" disabled={busy} onclick={() => localize(cert)} />
+                    {:else if cert.acme}
                       <IconButton icon="refresh" label={cert.not_after ? 'Renew now: ask the CA for a new certificate' : 'Retry: ask the CA for the certificate again'} disabled={busy || cert.acme.status === 'pending'} onclick={() => renew(cert)} />
                     {:else}
                       <IconButton icon="upload" label="Replace: upload a renewed certificate under this name" onclick={() => openReplace(cert)} />
@@ -400,7 +449,7 @@
                     <IconButton
                       icon="delete"
                       variant="danger"
-                      disabled={busy || cert.in_use?.length > 0}
+                      disabled={busy || cert.synced || cert.in_use?.length > 0}
                       title={cert.in_use?.length ? `Used by ${cert.in_use.join(', ')}: choose another certificate in Settings first` : `Delete ${cert.name}`}
                       label="Delete {cert.name}"
                       onclick={() => remove(cert)}
