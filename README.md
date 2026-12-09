@@ -276,7 +276,9 @@ self_signed = true
 #                               # advertised to clients in EDNS keepalive
 # Clients outside these networks get REFUSED on the DoT listener; clients
 # inside it may recurse there even when recursion_access is private_networks.
-# Empty (default) serves everyone. Addresses, CIDRs or Settings->Network names.
+# Empty (default) lets anyone connect, but recursion still follows
+# recursion_access; ["0.0.0.0/0", "::/0"] (the console's Everyone chip) lets
+# anyone recurse here. Addresses, CIDRs or Settings->Network names.
 # allowed_networks = ["192.168.0.0/16", "LAN"]
 
 [doh]
@@ -284,14 +286,14 @@ enabled = false
 port = 443
 self_signed = true
 endpoint = "/dns-query"
-# allowed_networks = ["192.168.0.0/16"]   # as [dot]: empty serves everyone
+# allowed_networks = ["192.168.0.0/16"]   # as [dot]: empty lets anyone connect
 
 [doq]
 # DNS over QUIC (RFC 9250), default port 853/udp.
 enabled = false
 port = 853
 self_signed = true
-# allowed_networks = ["192.168.0.0/16"]   # as [dot]: empty serves everyone
+# allowed_networks = ["192.168.0.0/16"]   # as [dot]: empty lets anyone connect
 
 # ── Policy: seeded like the rest; the console keeps the allowlist, ─────
 # blocklist and blocklist sources in the database from then on.
