@@ -371,14 +371,86 @@ CREATE TABLE IF NOT EXISTS device_names (
 
 /// SQLite-backed storage for zones and records.
 ///
-/// The store owns a [`rusqlite::Connection`] behind a mutex; every operation
-/// is short so the coarse-grained lock is acceptable and keeps the API simple.
-/// The server performs bulk reads only at startup / on zone changes, and the
-/// [`crate::AuthorityCatalog`] keeps the hot path in memory.
+/// The store owns one writing [`rusqlite::Connection`] behind a mutex, and,
+/// for a database file, a few read-only ones ([`ReadPool`]) that the
+/// read-only methods use: query log pages, reports and stats, audit log
+/// searches and the `list_*` calls. The file is in WAL mode, so those reads
+/// run alongside each other and alongside a write (a query-log batch, a
+/// retention trim, a console save) instead of queueing behind it. The
+/// [`crate::AuthorityCatalog`] keeps the DNS hot path in memory either way.
 #[derive(Clone)]
 pub struct ZoneStore {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<ReadPool>>,
     journal_depth: Arc<AtomicUsize>,
+}
+
+/// How long a connection waits for another one's lock before giving up with
+/// "database is locked". In WAL mode readers never wait for the writer; this
+/// covers the writer waiting for a checkpoint, and other processes (the HA
+/// health check, the command-line backup) using the file.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read-only connections to the database file, each behind its own lock.
+/// A read takes the first one free, so up to [`READERS`] reads run at once.
+pub(crate) struct ReadPool {
+    conns: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+/// Read connections per store: enough for the console, the API, reports and
+/// the HA sync to read at once; each costs a file handle and its page cache.
+const READERS: usize = 4;
+
+impl ReadPool {
+    fn open(path: &str) -> Result<Self> {
+        let conns = (0..READERS)
+            .map(|_| {
+                let conn = Connection::open(path)?;
+                conn.busy_timeout(BUSY_TIMEOUT)?;
+                // A write on a read connection is a bug: refuse it rather
+                // than let it bypass the writer's lock.
+                conn.pragma_update(None, "query_only", true)?;
+                Ok(Mutex::new(conn))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            conns,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// A free read connection, or (all busy) the next one in turn, waited
+    /// for.
+    fn get(&self) -> std::result::Result<std::sync::MutexGuard<'_, Connection>, DaygleError> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let n = self.conns.len();
+        for i in 0..n {
+            if let Ok(conn) = self.conns[(start + i) % n].try_lock() {
+                return Ok(conn);
+            }
+        }
+        self.conns[start % n]
+            .lock()
+            .map_err(|e| DaygleError::Internal(format!("database lock poisoned: {e}")))
+    }
+}
+
+/// Put a database file in WAL mode (SQLite's write-ahead log):
+/// readers see the last committed state without waiting for a writer, and
+/// a write appends to the `-wal` file instead of rewriting pages in place.
+/// `synchronous = NORMAL` is SQLite's recommended setting for WAL: a commit
+/// is durable once checkpointed, and a power cut can lose only the last
+/// commits, never corrupt the file.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        // A filesystem without shared memory (some network mounts) keeps the
+        // rollback journal: slower under load, but correct.
+        tracing::warn!(journal_mode = %mode, "database could not switch to WAL mode");
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(())
 }
 
 impl std::fmt::Debug for ZoneStore {
@@ -401,13 +473,31 @@ impl ZoneStore {
             }
             let conn = Connection::open(path)?;
             restrict_permissions(Path::new(path))?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            enable_wal(&conn)?;
             conn
         };
-        let store = Self {
+        let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
             journal_depth: Arc::new(AtomicUsize::new(64)),
         };
         store.init()?;
+        // Opened after the schema and migrations, which they must see. An
+        // in-memory database is private to its connection, so it has none.
+        if path != ":memory:" {
+            // The `-wal` and `-shm` files hold the same data as the
+            // database. SQLite creates them with the database's own mode;
+            // this makes sure of it (the `-wal` file exists once the schema
+            // has been written).
+            for suffix in ["-wal", "-shm"] {
+                let side = std::path::PathBuf::from(format!("{path}{suffix}"));
+                if side.exists() {
+                    restrict_permissions(&side)?;
+                }
+            }
+            store.readers = Some(Arc::new(ReadPool::open(path)?));
+        }
         Ok(store)
     }
 
@@ -448,6 +538,15 @@ impl ZoneStore {
         self.conn
             .lock()
             .map_err(|e| DaygleError::Internal(format!("database lock poisoned: {e}")))
+    }
+
+    /// A connection for a read-only method: one of the read connections, or
+    /// the writer for an in-memory database.
+    fn read_conn(&self) -> std::result::Result<ConnGuard<'_>, DaygleError> {
+        match &self.readers {
+            Some(pool) => pool.get().map(ConnGuard),
+            None => self.lock_conn().map(ConnGuard),
+        }
     }
 
     /// Run `f` with the connection locked (for whole-database operations
@@ -496,7 +595,7 @@ impl ZoneStore {
 
     /// List all zones ordered by name.
     pub fn list_zones(&self) -> Result<Vec<Zone>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
                     retry, expire, minimum, created_at, enabled, last_modified_at
@@ -507,7 +606,7 @@ impl ZoneStore {
     }
 
     pub fn get_zone(&self, id: &str) -> Result<Option<Zone>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
                     retry, expire, minimum, created_at, enabled, last_modified_at
@@ -521,7 +620,7 @@ impl ZoneStore {
 
     pub fn find_zone_by_name(&self, name: &str) -> Result<Option<Zone>> {
         let normalized = normalize_fqdn(name);
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
                     retry, expire, minimum, created_at, enabled, last_modified_at
@@ -722,7 +821,7 @@ impl ZoneStore {
 
     /// Check whether a zone is secondary without loading all its metadata.
     pub fn is_secondary_zone(&self, zone_id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM secondary_zones WHERE zone_id = ?1)",
             params![zone_id],
@@ -732,7 +831,7 @@ impl ZoneStore {
 
     /// List all secondary zones with their metadata.
     pub fn list_secondary(&self) -> Result<Vec<crate::model::SecondaryZone>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT zone_id, masters, refresh_secs, last_transfer
              FROM secondary_zones ORDER BY zone_id",
@@ -764,7 +863,7 @@ impl ZoneStore {
 
     /// All Advanced Blocking groups, ordered by `position` then name.
     pub fn list_blocking_groups(&self) -> Result<Vec<BlockingGroup>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups
              ORDER BY id = '{DEFAULT_GROUP_ID}', position, name"
@@ -775,7 +874,7 @@ impl ZoneStore {
 
     /// Fetch a single blocking group by id.
     pub fn get_blocking_group(&self, id: &str) -> Result<Option<BlockingGroup>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let group = conn
             .query_row(
                 &format!("SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups WHERE id = ?1"),
@@ -1051,7 +1150,7 @@ impl ZoneStore {
 
     /// List records for a zone.
     pub fn list_records(&self, zone_id: &str) -> Result<Vec<Record>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {RECORD_COLUMNS}
              FROM records WHERE zone_id = ?1 ORDER BY name, rtype"
@@ -1062,7 +1161,7 @@ impl ZoneStore {
 
     /// All records across all zones (used to rebuild the in-memory catalog).
     pub fn list_all_records(&self) -> Result<Vec<Record>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {RECORD_COLUMNS}
              FROM records ORDER BY zone_id, name, rtype"
@@ -1072,7 +1171,7 @@ impl ZoneStore {
     }
 
     pub fn get_record(&self, id: &str) -> Result<Option<Record>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             &format!("SELECT {RECORD_COLUMNS} FROM records WHERE id = ?1"),
             [id],
@@ -1377,7 +1476,7 @@ impl ZoneStore {
     /// Empty when the journal no longer starts at `from_serial` (the caller
     /// then answers with a full zone, which RFC 1995 §4 always permits).
     pub fn zone_deltas(&self, zone_id: &str, from_serial: u32) -> Result<Vec<ZoneDelta>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let current: u32 = conn
             .query_row("SELECT serial FROM zones WHERE id = ?1", [zone_id], |r| {
                 r.get(0)
@@ -1426,7 +1525,7 @@ impl ZoneStore {
     /// The records a secondary zone's master last transferred, as stored
     /// by [`Self::set_transfer_data`].
     pub fn transfer_data(&self, zone_id: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         Ok(conn
             .query_row(
                 "SELECT records FROM zone_transfers WHERE zone_id = ?1",
@@ -1513,14 +1612,14 @@ impl ZoneStore {
     }
 
     pub fn count_zones(&self) -> Result<u64> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row("SELECT COUNT(*) FROM zones", [], |r| {
             Ok(r.get::<_, i64>(0)? as u64)
         })?)
     }
 
     pub fn count_records(&self) -> Result<u64> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         Ok(conn.query_row("SELECT COUNT(*) FROM records", [], |r| {
             Ok(r.get::<_, i64>(0)? as u64)
         })?)
@@ -1530,7 +1629,7 @@ impl ZoneStore {
 
     /// List all split-horizon networks ordered by name.
     pub fn list_split_horizon_networks(&self) -> Result<Vec<SplitHorizonNetwork>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT id, name, cidrs FROM split_horizon_networks ORDER BY name")?;
         let rows = stmt.query_map([], |row| {
@@ -1623,7 +1722,7 @@ impl ZoneStore {
 
     /// List all split-horizon entries ordered by domain then position.
     pub fn list_split_horizon_entries(&self) -> Result<Vec<SplitHorizonEntry>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, domain, networks, ips, records, ttl, disabled, position,
                     last_modified_at, last_used_at
@@ -1842,7 +1941,7 @@ impl ZoneStore {
 
     /// Every health check on an existing A or AAAA record, with the record.
     pub fn list_health_checks(&self) -> Result<Vec<(crate::model::HealthCheck, Record)>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT r.id, r.zone_id, r.name, r.rtype, r.content, r.ttl, r.priority, r.disabled,
                     r.last_modified_at, r.last_used_at,
@@ -1903,7 +2002,7 @@ impl ZoneStore {
     /// The load-balancing weight of every weighted A or AAAA record, by
     /// record id.
     pub fn list_record_weights(&self) -> Result<HashMap<String, u32>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT w.record_id, w.weight FROM record_weights w
              JOIN records r ON r.id = w.record_id
@@ -1940,7 +2039,7 @@ impl ZoneStore {
 
     /// Every zone alias, by name.
     pub fn list_zone_aliases(&self) -> Result<Vec<crate::model::ZoneAlias>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT name, zone_id, created_at FROM zone_aliases ORDER BY name")?;
         let rows = stmt.query_map([], |row| {
@@ -2058,7 +2157,7 @@ impl ZoneStore {
 
     /// Every zone added by a consumed catalog: zone id → catalog name.
     pub fn catalog_members(&self) -> Result<std::collections::HashMap<String, String>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT zone_id, catalog FROM catalog_members")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -2102,7 +2201,7 @@ impl ZoneStore {
     /// Whether a signed zone uses NSEC3 (rather than NSEC) for denial of
     /// existence.
     pub fn zone_nsec3(&self, zone_id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let nsec3: Option<bool> = conn
             .query_row(
                 "SELECT nsec3 FROM zone_dnssec WHERE zone_id = ?1",
@@ -2127,7 +2226,7 @@ impl ZoneStore {
     /// List every stored signing key for a zone (active and retired), oldest
     /// first.
     pub fn list_signing_keys(&self, zone_id: &str) -> Result<Vec<SigningKeyRecord>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, zone_id, algorithm, key_der, state, created_at, retired_at
              FROM dnssec_keys WHERE zone_id = ?1 ORDER BY created_at",
@@ -2489,7 +2588,7 @@ fn row_to_tls_certificate(row: &rusqlite::Row<'_>) -> rusqlite::Result<TlsCertif
 impl ZoneStore {
     /// List every managed TLS certificate ordered by name.
     pub fn list_tls_certificates(&self) -> Result<Vec<TlsCertificate>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT name, server_name, cert_pem, key_pem, created_at
              FROM tls_certificates ORDER BY name",
@@ -2499,7 +2598,7 @@ impl ZoneStore {
     }
 
     pub fn get_tls_certificate(&self, name: &str) -> Result<Option<TlsCertificate>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT name, server_name, cert_pem, key_pem, created_at
              FROM tls_certificates WHERE name = ?1",
@@ -2573,7 +2672,7 @@ fn row_to_acme_certificate(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcmeCert
 
 impl ZoneStore {
     pub fn list_acme_certificates(&self) -> Result<Vec<AcmeCertificate>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT name, domains, challenge, status, last_error, last_attempt
              FROM acme_certificates ORDER BY name",
@@ -2583,7 +2682,7 @@ impl ZoneStore {
     }
 
     pub fn get_acme_certificate(&self, name: &str) -> Result<Option<AcmeCertificate>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT name, domains, challenge, status, last_error, last_attempt
              FROM acme_certificates WHERE name = ?1",
@@ -2651,7 +2750,7 @@ pub struct TwoFactor {
 
 impl ZoneStore {
     pub fn get_two_factor(&self, username: &str) -> Result<Option<TwoFactor>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let row: Option<(String, String, String, i64)> = conn
             .query_row(
                 "SELECT secret, pending_secret, recovery_hashes, last_step
@@ -2939,7 +3038,7 @@ impl ZoneStore {
 
     /// `username`'s tokens, newest first.
     pub fn list_api_tokens(&self, username: &str) -> Result<Vec<ApiToken>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {API_TOKEN_COLUMNS} FROM api_tokens WHERE username = ?1
              ORDER BY created_at DESC, name"
@@ -2949,7 +3048,7 @@ impl ZoneStore {
     }
 
     pub fn find_api_token(&self, token_hash: &str) -> Result<Option<ApiToken>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             &format!("SELECT {API_TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = ?1"),
             [token_hash],
@@ -3044,7 +3143,7 @@ impl ZoneStore {
 
     /// Newest first.
     pub fn search_audit_log(&self, query: &AuditQuery) -> Result<Vec<AuditEntry>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut sql = String::from(
             "SELECT id, ts, username, via, client, action, method, path, status
              FROM audit_log WHERE 1 = 1",
@@ -3092,7 +3191,7 @@ impl ZoneStore {
 impl ZoneStore {
     /// List every console account ordered by username.
     pub fn list_console_users(&self) -> Result<Vec<ConsoleUser>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
                     time_zone, date_format, time_format,
@@ -3108,14 +3207,14 @@ impl ZoneStore {
     /// Number of console accounts (enabled or not). Cheaper than listing
     /// them for callers that only need to know whether any exist.
     pub fn count_console_users(&self) -> Result<usize> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM console_users", [], |r| r.get(0))?;
         Ok(n as usize)
     }
 
     /// Count enabled admin accounts (used by the last-admin guard).
     pub fn count_enabled_admins(&self) -> Result<usize> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM console_users WHERE role = 'admin' AND enabled = 1",
             [],
@@ -3125,7 +3224,7 @@ impl ZoneStore {
     }
 
     pub fn get_console_user(&self, username: &str) -> Result<Option<ConsoleUser>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
                     time_zone, date_format, time_format,
@@ -3399,7 +3498,7 @@ impl ZoneStore {
     /// The email of the earliest-created enabled administrator that has
     /// one (normally the account made at first-run setup), or `None`.
     pub fn first_admin_email(&self) -> Result<Option<String>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         conn.query_row(
             "SELECT email FROM console_users
              WHERE role = 'admin' AND enabled = 1 AND TRIM(email) != ''
@@ -3571,7 +3670,7 @@ fn qname_like_pattern(raw: &str) -> String {
 impl ZoneStore {
     /// Every DHCP lease (and offer), by address.
     pub fn list_dhcp_leases(&self) -> Result<Vec<daygle_dns_core::dhcp::DhcpLease>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT address, scope, client_id, hw_address, hostname, state, expires,
                     dns_name, dns_records, updated_at
@@ -3645,7 +3744,7 @@ impl ZoneStore {
 
     /// The names given to devices by hand: (MAC or IP address, name).
     pub fn list_device_names(&self) -> Result<Vec<(String, String)>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare("SELECT client, name FROM device_names ORDER BY client")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -3672,7 +3771,7 @@ impl ZoneStore {
     /// The clients in the query log from `since` (RFC 3339) on, busiest
     /// first, at most `limit`.
     pub fn recent_clients(&self, since: &str, limit: usize) -> Result<Vec<ClientActivity>> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT client, COUNT(*), COALESCE(SUM(outcome = 'blocked'), 0), MAX(ts)
              FROM query_logs WHERE ts >= ?1
@@ -3872,7 +3971,7 @@ impl ZoneStore {
         client: Option<&str>,
         top: usize,
     ) -> Result<QueryLogReport> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let filter = if client.is_some() {
             "ts >= ?1 AND client = ?2"
         } else {
@@ -4357,7 +4456,7 @@ impl ZoneStore {
         let offset = (page - 1).saturating_mul(per_page);
 
         let params_ref: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let count: u64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM query_logs {where_clause}"),
             rusqlite::params_from_iter(params_ref.iter().copied()),
@@ -4407,7 +4506,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT qname FROM query_logs
              WHERE ts >= ?1
@@ -4431,7 +4530,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT qname FROM query_logs
              WHERE ts >= ?1 AND outcome = 'recursive' AND rcode IN ('NOERROR', 'NXDOMAIN')
@@ -4455,7 +4554,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT qname, GROUP_CONCAT(DISTINCT client) FROM query_logs
              WHERE ts >= ?1
@@ -4514,7 +4613,7 @@ impl ZoneStore {
     /// How big the query log is: its rows, the oldest row's time, and the
     /// size of the whole database file (settings, zones and logs together).
     pub fn query_log_stats(&self) -> Result<QueryLogStats> {
-        let conn = self.lock_conn()?;
+        let conn = self.read_conn()?;
         // MAX(id) - MIN(id) would be cheaper but overcounts after deletes in
         // the middle; COUNT(*) on the rowid table is quick enough.
         let (rows, oldest): (i64, Option<String>) =
@@ -5502,6 +5601,17 @@ fn migrate_dnssec_keys(conn: &Connection) -> Result<()> {
 /// password hashes, TLS and DNSSEC private keys and TSIG secrets, and SQLite
 /// otherwise creates it (and its journals, which inherit the file's mode)
 /// with the process umask - typically world-readable.
+/// A locked connection, from the read pool or the writer.
+struct ConnGuard<'a>(std::sync::MutexGuard<'a, Connection>);
+
+impl std::ops::Deref for ConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
 fn restrict_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -5531,6 +5641,68 @@ fn map_unique_violation(e: rusqlite::Error) -> DaygleError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_database_file_is_in_wal_mode_with_private_side_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.db");
+        let store = ZoneStore::open(path.to_str().unwrap()).unwrap();
+        let mode: String = store
+            .with_conn(|c| Ok(c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let file = format!("{}{suffix}", path.display());
+                let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{file} is readable by others");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_see_committed_writes_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::open(dir.path().join("r.db").to_str().unwrap()).unwrap();
+        store
+            .create_zone(&ZoneInput {
+                name: "read.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        // A read connection, not the writer, sees the new zone at once.
+        assert_eq!(store.count_zones().unwrap(), 1);
+        assert!(store.find_zone_by_name("read.test").unwrap().is_some());
+        let conn = store.read_conn().unwrap();
+        let refused = conn.execute("DELETE FROM zones", []);
+        assert!(refused.is_err(), "a read connection must not write");
+    }
+
+    #[test]
+    fn a_read_runs_while_the_writer_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::open(dir.path().join("busy.db").to_str().unwrap()).unwrap();
+        store
+            .create_zone(&ZoneInput {
+                name: "busy.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Hold the writer inside an open write transaction, as a long
+        // query-log trim would.
+        let writer = store.lock_conn().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute("DELETE FROM zones WHERE name = 'busy.test'", [])
+            .unwrap();
+        let reader = store.clone();
+        let read = std::thread::spawn(move || reader.list_zones().unwrap().len());
+        // Answered from the last commit, without waiting for the writer.
+        assert_eq!(read.join().unwrap(), 1);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
 
     fn store() -> ZoneStore {
         ZoneStore::open(":memory:").unwrap()
