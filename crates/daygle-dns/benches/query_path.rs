@@ -183,7 +183,7 @@ fn udp_benches(c: &mut Criterion) {
             config.authoritative.database =
                 dir.path().join("bench.db").to_string_lossy().to_string();
             let server = daygle_dns::bind(Arc::new(config)).await.unwrap();
-            add_zone(&server.catalog.store());
+            add_zone(server.catalog.store());
             server.catalog.reload().unwrap();
             server
         });

@@ -142,9 +142,10 @@ impl RecursiveResolver {
         let limit = (inner.settings.client_timeout_ms > 0)
             .then(|| Duration::from_millis(inner.settings.client_timeout_ms));
 
+        let nta = inner.under_negative_trust_anchor(&qname);
         let started = Instant::now();
         let (output, trace) = recursor::trace_queries_within(
-            track_negative_soa(route.lookup(qname.clone(), rtype)),
+            track_negative_soa(route.lookup(qname.clone(), rtype, nta)),
             limit,
         )
         .await;
@@ -152,7 +153,6 @@ impl RecursiveResolver {
 
         let (result, negative) = match output {
             Some((result, negative)) => {
-                let nta = inner.under_negative_trust_anchor(&qname);
                 (Some(reject_bogus(&inner.settings, nta, result)), negative)
             }
             None => (None, None),

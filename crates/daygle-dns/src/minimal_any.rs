@@ -73,12 +73,9 @@ pub fn minimal_answers(qname: &Name, answers: &[Record]) -> Option<Vec<Record>> 
     let keep = |r: &Record| {
         r.name == *qname
             && match &r.data {
-                RData::DNSSEC(dnssec) => match dnssec {
-                    hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(sig) => {
-                        sig.input().type_covered == kept
-                    }
-                    _ => r.record_type() == kept,
-                },
+                RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(sig)) => {
+                    sig.input().type_covered == kept
+                }
                 _ => r.record_type() == kept,
             }
     };

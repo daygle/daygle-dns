@@ -359,7 +359,10 @@ impl Route {
     /// Resolve through this route. Negative answers come back as
     /// [`DaygleError::Resolution`] with their response code (NODATA as
     /// `NoError`); transport failures carry none.
-    async fn lookup(self, name: Name, record_type: RecordType) -> Result<Lookup> {
+    ///
+    /// `anchored`: the name is under a negative trust anchor (see
+    /// [`recursor::lookup_anchored`]).
+    async fn lookup(self, name: Name, record_type: RecordType, anchored: bool) -> Result<Lookup> {
         match self {
             Route::Forward(resolver) => resolver.lookup(name, record_type).await.map_err(|e| {
                 note_negative_soa(negative_soa(&e));
@@ -368,7 +371,9 @@ impl Route {
                     response_code: negative_response_code(&e),
                 }
             }),
-            Route::Recursive(slot) => recursor::lookup(&slot, name, record_type).await,
+            Route::Recursive(slot) => {
+                recursor::lookup_anchored(&slot, name, record_type, anchored).await
+            }
             Route::NoSuchTld => Err(DaygleError::Resolution {
                 message: "top-level domain not in the root zone".to_string(),
                 response_code: Some(hickory_proto::op::ResponseCode::NXDomain.into()),
@@ -1068,7 +1073,9 @@ impl Inner {
         !self.negative_trust_anchors.is_empty()
             && negative_trust_anchor_covers(
                 &self.negative_trust_anchors,
-                &normalize_zone(&name.to_string()),
+                // ASCII (punycode), as anchors are stored: `Name`'s display
+                // form turns punycode labels into Unicode.
+                &normalize_zone(&name.to_ascii()),
                 unix_now(),
             )
     }
@@ -1090,7 +1097,11 @@ impl Inner {
         // Refreshes send no client subnet: they keep the shared cache.
         let (route, _, _) = self.route(&name, self.policy_for_scope(key.scope), false);
         let nta = self.under_negative_trust_anchor(&name);
-        match reject_bogus(&self.settings, nta, route.lookup(name, record_type).await) {
+        match reject_bogus(
+            &self.settings,
+            nta,
+            route.lookup(name, record_type, nta).await,
+        ) {
             Ok(lookup) => {
                 self.cache_assist.on_success(&key, &lookup);
             }
@@ -1129,9 +1140,10 @@ impl Inner {
             RouteKind::LocalRoot => &r.route_local_root,
         });
         let started = Instant::now();
-        let ((result, sent_upstream), aggressive_synthesized) =
-            track_aggressive_synthesis(recursor::track_upstream(route.lookup(name, record_type)))
-                .await;
+        let ((result, sent_upstream), aggressive_synthesized) = track_aggressive_synthesis(
+            recursor::track_upstream(route.lookup(name, record_type, nta)),
+        )
+        .await;
         let result = reject_bogus(&inner.settings, nta, result);
         if kind != RouteKind::LocalRoot {
             r.observe_latency(started.elapsed());
@@ -1584,6 +1596,24 @@ mod tests {
             "expired"
         );
         assert!(!resolver.negative_trust_anchor("example.org"));
+    }
+
+    #[tokio::test]
+    async fn an_internationalized_anchor_matches_its_punycode_queries() {
+        let settings = RecursiveSettings {
+            upstreams: vec!["192.0.2.1".to_string()],
+            negative_trust_anchors: vec![daygle_dns_core::config::NegativeTrustAnchor {
+                domain: "bücher.de".to_string(),
+                expires: None,
+                reason: String::new(),
+            }],
+            ..RecursiveSettings::default()
+        };
+        let resolver =
+            RecursiveResolver::build(&settings, Arc::new(Metrics::default()), &[], None).unwrap();
+        assert!(resolver.negative_trust_anchor("www.xn--bcher-kva.de"));
+        let name = Name::from_ascii("www.xn--bcher-kva.de.").unwrap();
+        assert!(resolver.inner.under_negative_trust_anchor(&name));
     }
 
     #[test]
