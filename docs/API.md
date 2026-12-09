@@ -525,7 +525,7 @@ and the stored, console-edited `client_timeout_ms` (1000-10000, applied live),
 `tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies`,
 `minimal_any`, `udp_sockets` (0-64; 0 is one per CPU core) and
 `proxy_protocol`), `recursive`
-(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/trust_anchor_updates/aggressive_nsec/cache_size/
+(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/trust_anchor_updates/error_reporting/aggressive_nsec/cache_size/
 min_cache_ttl/max_cache_ttl/negative_cache_ttl/failure_cache_ttl/
 prefetch_* (including prefetch_window_secs)/serve_stale_secs/max_concurrent_lookups/
 timeout_secs (per nameserver, 1-300; recursive mode caps it at 5)/conditional_zones/recursion_access/recursion_networks/root_hints/
@@ -555,7 +555,7 @@ reads back as `[redacted]` when set and keeps the stored key when
 `[redacted]` is sent), and `authoritative`
 (default_record_ttl/default_primary_ns/default_admin_mailbox/axfr_enabled/axfr_networks/
 xot_ca_certs/ixfr_journal_depth/ixfr_max_records/allow_dynamic_updates/update_networks/notify_enabled/notify_targets/
-notify_listen_enabled/stub_zones/catalog_zone/catalog_consumers/empty_zones
+notify_listen_enabled/stub_zones/catalog_zone/error_reporting_agent/catalog_consumers/empty_zones
 (below), and the
 DNSSEC timing dnssec_enabled/dnssec_sig_validity_days/dnssec_rollover_days/
 dnssec_rollover_overlap_days/dnssec_rollover_retire_days/dnssec_maintenance_secs,
@@ -1617,6 +1617,26 @@ off). `failing_since` is the first failed check since the last good one; once
 checks have failed for 7 days a `dnssec` alert is sent (every 6 hours until a
 check succeeds), as it is when a new root key appears, a key is revoked, or a
 pending key's hold-down starts over.
+
+### DNS error reporting (RFC 9567)
+
+Two settings, one per role:
+
+- `authoritative.error_reporting_agent` (blank: off) names a monitoring
+  domain in the Report-Channel EDNS option (code 18) of every authoritative
+  answer to an EDNS query (not to TSIG-signed ones). Resolvers that support
+  RFC 9567 report failures they see in this server's zones to it as TXT
+  queries for `_er.<type>.<name>.<EDE code>._er.<agent>`; log the queries
+  the agent domain's servers receive.
+- `recursive.error_reporting` (default `false`) makes this server such a
+  resolver: when a client lookup fails with SERVFAIL, and the authoritative
+  servers of the name (or a zone above it) named an agent in an answer seen
+  in the last 24 hours, the report query is sent in the background, once an
+  hour at most for each name, type and EDE code (`6` DNSSEC bogus, `22` no
+  reachable authority). Names holding an `_er` label are never reported.
+  Off by default because a report tells the zone's operator which names
+  this server's clients looked up. Agents are learned in recursive mode
+  only (a forwarder's upstream does not pass the option on).
 
 ### Blocklist sources
 

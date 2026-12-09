@@ -542,7 +542,13 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
             }
         }
         let traced = QUERY_TRACE.try_with(|_| ()).is_ok();
-        if !traced && !self.glue_answers && !self.skip_lame_servers && self.broken_ns.is_none() {
+        let reporting = crate::error_reporting::enabled();
+        if !traced
+            && !reporting
+            && !self.glue_answers
+            && !self.skip_lame_servers
+            && self.broken_ns.is_none()
+        {
             return self.conn.send(request).boxed();
         }
         let query = request.queries.first().cloned();
@@ -562,6 +568,11 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
                     (&broken_ns, traced_query.as_ref(), &response)
                 {
                     broken.note(server, query, error);
+                }
+                if let (true, Some(query), Ok(reply)) =
+                    (reporting, traced_query.as_ref(), &response)
+                {
+                    crate::error_reporting::note_response(query.name(), reply);
                 }
                 response
             })

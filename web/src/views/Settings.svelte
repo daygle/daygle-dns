@@ -438,7 +438,7 @@
       trustAnchorsText = formatTrustAnchors(r.negative_trust_anchors);
       recursive = {
         ...recursive,
-        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'trust_anchor_updates', 'case_randomization', 'rebinding_protection',
+        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'trust_anchor_updates', 'error_reporting', 'case_randomization', 'rebinding_protection',
           'opportunistic_encryption', 'use_system_config', 'timeout_secs', 'max_concurrent_lookups']),
         // An unset mode means: forwarding when upstreams exist, else recursive.
         mode: r.mode || (parseUpstreams(upstreamText).length ? 'forwarding' : 'recursive'),
@@ -515,6 +515,7 @@
         dnssec_validate: !!recursive.dnssec_validate,
         dnssec_reject_bogus: !!recursive.dnssec_reject_bogus,
         trust_anchor_updates: !!recursive.trust_anchor_updates,
+        error_reporting: !!recursive.error_reporting,
         max_concurrent_lookups: Number(recursive.max_concurrent_lookups),
         timeout_secs: Number(recursive.timeout_secs),
         root_hints: parseUpstreams(rootHintsText),
@@ -818,6 +819,7 @@
       <label class="check"><input type="checkbox" bind:checked={recursive.dnssec_reject_bogus} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Reject Answers That Fail Validation</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.trust_anchor_updates} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Automatic Root Key Updates</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.rebinding_protection} disabled={!recursive.enabled} /> <span>DNS Rebinding Protection</span></label>
+      <label class="check" title="RFC 9567: when a lookup fails and the domain's servers named a monitoring agent, tell that agent (once an hour per name). The domain's operator then learns which names this server's clients looked up."><input type="checkbox" bind:checked={recursive.error_reporting} disabled={!recursive.enabled} /> <span>Report Lookup Failures to Domain Owners</span></label>
     </div>
     {#if recursive.enabled}
       <p class="muted help">

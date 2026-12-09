@@ -27,6 +27,7 @@ mod aggressive;
 mod cache_assist;
 mod cache_persist;
 pub mod diagnose;
+pub mod error_reporting;
 mod name_text;
 pub mod recursor;
 pub mod trust_anchors;
@@ -539,6 +540,7 @@ impl RecursiveResolver {
             max_cache_ttl: settings.max_cache_ttl,
             failure_cache_ttl: settings.failure_cache_ttl,
         }));
+        error_reporting::set_enabled(settings.error_reporting);
         Ok(Self {
             inner: Arc::new(Inner {
                 allowed_clients: allowed_clients(settings),
@@ -579,6 +581,27 @@ impl RecursiveResolver {
         Arc::clone(&self.inner)
             .lookup_owned(name, record_type, None)
             .await
+    }
+
+    /// Report a failed client lookup of `name`/`record_type` with the
+    /// Extended DNS Error `code` to the error-reporting agent its zone
+    /// advertised (RFC 9567), when `error_reporting` is on. The report is a
+    /// TXT lookup sent in the background; its answer does not matter.
+    pub fn report_error(&self, name: &Name, record_type: RecordType, code: u16) {
+        if !self.inner.settings.error_reporting {
+            return;
+        }
+        let Some(report) = error_reporting::report_for(name, record_type, code) else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let report = report.to_ascii();
+            debug!(%report, "reporting a lookup failure (RFC 9567)");
+            if let Err(e) = Box::pin(inner.lookup_owned(&report, RecordType::TXT, None)).await {
+                debug!(%report, error = %e, "error report not answered");
+            }
+        });
     }
 
     /// Like [`Self::lookup`], applying the client resolution policy that

@@ -152,6 +152,9 @@ where
     response
 }
 
+/// The Report-Channel EDNS option code (RFC 9567).
+const REPORT_CHANNEL: u16 = daygle_dns_recursive::error_reporting::REPORT_CHANNEL;
+
 /// Adds the COOKIE option to whatever response goes out (from the
 /// dispatcher or the authoritative catalog) when the request had a cookie.
 #[derive(Clone)]
@@ -159,6 +162,9 @@ pub struct CookieResponder<R> {
     inner: R,
     reply: Option<Vec<u8>>,
     keepalive: Option<u16>,
+    /// The Report-Channel option data (RFC 9567) added to authoritative
+    /// answers.
+    report_channel: Option<Vec<u8>>,
 }
 
 impl<R> CookieResponder<R> {
@@ -167,7 +173,15 @@ impl<R> CookieResponder<R> {
             inner,
             reply,
             keepalive,
+            report_channel: None,
         }
+    }
+
+    /// Name the error-reporting agent (RFC 9567) in authoritative answers
+    /// to EDNS queries: `data` is the agent domain in wire form.
+    pub fn with_report_channel(mut self, data: Option<Vec<u8>>) -> Self {
+        self.report_channel = data;
+        self
     }
 }
 
@@ -218,8 +232,24 @@ impl<R: ResponseHandler> ResponseHandler for CookieResponder<R> {
     ) -> Result<ResponseInfo, NetError> {
         // Only responses that carry an OPT record (the client sent EDNS,
         // which it must to send a cookie) get one.
-        let edns = response_edns(response.edns(), self.reply.as_deref(), self.keepalive);
-        let edns = edns.filter(|_| self.reply.is_some() || self.keepalive.is_some());
+        let report = self
+            .report_channel
+            .as_deref()
+            .filter(|_| response.metadata().authoritative);
+        let edns = response_edns(response.edns(), self.reply.as_deref(), self.keepalive).map(
+            |mut edns| {
+                edns.options_mut()
+                    .as_mut()
+                    .retain(|(code, _)| *code != EdnsCode::Unknown(REPORT_CHANNEL));
+                if let Some(agent) = report {
+                    edns.options_mut()
+                        .insert(EdnsOption::Unknown(REPORT_CHANNEL, agent.to_vec()));
+                }
+                edns
+            },
+        );
+        let edns =
+            edns.filter(|_| self.reply.is_some() || self.keepalive.is_some() || report.is_some());
         match &edns {
             Some(edns) => self.inner.send_response(with_edns(response, edns)).await,
             None => self.inner.send_response(response).await,
