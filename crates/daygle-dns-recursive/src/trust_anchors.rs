@@ -59,6 +59,8 @@ const SERVERS_PER_REFRESH: usize = 4;
 pub const STALE_AFTER: i64 = 7 * 86400;
 /// The alert key for refreshes that keep failing.
 const STALE_ALERT: &str = "dnssec:root-trust-anchors-stale";
+/// The alert key for having no trusted root key left.
+const NO_TRUSTED_KEY_ALERT: &str = "dnssec:root-trust-anchors-none";
 
 /// Where a key stands (RFC 5011 section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,16 +635,10 @@ impl TrustAnchorManager {
                 // Every key was revoked with no successor trusted: the
                 // validator cannot start from nothing, so keep the built-in
                 // keys and say so loudly.
+                // The alert is raised by each refresh (see
+                // `no_trusted_key_alert`), which runs once alert delivery is
+                // installed; this can run at start-up, before it is.
                 error!("no root trust anchor is trusted any more; using the built-in root keys");
-                daygle_dns_core::alerts::raise(
-                    daygle_dns_core::alerts::AlertKind::Dnssec,
-                    "dnssec:root-trust-anchors-none",
-                    "No root DNSSEC key is trusted any more",
-                    "Every root key-signing key this server trusted has been revoked and no \
-                     new one has finished its hold-down, so validation fell back to the root \
-                     keys built into this release. Check the root keys under \
-                     GET /api/trust-anchors.",
-                );
                 None
             } else {
                 Some(Arc::new(trusted))
@@ -735,6 +731,17 @@ impl TrustAnchorManager {
                 RETRY_AFTER
             }
         };
+        if self.state.lock().trusted().is_empty() {
+            let (title, message) = no_trusted_key_alert();
+            daygle_dns_core::alerts::raise(
+                daygle_dns_core::alerts::AlertKind::Dnssec,
+                NO_TRUSTED_KEY_ALERT,
+                title,
+                message,
+            );
+        } else {
+            daygle_dns_core::alerts::resolve(NO_TRUSTED_KEY_ALERT);
+        }
         match stale_alert(&self.state.lock(), now) {
             Some((title, message)) => {
                 daygle_dns_core::alerts::raise(
@@ -782,6 +789,16 @@ impl TrustAnchorManager {
             }
         }
     }
+}
+
+/// The alert for having no trusted root key left: title and message.
+fn no_trusted_key_alert() -> (&'static str, &'static str) {
+    (
+        "No root DNSSEC key is trusted any more",
+        "Every root key-signing key this server trusted has been revoked and no new one has \
+         finished its hold-down, so validation fell back to the root keys built into this \
+         release. Check the root keys under GET /api/trust-anchors.",
+    )
 }
 
 /// The alert for refreshes that have kept failing for [`STALE_AFTER`]:
@@ -1357,8 +1374,10 @@ mod tests {
         assert!(change_alert(&change(Some(KeyState::Revoked), None)).is_none());
     }
 
+    /// One test for every alert a refresh raises: the sender it installs is
+    /// process-wide.
     #[tokio::test]
-    async fn a_refresh_that_keeps_failing_raises_the_alert() {
+    async fn refreshes_raise_the_stale_and_no_trusted_key_alerts() {
         let raised = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let seen = raised.clone();
         daygle_dns_core::alerts::set_sender(Box::new(move |alert| {
@@ -1367,14 +1386,11 @@ mod tests {
             }
             true
         }));
-        // A port nothing listens on: the refresh fails at once.
+        // A port nothing listens on: every refresh fails at once.
         let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let server = closed.local_addr().unwrap();
         drop(closed);
-        let key = Key::new();
-        let mut state = state_trusting(&key);
-        state.failing_since = Some(unix_now() - STALE_AFTER - DAY);
-        let manager = TrustAnchorManager {
+        let manager = |state: AnchorState| TrustAnchorManager {
             path: None,
             state: parking_lot::Mutex::new(state),
             settings: parking_lot::Mutex::new(ProbeSettings {
@@ -1386,11 +1402,27 @@ mod tests {
             changed: tokio::sync::Notify::new(),
             running: std::sync::atomic::AtomicBool::new(false),
         };
-        assert_eq!(manager.refresh().await, RETRY_AFTER);
-        assert!(manager.status().failing_since.is_some());
-        let raised = raised.lock().clone();
-        assert_eq!(raised.len(), 1, "{raised:?}");
-        assert!(raised[0].contains("cannot be checked"), "{raised:?}");
+
+        // Failing for over a week.
+        let key = Key::new();
+        let mut state = state_trusting(&key);
+        state.failing_since = Some(unix_now() - STALE_AFTER - DAY);
+        let stale = manager(state);
+        assert_eq!(stale.refresh().await, RETRY_AFTER);
+        assert!(stale.status().failing_since.is_some());
+        let titles = std::mem::take(&mut *raised.lock());
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert!(titles[0].contains("cannot be checked"), "{titles:?}");
+
+        // Every key revoked: raised by the refresh, which runs once alert
+        // delivery is installed.
+        let mut state = state_trusting(&key);
+        state.keys[0].state = KeyState::Revoked;
+        let none = manager(state);
+        none.refresh().await;
+        let titles = std::mem::take(&mut *raised.lock());
+        assert_eq!(titles.len(), 1, "{titles:?}");
+        assert!(titles[0].contains("No root DNSSEC key"), "{titles:?}");
     }
 
     #[test]
