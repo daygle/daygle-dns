@@ -10,7 +10,7 @@
 
   const DNSSEC_FIELDS = ['dnssec_enabled', 'dnssec_algorithm', 'dnssec_sig_validity_days', 'dnssec_rollover_days',
     'dnssec_rollover_overlap_days', 'dnssec_rollover_retire_days', 'dnssec_maintenance_secs'];
-  // Tuning that Reset to Defaults restores; networks, NOTIFY targets,
+  // Tuning that Restore Defaults puts back; networks, NOTIFY targets,
   // the published catalog and followed catalogs are kept.
   const RESET_FIELDS = ['default_record_ttl', 'default_primary_ns', 'default_admin_mailbox', 'axfr_enabled',
     'allow_dynamic_updates', 'notify_enabled', 'notify_listen_enabled', ...DNSSEC_FIELDS];
@@ -116,13 +116,13 @@
   }
 
   async function reset() {
-    if (!confirm('Reset the zone settings to their defaults? Allowed networks, NOTIFY targets and catalog zones are kept. Nothing is saved until you click Save Changes.')) return;
+    if (!confirm('Restore the default zone settings? Allowed networks, NOTIFY targets and catalog zones are kept. Nothing is saved until you click Save Changes.')) return;
     notice = null;
     error = null;
     try {
       const d = await api.configDefaults();
       authoritative = { ...authoritative, ...Object.fromEntries(RESET_FIELDS.map((k) => [k, d.authoritative[k]])) };
-      notice = 'Zone settings reset to their defaults. Click Save Changes to apply them.';
+      notice = 'Default zone settings restored. Click Save Changes to apply them.';
     } catch (e) {
       error = formatApiError(e);
     }

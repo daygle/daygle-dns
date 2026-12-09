@@ -1,7 +1,7 @@
 <script>
   // The frame of a settings form that is saved on its own (a "Settings" tab
   // on a feature page): the success/error notices, a sticky save bar
-  // (Save, Discard/Reload, Reset to Defaults) and the form styles shared
+  // (Save, Discard/Reload, Restore Defaults) and the form styles shared
   // with the Settings page. The form fields are the children.
   let {
     loaded = false,
@@ -27,7 +27,7 @@
   <div class="actions">
     <button onclick={onSave} disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save Changes'}</button>
     <button class="secondary" onclick={onReload} disabled={busy}>{dirty ? 'Discard Changes' : 'Reload'}</button>
-    {#if onReset}<button class="secondary" onclick={onReset} disabled={busy}>Reset to Defaults</button>{/if}
+    {#if onReset}<button class="secondary" onclick={onReset} disabled={busy}>Restore Defaults</button>{/if}
     {#if dirty}<span class="unsaved">Unsaved changes</span>{/if}
   </div>
   <div class="settings-form">

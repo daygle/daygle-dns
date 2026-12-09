@@ -386,7 +386,7 @@
     load();
   }
 
-  // What each tab's Reset to Defaults leaves alone: things typed for this
+  // What each tab's Restore Defaults leaves alone: things typed for this
   // network (addresses, lists, names, credentials, certificates) rather
   // than tuning. The General tab's web access is left too, so a reset can
   // never move the console out from under the browser.
@@ -405,7 +405,7 @@
     const targetTab = tab;
     const label = TABS.find(([id]) => id === targetTab)?.[1] || targetTab;
     const keeps = RESET_KEEPS[targetTab] ? ` ${RESET_KEEPS[targetTab]}` : '';
-    if (!confirm(`Reset the ${label} settings to their defaults?${keeps} Nothing is saved until you click Save Changes.`)) return;
+    if (!confirm(`Restore the default ${label} settings?${keeps} Nothing is saved until you click Save Changes.`)) return;
     notice = null;
     error = null;
     let d;
@@ -455,7 +455,7 @@
       };
       reports_ = { ...reports_, ...d.reports };
     }
-    notice = `${label} settings reset to their defaults. Click Save Changes to apply them.`;
+    notice = `Default ${label} settings restored. Click Save Changes to apply them.`;
   }
 
   function parseUpstreams(text) {
@@ -694,7 +694,7 @@
   <div class="actions" class:dirty>
     <button onclick={save} disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save Changes'}</button>
     <button class="secondary" onclick={reload} disabled={busy}>{dirty ? 'Discard Changes' : 'Reload'}</button>
-    <button class="secondary" onclick={resetTab} disabled={busy}>Reset This Tab</button>
+    <button class="secondary" onclick={resetTab} disabled={busy}>Restore Defaults</button>
     {#if dirty}<span class="unsaved" role="status">Unsaved changes across Settings</span>{/if}
   </div>
   {/if}
