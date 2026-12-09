@@ -572,7 +572,7 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
                 if let (true, Some(query), Ok(reply)) =
                     (reporting, traced_query.as_ref(), &response)
                 {
-                    crate::error_reporting::note_response(query.name(), reply);
+                    crate::error_reporting::note_response(query, reply);
                 }
                 response
             })

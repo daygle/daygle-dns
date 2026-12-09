@@ -292,9 +292,10 @@ same path for per-source status.
 - **DNS error reporting** (RFC 9567, `daygle-dns-recursive::error_reporting`):
   with `recursive.error_reporting` on, the recursor's upstream connections
   (`TrackedConn`) note the Report-Channel option of authoritative answers,
-  keyed by the name asked (24 hours, at most 10,000 names). A client lookup
-  that fails with SERVFAIL looks up the agent of its name or the nearest
-  zone above it, and `RecursiveResolver::report_error` resolves the TXT
+  keyed by the name asked (24 hours, at most 10,000 names; DS answers,
+  served by the parent, are skipped). A client lookup that fails with
+  SERVFAIL is reported only to the agent advertised for that exact name, so
+  a parent zone's agent never hears about its children, and `RecursiveResolver::report_error` resolves the TXT
   report query in the background, one per name, type and EDE code an hour.
   On the authoritative side `authoritative.error_reporting_agent` is added
   to the OPT record of authoritative answers by the `CookieResponder`.

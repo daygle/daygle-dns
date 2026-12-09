@@ -1630,8 +1630,9 @@ Two settings, one per role:
   the agent domain's servers receive.
 - `recursive.error_reporting` (default `false`) makes this server such a
   resolver: when a client lookup fails with SERVFAIL, and the authoritative
-  servers of the name (or a zone above it) named an agent in an answer seen
-  in the last 24 hours, the report query is sent in the background, once an
+  servers of that very name named an agent in an answer for it seen in the
+  last 24 hours (never a parent zone's agent, and not from DS answers,
+  which the parent serves), the report query is sent in the background, once an
   hour at most for each name, type and EDE code (`6` DNSSEC bogus, `22` no
   reachable authority). Names holding an `_er` label are never reported.
   Off by default because a report tells the zone's operator which names

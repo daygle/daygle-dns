@@ -15,15 +15,19 @@
 //!
 //! Here every authoritative answer the recursor reads is checked for the
 //! option ([`note_response`]), and the agent is remembered for the name
-//! asked. A failed client lookup then looks for the agent of the name or
-//! the nearest zone above it ([`report_for`]); one report per name, type
-//! and code is sent an hour at most.
+//! asked. A failed client lookup is reported only to an agent advertised
+//! for that very name ([`report_for`]), never one found higher up: a
+//! parent zone's agent did not ask to hear about its delegated children,
+//! and a report tells it which names clients looked up. For the same
+//! reason DS answers, which come from the parent zone's servers, are not
+//! taken as the child's advertisement. One report per name, type and code
+//! is sent an hour at most.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable};
@@ -76,11 +80,13 @@ pub fn agent_option_data(agent: &str) -> Option<Vec<u8>> {
     name.to_bytes().ok()
 }
 
-/// Remember the agent an authoritative answer to `qname` advertises.
-pub(crate) fn note_response(qname: &Name, response: &Message) {
-    if !response.metadata.authoritative {
+/// Remember the agent an authoritative answer to `query` advertises.
+pub(crate) fn note_response(query: &Query, response: &Message) {
+    // A DS RRset is served by the parent zone: its agent is the parent's.
+    if !response.metadata.authoritative || query.query_type() == RecordType::DS {
         return;
     }
+    let qname = query.name();
     let Some(edns) = response.edns.as_ref() else {
         return;
     };
@@ -102,23 +108,11 @@ pub(crate) fn note_response(qname: &Name, response: &Message) {
     agents.insert(qname.to_lowercase(), (agent, Instant::now()));
 }
 
-/// The agent advertised for `qname` or the nearest name above it.
+/// The agent advertised in answers for `qname` itself.
 fn agent_for(qname: &Name) -> Option<Name> {
     let agents = AGENTS.lock();
-    let agents = agents.as_ref()?;
-    let now = Instant::now();
-    let mut name = qname.to_lowercase();
-    loop {
-        if let Some((agent, at)) = agents.get(&name) {
-            if now.duration_since(*at) < AGENT_TTL {
-                return Some(agent.clone());
-            }
-        }
-        if name.is_root() {
-            return None;
-        }
-        name = name.base_name();
-    }
+    let (agent, at) = agents.as_ref()?.get(&qname.to_lowercase())?;
+    (at.elapsed() < AGENT_TTL).then(|| agent.clone())
 }
 
 /// The report query name for a failure of `qname`/`qtype` with EDE
@@ -217,12 +211,16 @@ mod tests {
         assert_eq!(parse_agent(&[3, b'a']), None);
     }
 
+    fn query(n: &str, rtype: RecordType) -> Query {
+        Query::query(name(n), rtype)
+    }
+
     #[test]
-    fn a_failure_is_reported_to_the_agent_of_its_zone_once_an_hour() {
+    fn a_failure_is_reported_to_the_agent_named_for_it_once_an_hour() {
         set_enabled(true);
         // Only authoritative answers count.
         note_response(
-            &name("rfc9567-a.test."),
+            &query("www.rfc9567-a.test.", RecordType::A),
             &answer(Some("ignored.example"), false),
         );
         assert_eq!(
@@ -231,10 +229,13 @@ mod tests {
         );
 
         note_response(
-            &name("rfc9567-b.test."),
+            &query("www.rfc9567-b.test.", RecordType::A),
             &answer(Some("agent.example"), true),
         );
-        note_response(&name("rfc9567-c.test."), &answer(None, true));
+        note_response(
+            &query("www.rfc9567-c.test.", RecordType::A),
+            &answer(None, true),
+        );
         let report = report_for(&name("www.RFC9567-b.test."), RecordType::AAAA, 6).unwrap();
         assert_eq!(
             report.to_ascii(),
@@ -253,9 +254,37 @@ mod tests {
             None
         );
         // A report is never reported on.
+        note_response(
+            &query("_er.1.x.rfc9567-b.test.", RecordType::TXT),
+            &answer(Some("agent.example"), true),
+        );
         assert_eq!(
             report_for(&name("_er.1.x.rfc9567-b.test."), RecordType::TXT, 22),
             None
         );
+    }
+
+    #[test]
+    fn a_parent_zones_agent_hears_nothing_about_its_children() {
+        set_enabled(true);
+        // The parent's own names name its agent...
+        note_response(
+            &query("rfc9567-p.test.", RecordType::NS),
+            &answer(Some("parent-agent.example"), true),
+        );
+        // ...and so does its DS answer for the child, asked of the parent.
+        note_response(
+            &query("child.rfc9567-p.test.", RecordType::DS),
+            &answer(Some("parent-agent.example"), true),
+        );
+        assert_eq!(
+            report_for(&name("child.rfc9567-p.test."), RecordType::A, 6),
+            None
+        );
+        assert_eq!(
+            report_for(&name("www.child.rfc9567-p.test."), RecordType::A, 6),
+            None
+        );
+        assert!(report_for(&name("rfc9567-p.test."), RecordType::NS, 6).is_some());
     }
 }
