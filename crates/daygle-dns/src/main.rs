@@ -34,7 +34,9 @@ struct Args {
     command: Option<Command>,
 
     /// Path to the TOML configuration file.
-    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
+    /// Global, so `daygle-dns ha-check --config PATH` (how keepalived runs
+    /// it) works as well as `daygle-dns --config PATH ha-check`.
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
     config: String,
 
     /// Log filter, overriding the configuration file.

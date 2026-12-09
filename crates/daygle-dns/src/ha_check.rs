@@ -5,8 +5,9 @@
 //! reads only the config file (for the port) and, read-only, the database
 //! (for a zone to ask about): no API, no token.
 //!
-//! The question is the SOA of the first local primary zone, which needs
-//! nothing beyond this server. With no zones it asks for the root's NS with
+//! The question is the SOA of the first local primary zone (on a backup,
+//! of a replicated zone that has been transferred), which needs nothing
+//! beyond this server. With no such zone it asks for the root's NS with
 //! recursion desired. A response with a non-error RCODE (NOERROR or
 //! NXDOMAIN) within the timeout passes.
 
@@ -22,10 +23,22 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Where the check sends its query: loopback when the server listens on a
 /// wildcard (or on loopback itself), else the first configured address.
+///
+/// Never the floating address: on the node that does not hold it, that
+/// address belongs to the peer, so the check would test the peer's server
+/// and a stopped local server could still pass and take the address over.
 pub fn target(config: &DaygleConfig) -> Result<SocketAddr, String> {
-    let addrs =
-        daygle_dns_core::config::listen_socket_addrs(&config.server.listen, config.server.port)?;
-    let first = addrs.first().ok_or("server.listen names no address")?;
+    let floating = daygle_dns_core::ha::parse_virtual_address(&config.ha.virtual_address)
+        .ok()
+        .map(|net| net.addr());
+    let addrs: Vec<SocketAddr> =
+        daygle_dns_core::config::listen_socket_addrs(&config.server.listen, config.server.port)?
+            .into_iter()
+            .filter(|a| Some(a.ip()) != floating)
+            .collect();
+    let first = addrs.first().ok_or(
+        "server.listen names only the floating address: also listen on this node's own address (or loopback) so the health check reaches this node's server",
+    )?;
     let ip = match first.ip() {
         IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(v6) if v6.is_unspecified() => {
@@ -143,5 +156,18 @@ mod tests {
         assert_eq!(target(&c).unwrap(), "127.0.0.1:53".parse().unwrap());
         c.server.listen = "192.168.20.6".into();
         assert_eq!(target(&c).unwrap(), "192.168.20.6:53".parse().unwrap());
+    }
+
+    #[test]
+    fn the_floating_address_is_never_probed() {
+        let mut c = DaygleConfig::default();
+        c.server.port = 53;
+        c.ha.virtual_address = "192.168.20.5/24".into();
+        c.server.listen = "192.168.20.5, 192.168.20.6".into();
+        assert_eq!(target(&c).unwrap(), "192.168.20.6:53".parse().unwrap());
+        c.server.listen = "192.168.20.5".into();
+        assert!(target(&c)
+            .unwrap_err()
+            .contains("only the floating address"));
     }
 }

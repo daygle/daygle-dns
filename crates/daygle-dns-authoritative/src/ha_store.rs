@@ -74,8 +74,9 @@ fn sync_table(name: &str) -> Option<&'static SyncTable> {
 /// One row: column name → value (text, integer, real or null).
 pub type SyncRow = BTreeMap<String, serde_json::Value>;
 
-/// The name of the first enabled primary zone (not a secondary), read
-/// with a read-only connection: the health check runs every two seconds
+/// The zone the health check asks for: the first enabled zone this node
+/// is the primary for, else the first replicated (secondary or catalog)
+/// zone that has completed a transfer. Read with a read-only connection: the health check runs every two seconds
 /// and must never write to, migrate or lock the live database.
 pub fn health_check_zone(path: &str) -> Result<Option<String>> {
     let conn = Connection::open_with_flags(
@@ -85,11 +86,20 @@ pub fn health_check_zone(path: &str) -> Result<Option<String>> {
     conn.busy_timeout(std::time::Duration::from_millis(300))?;
     let name = conn
         .query_row(
+            // A zone this node is the primary for first. A backup usually
+            // holds only zones replicated from the primary (catalog members
+            // are secondaries too): then a secondary that has completed a
+            // transfer answers its SOA.
             "SELECT z.name FROM zones z
+             LEFT JOIN secondary_zones s ON s.zone_id = z.id
              WHERE z.enabled = 1
-               AND NOT EXISTS (SELECT 1 FROM secondary_zones s WHERE s.zone_id = z.id)
-               AND NOT EXISTS (SELECT 1 FROM catalog_members c WHERE c.zone_id = z.id)
-             ORDER BY z.name LIMIT 1",
+               AND (
+                 (s.zone_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM catalog_members c WHERE c.zone_id = z.id))
+                 OR s.last_transfer IS NOT NULL
+               )
+             ORDER BY s.zone_id IS NOT NULL, z.name
+             LIMIT 1",
             [],
             |row| row.get::<_, String>(0),
         )
@@ -593,5 +603,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(health_check_zone(path).unwrap().as_deref(), Some("a.test"));
+    }
+
+    #[test]
+    fn a_backup_checks_a_transferred_secondary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let path = path.to_str().unwrap();
+        let store = ZoneStore::open(path).unwrap();
+        let empty = store
+            .create_zone(&crate::model::ZoneInput {
+                name: "a.test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_secondary(&empty.id, &["192.0.2.1".to_string()], 300)
+            .unwrap();
+        // Not transferred yet: nothing to ask for.
+        assert_eq!(health_check_zone(path).unwrap(), None);
+        let loaded = store
+            .create_zone(&crate::model::ZoneInput {
+                name: "b.test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_secondary(&loaded.id, &["192.0.2.1".to_string()], 300)
+            .unwrap();
+        store.touch_secondary(&loaded.id).unwrap();
+        assert_eq!(health_check_zone(path).unwrap().as_deref(), Some("b.test"));
+        // A zone of its own still comes first.
+        store
+            .create_zone(&crate::model::ZoneInput {
+                name: "z.test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(health_check_zone(path).unwrap().as_deref(), Some("z.test"));
     }
 }

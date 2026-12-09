@@ -328,6 +328,15 @@ fn warnings(config: &DaygleConfig) -> Vec<String> {
                 "{label} listens on {listen} only, not on the floating address {vip}: clients of the floating address get no answer from it. Listen on the wildcard address or add {vip}."
             ));
         }
+        if let Ok(addrs) =
+            daygle_dns_core::config::listen_socket_addrs(&config.server.listen, config.server.port)
+        {
+            if !addrs.is_empty() && addrs.iter().all(|a| a.ip() == vip) {
+                out.push(format!(
+                    "DNS listens only on the floating address {vip}: the health check cannot reach this node's own server. Also listen on this node's address or 127.0.0.1."
+                ));
+            }
+        }
     }
     if ha.vrrp_password.len() > daygle_dns_core::ha::VRRP_PASSWORD_MAX {
         out.push(format!(
