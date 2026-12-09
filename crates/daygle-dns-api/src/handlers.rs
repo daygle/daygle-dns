@@ -9297,6 +9297,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
     if let Some(accounts) = &update.accounts {
         let accounts = daygle_dns_core::config::AccountSettings {
             domain: accounts.normalized_domain(),
+            exempt_networks: normalize_policy_networks(&accounts.exempt_networks),
             ..accounts.clone()
         };
         if let Err(msg) = accounts.check() {

@@ -451,7 +451,17 @@ pub fn report_ddr_readiness(
         tracing::info!("{message}");
         session.logs().info(TLS, message);
     };
-    if config.accounts.require && !config.accounts.normalized_domain().is_empty() {
+    if config.accounts.require
+        && !config.accounts.normalized_domain().is_empty()
+        && !config.accounts.exempt_networks.is_empty()
+    {
+        emit(
+            "Automatic Discovery (DDR) advertises the encrypted listeners only to clients in the \
+             DNS account exemption networks while DNS accounts are required: any other device \
+             that switched over by itself would carry no account and be refused."
+                .to_string(),
+        );
+    } else if config.accounts.require && !config.accounts.normalized_domain().is_empty() {
         emit(
             "Automatic Discovery (DDR) advertises no encrypted listener while DNS accounts are \
              required: a device that switched over by itself would carry no account and be \

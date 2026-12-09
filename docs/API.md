@@ -2597,6 +2597,7 @@ The `accounts` settings group (`PUT /api/config`, Clients → DNS Accounts):
 |---|---|---|
 | `domain` | `""` | The name client IDs go under; empty turns recognition off. |
 | `require` | `false` | Refuse DoT/DoH/DoQ queries (REFUSED, EDE 18 Prohibited) that name no known, enabled account. Needs `domain`. |
+| `exempt_networks` | `[]` | Clients `require` leaves alone: addresses, CIDRs or network names. An encrypted query from one of them that names no account is answered as usual, for devices that cannot send a client ID (Android's Automatic Private DNS tries DoT on the DHCP-supplied server by itself). A client ID that names no enabled account is still refused. Automatic Discovery (DDR) advertises the encrypted listeners to these clients. Behind a PROXY-protocol load balancer the client is the address its header names. |
 | `log_refusals` | `false` | Log per-query refusals caused by `require` for troubleshooting. Refusals still count in statistics, and access rules and other logging are unchanged. |
 
 `GET` returns `{ "settings": {...}, "accounts": [...] }`; each account has

@@ -2731,6 +2731,13 @@ impl DnsDispatcher {
             return None;
         }
         let log_refusals = self.accounts.refusal_logging()?;
+        // A client in the exemption networks may connect without naming an
+        // account (Android's Automatic Private DNS on the LAN sends none). A
+        // client ID that names no enabled account is still refused: that is
+        // a device set up wrongly, and refusing it shows the mistake.
+        if identity == Identity::Anonymous && self.account_exempt(client) {
+            return None;
+        }
         let why = match identity {
             Identity::Unknown(_) => "unknown or disabled DNS account",
             _ => "this server needs a DNS account: connect as <client id>.<account domain>",
@@ -2778,20 +2785,16 @@ impl DnsDispatcher {
         if networks.is_empty() {
             return None;
         }
-        Some(networks.iter().any(|entry| {
-            match daygle_dns_core::config::parse_network(entry) {
-                Some(net) => net.contains(&client),
-                // A Settings -> Networks name. An unresolvable entry
-                // matches nobody - the config validator rejects those,
-                // and failing open here could expose the listener.
-                None => config.named_network(entry).is_some_and(|n| {
-                    n.cidrs
-                        .iter()
-                        .filter_map(|c| daygle_dns_core::config::parse_network(c))
-                        .any(|net| net.contains(&client))
-                }),
-            }
-        }))
+        Some(client_in_networks(&config, networks, client))
+    }
+
+    /// Whether `client` is in `accounts.exempt_networks`, so the account
+    /// requirement leaves it alone.
+    fn account_exempt(&self, client: IpAddr) -> bool {
+        self.config.as_ref().is_some_and(|c| {
+            let config = c.load();
+            client_in_networks(&config, &config.accounts.exempt_networks, client)
+        })
     }
 
     /// AAAA records made from `qname`'s A records (with any CNAMEs leading
@@ -3139,8 +3142,10 @@ impl DnsDispatcher {
         // With accounts required, a device that switched over by discovery
         // would connect under the bare server name - no account - and get
         // REFUSED for every query: an answer, not a failed connection, so
-        // it would not fall back to plain DNS. Advertise nothing.
-        if self.accounts.required() {
+        // it would not fall back to plain DNS. Advertise nothing to it.
+        // A client the requirement exempts may connect without one, so it is
+        // told about the listeners as usual.
+        if self.accounts.required() && !self.account_exempt(client) {
             return Vec::new();
         }
         let mut records = Vec::new();
@@ -3750,6 +3755,28 @@ fn logged_question(request: &Request, fallback: &str) -> (String, String) {
         }
         Err(_) => (fallback.to_string(), String::new()),
     }
+}
+
+/// Whether `client` is in `networks`: addresses, CIDRs or names of Settings
+/// -> Networks (the stored config keeps names). An entry that resolves to
+/// nothing matches nobody: the config validator rejects those, and failing
+/// open here could expose a listener.
+fn client_in_networks(
+    config: &daygle_dns_core::config::DaygleConfig,
+    networks: &[String],
+    client: IpAddr,
+) -> bool {
+    networks.iter().any(
+        |entry| match daygle_dns_core::config::parse_network(entry) {
+            Some(net) => net.contains(&client),
+            None => config.named_network(entry).is_some_and(|n| {
+                n.cidrs
+                    .iter()
+                    .filter_map(|c| daygle_dns_core::config::parse_network(c))
+                    .any(|net| net.contains(&client))
+            }),
+        },
+    )
 }
 
 fn protocol_label(protocol: hickory_server::net::xfer::Protocol) -> &'static str {
