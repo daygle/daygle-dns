@@ -72,7 +72,8 @@ and verdict TTL.
   Some services the model misreads carry a built-in label instead, which
   is shown and blocks like your own: Netflix's video servers are
   "streaming", Minecraft and Xbox are "gaming", Microsoft's and HP's sites
-  are "business", common advertising and audience-sync hosts are "ads",
+  and the OneTrust and TrustArc cookie-consent services are "business",
+  common advertising and audience-sync hosts are "ads",
   Microsoft Clarity and similar analytics are "telemetry", and a few CDN,
   cloud and developer hosts are labelled as such. Infrastructure named more
   specifically stays infrastructure: Windows Update and SmartScreen under

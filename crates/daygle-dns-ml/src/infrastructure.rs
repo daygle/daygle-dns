@@ -175,6 +175,11 @@ const KNOWN_LABELS: &[(&str, &str)] = &[
     ("360yield.com", "ads"),
     ("contextweb.com", "ads"),
     ("useinsider.com", "ads"),
+    // Cookie-consent services read as remote access: a group blocking it
+    // broke sites' cookie banners.
+    ("onetrust.com", "business"),
+    ("cookielaw.org", "business"),
+    ("trustarc.com", "business"),
     // Analytics and session recording read as URL shorteners or adult.
     ("clarity.ms", "telemetry"),
     ("heatmap.com", "telemetry"),
@@ -317,6 +322,9 @@ mod tests {
             ("dclk-match.dotomi.com", "ads"),
             ("eu-4-id5-sync.com", "ads"),
             ("c.clarity.ms", "telemetry"),
+            ("geolocation.onetrust.com", "business"),
+            ("cdn.cookielaw.org", "business"),
+            ("choices.trustarc.com", "business"),
         ] {
             assert_eq!(known_category(name), Some(label), "{name}");
         }
