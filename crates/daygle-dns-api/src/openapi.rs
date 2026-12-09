@@ -4885,7 +4885,7 @@ fn admin_schemas() -> Value {
             "properties": {
                 "settings": {
                     "type": "object",
-                    "required": ["domain", "require", "log_refusals"],
+                    "required": ["domain", "require", "exempt_networks", "log_refusals"],
                     "properties": {
                         "domain": {
                             "type": "string",
@@ -4897,6 +4897,14 @@ fn admin_schemas() -> Value {
                             "type": "boolean",
                             "description": "Refuse encrypted queries that name no known, \
                                 enabled account. Plain DNS is not affected."
+                        },
+                        "exempt_networks": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Clients the requirement leaves alone (addresses, \
+                                CIDRs or network names): a query from one that names no \
+                                account is answered. A client ID that names no enabled \
+                                account is still refused."
                         },
                         "log_refusals": {
                             "type": "boolean",
