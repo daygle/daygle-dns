@@ -201,7 +201,7 @@
     ['blocklist_failures', 'A blocklist cannot be downloaded'],
     ['zone_transfer_failures', 'A secondary zone cannot be refreshed from its primary'],
     ['certificate_expiry', 'A certificate expires within 14 days, or cannot be renewed'],
-    ['dnssec', 'DNSSEC: a key rollover needs a new DS record, or signing fails'],
+    ['dnssec', 'DNSSEC: a key rollover needs a new DS record, signing fails, or the root keys change or cannot be checked'],
     ['update_available', 'A new Daygle DNS release is available'],
     ['update_failure', 'An automatic stable-release installation fails'],
     ['ai_blocks', 'The AI starts blocking new domains (Enforce mode)'],

@@ -1603,6 +1603,7 @@ POST /api/trust-anchors/refresh
   ],
   "last_refresh": "2026-12-10T03:00:00Z",
   "last_error": null,
+  "failing_since": null,
   "next_refresh": "2026-12-11T03:00:00Z"
 }
 ```
@@ -1612,7 +1613,10 @@ says when it is trusted if it stays published), `valid`, `missing` (trusted,
 no longer published) or `revoked` (no longer trusted; `forgotten_at` says
 when it is dropped). With `enabled` false the built-in root keys are used.
 `POST .../refresh` checks the root DNSKEY RRset now (`409` when updates are
-off).
+off). `failing_since` is the first failed check since the last good one; once
+checks have failed for 7 days a `dnssec` alert is sent (every 6 hours until a
+check succeeds), as it is when a new root key appears, a key is revoked, or a
+pending key's hold-down starts over.
 
 ### Blocklist sources
 
@@ -2714,7 +2718,7 @@ needs attention:
 | `blocklist_failures` | `true` | A remote blocklist cannot be downloaded (`kind` `blocklist_failure`). |
 | `zone_transfer_failures` | `true` | A secondary zone cannot be refreshed (`zone_transfer_failure`). |
 | `certificate_expiry` | `true` | A console-managed certificate expires within 14 days, or an ACME request failed (`certificate_expiry`). |
-| `dnssec` | `true` | A key rollover started (the parent DS needs the new key), or re-signing failed (`dnssec`). |
+| `dnssec` | `true` | A key rollover started (the parent DS needs the new key), or re-signing failed; or a root key was published, revoked or had its hold-down restarted, or the root keys could not be checked for 7 days (RFC 5011) (`dnssec`). |
 | `update_available` | `true` | A newer release is available (`update_available`), once per release. |
 | `update_failure` | `true` | A scheduled stable-release update failed; includes rollback and service health-check results (`update_failure`). |
 | `ai_blocks` | `false` | The AI scanner in Enforce mode started blocking new domains (`ai_blocks`). |
