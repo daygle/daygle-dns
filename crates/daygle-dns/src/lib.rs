@@ -289,6 +289,20 @@ pub async fn bind_with(
             // test setups legitimately keep ephemeral port 0. The overlay was
             // validated when it was captured (console saves run validate).
             overlay.apply_to(&mut config);
+            // The trusted PROXY-protocol load balancers decide who may name
+            // a client, so a stored entry that no longer means a network is
+            // reported rather than dropped without a word (the listeners
+            // skip it).
+            let resolved = config.with_networks_resolved();
+            for entry in &resolved.server.proxy_protocol {
+                if daygle_dns_core::config::parse_network(entry).is_none() {
+                    let msg = format!(
+                        "server.proxy_protocol: '{entry}' is not a network or address; ignored"
+                    );
+                    warn!("{msg}");
+                    logs.push(daygle_dns_core::LogLevel::Error, "config", msg);
+                }
+            }
         }
         None => {
             store.put_runtime_settings(&daygle_dns_core::config::RuntimeSettings::capture(

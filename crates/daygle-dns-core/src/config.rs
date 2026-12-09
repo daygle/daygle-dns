@@ -2011,6 +2011,12 @@ pub struct ServerRuntimeUpdate {
     pub tcp_max_connections: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_cookies: Option<bool>,
+    /// Trusted PROXY-protocol load balancers (`server.proxy_protocol`).
+    /// `None`: never saved from the console, so the file's value stands
+    /// (overlays stored before this field existed). `Some(vec![])`: turned
+    /// off from the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol: Option<Vec<String>>,
 }
 
 /// The `[api]` settings the console edits. The rest of `[api]` (listen
@@ -3555,6 +3561,9 @@ impl RuntimeSettings {
             if let Some(v) = sv.dns_cookies {
                 config.server.dns_cookies = v;
             }
+            if let Some(v) = &sv.proxy_protocol {
+                config.server.proxy_protocol = v.clone();
+            }
         }
         if let Some(r) = &self.rate_limit {
             config.rate_limit = r.clone();
@@ -3790,6 +3799,7 @@ impl RuntimeSettings {
                 tcp_timeout_ms: Some(config.server.tcp_timeout_ms),
                 tcp_max_connections: Some(config.server.tcp_max_connections),
                 dns_cookies: Some(config.server.dns_cookies),
+                proxy_protocol: Some(config.server.proxy_protocol.clone()),
             }),
             rate_limit: Some(config.rate_limit.clone()),
             api: Some(ApiRuntimeUpdate {
@@ -6876,6 +6886,7 @@ mod tests {
         c.server.tcp_timeout_ms += 1;
         c.server.tcp_max_connections += 1;
         c.server.dns_cookies = !c.server.dns_cookies;
+        c.server.proxy_protocol.push(s("10.0.0.5/32"));
         c.api.gui_enabled = !c.api.gui_enabled;
         c.api.cors_origins.push(s("https://console.example.com"));
         c.logging.query_db_enabled = !c.logging.query_db_enabled;
@@ -7002,6 +7013,57 @@ mod tests {
         assert_eq!(cfg.server.tcp_timeout_ms, 30_000);
         assert!(cfg.server.dns_cookies);
         assert!(cfg.validate().is_ok());
+    }
+
+    /// `server.proxy_protocol` is a console setting: it rides the runtime
+    /// overlay through a JSON round trip, old overlays without the key leave
+    /// the file's value alone, and an empty list saved from the console
+    /// turns it off.
+    #[test]
+    fn proxy_protocol_survives_runtime_settings_overlay() {
+        // Round trip.
+        let mut saved = DaygleConfig::default();
+        saved.server.proxy_protocol = vec!["10.0.0.5/32".to_string()];
+        let json = serde_json::to_string(&RuntimeSettings::capture(&saved)).unwrap();
+        let overlay: RuntimeSettings = serde_json::from_str(&json).unwrap();
+        let mut restored = DaygleConfig::default();
+        overlay.apply_to(&mut restored);
+        assert_eq!(restored.server.proxy_protocol, vec!["10.0.0.5/32"]);
+
+        // An overlay stored before the field existed: `server` but no
+        // `proxy_protocol` key. The file's value stands.
+        let old: RuntimeSettings =
+            serde_json::from_str(r#"{"server":{"tcp_timeout_ms":12000,"dns_cookies":true}}"#)
+                .unwrap();
+        assert_eq!(old.server.as_ref().unwrap().proxy_protocol, None);
+        let mut from_file = DaygleConfig::default();
+        from_file.server.proxy_protocol = vec!["10.0.0.5/32".to_string()];
+        old.apply_to(&mut from_file);
+        assert_eq!(from_file.server.tcp_timeout_ms, 12000);
+        assert_eq!(from_file.server.proxy_protocol, vec!["10.0.0.5/32"]);
+
+        // Turned off from the console: the stored empty list wins over the file.
+        let mut off = DaygleConfig::default();
+        off.server.proxy_protocol = vec![];
+        let overlay = RuntimeSettings::capture(&off);
+        assert_eq!(
+            overlay.server.as_ref().unwrap().proxy_protocol,
+            Some(vec![])
+        );
+        let json = serde_json::to_string(&overlay).unwrap();
+        let overlay: RuntimeSettings = serde_json::from_str(&json).unwrap();
+        let mut from_file = DaygleConfig::default();
+        from_file.server.proxy_protocol = vec!["10.0.0.5/32".to_string()];
+        overlay.apply_to(&mut from_file);
+        assert!(from_file.server.proxy_protocol.is_empty());
+
+        // A bad stored entry is caught by validation of the merged config.
+        let bad: RuntimeSettings =
+            serde_json::from_str(r#"{"server":{"proxy_protocol":["not-a-network"]}}"#).unwrap();
+        let mut merged = DaygleConfig::default();
+        bad.apply_to(&mut merged);
+        let err = merged.validate().unwrap_err().to_string();
+        assert!(err.contains("server.proxy_protocol"), "{err}");
     }
 
     #[test]

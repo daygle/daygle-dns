@@ -60,6 +60,20 @@
   let dotNetworks = $state([]);
   let dohNetworks = $state([]);
   let doqNetworks = $state([]);
+  // Trusted PROXY-protocol load balancers (`server.proxy_protocol`).
+  let proxyNetworks = $state([]);
+  // Entries wider than one host: a named network, or a CIDR shorter than
+  // /32 (IPv4) or /128 (IPv6). Every TCP/DoT/DoH client in them must send a
+  // PROXY header, so a LAN range here cuts off ordinary clients.
+  const broadProxyEntries = $derived(
+    proxyNetworks.filter((entry) => {
+      const text = String(entry).trim();
+      const slash = text.indexOf('/');
+      if (slash < 0) return !/^[0-9a-fA-F:.]+$/.test(text) || !(text.includes('.') || text.includes(':'));
+      const bits = Number(text.slice(slash + 1));
+      return bits < (text.includes(':') ? 128 : 32);
+    }),
+  );
 
   // Console-managed certificates available for the DoT/DoH/DoQ listeners.
   let certs = $state([]);
@@ -313,6 +327,7 @@
         dotNetworks = [];
         dohNetworks = [];
         doqNetworks = [];
+        proxyNetworks = [];
         return;
       }
       server = { ...config.server };
@@ -326,6 +341,7 @@
       dotNetworks = [...(config.dot?.allowed_networks || [])];
       dohNetworks = [...(config.doh?.allowed_networks || [])];
       doqNetworks = [...(config.doq?.allowed_networks || [])];
+      proxyNetworks = [...(config.server?.proxy_protocol || [])];
       api_ = { ...config.api };
       display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', theme: 'light', ...config.display };
       web_ = {
@@ -377,7 +393,7 @@
   const RESET_KEEPS = {
     general: 'Web console access is kept.',
     recursive: 'Upstream servers, DNS64 clients and the ECS subnet are kept.',
-    listeners: 'Certificates, server names, allowed networks and the DDR name are kept. Listen addresses are set in the config file.',
+    listeners: 'Certificates, server names, allowed networks, trusted load balancers and the DDR name are kept. Listen addresses are set in the config file.',
     logging: 'The syslog server is kept.',
     'rate-limiting': 'The never-limited list is kept.',
     alerts: 'The webhook, email server, sender and recipients are kept.',
@@ -492,6 +508,7 @@
         tcp_timeout_ms: Number(server.tcp_timeout_ms),
         tcp_max_connections: Number(server.tcp_max_connections),
         dns_cookies: !!server.dns_cookies,
+        proxy_protocol: [...proxyNetworks],
       },
       rate_limit: {
         enabled: !!rateLimit_.enabled,
@@ -931,14 +948,13 @@
       <tbody>
         <tr><th>Listen Address</th><td>{listenMeaning(server.listen, server.ipv6_only)} <span class="muted">({server.listen})</span></td></tr>
         <tr><th>Port</th><td>{server.port}</td></tr>
-        <tr><th>PROXY Protocol From</th><td>{(server.proxy_protocol || []).length ? server.proxy_protocol.join(', ') : 'Off'}</td></tr>
         <tr><th>UDP</th><td><span class="pill" class:ok={server.udp_enabled}>{server.udp_enabled ? 'On' : 'Off'}</span></td></tr>
         <tr><th>TCP</th><td><span class="pill" class:ok={server.tcp_enabled}>{server.tcp_enabled ? 'On' : 'Off'}</span></td></tr>
         <tr><th>Reload Config File on Change</th><td><span class="pill" class:ok={server.reload_enabled}>{server.reload_enabled ? 'On' : 'Off'}</span></td></tr>
       </tbody>
     </table>
     <p class="muted help">
-      To change these, edit the <code>[server]</code> section of
+      To change the listen address, port or protocols, edit the <code>[server]</code> section of
       <code>daygle-dns.toml</code> and restart (or let Reload Config File
       pick it up). Use <code>0.0.0.0</code> for IPv4 only, <code>::</code>
       for IPv4 and IPv6, or <code>::</code> with <code>ipv6_only = true</code>
@@ -962,6 +978,26 @@
       send a valid cookie are never response-rate-limited and get ten times
       the per-client query limit (Rate Limiting tab). Changing any of these
       restarts the DNS listeners for a moment.
+    </p>
+    <div class="stacked" style="margin-top: 12px">
+      <span>Trusted Load Balancers (PROXY Protocol)</span>
+      <NetworkPicker {networks} bind:value={proxyNetworks} placeholder="192.168.1.1/32" />
+    </div>
+    {#if broadProxyEntries.length}
+      <p class="warn" role="status">
+        {broadProxyEntries.join(', ')} {broadProxyEntries.length === 1 ? 'covers' : 'cover'} more than one address.
+        Every TCP/DoT/DoH client in this range must send a PROXY header.
+      </p>
+    {/if}
+    <p class="muted help">
+      Load balancers (such as HAProxy) that send a PROXY protocol v1 or v2
+      header on the TCP, DoT and DoH listeners. Connections from these
+      addresses <strong>must</strong> start with a PROXY header or they are
+      closed; the client named in the header is used for recursion access,
+      policies, rate limits and logs. Other clients connect directly as
+      usual. UDP and DoQ are not affected. List only the load balancer's own
+      address (usually a single /32), not a whole LAN. Empty turns it off.
+      Changing this restarts the DNS listeners for a moment.
     </p>
   </div>
   <div class="card" style="margin-bottom: 14px">
@@ -1461,6 +1497,7 @@
 <style>
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
   .events { display: flex; flex-direction: column; gap: 8px; }
+  .warn { margin: 8px 0 0; font-size: 0.85rem; color: var(--warn, var(--danger)); }
   .stacked {
     display: flex;
     flex-direction: column;

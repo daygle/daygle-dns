@@ -18,14 +18,15 @@ listen = "0.0.0.0"
 # back, and ones whose server cookie checks out (so cannot be spoofing their
 # address) get ten times the per-client rate limit.
 # dns_cookies = true
-# dns_cookies, tcp_timeout_ms, tcp_max_connections and client_timeout_ms are
-# also on the console's Settings page: once saved there, the database copy
-# wins over this file.
+# dns_cookies, tcp_timeout_ms, tcp_max_connections, client_timeout_ms and
+# proxy_protocol are also on the console's Settings page: once saved there,
+# the database copy wins over this file.
 #
 # PROXY protocol (HAProxy v1/v2) for load balancers in front of the TCP, DoT
 # and DoH listeners: connections from these networks must start with a PROXY
 # header, and the client it names is used for ACLs, rate limits, policies and
 # logs. Other clients connect directly as usual. Empty (default) turns it off.
+# List only the load balancer's own address, not a whole LAN.
 # proxy_protocol = ["10.0.0.5/32"]
 port = 53
 udp_enabled = true
