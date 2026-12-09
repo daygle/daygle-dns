@@ -2062,6 +2062,8 @@ pub struct RecursiveUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggressive_nsec: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_anchor_updates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_ttl_fraction_pct: Option<u32>,
@@ -3340,6 +3342,9 @@ impl RuntimeSettings {
             if let Some(v) = r.aggressive_nsec {
                 config.recursive.aggressive_nsec = v;
             }
+            if let Some(v) = r.trust_anchor_updates {
+                config.recursive.trust_anchor_updates = v;
+            }
             if let Some(v) = r.prefetch_enabled {
                 config.recursive.prefetch_enabled = v;
             }
@@ -3701,6 +3706,7 @@ impl RuntimeSettings {
                 dnssec_validate: Some(config.recursive.dnssec_validate),
                 dnssec_reject_bogus: Some(config.recursive.dnssec_reject_bogus),
                 aggressive_nsec: Some(config.recursive.aggressive_nsec),
+                trust_anchor_updates: Some(config.recursive.trust_anchor_updates),
                 prefetch_enabled: Some(config.recursive.prefetch_enabled),
                 prefetch_ttl_fraction_pct: Some(config.recursive.prefetch_ttl_fraction_pct),
                 prefetch_min_queries: Some(config.recursive.prefetch_min_queries),
@@ -5246,6 +5252,12 @@ pub struct RecursiveSettings {
     /// Answers for these domains (and every name below them) are served as
     /// insecure: never refused as bogus, never marked authenticated (AD).
     pub negative_trust_anchors: Vec<NegativeTrustAnchor>,
+    /// Automated updates of the root trust anchors (RFC 5011): the root
+    /// DNSKEY RRset is checked about daily, a new root key-signing key is
+    /// trusted after it has been published for 30 days, and a key the root
+    /// revokes stops being trusted. Off, the root keys built into this
+    /// release are used. Requires `dnssec_validate`.
+    pub trust_anchor_updates: bool,
     /// Aggressive use of DNSSEC-validated cache (RFC 8198): answer a name
     /// that a cached, validated NSEC record already proves does not exist
     /// (NXDOMAIN) or has no records of the asked type (NODATA), instead of
@@ -5746,6 +5758,7 @@ impl Default for RecursiveSettings {
             attempts: 3,
             dnssec_validate: true,
             dnssec_reject_bogus: false,
+            trust_anchor_updates: true,
             aggressive_nsec: false,
             min_cache_ttl: 0,
             negative_cache_ttl: 3600,

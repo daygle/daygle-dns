@@ -525,7 +525,7 @@ and the stored, console-edited `client_timeout_ms` (1000-10000, applied live),
 `tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies`,
 `minimal_any`, `udp_sockets` (0-64; 0 is one per CPU core) and
 `proxy_protocol`), `recursive`
-(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/aggressive_nsec/cache_size/
+(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/trust_anchor_updates/aggressive_nsec/cache_size/
 min_cache_ttl/max_cache_ttl/negative_cache_ttl/failure_cache_ttl/
 prefetch_* (including prefetch_window_secs)/serve_stale_secs/max_concurrent_lookups/
 timeout_secs (per nameserver, 1-300; recursive mode caps it at 5)/conditional_zones/recursion_access/recursion_networks/root_hints/
@@ -1581,6 +1581,38 @@ POST /api/local-root/refresh
 server the copy came from (`"cache"` after a restart). `POST .../refresh`
 checks the sources for a newer serial now (`409` when the local root zone is
 not enabled).
+
+### Root trust anchors
+
+```
+GET  /api/trust-anchors
+POST /api/trust-anchors/refresh
+```
+
+`GET` reports the root key-signing keys kept current by RFC 5011 updates
+(`recursive.trust_anchor_updates`):
+
+```json
+{
+  "enabled": true,
+  "keys": [
+    { "key_tag": 20326, "algorithm": 8, "state": "valid", "trusted": true, "since": "2026-12-09T15:00:00Z" },
+    { "key_tag": 38696, "algorithm": 8, "state": "valid", "trusted": true, "since": "2026-12-09T15:00:00Z" },
+    { "key_tag": 12345, "algorithm": 8, "state": "add_pend", "trusted": false,
+      "since": "2026-12-10T03:00:00Z", "trusted_from": "2027-01-09T03:00:00Z" }
+  ],
+  "last_refresh": "2026-12-10T03:00:00Z",
+  "last_error": null,
+  "next_refresh": "2026-12-11T03:00:00Z"
+}
+```
+
+`state` is `add_pend` (new, waiting out the 30-day hold-down; `trusted_from`
+says when it is trusted if it stays published), `valid`, `missing` (trusted,
+no longer published) or `revoked` (no longer trusted; `forgotten_at` says
+when it is dropped). With `enabled` false the built-in root keys are used.
+`POST .../refresh` checks the root DNSKEY RRset now (`409` when updates are
+off).
 
 ### Blocklist sources
 

@@ -29,6 +29,7 @@ mod cache_persist;
 pub mod diagnose;
 mod name_text;
 pub mod recursor;
+pub mod trust_anchors;
 mod upstream;
 
 /// Snapshot-file access for integration tests and diagnostics: the same
@@ -244,13 +245,16 @@ impl Forwarder {
         metrics: &Arc<Metrics>,
     ) -> std::result::Result<Self, String> {
         let build = |config: ResolverConfig, opts: ResolverOpts| {
-            ForwardResolver::builder_with_config(
+            let mut builder = ForwardResolver::builder_with_config(
                 config,
                 recursor::UpstreamConnections::forwarding(metrics.clone()),
             )
-            .with_options(opts)
-            .build()
-            .map_err(|e| e.to_string())
+            .with_options(opts);
+            // The root keys kept current by RFC 5011 updates, when they run.
+            if let Some(anchors) = trust_anchors::root_trust_anchors() {
+                builder = builder.with_trust_anchor(anchors);
+            }
+            builder.build().map_err(|e| e.to_string())
         };
         let mut uncached = opts.clone();
         uncached.cache_size = 0;

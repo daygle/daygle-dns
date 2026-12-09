@@ -895,6 +895,11 @@ pub fn router(state: AppState) -> Router {
         .route("/resolver", get(handlers::resolver_stats))
         .route("/resolver/lookup", post(handlers::resolver_lookup))
         .route("/local-root/refresh", post(handlers::local_root_refresh))
+        .route("/trust-anchors", get(handlers::trust_anchors_status))
+        .route(
+            "/trust-anchors/refresh",
+            post(handlers::trust_anchors_refresh),
+        )
         .route(
             "/networks",
             get(networks::list_networks).post(networks::save_network),

@@ -548,6 +548,14 @@ pub async fn bind_with(
     dhcp.start(shutdown.clone());
     dhcp.apply(&config.dhcp);
 
+    // Root trust anchors kept current by RFC 5011 updates: loaded before the
+    // first resolver is built, which validates from them.
+    let trust_anchors = daygle_dns_recursive::trust_anchors::TrustAnchorManager::install(
+        trust_anchor_state_path(&config.authoritative.database),
+        &resolved.recursive,
+    );
+    tokio::spawn(trust_anchors.clone().run_forever(shutdown.clone()));
+
     // Recursive.
     let resolver = if config.recursive.enabled {
         // The recursor decides how long to wait for one name server before
@@ -792,6 +800,12 @@ pub async fn bind_with(
         accounts: accounts.clone(),
         safe_browsing: Some(safe_browsing),
     });
+
+    tokio::spawn(reload::rebuild_on_trust_anchor_change(
+        shared.clone(),
+        trust_anchors,
+        shutdown.clone(),
+    ));
 
     // DNS listeners (bound immediately so the server serves right away).
     let dispatcher = build_dispatcher(&shared, &config);
@@ -1782,6 +1796,16 @@ fn import_zone_files(
         );
     }
     catalog.reload()
+}
+
+/// Where the RFC 5011 state of the root trust anchors is kept: next to the
+/// database (none for an in-memory database, which starts from the built-in
+/// keys every time).
+fn trust_anchor_state_path(database: &str) -> Option<std::path::PathBuf> {
+    if database.is_empty() || database == ":memory:" {
+        return None;
+    }
+    Some(std::path::Path::new(database).with_file_name("root-trust-anchors.json"))
 }
 
 /// Where the verified local root zone is cached: next to the database (none
