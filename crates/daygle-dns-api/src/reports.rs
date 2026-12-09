@@ -116,7 +116,7 @@ pub fn render(
         "Weekly DNS report".to_string()
     };
     let mut text = format!(
-        "DNS activity for {period}:\n\n\
+        "DNS activity for {period} (retained query log entries):\n\n\
          Queries: {}\nBlocked: {} ({})\nDevices: {}\n",
         number(report.queries),
         number(report.blocked),
@@ -245,6 +245,15 @@ pub fn render(
             protocol_label(p).to_string()
         }),
     );
+    let accounts = &report.dns_accounts;
+    if accounts.with_account + accounts.without_account > 0 {
+        text.push_str(&format!(
+            "\nDNS account coverage (logged encrypted queries): {} with a recognized account, \
+             {} without. Unlogged refusals are not included.\n",
+            number(accounts.with_account),
+            number(accounts.without_account),
+        ));
+    }
     if report.new_names_total > 0 {
         let new: Vec<(String, String)> = report
             .new_names
@@ -292,12 +301,16 @@ pub async fn send(state: &AppState, settings: &ReportSettings) -> Result<(), Str
     let alerts = state.config.load().alerts.clone();
     if alerts.webhook_url.trim().is_empty() && !alerts.email_configured() {
         return Err(
-            "set up a webhook or email under Settings -> Alerts first: reports go there"
+            "set up a webhook or email under Settings -> Notifications first: reports go there"
                 .to_string(),
         );
     }
-    let report = summary(state, settings.period(), None, settings.top)?;
-    let names = crate::devices::labels(state, settings.period()).await;
+    let period = settings.period();
+    let top = settings.top;
+    let report_state = state.clone();
+    let report =
+        crate::handlers::run_blocking(move || summary(&report_state, period, None, top)).await?;
+    let names = crate::devices::labels(state, period).await;
     let (title, mut message) = render(&report, settings, &names);
     // How often the AI's own findings proved right, when the AI is running.
     if let Some(ai) = state.ai.clone() {
@@ -439,6 +452,53 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn report_endpoint_serializes_dns_account_traffic() {
+        use axum::{body::Body, http::Request};
+        use daygle_dns_authoritative::store::QueryLogRow;
+        use tower::ServiceExt;
+
+        let state = AppState::for_tests(None);
+        state
+            .catalog
+            .store()
+            .insert_query_log(&QueryLogRow {
+                id: 0,
+                ts: chrono::Utc::now().to_rfc3339(),
+                client: "192.0.2.5".to_string(),
+                qname: "example.test".to_string(),
+                qtype: "A".to_string(),
+                protocol: "tls".to_string(),
+                outcome: "recursive".to_string(),
+                rcode: Some("NOERROR".to_string()),
+                elapsed_ms: 5,
+                block: None,
+                account: Some("Phone".to_string()),
+            })
+            .unwrap();
+        let response = crate::router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/reports?hours=24&client=192.0.2.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            data["report"]["dns_accounts"],
+            serde_json::json!({
+                "with_account": 1, "without_account": 0,
+                "top_accounts": [{"account": "Phone", "queries": 1, "blocked": 0}],
+            })
+        );
+    }
+
     #[test]
     fn the_text_lists_totals_and_tops() {
         let report = QueryLogReport {
@@ -489,6 +549,15 @@ mod tests {
                 p95_ms: 90,
                 max_ms: 1_500,
             },
+            dns_accounts: daygle_dns_authoritative::store::DnsAccountTraffic {
+                with_account: 10_000,
+                without_account: 2_345,
+                top_accounts: vec![daygle_dns_authoritative::store::DnsAccountActivity {
+                    account: "Private account name".to_string(),
+                    queries: 10_000,
+                    blocked: 1_000,
+                }],
+            },
             new_names_total: 7,
             new_names: vec![daygle_dns_authoritative::store::NewName {
                 name: "new.example".to_string(),
@@ -524,6 +593,11 @@ mod tests {
             text.contains("1. DNS over HTTPS  12,345 (100.0%)"),
             "{text}"
         );
+        assert!(
+            text.contains("10,000 with a recognized account, 2,345 without"),
+            "{text}"
+        );
+        assert!(!text.contains("Private account name"), "{text}");
         assert!(text.contains("New domains (7 first asked"), "{text}");
         assert!(text.contains("1. new.example  3 queries"), "{text}");
         assert!(!text.contains("Your zones"), "no zones, no section: {text}");

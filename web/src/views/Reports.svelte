@@ -11,6 +11,7 @@
   import { isHidden } from '../columns.svelte.js';
   import { blockSourceLabel } from '../blockSources.js';
   import { deviceName } from '../devices.svelte.js';
+  import { reportBuckets } from '../reportTimeline.js';
 
   const COLUMNS = [
     { key: 'device', label: 'Device', locked: true },
@@ -43,7 +44,7 @@
     },
     {
       id: 'device-blocks',
-      label: 'Blocks by Device',
+      label: 'Device Blocking',
       tagline: 'Pick a device to see what blocked its queries: blocklists, custom blocks, the AI scanner, and every other rule.',
     },
     {
@@ -80,8 +81,8 @@
   let logEnabled = $state(true);
   let error = $state(null);
   let loading = $state(false);
-  // When the shown report was fetched (the end of its period).
-  let loadedAt = $state(Date.now());
+  // Keep the selected period separate from the snapshot on screen.
+  let reportHours = $state(24);
   // Bumped per request, like the device tabs below: changing the period
   // twice quickly must not let the first answer land last.
   let reportRequest = 0;
@@ -90,10 +91,10 @@
   let deviceReport = $state(null);
   // The details card, for scrolling into view when Details is clicked.
   let detailsCard = $state(null);
-  // Bumped per request, like the Blocks by Device tab: clicking Details on
+  // Bumped per request, like the Device Blocking tab: clicking Details on
   // another device must not let the first answer land last.
   let deviceRequest = 0;
-  // The device picked on the Blocks by Device tab, its own report, and the
+  // The device picked on the Device Blocking tab, its own report, and the
   // devices it can pick from (busiest first).
   let blocksDevice = $state(null);
   let blocksReport = $state(null);
@@ -106,16 +107,19 @@
 
   async function load() {
     const request = ++reportRequest;
+    const selectedHours = hours;
     loading = true;
     error = null;
     try {
-      const data = await api.report(hours);
+      const data = await api.report(selectedHours);
       if (request !== reportRequest) return;
       report = data.report;
-      loadedAt = Date.now();
+      reportHours = data.hours ?? selectedHours;
       logEnabled = data.query_log_enabled !== false;
-      if (device) await loadDevice(device);
-      if (blocksDevice) await loadBlocks(blocksDevice);
+      await Promise.all([
+        device ? loadDevice(device) : null,
+        blocksDevice ? loadBlocks(blocksDevice) : null,
+      ]);
     } catch (e) {
       if (request !== reportRequest) return;
       error = formatApiError(e);
@@ -183,7 +187,7 @@
     }
   }
 
-  // The devices the Blocks by Device tab can pick from: every device seen in
+  // The devices the Device Blocking tab can pick from: every device seen in
   // the period, or the report's busiest clients while that list is loading.
   const blockDeviceOptions = $derived.by(() => {
     if (blocksDevices.length) {
@@ -256,34 +260,16 @@
     const v = Number(n || 0);
     return v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)} s` : `${v} ms`;
   }
-  // Share of all queries sent over an encrypted transport.
   const encrypted = $derived(
-    (report?.protocols || []).filter((p) => !['udp', 'tcp'].includes(p.name)).reduce((a, p) => a + p.count, 0),
+    (report?.protocols || [])
+      .filter((p) => ['tls', 'https', 'quic', 'h3'].includes(p.name))
+      .reduce((a, p) => a + p.count, 0),
   );
+  const accounts = $derived(report?.dns_accounts);
 
-  // Queries per hour (24 hours) or per day in the display time zone (longer
-  // periods), with the empty ones filled in. The server counts per UTC hour.
-  const HOUR = 3600 * 1000;
-  const buckets = $derived.by(() => {
-    if (!report) return [];
-    const byHour = new Map((report.timeline || []).map((h) => [h.hour, h]));
-    const end = Math.floor(loadedAt / HOUR) * HOUR;
-    const out = [];
-    for (let t = end - (hours - 1) * HOUR; t <= end; t += HOUR) {
-      const key = `${new Date(t).toISOString().slice(0, 13)}:00:00Z`;
-      const h = byHour.get(key);
-      const daily = hours > 48;
-      const label = daily ? formatDate(t) : formatTimeShort(t);
-      const last = out[out.length - 1];
-      if (daily && last && last.label === label) {
-        last.queries += h?.queries || 0;
-        last.blocked += h?.blocked || 0;
-      } else {
-        out.push({ key, label, title: daily ? label : formatDateTime(t), queries: h?.queries || 0, blocked: h?.blocked || 0 });
-      }
-    }
-    return out;
-  });
+  const buckets = $derived(report ? reportBuckets(report, reportHours, {
+    date: formatDate, time: formatTimeShort, dateTime: formatDateTime,
+  }) : []);
   const peak = $derived(Math.max(1, ...buckets.map((b) => b.queries)));
   // Evenly spaced axis labels, about one per 110px of chart so they never
   // overlap on a phone.
@@ -301,7 +287,7 @@
     load();
   });
 
-  // The Blocks by Device tab lists every device seen in the period (the
+  // The Device Blocking tab lists every device seen in the period (the
   // report's own client list is cut to the busiest few).
   $effect(() => {
     if (tab !== 'device-blocks') return;
@@ -341,12 +327,12 @@
   {/if}
   {#if !logEnabled}
     <p class="muted help">
-      The query log database is off (Settings → Logging), so there is nothing
-      to report on.
+      Query logging is off (Settings → Logging). Any totals shown are from
+      retained entries; new traffic is not included.
     </p>
   {/if}
   <p class="muted help">
-    Totals from the query log. A daily or weekly summary can also be sent
+    Totals from retained query log entries; they may not cover the whole period. A daily or weekly summary can also be sent
     by email or webhook under Settings → Notifications.
   </p>
 </div>
@@ -361,11 +347,11 @@
         <span class="muted small">
           <span class="key queries"></span> Queries
           <span class="key blocked"></span> Blocked
-          · per {hours > 48 ? 'day' : 'hour'}
+          · per {reportHours > 48 ? 'day' : 'hour'}
         </span>
       </div>
       {#if report.queries}
-        <div class="bars" bind:clientWidth={chartWidth} role="img" aria-label="Queries and blocks per {hours > 48 ? 'day' : 'hour'}">
+        <div class="bars" bind:clientWidth={chartWidth} role="img" aria-label="Queries and blocks per {reportHours > 48 ? 'day' : 'hour'}">
           {#each buckets as b (b.key)}
             <div class="bar" title="{b.title}: {fmt(b.queries)} queries, {fmt(b.blocked)} blocked">
               <div class="bar-q" style="height: {(b.queries * 100) / peak}%">
@@ -377,13 +363,13 @@
         <div class="axis" aria-hidden="true">
           {#each axis as label, i (i)}<span>{label}</span>{/each}
         </div>
-        <p class="muted help">Busiest {hours > 48 ? 'day' : 'hour'}: {fmt(peak)} queries.</p>
+        <p class="muted help">Busiest {reportHours > 48 ? 'day' : 'hour'}: {fmt(peak)} queries.</p>
         <details class="chart-data">
           <summary>View activity data</summary>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard users need to scroll the data) -->
           <div class="table-wrap" role="region" aria-label="Activity data" tabindex="0">
             <table>
-              <thead><tr><th>{hours > 48 ? 'Date' : 'Time'}</th><th class="num">Queries</th><th class="num">Blocked</th></tr></thead>
+              <thead><tr><th>{reportHours > 48 ? 'Date' : 'Time'}</th><th class="num">Queries</th><th class="num">Blocked</th></tr></thead>
               <tbody>
                 {#each buckets as bucket (bucket.key)}
                   <tr>
@@ -475,7 +461,7 @@
   {:else if tab === 'device-blocks'}
     <div class="card" style="margin-bottom: 14px">
       <div class="spread" style="margin-bottom: 10px; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0">Blocks by Device</h3>
+        <h3 style="margin: 0">Device Blocking</h3>
         <select
           bind:value={blocksDevice}
           onchange={(e) => loadBlocks(e.currentTarget.value)}
@@ -731,6 +717,39 @@
         Plain UDP and TCP can be read by anyone on the network path.
       </p>
     </div>
+    {#if accounts}
+      <div class="card" style="margin-bottom: 14px">
+        <h3 style="margin: 0 0 10px">DNS Accounts</h3>
+        {#if accounts.with_account || accounts.without_account}
+          <p>{fmt(accounts.with_account)} encrypted queries with a recognized account;
+            {fmt(accounts.without_account)} without.</p>
+          {#if accounts.top_accounts.length}
+            <div class="table-wrap">
+              <table class="stacked-rows">
+                <thead>
+                  <tr><th>Top Account</th><th class="num">Queries</th><th class="num">Blocked</th></tr>
+                </thead>
+                <tbody>
+                  {#each accounts.top_accounts as a (a.account)}
+                    <tr>
+                      <td><span class="stack-label">Account</span>{a.account}</td>
+                      <td class="num"><span class="stack-label">Queries</span>{fmt(a.queries)}</td>
+                      <td class="num"><span class="stack-label">Blocked</span>{fmt(a.blocked)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+          <p class="muted help">
+            This counts logged traffic, not how many queries were refused.
+            Unlogged refusals are excluded. Account names are shown as recorded at the time.
+          </p>
+        {:else}
+          <p class="muted">No encrypted queries were logged in this period.</p>
+        {/if}
+      </div>
+    {/if}
     <div class="card">
       <h3 style="margin: 0 0 10px">Your Zones</h3>
       {#if report.zones.length}
