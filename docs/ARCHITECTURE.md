@@ -36,7 +36,12 @@ Also composed by the binary:
   callback; the first plugin returning `Some(Decision)` wins.
 - **`daygle-dns-authoritative`** persists zones/records/DNSSEC keys in SQLite and
   rebuilds an in-memory Hickory `Catalog` (`InMemoryZoneHandler` per zone). The
-  hot query path never touches SQLite. It also owns the split-horizon index
+  hot query path never touches SQLite. The database file is in WAL mode
+  (`synchronous = NORMAL`, a 5 s busy timeout): writes go through one writing
+  connection, and the read-only methods (query log pages, reports, stats,
+  the audit log, every `list_*`) use a pool of four `query_only` connections,
+  so console and API reads neither wait for a write such as a query-log batch
+  or retention trim nor hold one up. It also owns the split-horizon index
   (`SplitHorizonIndex`): stored client networks + domain entries are
   pre-resolved into a per-query lookup structure that maps `(client IP,
   qname, query type)` to the synthetic records to serve.

@@ -419,12 +419,16 @@ only edits it to rebind the API listener to `0.0.0.0` while it is still on
 add an admin account when you pass `DAYGLE_DNS_ADMIN_USER` and
 `DAYGLE_DNS_ADMIN_PASSWORD`. Your zones, certificates, and SQLite database
 under `/var/lib/daygle-dns` are left untouched. Before upgrading, back up the
-database just in case (or use `daygle-dns backup <file>`, which also
-covers settings, users and certificates):
+database just in case; `daygle-dns backup` takes a consistent copy while the
+server runs, and covers settings, users and certificates too:
 
 ```bash
-sudo cp /var/lib/daygle-dns/daygle.db /var/lib/daygle-dns/daygle.db.bak
+sudo -u daygle-dns daygle-dns backup /var/lib/daygle-dns/before-upgrade.db
 ```
+
+Don't copy `daygle.db` with `cp` while the server is running: the database is
+in WAL mode, so recent changes may still be in `daygle.db-wal` beside it, and
+a plain copy can miss them.
 
 Installations on systemd can also be upgraded **from the web console**: the
 console's updater downloads and verifies a release into
