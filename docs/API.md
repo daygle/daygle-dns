@@ -522,12 +522,14 @@ PUT /api/config
 
 Editable groups: `server` (listen/ipv6_only/port/udp_enabled/tcp_enabled,
 and the stored, console-edited `client_timeout_ms` (1000-10000, applied live),
-`tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies` and
+`tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies`,
+`minimal_any`, `udp_sockets` (0-64; 0 is one per CPU core) and
 `proxy_protocol`), `recursive`
 (enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/aggressive_nsec/cache_size/
 min_cache_ttl/max_cache_ttl/negative_cache_ttl/failure_cache_ttl/
 prefetch_* (including prefetch_window_secs)/serve_stale_secs/max_concurrent_lookups/
 timeout_secs (per nameserver, 1-300; recursive mode caps it at 5)/conditional_zones/recursion_access/recursion_networks/root_hints/
+negative_trust_anchors (the whole list of `{domain, expires?, reason?}`, `expires` an RFC 3339 time)/
 case_randomization/rebinding_protection/local_root/opportunistic_encryption/
 outbound_ip_versions/client_policies), `dot`,
 `doh`, `doq` (enabled/port/self_signed/server_name/cert_path/key_path/
@@ -563,7 +565,7 @@ client_window_secs/domain_max_queries/domain_window_secs/exempt_loopback/
 client_ipv6_prefix, applied live). Runtime groups (`recursive`, `dot`, `doh`, `doq`,
 `policy`, `authoritative`, `ai`, `display`, `alerts`, `rrl`, `rate_limit`, `rpz`)
 are stored in the database and survive restarts and config-file edits, as
-are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`/`proxy_protocol`; the rest of
+are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`/`minimal_any`/`udp_sockets`/`proxy_protocol`; the rest of
 `server.*` and `api.*` stay config-file-owned so a broken listener can always
 be fixed by editing the file. Those are applied to the running server when
 sent in a `PUT` but not stored, so they revert at the next restart; the

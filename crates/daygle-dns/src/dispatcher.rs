@@ -137,6 +137,9 @@ pub struct DnsDispatcher {
     recursive_admission: Arc<RecursiveAdmission>,
     /// DNS cookies (RFC 7873, `server.dns_cookies`).
     cookies: Arc<crate::cookies::Cookies>,
+    /// Minimal answers to `ANY` queries over UDP (RFC 8482,
+    /// `server.minimal_any`).
+    minimal_any: bool,
     /// Response rate limiting (`[rrl]`).
     rrl: Arc<daygle_dns_core::rrl::ResponseRateLimiter>,
     /// Response policy zones, published by their manager.
@@ -234,6 +237,7 @@ impl DnsDispatcher {
             tcp_idle_timeout: Duration::from_secs(30),
             recursive_admission: Arc::new(RecursiveAdmission::new(256)),
             cookies: Arc::new(crate::cookies::Cookies::new(true)),
+            minimal_any: false,
             rrl: Arc::default(),
             rpz: Arc::default(),
             block_log: Arc::default(),
@@ -459,6 +463,12 @@ impl DnsDispatcher {
     /// Turn DNS cookies (RFC 7873) on or off.
     pub fn with_cookies(mut self, enabled: bool) -> Self {
         self.cookies = Arc::new(crate::cookies::Cookies::new(enabled));
+        self
+    }
+
+    /// Answer `ANY` queries over UDP with one RRset (RFC 8482).
+    pub fn with_minimal_any(mut self, enabled: bool) -> Self {
+        self.minimal_any = enabled;
         self
     }
 
@@ -1306,6 +1316,13 @@ impl DnsDispatcher {
             )
             .await;
         }
+        // RFC 8482: a UDP `ANY` answer is cut down to one RRset before RRL
+        // counts it, and before the cookie layer adds its option.
+        let response_handle = crate::minimal_any::MinimalAnyResponder::new(
+            response_handle,
+            request,
+            self.minimal_any,
+        );
         let mut response_handle =
             crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive);
         if request.metadata.op_code == OpCode::Notify {
@@ -2240,8 +2257,10 @@ impl DnsDispatcher {
                 let answers = order_cname_chain(&Name::from(info.query.name().clone()), answers);
                 // Forwarding: the upstream's AD bit. Recursive mode validates
                 // locally and records the outcome on each record instead.
-                // Synthesized answers are never validated (RFC 6147 §5.5).
+                // Synthesized answers are never validated (RFC 6147 §5.5),
+                // nor are names under a negative trust anchor (RFC 7646).
                 let validated = !synthesized
+                    && !resolver.negative_trust_anchor(&qname)
                     && (lookup.message().authentic_data
                         || (!answers.is_empty()
                             && answers.iter().all(|r| r.proof == Proof::Secure)));

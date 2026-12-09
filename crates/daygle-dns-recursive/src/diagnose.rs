@@ -151,7 +151,10 @@ impl RecursiveResolver {
         let elapsed = started.elapsed();
 
         let (result, negative) = match output {
-            Some((result, negative)) => (Some(reject_bogus(&inner.settings, result)), negative),
+            Some((result, negative)) => {
+                let nta = inner.under_negative_trust_anchor(&qname);
+                (Some(reject_bogus(&inner.settings, nta, result)), negative)
+            }
             None => (None, None),
         };
         let negative_zone = negative.map(|n| n.soa.name.to_string());

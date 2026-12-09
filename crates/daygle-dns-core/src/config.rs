@@ -2024,6 +2024,10 @@ pub struct ServerRuntimeUpdate {
     pub tcp_max_connections: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_any: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_sockets: Option<usize>,
     /// Trusted PROXY-protocol load balancers (`server.proxy_protocol`).
     /// `None`: never saved from the console, so the file's value stands
     /// (overlays stored before this field existed). `Some(vec![])`: turned
@@ -2087,6 +2091,9 @@ pub struct RecursiveUpdate {
     pub recursion_networks: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_hints: Option<Vec<String>>,
+    /// Negative trust anchors (the whole list; see [`NegativeTrustAnchor`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative_trust_anchors: Option<Vec<NegativeTrustAnchor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case_randomization: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2124,6 +2131,9 @@ impl RecursiveUpdate {
         }
         if let Some(v) = &self.root_hints {
             settings.root_hints = trim_list(v);
+        }
+        if let Some(v) = &self.negative_trust_anchors {
+            settings.negative_trust_anchors = NegativeTrustAnchor::normalize_list(v);
         }
         if let Some(v) = self.case_randomization {
             settings.case_randomization = v;
@@ -3580,6 +3590,12 @@ impl RuntimeSettings {
             if let Some(v) = sv.dns_cookies {
                 config.server.dns_cookies = v;
             }
+            if let Some(v) = sv.minimal_any {
+                config.server.minimal_any = v;
+            }
+            if let Some(v) = sv.udp_sockets {
+                config.server.udp_sockets = v;
+            }
             if let Some(v) = &sv.proxy_protocol {
                 config.server.proxy_protocol = v.clone();
             }
@@ -3704,6 +3720,7 @@ impl RuntimeSettings {
                 recursion_access: Some(config.recursive.recursion_access),
                 recursion_networks: Some(config.recursive.recursion_networks.clone()),
                 root_hints: Some(config.recursive.root_hints.clone()),
+                negative_trust_anchors: Some(config.recursive.negative_trust_anchors.clone()),
                 case_randomization: Some(config.recursive.case_randomization),
                 rebinding_protection: Some(config.recursive.rebinding_protection),
                 local_root: Some(config.recursive.local_root.clone()),
@@ -3821,6 +3838,8 @@ impl RuntimeSettings {
                 tcp_timeout_ms: Some(config.server.tcp_timeout_ms),
                 tcp_max_connections: Some(config.server.tcp_max_connections),
                 dns_cookies: Some(config.server.dns_cookies),
+                minimal_any: Some(config.server.minimal_any),
+                udp_sockets: Some(config.server.udp_sockets),
                 proxy_protocol: Some(config.server.proxy_protocol.clone()),
             }),
             rate_limit: Some(config.rate_limit.clone()),
@@ -4140,6 +4159,11 @@ impl DaygleConfig {
             if enabled && port == 0 {
                 return Err(DaygleError::Config(format!("{name} must not be 0")));
             }
+        }
+        if self.server.udp_sockets > MAX_UDP_SOCKETS {
+            return Err(DaygleError::Config(format!(
+                "server.udp_sockets must be between 0 (one per CPU core) and {MAX_UDP_SOCKETS}"
+            )));
         }
         for (name, value, enabled) in [
             (
@@ -4465,6 +4489,14 @@ impl DaygleConfig {
                     "recursive.root_hints contains invalid IP address '{hint}'"
                 )));
             }
+        }
+        for anchor in &self.recursive.negative_trust_anchors {
+            anchor.validate().map_err(|e| {
+                DaygleError::Config(format!(
+                    "recursive.negative_trust_anchors entry '{}': {e}",
+                    anchor.domain
+                ))
+            })?;
         }
         let versions = self.recursive.outbound_ip_versions;
         if !self.recursive.root_hints.is_empty()
@@ -5051,6 +5083,18 @@ pub struct ServerSettings {
     /// server cookie, and give clients whose server cookie checks out ten
     /// times the per-client rate limit. On by default.
     pub dns_cookies: bool,
+    /// Minimal answers to `ANY` queries over UDP (RFC 8482): one RRset of
+    /// the name, with its signatures, instead of every record, so `ANY`
+    /// cannot be used to amplify a reflection attack. TCP and encrypted
+    /// transports still get the whole answer. On by default.
+    pub minimal_any: bool,
+    /// UDP sockets per listen address (Linux; elsewhere always 1). Several
+    /// sockets share the port with SO_REUSEPORT and the kernel spreads
+    /// clients across them, so queries are received on several cores at
+    /// once instead of all through one socket. 0 (the default) uses one per
+    /// CPU core, up to 16; 1 is a single socket, as before; at most
+    /// [`MAX_UDP_SOCKETS`].
+    pub udp_sockets: usize,
     /// PROXY protocol (v1/v2): networks of trusted load balancers. A TCP,
     /// DoT or DoH connection from one of them must start with a PROXY
     /// header, and the client it names is treated as the real client.
@@ -5106,6 +5150,8 @@ impl Default for ServerSettings {
             listen: "0.0.0.0".to_string(),
             ipv6_only: false,
             dns_cookies: true,
+            minimal_any: true,
+            udp_sockets: 0,
             proxy_protocol: vec![],
             proxy_protocol_max_connections: 1024,
             port: 53,
@@ -5119,6 +5165,25 @@ impl Default for ServerSettings {
             udp_recv_buffer_kb: 2048,
             reload_enabled: true,
             reload_interval_ms: 2000,
+        }
+    }
+}
+
+/// The most UDP sockets one listen address gets (`server.udp_sockets`):
+/// past this, more sockets add memory and no measurable throughput.
+pub const MAX_UDP_SOCKETS: usize = 64;
+
+impl ServerSettings {
+    /// The UDP sockets to open per listen address: `udp_sockets`, or one per
+    /// CPU core (up to 16) when it is 0. Always 1 off Linux, where the
+    /// listener is Hickory's and SO_REUSEPORT does not balance the same way.
+    pub fn udp_socket_count(&self) -> usize {
+        if !cfg!(target_os = "linux") {
+            return 1;
+        }
+        match self.udp_sockets {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
+            n => n.min(MAX_UDP_SOCKETS),
         }
     }
 }
@@ -5175,6 +5240,12 @@ pub struct RecursiveSettings {
     /// crate), and a wrong mark then takes the name out. Off keeps
     /// validation for the AD bit only.
     pub dnssec_reject_bogus: bool,
+    /// Negative trust anchors (RFC 7646): domains whose DNSSEC failures are
+    /// ignored, so a zone with a broken signature or a botched key rollover
+    /// keeps resolving while validation stays on for everything else.
+    /// Answers for these domains (and every name below them) are served as
+    /// insecure: never refused as bogus, never marked authenticated (AD).
+    pub negative_trust_anchors: Vec<NegativeTrustAnchor>,
     /// Aggressive use of DNSSEC-validated cache (RFC 8198): answer a name
     /// that a cached, validated NSEC record already proves does not exist
     /// (NXDOMAIN) or has no records of the asked type (NODATA), instead of
@@ -5269,6 +5340,94 @@ pub struct RecursiveSettings {
     /// root -> TLD -> authoritative hierarchy without privileged ports.
     #[serde(skip)]
     pub test_outbound_port: Option<u16>,
+}
+
+/// A negative trust anchor (RFC 7646): DNSSEC validation failures for
+/// `domain` and every name below it are ignored until `expires`.
+///
+/// RFC 7646 section 2 asks that anchors be temporary, put in place while a
+/// zone's operator fixes it: give `expires` unless the zone is known to stay
+/// broken. An expired anchor stops applying by itself (no restart needed)
+/// and stays listed until removed, so the console can show it lapsed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NegativeTrustAnchor {
+    /// The domain, e.g. `example.com` (no wildcard: an anchor always covers
+    /// the names below it). The root zone is refused, as it would switch
+    /// validation off for every name.
+    pub domain: String,
+    /// When the anchor stops applying, as an RFC 3339 time
+    /// (`2026-12-31T00:00:00Z`). `None` keeps it until it is removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    /// Why it was added (shown in the console; not used by the resolver).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl NegativeTrustAnchor {
+    /// The domain in matching form: lowercase ASCII (punycode), no
+    /// trailing dot.
+    pub fn normalized_domain(&self) -> String {
+        normalize_query_name(&self.domain)
+    }
+
+    /// `expires` as a Unix time, `None` for no expiry. An unparseable time
+    /// is refused by [`Self::validate`]; here it counts as already expired,
+    /// so a bad value never keeps validation off.
+    pub fn expires_at(&self) -> Option<i64> {
+        let expires = self.expires.as_deref()?.trim();
+        Some(
+            chrono::DateTime::parse_from_rfc3339(expires)
+                .map(|t| t.timestamp())
+                .unwrap_or(i64::MIN),
+        )
+    }
+
+    /// Whether the anchor applies at Unix time `now`.
+    pub fn active_at(&self, now: i64) -> bool {
+        self.expires_at().is_none_or(|end| now < end)
+    }
+
+    /// Check the domain and the expiry time.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let domain = self.normalized_domain();
+        if domain.is_empty() {
+            return Err(
+                "the root zone cannot be a negative trust anchor: it would turn DNSSEC \
+                 validation off for every name (turn validation off instead)"
+                    .to_string(),
+            );
+        }
+        if domain.starts_with("*.") {
+            return Err("no wildcard needed: an anchor covers every name below it".to_string());
+        }
+        validate_domain_pattern(&domain)?;
+        if let Some(expires) = self.expires.as_deref() {
+            chrono::DateTime::parse_from_rfc3339(expires.trim()).map_err(|_| {
+                format!("expires '{expires}' is not an RFC 3339 time such as 2026-12-31T00:00:00Z")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Normalize a list from the console or API: trimmed domains in
+    /// matching form, blank entries dropped, an empty expiry as none.
+    pub fn normalize_list(list: &[Self]) -> Vec<Self> {
+        list.iter()
+            .filter(|a| !a.domain.trim().is_empty())
+            .map(|a| Self {
+                domain: a.normalized_domain(),
+                expires: a
+                    .expires
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+                reason: a.reason.trim().to_string(),
+            })
+            .collect()
+    }
 }
 
 /// How non-authoritative queries are resolved.
@@ -5603,6 +5762,7 @@ impl Default for RecursiveSettings {
             recursion_access: RecursionAccess::PrivateNetworks,
             recursion_networks: vec![],
             root_hints: vec![],
+            negative_trust_anchors: vec![],
             case_randomization: false,
             rebinding_protection: false,
             local_root: LocalRootSettings::default(),
@@ -6696,6 +6856,11 @@ mod tests {
         r.recursion_access = RecursionAccess::Custom;
         r.recursion_networks = vec![s("192.0.2.0/24")];
         r.root_hints = vec![s("192.0.2.2")];
+        r.negative_trust_anchors = vec![NegativeTrustAnchor {
+            domain: s("broken.example"),
+            expires: Some(s("2030-01-01T00:00:00Z")),
+            reason: s("expired RRSIGs"),
+        }];
         r.case_randomization = !r.case_randomization;
         r.rebinding_protection = !r.rebinding_protection;
         r.local_root.enabled = !r.local_root.enabled;
@@ -6917,6 +7082,8 @@ mod tests {
         c.server.tcp_timeout_ms += 1;
         c.server.tcp_max_connections += 1;
         c.server.dns_cookies = !c.server.dns_cookies;
+        c.server.minimal_any = !c.server.minimal_any;
+        c.server.udp_sockets = 4;
         c.server.proxy_protocol.push(s("10.0.0.5/32"));
         c.api.gui_enabled = !c.api.gui_enabled;
         c.api.cors_origins.push(s("https://console.example.com"));
@@ -8423,6 +8590,71 @@ upstreams = ["192.0.2.20:5353"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("root_hints"), "{err}");
+    }
+
+    #[test]
+    fn negative_trust_anchors_are_checked_and_expire() {
+        let cfg = DaygleConfig::parse(
+            "[recursive]\nnegative_trust_anchors = [\n  { domain = \"broken.example\", expires = \"2030-01-01T00:00:00Z\", reason = \"bad RRSIGs\" },\n  { domain = \"forever.example\" },\n]\n",
+        )
+        .unwrap();
+        let anchors = &cfg.recursive.negative_trust_anchors;
+        assert_eq!(anchors.len(), 2);
+        let ends = anchors[0].expires_at().unwrap();
+        assert!(anchors[0].active_at(ends - 1));
+        assert!(!anchors[0].active_at(ends));
+        assert!(anchors[1].active_at(i64::MAX), "no expiry");
+
+        for (bad, why) in [
+            ("{ domain = \".\" }", "root zone"),
+            ("{ domain = \"*.example.com\" }", "wildcard"),
+            ("{ domain = \"not a domain\" }", "negative_trust_anchors"),
+            (
+                "{ domain = \"x.example\", expires = \"tomorrow\" }",
+                "RFC 3339",
+            ),
+        ] {
+            let err =
+                DaygleConfig::parse(&format!("[recursive]\nnegative_trust_anchors = [{bad}]\n"))
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn negative_trust_anchors_are_normalized_from_the_console() {
+        let list = NegativeTrustAnchor::normalize_list(&[
+            NegativeTrustAnchor {
+                domain: " Broken.Example. ".to_string(),
+                expires: Some("  ".to_string()),
+                reason: " oops ".to_string(),
+            },
+            NegativeTrustAnchor::default(),
+        ]);
+        assert_eq!(
+            list,
+            [NegativeTrustAnchor {
+                domain: "broken.example".to_string(),
+                expires: None,
+                reason: "oops".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn udp_sockets_are_capped() {
+        let cfg = DaygleConfig::parse("[server]\nudp_sockets = 4\n").unwrap();
+        assert_eq!(
+            cfg.server.udp_socket_count(),
+            if cfg!(target_os = "linux") { 4 } else { 1 }
+        );
+        assert!(DaygleConfig::default().server.udp_socket_count() >= 1);
+        assert!(DaygleConfig::default().server.minimal_any);
+        let err = DaygleConfig::parse("[server]\nudp_sockets = 65\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("udp_sockets"), "{err}");
     }
 
     #[test]

@@ -287,3 +287,45 @@ jobs:
           if [ -f "$RUNNER_TEMP/server.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           fi
+
+  # The fuzz targets in fuzz/ (zone-file import, blocklists, PROXY headers
+  # and the whole query path), a minute each, so a change that lets some
+  # input panic is caught on the pull request that made it. Longer runs are
+  # for a developer's machine (see fuzz/README.md).
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Cache cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          # Pull requests restore main's cache but do not save their own,
+          # which would crowd main's out of the repository's cache quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run each target for 60 seconds
+        working-directory: fuzz
+        run: |
+          set -eu
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60
+            echo "::endgroup::"
+          done
+
+      - name: Keep the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

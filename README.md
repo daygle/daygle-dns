@@ -28,7 +28,9 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 
 - **Recursive resolution** from the root servers, or **forwarding** to
   upstreams, with **DNSSEC validation**, aggressive NSEC caching (RFC 8198)
-  and an optional local root zone (RFC 8806).
+  and an optional local root zone (RFC 8806). **Negative trust anchors**
+  (RFC 7646) keep a zone with broken signatures resolving, with an end date,
+  while every other name is still validated.
 - **Conditional forwarding** and **stub zones** for chosen domains.
 - **Prefetch** of popular names, **serve-stale** during upstream outages,
   and an optional cache snapshot that survives restarts.
@@ -74,6 +76,10 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 
 - **Rate limiting** per client and per domain, **response rate limiting**
   (RRL) with slip, and **DNS cookies** (RFC 7873, RFC 9018).
+- **Minimal ANY answers** over UDP (RFC 8482), so `ANY` queries cannot be
+  used for amplification.
+- **Multi-socket UDP listeners** (SO_REUSEPORT, one socket per CPU core by
+  default on Linux), so queries are received on every core.
 - **Extended DNS Errors** (RFC 8914) that say why an answer was blocked,
   refused or stale.
 - **PROXY protocol** (v1/v2) on TCP, DoT and DoH.
@@ -374,6 +380,25 @@ live reload, console login and roles, DoT, DoH and DoQ, TSIG, DDR and more
 (see `crates/daygle-dns/tests/`). The ACME tests run against Pebble, Let's
 Encrypt's test CA, when `PEBBLE` and `PEBBLE_DIR` are set, and are skipped
 otherwise.
+
+### Benchmarks
+
+```bash
+cargo bench -p daygle-dns
+```
+
+`crates/daygle-dns/benches/query_path.rs` times one query through the
+dispatcher in process (authoritative A, CNAME, NXDOMAIN and ANY answers)
+and queries over loopback UDP to a real listener with one socket and with
+four. Save a baseline before a change with `-- --save-baseline before`, then
+compare with `-- --baseline before`.
+
+### Fuzzing
+
+The parsers that read untrusted input have [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+targets in `fuzz/` (zone-file import, blocklists, PROXY protocol headers and
+the whole query path); see [`fuzz/README.md`](fuzz/README.md). CI runs each
+for a minute on every pull request.
 
 ## Upgrading
 

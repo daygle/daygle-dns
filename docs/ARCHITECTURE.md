@@ -277,6 +277,13 @@ same path for per-source status.
   unvalidated). A bogus mark on a name under a zone the validator proves
   unsigned is taken off first: servers holding both a zone and a zone
   delegated from it answer the validator's DS question from the wrong side.
+- **Negative trust anchors** (RFC 7646, `recursive.negative_trust_anchors`)
+  are applied after validation, not by turning it off: a name at or below an
+  anchor in effect is never refused as bogus, its NSEC proofs are dropped
+  from a negative answer, and the dispatcher never sets AD on it (whatever
+  a forwarding upstream said). Each anchor may carry an `expires` time and
+  stops applying by itself once it passes; answers cached under it that the
+  validator marked bogus are refused again from then on.
 - **Signing** (authoritative path) is per-zone: `POST /api/zones/:id/sign`
   generates a key with `authoritative.dnssec_algorithm` (ECDSA P-256 by
   default; ECDSA P-384 or Ed25519 also work), stores it as PKCS#8 in SQLite,

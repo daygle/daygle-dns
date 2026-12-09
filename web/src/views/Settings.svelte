@@ -7,6 +7,7 @@
   import { icons } from '../icons.svelte.js';
   import { display, setDisplayDefaults, timeZoneOptions, DATE_FORMAT_OPTIONS, TIME_FORMAT_OPTIONS, previewDateTime, formatDateTime } from '../datetime.svelte.js';
   import { THEME_OPTIONS } from '../theme.svelte.js';
+  import { formatTrustAnchors, lapsedTrustAnchors, parseTrustAnchors } from '../trustAnchors.js';
 
   let config = $state(null);
   let notice = $state(null);
@@ -52,6 +53,7 @@
   let upstreamText = $state('');
   // Root server addresses, one per line (empty: the built-in IANA roots).
   let rootHintsText = $state('');
+  let trustAnchorsText = $state('');
   // Per-client and per-domain query limits (`[rate_limit]`).
   let rateLimit_ = $state({});
   // Named networks (Clients -> Networks) for the pickers below.
@@ -85,6 +87,7 @@
 
   // The saved form, to tell whether anything has changed since.
   let savedBody = $state('');
+  const lapsedAnchors = $derived(lapsedTrustAnchors(parseTrustAnchors(trustAnchorsText)));
   const dirty = $derived(config != null && savedBody !== '' && JSON.stringify(buildBody()) !== savedBody);
 
   // Server-wide date, time and theme display defaults (saved with the page).
@@ -323,6 +326,7 @@
         display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', theme: 'light' };
         upstreamText = '';
         rootHintsText = '';
+        trustAnchorsText = '';
         rateLimit_ = {};
         dotNetworks = [];
         dohNetworks = [];
@@ -370,6 +374,7 @@
       doqCertMode = certModeOf(doq);
       upstreamText = (recursive.upstreams || []).join('\n');
       rootHintsText = (recursive.root_hints || []).join('\n');
+      trustAnchorsText = formatTrustAnchors(recursive.negative_trust_anchors);
       savedBody = JSON.stringify(buildBody());
     } catch (e) {
       error = formatApiError(e);
@@ -421,6 +426,7 @@
       display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', ...d.display };
     } else if (targetTab === 'recursive') {
       rootHintsText = (r.root_hints || []).join('\n');
+      trustAnchorsText = formatTrustAnchors(r.negative_trust_anchors);
       recursive = {
         ...recursive,
         ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'case_randomization', 'rebinding_protection',
@@ -433,7 +439,7 @@
       dns64 = { ...dns64, enabled: !!d.dns64?.enabled, prefix: d.dns64?.prefix || '64:ff9b::/96' };
       ecs = { ...ecs, ...pick(d.ecs, ['enabled', 'ipv4_prefix', 'ipv6_prefix']) };
     } else if (targetTab === 'listeners') {
-      server = { ...server, ...pick(d.server, ['tcp_timeout_ms', 'tcp_max_connections', 'dns_cookies']) };
+      server = { ...server, ...pick(d.server, ['tcp_timeout_ms', 'tcp_max_connections', 'dns_cookies', 'minimal_any', 'udp_sockets']) };
       ddr_ = { ...ddr_, enabled: d.ddr.enabled };
       dot = { ...dot, ...pick(d.dot, ['enabled', 'port', 'handshake_timeout_secs', 'idle_timeout_secs', 'max_connections']) };
       doh = { ...doh, ...pick(d.doh, ['enabled', 'port', 'handshake_timeout_secs', 'max_connections', 'endpoint', 'http3']) };
@@ -502,12 +508,15 @@
         max_concurrent_lookups: Number(recursive.max_concurrent_lookups),
         timeout_secs: Number(recursive.timeout_secs),
         root_hints: parseUpstreams(rootHintsText),
+        negative_trust_anchors: parseTrustAnchors(trustAnchorsText),
       },
       server: {
         client_timeout_ms: Number(server.client_timeout_ms),
         tcp_timeout_ms: Number(server.tcp_timeout_ms),
         tcp_max_connections: Number(server.tcp_max_connections),
         dns_cookies: !!server.dns_cookies,
+        minimal_any: !!server.minimal_any,
+        udp_sockets: Number(server.udp_sockets) || 0,
         proxy_protocol: [...proxyNetworks],
       },
       rate_limit: {
@@ -815,6 +824,27 @@
         are not affected.
       </p>
     {/if}
+    {#if recursive.enabled && recursive.dnssec_validate}
+      <label class="stacked" style="margin-top: 12px">
+        <span>Negative Trust Anchors (one per line: domain, optional end date, optional reason)</span>
+        <textarea rows="3" bind:value={trustAnchorsText} placeholder={'broken.example 2026-12-31 expired signatures'}></textarea>
+      </label>
+      {#if lapsedAnchors.length}
+        <p class="warn" role="status">
+          {lapsedAnchors.map((a) => a.domain).join(', ')} {lapsedAnchors.length === 1 ? 'has' : 'have'} passed
+          {lapsedAnchors.length === 1 ? 'its' : 'their'} end date and {lapsedAnchors.length === 1 ? 'is' : 'are'}
+          validated again; remove {lapsedAnchors.length === 1 ? 'it' : 'them'} when you are sure.
+        </p>
+      {/if}
+      <p class="muted help">
+        A negative trust anchor (RFC 7646) turns DNSSEC validation off for one
+        domain and every name below it, so a zone whose operator broke its
+        signatures (an expired signature, a botched key rollover) keeps
+        resolving while every other name is still validated. Its answers are
+        never marked authenticated. Give each an end date (midnight UTC) so it
+        cannot outlive the fault; it stops applying by itself then.
+      </p>
+    {/if}
     {#if !recursive.enabled}
       <p class="help restart">
         Recursion is off: the server answers only for its own zones and
@@ -967,6 +997,8 @@
       <label><span>TCP Idle Timeout (Milliseconds)</span><input type="number" min="100" max="3600000" step="100" bind:value={server.tcp_timeout_ms} /></label>
       <label><span>TCP Maximum Connections</span><input type="number" min="1" max="65536" bind:value={server.tcp_max_connections} /></label>
       <label class="check"><input type="checkbox" bind:checked={server.dns_cookies} /> <span>DNS Cookies (RFC 7873)</span></label>
+      <label class="check"><input type="checkbox" bind:checked={server.minimal_any} /> <span>Minimal ANY Answers (RFC 8482)</span></label>
+      <label><span>UDP Sockets per Address (0 = One per CPU Core)</span><input type="number" min="0" max="64" bind:value={server.udp_sockets} /></label>
     </div>
     <p class="muted help">
       TCP Idle Timeout is how long a plain DNS-over-TCP connection may sit
@@ -976,8 +1008,14 @@
       the queries of one connection are answered concurrently. DNS cookies let clients prove they really
       own their address, which protects against spoofed queries; clients that
       send a valid cookie are never response-rate-limited and get ten times
-      the per-client query limit (Rate Limiting tab). Changing any of these
-      restarts the DNS listeners for a moment.
+      the per-client query limit (Rate Limiting tab). Minimal ANY answers
+      give a UDP query for every record type (ANY) one record set instead of
+      all of them, so the server cannot be used to amplify a reflection
+      attack; TCP and encrypted clients still get the whole answer. UDP
+      Sockets per Address spreads plain UDP queries over several sockets
+      sharing the port, so they are received on several CPU cores at once
+      (Linux; one socket elsewhere). Changing any of these restarts the DNS
+      listeners for a moment.
     </p>
     <div class="stacked" style="margin-top: 12px">
       <span>Trusted Load Balancers (PROXY Protocol)</span>
