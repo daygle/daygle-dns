@@ -153,10 +153,10 @@ async fn tsig_transfers_and_notify_survive_listener_reload() {
     );
 
     // Force a listener rebuild via the synchronous reload API.
-    let new_port = {
-        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        s.local_addr().unwrap().port()
-    };
+    // `free_port`, not a released port-0 bind: that hands out an ephemeral
+    // port free for UDP only, and an outgoing TCP connection can hold the
+    // same number when the listeners rebind on it.
+    let new_port = free_port();
     cfg.server.port = new_port;
     std::fs::write(&cfg_path, toml::to_string(&cfg).expect("serialize config")).unwrap();
     server.reload().await.expect("reload");
