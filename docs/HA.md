@@ -1,0 +1,232 @@
+# High availability
+
+Two Daygle DNS servers, a **primary** and a **backup**, share one floating
+address that clients use as their DNS server. Whichever node is healthy holds
+it. The backup copies the primary's configuration, so a change is made once,
+on the primary.
+
+```
+                clients ask 192.168.20.5
+                          │
+            ┌─────────────┴─────────────┐
+     dns1 (primary)               dns2 (backup)
+     192.168.20.6                 192.168.20.7
+     keepalived priority 150      keepalived priority 100
+     console: the one to edit ──► pulls settings every 60 s
+```
+
+There are two parts, and both are set up on the **High Availability** page
+(`/api/ha`):
+
+1. **The floating address** (keepalived and VRRP) moves the address to the
+   backup within a few seconds of the primary failing, and back when it
+   recovers.
+2. **Configuration sync** copies settings, accounts, groups, users,
+   AI results and shared certificates from the primary to the backup.
+
+Each part works on its own, but they are meant to be used together.
+
+## Requirements
+
+- Two Linux hosts installed with `install.sh` (the installer provisions the
+  root helper described below). Both on the same layer-2 network: VRRP
+  adverts are unicast to the peer, but the floating address is announced by
+  gratuitous ARP on the LAN.
+- The same Daygle DNS version on both. A backup refuses a snapshot from a
+  newer schema and says so; upgrade the backup first.
+- The primary's console served over **HTTPS**. The backup pins the
+  certificate's SHA-256 fingerprint, so a self-signed certificate is fine.
+- `keepalived` 2.x. Daygle installs it with `apt-get` or `dnf` when the
+  "install keepalived" option is on (the default).
+
+## Part 1: the floating address
+
+### Settings
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Manage keepalived on this node. |
+| `role` | `primary` | `primary` (priority 150) or `backup` (priority 100). |
+| `node_name` | host name | Shown in the console, the audit log and block reasons ("blocked by dns1's AI (synced)"). |
+| `interface` | detected | The interface the floating address lives on. |
+| `virtual_address` | | The floating address with its prefix, e.g. `192.168.20.5/24`. |
+| `virtual_router_id` | `53` | VRRP router id, 1-255. Must match on both nodes and be unique on the LAN. |
+| `peer_address` | | The other node's own address. VRRP is unicast to it, and only it may call the sync endpoints. |
+| `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. |
+| `preempt_delay_secs` | `60` | How long a recovered primary waits before taking the address back, so a flapping primary does not bounce clients. |
+| `install_keepalived` | `true` | Let the root helper install keepalived if it is missing. |
+
+### Health check
+
+keepalived runs `daygle-dns ha-check` every 2 seconds as the service account.
+It sends one UDP query to `127.0.0.1:<server.port>` (the configured listen
+address when it is not a wildcard): the SOA of the first primary zone in the
+database, or `. NS` with recursion when there are no local zones. Any answer
+that is not an error (`NOERROR`, `NXDOMAIN`) within 1 second passes. It reads
+only the configuration file and the database, so it works while the API is
+down. Two failures in a row (`fall 2`) take 60 off the node's priority, which
+drops a failing primary (150 - 60 = 90) below a healthy backup (100); two
+passes (`rise 2`) restore it.
+
+```
+daygle-dns ha-check [--config PATH] [--timeout-ms 1000] [--verbose]
+```
+
+Exit status: `0` healthy, `1` unhealthy, `2` configuration error.
+
+### How the console changes keepalived (no sudo)
+
+The service account never gains root rights, sudo, setuid or capabilities.
+Saving the settings writes two files into `$DATA_DIR/ha` (by default
+`/var/lib/daygle-dns/ha`):
+
+- `keepalived.conf.staged` - the rendering, for people to read;
+- `request` - the validated fields, one `key=value` per line.
+
+`daygle-dns-ha.path` notices the request and starts `daygle-dns-ha.service`,
+a root oneshot running `/usr/local/lib/daygle-dns/ha-apply.sh`. The helper:
+
+1. reads and removes the request (as the service account);
+2. validates every field again and **renders the configuration itself** -
+   the staged file is never installed, so nothing the service account writes
+   can add a directive or a script to a root configuration;
+3. installs keepalived if it is missing and allowed to;
+4. checks the configuration with `keepalived -t`;
+5. installs it as `/etc/keepalived/keepalived.conf` (root, 0644), keeping a
+   hand-written file as `keepalived.conf.before-daygle-dns`;
+6. sets `net.ipv4.ip_nonlocal_bind = 1` (and the IPv6 equivalent) in
+   `/etc/sysctl.d/90-daygle-dns-ha.conf`, so the DNS server can bind the
+   floating address on the node that does not hold it;
+7. enables and reloads (or starts) keepalived.
+
+Any refusal or keepalived error is written to `$DATA_DIR/ha/last-error`,
+which the HA page shows. Turning HA off stops and disables keepalived, and
+removes `/etc/keepalived/keepalived.conf` and the sysctl file only when they
+carry Daygle's header line (restoring the earlier hand-written file).
+
+keepalived records each VRRP state change through
+`/usr/local/lib/daygle-dns/ha-notify.sh`, which writes `MASTER`, `BACKUP` or
+`FAULT` and a timestamp to `$DATA_DIR/ha/state`. The dashboard badge reads
+it: "Primary · holding 192.168.20.5".
+
+### Listening on the floating address
+
+The DNS listeners must accept queries sent to the floating address. Listening
+on `0.0.0.0`/`::` covers it. When `server.listen` names specific addresses,
+add the floating address to the list (the sysctl above makes that bind work
+on the node that does not hold it); the HA page warns when a listener would
+miss it.
+
+## Part 2: configuration sync
+
+### Pairing
+
+1. On **dns1**: turn HA on as the primary and turn on HTTPS for the console
+   (Settings → General). Click **New pairing token**. The token
+   (`dgl_ha_...`) is shown once, with the console certificate's fingerprint.
+2. On **dns2**: turn HA on as the backup, with the primary's console URL
+   (`https://192.168.20.6:8443`). Click **Pair**, paste the token, and
+   compare the fingerprint the backup sees with the one dns1 showed.
+3. The backup pulls everything once, and follows dns1's catalog zone so the
+   primary's zones appear on it as secondaries.
+
+The token can only call `/api/ha/sync/*`, only from `peer_address`, and only
+over HTTPS to a pinned certificate. The primary stores only its hash. A new
+token replaces the old one; the backup must then pair again.
+
+### How it syncs
+
+The primary keeps a **revision**, a number that goes up whenever the
+synced data changes (it is derived from a digest of the snapshot, so no
+write path can forget to bump it). The backup asks for the revision every
+`sync_interval_secs` (60) and pulls a snapshot only when it moved. When the
+primary has a `peer_url` (the backup's console URL), it also sends a notify
+after each change, so the backup pulls straight away.
+
+Each sync is applied live, without a restart, and recorded in the audit log
+as "Synced revision N from dns1". A sync that fails leaves the backup as it
+was and shows the error on the HA page.
+
+### What syncs
+
+| Synced from the primary | Never synced (each node's own) |
+|---|---|
+| Recursion, encrypted DNS, policy and blocklists, RPZ, DNS64, ECS, RRL, rate limits, DDR, block page, alerts, reports, syslog, log export, dnstap, display, networks | `[ha]` itself |
+| DNS accounts, blocking groups, split horizon, device names | `[ai]` (each node runs its own model, or none) |
+| Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]`, `[dhcp]` |
+| AI results (see below) | Ports, certificate file paths and anything else only in the TOML file |
+| Certificates marked **Shared with backup** | Query logs, statistics, DHCP leases |
+| | Zone data (replicated by catalog zone and zone transfer instead) |
+
+On the backup, synced sections are read-only: the console shows a banner
+("This is the backup (dns2). Settings are managed on dns1 and copied
+here") and the API answers `409 Conflict` with the primary's name for any
+write to them.
+
+### Zones
+
+Zone records are not part of the snapshot; DNS already has a way to copy
+them. **Set up zone replication** on the primary creates a catalog zone
+(`catalog.ha.invalid` by default), allows zone transfers to the backup
+(`axfr_networks`) and sends it NOTIFY (`notify_targets`). Pairing makes the
+backup a consumer of that catalog zone, so every primary zone appears on the
+backup as a secondary and stays current. A zone the backup already has
+(for example from before pairing) is left alone: delete it there to let the
+catalog zone take it over. Turning NOTIFY on for the first time
+needs a restart of the primary, and the page says so.
+
+### AI results
+
+The AI model runs on the primary only. The backup receives its results:
+
+- **Threat blocks**, only while the primary's AI is in *enforce* mode, with
+  their expiry times;
+- **Category labels**, paged (`/api/ha/sync/ai-labels`) and only when they
+  changed, up to 500 000 entries;
+- **Exemptions** (allowed domains), which win over the synced blocks.
+
+The backup blocks with them even with its own AI turned off. The block
+reason and **Explain** say "blocked by dns1's AI (synced)". Expired entries
+stop matching on their own.
+
+### Certificates
+
+A certificate syncs only when it is marked **Shared with backup** on the
+primary (for example the DoT/DoH certificate for `dns.example.com`, when
+clients use the floating address under one name). On the backup a shared
+certificate is read-only, is never renewed by ACME there, and is reloaded by
+the listeners using it without a restart. When a synced certificate expires
+within 14 days and no sync succeeded for 24 hours, the HA page warns and
+offers **Make local**, which turns it into the backup's own certificate.
+
+### DHCP
+
+DHCP is not synced and should run on one node only (or on two nodes with
+split, non-overlapping pools). The HA page warns when both nodes serve DHCP.
+
+### Promoting the backup
+
+If the primary is gone for good, **Promote to primary** on the backup: it
+stops pulling, the synced certificates become its own (with their ACME
+settings, so it renews them), the synced AI results are dropped, and the
+sync token is forgotten. Its settings stay as they were synced. Set up a new
+backup by pairing it with the promoted node.
+
+## API
+
+See [API.md](API.md#high-availability).
+
+## Troubleshooting
+
+- **"the HA helper is not installed"**: re-run `install.sh`; it creates
+  `$DATA_DIR/ha` and the `daygle-dns-ha.path` unit.
+- **keepalived errors** are shown on the HA page from `last-error`; the full
+  log is `journalctl -u daygle-dns-ha -u keepalived`.
+- **Both nodes hold the address** (split brain): VRRP adverts are not
+  reaching the peer. Check `peer_address` on both nodes, that protocol 112
+  (VRRP) is allowed between them, and that `virtual_router_id` and
+  `vrrp_password` match.
+- **The backup cannot sync**: the HA page shows the last error. "the
+  primary's certificate changed" means the primary's console certificate was
+  replaced: pair again with the new fingerprint. A `403` means the request
+  did not come from `peer_address`.

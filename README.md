@@ -100,6 +100,10 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 - **Backup and restore** of everything as one file, from the console or the
   command line.
 - **Updates from the console** on systemd installs, with automatic rollback.
+- **High availability**: a primary and a backup share a floating address
+  (keepalived, managed from the console) and the backup copies the
+  primary's settings, users, AI results and shared certificates. See
+  [`docs/HA.md`](docs/HA.md).
 
 ## Quick start
 
@@ -171,6 +175,7 @@ daygle-dns backup <file> [--query-logs]   # back up zones, keys, settings, users
 daygle-dns restore <file>                 # stage a backup for the next start
 daygle-dns hash-password 'password'       # hash for an [[api.users]] entry
 daygle-dns reset-web-access               # put the console back on plain HTTP on api.port
+daygle-dns ha-check [--verbose]           # health check keepalived runs (exit 0 = healthy)
 daygle-dns --version
 ```
 
@@ -203,6 +208,7 @@ Hickory crates.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | How the crates fit together, query flow, concurrency, DNSSEC |
 | [`docs/API.md`](docs/API.md) | REST API reference (also served as OpenAPI 3 at `GET /api/openapi.json`) |
 | [`docs/AI.md`](docs/AI.md) | The AI scanner: channels, models, retraining, page fetching |
+| [`docs/HA.md`](docs/HA.md) | High availability: floating address, pairing, what syncs |
 | [`docs/UPDATE_ROLLBACK.md`](docs/UPDATE_ROLLBACK.md) | Rehearsing a console update and its rollback on a test VM |
 | [`daygle-dns.toml.example`](daygle-dns.toml.example) | Every configuration option, commented |
 | [`SECURITY.md`](SECURITY.md) | Reporting a vulnerability |
@@ -417,6 +423,27 @@ cargo build --release -p daygle-dns
 sudo install -m 0755 target/release/daygle-dns /usr/local/bin/daygle-dns
 sudo systemctl restart daygle-dns   # systemd installs
 ```
+
+### Moving two separate servers to high availability
+
+If you already run two Daygle DNS servers configured by hand, pick the one
+whose settings you want to keep as the **primary**. Then:
+
+1. Re-run the installer on both (it adds the HA helper units).
+2. On the primary: back it up (`daygle-dns backup <file>`), turn on HTTPS
+   for the console, turn HA on as the primary, click **Set up zone
+   replication**, and create a pairing token.
+3. On the other server: back it up too, then turn HA on as the backup and
+   pair. Pairing **replaces** its synced settings, accounts, groups, split
+   horizon, device names and (with `sync_users`) console users with the
+   primary's. Its own zones are never deleted, and a zone it already has is
+   left alone by the catalog zone. So first move any zone only the backup
+   serves to the primary, then delete the backup's copies of the primary's
+   zones; the catalog zone adds them back as secondaries.
+4. Point clients (DHCP option 6, router settings) at the floating address.
+   Turn DHCP off on one of the two.
+
+[`docs/HA.md`](docs/HA.md) covers what syncs and what stays local.
 
 ### After upgrading
 

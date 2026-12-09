@@ -839,3 +839,41 @@ auto_install_hour = 3
 # name = "LAN"
 # cidrs = ["192.168.20.0/24", "fd00:20::/64"]
 # description = "Home devices"
+
+# ---------------------------------------------------------------------------
+# High availability (Settings -> High Availability; see docs/HA.md)
+#
+# Two servers share one floating address (keepalived/VRRP) and the backup
+# copies the primary's settings. Normally set up from the console, which
+# stores it in the database (it then wins over this file). The [ha] section
+# itself is never synced: each node keeps its own.
+# ---------------------------------------------------------------------------
+[ha]
+enabled = false
+# "primary" (VRRP priority 150) or "backup" (100).
+role = "primary"
+# Shown in the console, the audit log and block reasons. Empty: host name.
+node_name = ""
+# The interface the floating address lives on. Empty: detected.
+interface = ""
+# The floating address clients use, with its prefix length.
+# virtual_address = "192.168.20.5/24"
+# Must match on both nodes and be unique on the LAN (1-255).
+virtual_router_id = 53
+# The other node's own address: VRRP adverts go to it, and only it may call
+# the /api/ha/sync/* endpoints.
+# peer_address = "192.168.20.7"
+# Optional VRRP authentication; keepalived uses the first 8 characters.
+vrrp_password = ""
+# How long a recovered primary waits before taking the address back.
+preempt_delay_secs = 60
+# The other node's console URL (https:// only). Required on a backup: the
+# primary it pulls from. Optional on a primary: the backup it notifies
+# after each change (otherwise the backup notices within sync_interval_secs).
+# peer_url = "https://192.168.20.6:8443"
+# How often a backup asks the primary for its revision (10-86400).
+sync_interval_secs = 60
+# Also copy console users, two-factor and API tokens to the backup.
+sync_users = true
+# Let the root helper install keepalived (apt-get/dnf) when it is missing.
+install_keepalived = true

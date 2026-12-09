@@ -329,6 +329,35 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/update/dismiss", &[("post", "Update dismiss")]),
     ("/update/preflight", &[("get", "Update preflight")]),
     ("/audit", &[("get", "Audit log")]),
+    (
+        "/ha",
+        &[
+            ("get", "High availability settings"),
+            ("put", "Save high availability settings"),
+        ],
+    ),
+    ("/ha/status", &[("get", "High availability status")]),
+    ("/ha/pairing-token", &[("post", "New HA pairing token")]),
+    (
+        "/ha/pair/probe",
+        &[("post", "Probe the primary's certificate")],
+    ),
+    ("/ha/pair", &[("post", "Pair with the primary")]),
+    ("/ha/promote", &[("post", "Promote backup to primary")]),
+    ("/ha/zones", &[("post", "Set up zone replication")]),
+    (
+        "/ha/certificates/{name}/shared",
+        &[("put", "Share certificate with backup")],
+    ),
+    (
+        "/ha/certificates/{name}/localize",
+        &[("post", "Make synced certificate local")],
+    ),
+    ("/ha/sync/now", &[("post", "Sync from primary now")]),
+    ("/ha/sync/revision", &[("get", "HA sync revision")]),
+    ("/ha/sync/snapshot", &[("get", "HA sync snapshot")]),
+    ("/ha/sync/ai-labels", &[("get", "HA synced AI labels")]),
+    ("/ha/sync/notify", &[("post", "Notify backup of a change")]),
 ];
 
 /// The section of the console a path belongs to, used as its OpenAPI tag so
@@ -352,6 +381,7 @@ fn tag_for(path: &str) -> &'static str {
         "dhcp" => "dhcp",
         "reports" => "reports",
         "backup" | "update" | "audit" => "maintenance",
+        "ha" => "high availability",
         _ => "other",
     }
 }

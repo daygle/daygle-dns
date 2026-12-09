@@ -60,6 +60,8 @@ SERVICE_FILE="/etc/systemd/system/daygle-dns.service"
 PRIV_LIB_DIR="${PRIV_LIB_DIR:-$PREFIX/lib/daygle-dns}"
 APPLY_HELPER="$PRIV_LIB_DIR/update-apply.sh"
 OLLAMA_HELPER="$PRIV_LIB_DIR/ollama-setup.sh"
+HA_HELPER="$PRIV_LIB_DIR/ha-apply.sh"
+HA_NOTIFY="$PRIV_LIB_DIR/ha-notify.sh"
 # DAYGLE_DNS_AI=0 keeps the AI scanner off (the bundled starter model is
 # still copied to the config dir; the [ai] section is simply not enabled).
 # DAYGLE_DNS_OLLAMA=1 also installs (or updates) a local Ollama server for
@@ -290,6 +292,56 @@ EOF
     # Remove the sudo-based privilege plumbing provisioned by older installer
     # runs (it is obsolete and can no longer be exercised by the updater).
     run_as_root rm -f /etc/sudoers.d/"$SERVICE_USER" "$PRIV_LIB_DIR/update-priv.sh"
+}
+
+# Provision the root half of High Availability: the console (running as the
+# service account) writes keepalived settings as a `request` into
+# $DATA_DIR/ha, daygle-dns-ha.path notices it and daygle-dns-ha.service runs
+# ha-apply.sh as root. That helper validates every field, renders
+# /etc/keepalived/keepalived.conf itself, installs keepalived when asked and
+# reloads it. ha-notify.sh records VRRP state changes for the console. As
+# with updates, the service account gets no sudo, setuid or capabilities.
+install_ha_service() {
+    run_as_root install -d "$PRIV_LIB_DIR" || return 1
+    if [ "${DAYGLE_DNS_GUI_UPDATE:-}" = "1" ]; then
+        run_as_service mkdir -p "$DATA_DIR/ha" || return 1
+        run_as_service chmod 0750 "$DATA_DIR/ha" || return 1
+    else
+        run_as_root install -d "$DATA_DIR/ha" || return 1
+        run_as_root chown "$SERVICE_USER":"$SERVICE_USER" "$DATA_DIR/ha" || return 1
+        run_as_root chmod 0750 "$DATA_DIR/ha" || return 1
+    fi
+    run_as_root install -m 0700 "$SRC_DIR/crates/daygle-dns-api/src/ha-apply.sh" "$HA_HELPER" || return 1
+    run_as_root chown root:root "$HA_HELPER" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$PREFIX/bin/daygle-dns|; s|__DAYGLE_DNS_CONFIG__|$CONFIG_FILE|; s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|; s|__DAYGLE_DNS_NOTIFY__|$HA_NOTIFY|; s|__DAYGLE_DNS_USER__|$SERVICE_USER|" "$HA_HELPER" || return 1
+    # keepalived runs the notify script as the service account and refuses
+    # it unless root owns it and nobody else can write it.
+    run_as_root install -m 0755 "$SRC_DIR/crates/daygle-dns-api/src/ha-notify.sh" "$HA_NOTIFY" || return 1
+    run_as_root chown root:root "$HA_NOTIFY" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|" "$HA_NOTIFY" || return 1
+    run_as_root tee /etc/systemd/system/daygle-dns-ha.service > /dev/null <<EOF
+[Unit]
+Description=Daygle DNS high availability apply step (root oneshot)
+
+[Service]
+Type=oneshot
+# Installing keepalived from the package manager can take a while.
+TimeoutStartSec=600
+ExecStart=$HA_HELPER
+EOF
+    run_as_root tee /etc/systemd/system/daygle-dns-ha.path > /dev/null <<EOF
+[Unit]
+Description=Daygle DNS high availability request watcher
+
+[Path]
+PathChanged=$DATA_DIR/ha
+Unit=daygle-dns-ha.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run_as_root systemctl daemon-reload || return 1
+    run_as_root systemctl enable --quiet --now daygle-dns-ha.path || return 1
 }
 
 # Networks the installer opens the firewall to: the same private ranges the
@@ -899,6 +951,9 @@ EOF
     # restart and health-check to a root systemd oneshot triggered by a path
     # unit (no sudo, no setuid on the service account).
     install_update_service || log "WARNING: could not provision the systemd update service; in-place updates from the web console will be unavailable until a re-run succeeds."
+    # High Availability (keepalived floating address) uses the same pattern:
+    # a root oneshot applies what the console requests.
+    install_ha_service || log "WARNING: could not provision the systemd HA service; the floating address cannot be managed from the web console until a re-run succeeds."
     # Older installer runs (and some debugging drop-ins) pinned the service's
     # CapabilityBoundingSet with setuid/sudo machinery that is no longer used.
     # Reconcile a stale drop-in so a reinstall heals the host without manual

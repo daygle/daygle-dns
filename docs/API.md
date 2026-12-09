@@ -2941,6 +2941,109 @@ answered from the cache with `retry_after_secs`. It returns `409` when this
 host cannot update itself. `GET /api/update/preflight` (admin only - it probes
 GitHub and the staging directory) checks readiness beforehand.
 
+### High availability
+
+```
+GET    /api/ha
+PUT    /api/ha
+GET    /api/ha/status
+POST   /api/ha/pairing-token
+POST   /api/ha/pair/probe
+POST   /api/ha/pair
+POST   /api/ha/sync/now
+POST   /api/ha/zones
+PUT    /api/ha/certificates/{name}/shared
+POST   /api/ha/certificates/{name}/localize
+POST   /api/ha/promote
+```
+
+A primary and a backup sharing a floating address, with one-way
+configuration sync; see [HA.md](HA.md) for the whole design.
+
+`GET /api/ha` returns `settings` (the `[ha]` section, with `vrrp_password`
+redacted), the `detected_interface` and the host's `interfaces`, the
+`keepalived_preview` this node would run (or `keepalived_error`), the
+console's own certificate fingerprint (`console_fingerprint`), whether it is
+`paired`, the `pinned_fingerprint` on a backup, and `status`.
+
+`PUT /api/ha` saves the section (send the redacted password back unchanged
+to keep it), publishes it live and stages keepalived for the root helper:
+
+```json
+{ "enabled": true, "role": "primary", "node_name": "dns1",
+  "interface": "eth0", "virtual_address": "192.168.20.5/24",
+  "virtual_router_id": 53, "peer_address": "192.168.20.7",
+  "vrrp_password": "s3cret", "preempt_delay_secs": 60,
+  "peer_url": "", "sync_interval_secs": 60, "sync_users": true,
+  "install_keepalived": true }
+```
+
+`peer_url` is the other node's console URL (`https://` only): required on a
+backup (the primary it pulls from), optional on a primary (the backup it
+notifies after a change).
+
+`GET /api/ha/status` (also inside `GET /api/ha`) is what the dashboard
+badge reads:
+
+```json
+{ "enabled": true, "role": "primary", "node_name": "dns1",
+  "badge": "Primary · holding 192.168.20.5",
+  "virtual_address": "192.168.20.5/24", "holds_virtual_address": true,
+  "vrrp_state": "MASTER", "vrrp_since": 1792540000,
+  "helper_installed": true, "helper_error": null,
+  "revision": 42, "sync": { ... }, "sync_error": null,
+  "warnings": [] }
+```
+
+`POST /api/ha/pairing-token` (primary) returns a new HA peer token once,
+`{ "token": "dgl_ha_...", "console_fingerprint": "AB:CD:...",
+"console_https": true }`, replacing any earlier one. `POST /api/ha/pair/probe`
+(backup) with `{ "url": "https://..." }` returns the `fingerprint` the
+primary presents, to compare before pairing. `POST /api/ha/pair` (backup)
+with `{ "url", "token", "fingerprint" }` pins the certificate, pulls
+everything once and follows the primary's catalog zone; a pairing whose first
+sync fails is not kept (`502` with the reason). `POST /api/ha/sync/now`
+(backup) pulls now.
+
+`POST /api/ha/zones` (primary), optionally with `{ "catalog_zone": "..." }`,
+sets up zone replication to the backup: a catalog zone, zone transfers to
+`peer_address` and NOTIFY to it. `restart_needed: true` means NOTIFY was off
+and starts after a restart.
+
+`PUT /api/ha/certificates/{name}/shared` with `{ "shared": true }` (primary)
+marks a certificate to copy to the backup. `POST
+/api/ha/certificates/{name}/localize` (backup) makes a synced certificate the
+backup's own. `POST /api/ha/promote` (backup) makes the backup the primary.
+
+On a backup, writes to synced data (`PUT /api/config` with a synced
+section, accounts, networks, split horizon, blocking groups, device names,
+blocklist sources, synced certificates, and users and tokens when
+`sync_users` is on) answer `409`:
+
+```json
+{ "error": "This is the backup (dns2). Settings are managed on dns1 and copied here; make this change on dns1.",
+  "ha_backup": true, "primary": "dns1" }
+```
+
+#### Sync endpoints (node to node)
+
+```
+GET    /api/ha/sync/revision
+GET    /api/ha/sync/snapshot
+GET    /api/ha/sync/ai-labels?offset=N
+POST   /api/ha/sync/notify
+```
+
+These are called by the other node, not by people. They take no console
+session or API token: only the HA peer token (`Authorization: Bearer
+dgl_ha_...`) from a connection whose socket address is `peer_address` (a
+PROXY protocol or forwarded address does not count), and only while HA is
+on. Anything else is `401` or `403`. The revision, snapshot and labels are
+served by the primary; `notify` (`202`) is served by a backup and is
+accepted from the primary's address alone, since it only wakes the backup
+to pull. The snapshot carries a `schema` number; a backup refuses one newer
+than it understands.
+
 ## Errors
 
 Errors use a uniform body and an appropriate status code:

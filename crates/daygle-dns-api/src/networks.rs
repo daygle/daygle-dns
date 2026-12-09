@@ -226,7 +226,11 @@ pub(crate) async fn apply(
 /// Rebuild what a network change alters. Every component is built from the
 /// config with its names resolved to addresses, so this compares those
 /// copies: only a setting whose addresses really changed is rebuilt.
-async fn apply_resolved_changes(state: &AppState, old: &DaygleConfig, new: &DaygleConfig) {
+pub(crate) async fn apply_resolved_changes(
+    state: &AppState,
+    old: &DaygleConfig,
+    new: &DaygleConfig,
+) {
     let old_r = old.with_networks_resolved();
     let new_r = new.with_networks_resolved();
     // Server-side state built from the config (RRL exemptions name networks).

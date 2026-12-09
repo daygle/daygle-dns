@@ -76,6 +76,9 @@ pub struct DaygleConfig {
     pub reports: ReportSettings,
     /// The DHCP service (DHCPv4 and DHCPv6).
     pub dhcp: crate::dhcp::DhcpSettings,
+    /// High availability: this node's part in a primary/backup pair. Per
+    /// node, never synced.
+    pub ha: crate::ha::HaSettings,
 }
 
 /// A scheduled report: a summary of the query log (queries, blocks, top
@@ -2003,6 +2006,10 @@ pub struct RuntimeSettings {
     pub api: Option<ApiRuntimeUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitSettings>,
+    /// The `[ha]` section (High Availability page). Per node: never part of
+    /// the snapshot the backup copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<crate::ha::HaSettings>,
 }
 
 /// The `[server]` settings the console edits. The rest of `[server]` (listen
@@ -3299,6 +3306,7 @@ impl RuntimeSettings {
             && self.server.is_none()
             && self.api.is_none()
             && self.rate_limit.is_none()
+            && self.ha.is_none()
     }
 
     /// Apply the overlay to `config` in place. `None` fields are untouched.
@@ -3579,6 +3587,9 @@ impl RuntimeSettings {
         if let Some(r) = &self.rate_limit {
             config.rate_limit = r.clone();
         }
+        if let Some(h) = &self.ha {
+            config.ha = h.clone();
+        }
         if let Some(w) = &self.web {
             config.web = w.clone();
         }
@@ -3813,6 +3824,7 @@ impl RuntimeSettings {
                 proxy_protocol: Some(config.server.proxy_protocol.clone()),
             }),
             rate_limit: Some(config.rate_limit.clone()),
+            ha: Some(config.ha.clone()),
             api: Some(ApiRuntimeUpdate {
                 gui_enabled: Some(config.api.gui_enabled),
                 cors_origins: Some(config.api.cors_origins.clone()),
@@ -4091,6 +4103,7 @@ impl DaygleConfig {
 
     /// Enforce cross-field invariants (ports, upstreams, etc.).
     pub fn validate(&self) -> Result<()> {
+        self.ha.check().map_err(DaygleError::Config)?;
         let mut names = std::collections::HashSet::new();
         for network in &self.networks {
             validate_named_network(network).map_err(DaygleError::Config)?;
