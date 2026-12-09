@@ -1,4 +1,5 @@
 <script>
+  import { untrack } from 'svelte';
   import { deviceNames, loadDeviceNames } from './devices.svelte.js';
 
   // Pick client networks: tick named networks (Clients -> Networks) and/or
@@ -87,7 +88,19 @@
       .map((entry) => entry.slice('account:'.length))
       .filter((name) => !accounts.some((a) => a.toLowerCase() === name.toLowerCase())),
   ]);
-  let extra = $state(value.filter((v) => !nameOf(v) && !isListener(v) && !isAccount(v)).join(', '));
+  const isTyped = (v) => !nameOf(v) && !isListener(v) && !isAccount(v);
+  let extra = $state(value.filter(isTyped).join(', '));
+  // Follow `value` when the parent replaces it (Discard Changes, Reload):
+  // the typed text otherwise kept the discarded addresses, and the next
+  // tick of a chip put them back into `value`. Typing updates `value` from
+  // `extra`, so the two agree then and the text is left as typed.
+  $effect.pre(() => {
+    const fromValue = value.filter(isTyped);
+    const fromText = untrack(() => others(extra).filter(isTyped));
+    if (fromValue.join('\n') !== fromText.join('\n')) {
+      extra = fromValue.join(', ');
+    }
+  });
 
   function others(text) {
     return text
