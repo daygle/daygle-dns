@@ -156,7 +156,8 @@ static REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 enum Reply {
     Answer(Vec<Record>),
     Referral(Vec<Record>, Vec<Record>),
-    NxDomain(Record),
+    /// NXDOMAIN with the SOA of this zone.
+    NxDomain(&'static str),
     /// No reply at all.
     Silence,
 }
@@ -193,7 +194,7 @@ fn root_server(qname: &str, _: RecordType) -> Reply {
     if is_under(qname, "test.") {
         return Reply::Referral(vec![ns("test.", "ns.test.")], vec![a("ns.test.", TLD)]);
     }
-    Reply::NxDomain(soa("."))
+    Reply::NxDomain(".")
 }
 
 fn tld_server(qname: &str, _: RecordType) -> Reply {
@@ -209,7 +210,7 @@ fn tld_server(qname: &str, _: RecordType) -> Reply {
             vec![a("ns.broken.test.", BROKEN)],
         );
     }
-    Reply::NxDomain(soa("test."))
+    Reply::NxDomain("test.")
 }
 
 fn agent_server(qname: &str, qtype: RecordType) -> Reply {
@@ -221,7 +222,7 @@ fn agent_server(qname: &str, qtype: RecordType) -> Reply {
             RData::TXT(TXT::try_from("thanks".to_string()).unwrap()),
         )]);
     }
-    Reply::NxDomain(soa("agent.test."))
+    Reply::NxDomain("agent.test.")
 }
 
 /// Answers (naming the agent) everything but AAAA queries for hosts,
@@ -232,10 +233,10 @@ fn broken_server(qname: &str, qtype: RecordType) -> Reply {
             Reply::Answer(vec![ns("broken.test.", "ns.broken.test.")])
         }
         ("ns.broken.test.", RecordType::A) => Reply::Answer(vec![a(qname, BROKEN)]),
-        ("ns.broken.test.", _) | ("broken.test.", _) => Reply::NxDomain(soa("broken.test.")),
+        ("ns.broken.test.", _) | ("broken.test.", _) => Reply::NxDomain("broken.test."),
         (_, RecordType::A) => Reply::Answer(vec![a(qname, Ipv4Addr::new(198, 51, 100, 9))]),
         (_, RecordType::AAAA) => Reply::Silence,
-        _ => Reply::NxDomain(soa("broken.test.")),
+        _ => Reply::NxDomain("broken.test."),
     }
 }
 
@@ -271,10 +272,10 @@ fn spawn_fake(
                         response.authorities.extend(authority);
                         response.additionals.extend(glue);
                     }
-                    Reply::NxDomain(soa) => {
+                    Reply::NxDomain(zone) => {
                         response.metadata.authoritative = true;
                         response.metadata.response_code = ResponseCode::NXDomain;
-                        response.authorities.push(soa);
+                        response.authorities.push(soa(zone));
                     }
                     Reply::Silence => silent = true,
                 }
