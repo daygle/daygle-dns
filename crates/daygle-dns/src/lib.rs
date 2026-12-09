@@ -554,7 +554,6 @@ pub async fn bind_with(
         trust_anchor_state_path(&config.authoritative.database),
         &resolved.recursive,
     );
-    tokio::spawn(trust_anchors.clone().run_forever(shutdown.clone()));
 
     // Recursive.
     let resolver = if config.recursive.enabled {
@@ -803,7 +802,7 @@ pub async fn bind_with(
 
     tokio::spawn(reload::rebuild_on_trust_anchor_change(
         shared.clone(),
-        trust_anchors,
+        trust_anchors.clone(),
         shutdown.clone(),
     ));
 
@@ -887,6 +886,10 @@ pub async fn bind_with(
     };
     // Alerts (Settings -> Notifications): deliver what the rest of the server raises.
     daygle_dns_api::alerts::install(shared.config.clone(), logs.clone());
+    // Root key checks start only now: a key change the first check finds
+    // is saved, so an alert raised before delivery was installed would be
+    // lost for good.
+    tokio::spawn(trust_anchors.run_forever(shutdown.clone()));
     let app_state = AppState {
         catalog: catalog.clone(),
         resolver: shared.resolver.clone(),
