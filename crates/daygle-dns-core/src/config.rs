@@ -195,6 +195,12 @@ pub struct AccountSettings {
     /// enabled account. Plain DNS on port 53 cannot carry an account and
     /// is not affected.
     pub require: bool,
+    /// Clients the requirement leaves alone: addresses, CIDRs or network
+    /// names. An encrypted query from one of these that names no account is
+    /// answered as usual (a device on the LAN using Android's Automatic
+    /// Private DNS, which cannot send a client ID). A client ID that names
+    /// no enabled account is still refused. Empty: everyone needs one.
+    pub exempt_networks: Vec<String>,
     /// Write per-query refusal logs for the account requirement. Off by default.
     pub log_refusals: bool,
 }
@@ -2430,6 +2436,10 @@ impl DaygleConfig {
                 "Response rate limiting exemptions".to_string(),
                 &self.rrl.exempt,
             ),
+            (
+                "DNS account exemptions".to_string(),
+                &self.accounts.exempt_networks,
+            ),
         ];
         for p in &self.recursive.client_policies {
             lists.push((format!("Client policy '{}'", p.name), &p.clients));
@@ -2454,6 +2464,7 @@ impl DaygleConfig {
             &mut self.doh.allowed_networks,
             &mut self.doq.allowed_networks,
             &mut self.rrl.exempt,
+            &mut self.accounts.exempt_networks,
         ];
         for p in &mut self.recursive.client_policies {
             lists.push(&mut p.clients);
@@ -4642,6 +4653,13 @@ impl DaygleConfig {
             if parse_network(entry).is_none() {
                 return Err(DaygleError::Config(format!(
                     "api.trusted_proxies: '{entry}' is not a network or address"
+                )));
+            }
+        }
+        for entry in &self.accounts.exempt_networks {
+            if !self.is_network_entry(entry) {
+                return Err(DaygleError::Config(format!(
+                    "accounts.exempt_networks: '{entry}' is not a network or address"
                 )));
             }
         }

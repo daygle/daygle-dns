@@ -375,3 +375,109 @@ async fn accounts_are_recognised_filtered_logged_and_required() {
 
     shutdown(server).await;
 }
+
+/// `accounts.exempt_networks`: with accounts required, a client in those
+/// networks may use DoT without naming an account (as Android's Automatic
+/// Private DNS does on a LAN), a client ID that names no account is still
+/// refused, and a client outside them still needs one. Entries are checked
+/// and may name networks.
+#[tokio::test]
+async fn required_accounts_leave_exempt_networks_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = wildcard_certificate(dir.path());
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.server.port = free_port();
+    config.api.port = free_port();
+    config.dot.enabled = true;
+    config.dot.port = free_port();
+    config.dot.cert_path = cert.clone();
+    config.dot.key_path = key;
+    config.dot.self_signed = false;
+    config.accounts.domain = "acct.test".to_string();
+    let server = spawn(config).await;
+
+    let store = server.catalog.store();
+    let zone = store
+        .create_zone(&ZoneInput {
+            name: "games.test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_record(
+            &zone.id,
+            &RecordInput {
+                name: "@".into(),
+                rtype: "A".into(),
+                content: "192.0.2.80".into(),
+                ttl: 60,
+                priority: 0,
+                disabled: false,
+            },
+        )
+        .unwrap();
+    server.catalog.reload().unwrap();
+
+    let dot = server.dot_addr.unwrap();
+    let cert_path = Path::new(&cert);
+    let ask = |sni: &'static str| async move {
+        dot_query(dot, sni, cert_path, "games.test.", RecordType::A).await
+    };
+    let put = |accounts: Value| {
+        let url = format!("http://{}/api/config", server.api_addr);
+        async move {
+            reqwest::Client::new()
+                .put(url)
+                .json(&json!({ "accounts": accounts }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Required, and the test client (loopback) is exempt by its network's
+    // name: no account is fine, an unknown client ID is still refused.
+    let resp = put(json!({
+        "domain": "acct.test", "require": true, "exempt_networks": ["This Server"]
+    }))
+    .await;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let anonymous = ask("acct.test").await;
+    assert_eq!(first_answer(&anonymous).as_deref(), Some("192.0.2.80"));
+    assert_eq!(
+        ask("nobody.acct.test").await.response_code,
+        ResponseCode::Refused,
+        "an unknown client ID is refused even from an exempt network"
+    );
+    let stored = api(&server, "GET", "/accounts", Value::Null).await;
+    assert_eq!(
+        stored["settings"]["exempt_networks"],
+        json!(["This Server"])
+    );
+
+    // Outside the exemption (a network the client is not in): refused.
+    let resp = put(json!({
+        "domain": "acct.test", "require": true, "exempt_networks": ["10.0.0.0/8"]
+    }))
+    .await;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    assert_eq!(ask("acct.test").await.response_code, ResponseCode::Refused);
+
+    // Not a network: refused, and the saved exemption stands.
+    let resp = put(json!({
+        "domain": "acct.test", "require": true, "exempt_networks": ["not-a-network"]
+    }))
+    .await;
+    assert_eq!(resp.status(), 400);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("exempt_networks"), "{body}");
+    let stored = api(&server, "GET", "/accounts", Value::Null).await;
+    assert_eq!(stored["settings"]["exempt_networks"], json!(["10.0.0.0/8"]));
+
+    // A save that leaves the field out (an older console) clears it.
+    let resp = put(json!({ "domain": "acct.test", "require": true })).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(ask("acct.test").await.response_code, ResponseCode::Refused);
+
+    shutdown(server).await;
+}
