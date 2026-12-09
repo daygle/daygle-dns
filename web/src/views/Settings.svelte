@@ -990,14 +990,18 @@
       {/if}
     </div>
     <div class="stacked" style="margin-top: 12px">
-      <span>Client Networks (empty means everyone)</span>
-      <NetworkPicker {networks} bind:value={dotNetworks} />
+      <span>Client Networks (empty: anyone may connect, recursion follows Recursion Access)</span>
+      <NetworkPicker {networks} bind:value={dotNetworks} everyone />
     </div>
     <p class="muted help">
       Clients connect to port {dot.port || 853} (the standard port is 853).
       Clients outside these networks get REFUSED on this listener; clients
       inside it may use recursion here even when Recursion Access (Clients →
-      Access) is set to Private Networks Only. An established session is
+      Access) is set to Private Networks Only; tick Everyone to let any
+      client recurse here. Left empty, anyone may connect but recursion
+      follows Recursion Access, so devices on public addresses (phones on
+      mobile data, or any client behind a load balancer that sends PROXY
+      headers) only get answers for this server's own zones. An established session is
       closed after the idle timeout; responses tell clients that timeout in
       EDNS keepalive, so a longer value keeps devices from reconnecting (and
       handshaking again) after every quiet moment.
@@ -1030,10 +1034,10 @@
       <label class="check"><input type="checkbox" bind:checked={doh.http3} disabled={!doh.enabled} /> <span>Also Serve over HTTP/3 (QUIC)</span></label>
     </div>
     <div class="stacked" style="margin-top: 12px">
-      <span>Client Networks (empty means everyone)</span>
-      <NetworkPicker {networks} bind:value={dohNetworks} />
+      <span>Client Networks (empty: anyone may connect, recursion follows Recursion Access)</span>
+      <NetworkPicker {networks} bind:value={dohNetworks} everyone />
     </div>
-    <p class="muted help">Clients use <code>https://{doh.server_name || 'this-server'}{Number(doh.port) === 443 ? '' : `:${doh.port}`}{doh.endpoint || '/dns-query'}</code>. The standard port is 443. Clients outside these networks get REFUSED on this listener; clients inside it may use recursion here even when Recursion Access is set to Private Networks Only.</p>
+    <p class="muted help">Clients use <code>https://{doh.server_name || 'this-server'}{Number(doh.port) === 443 ? '' : `:${doh.port}`}{doh.endpoint || '/dns-query'}</code>. The standard port is 443. Clients outside these networks get REFUSED on this listener; clients inside it may use recursion here even when Recursion Access is set to Private Networks Only; tick Everyone to let any client recurse here. Left empty, anyone may connect but recursion follows Recursion Access, so devices on public addresses (including clients behind a load balancer that sends PROXY headers) only get answers for this server's own zones.</p>
     <p class="muted help">
       HTTP/3 serves the same address over QUIC, on UDP port {doh.port || 443}
       (open it in your firewall as well as TCP), with the same certificate,
@@ -1069,8 +1073,8 @@
       {/if}
     </div>
     <div class="stacked" style="margin-top: 12px">
-      <span>Client Networks (empty means everyone)</span>
-      <NetworkPicker {networks} bind:value={doqNetworks} />
+      <span>Client Networks (empty: anyone may connect, recursion follows Recursion Access)</span>
+      <NetworkPicker {networks} bind:value={doqNetworks} everyone />
     </div>
     <p class="muted help">
       Clients connect to UDP port {doq.port || 853} (the standard port is 853).
@@ -1078,7 +1082,9 @@
       recommends at least 600 seconds; the minimum is 30).
       Clients outside these networks get REFUSED on this listener; clients
       inside it may use recursion here even when Recursion Access (Clients →
-      Access) is set to Private Networks Only.
+      Access) is set to Private Networks Only; tick Everyone to let any
+      client recurse here. Left empty, anyone may connect but recursion
+      follows Recursion Access.
       Manage certificates, and see when they expire, on the Certificates page.
     </p>
   </div>

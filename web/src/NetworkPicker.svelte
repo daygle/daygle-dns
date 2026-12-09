@@ -20,6 +20,11 @@
     // `account:<name>` entries. Only where the server accepts them
     // (filtering groups).
     accounts = [],
+    // Offer an "Everyone" chip that stores 0.0.0.0/0 and ::/0. Only for the
+    // encrypted listeners' client networks, where a listed network may also
+    // recurse: there it differs from an empty list, which lets anyone
+    // connect but leaves recursion to Recursion Access.
+    everyone = false,
   } = $props();
 
   // Named devices, by name.
@@ -44,12 +49,12 @@
     e.currentTarget.value = '';
     if (!address || others(extra).includes(address)) return;
     extra = [...others(extra), address].join(', ');
-    value = [...listenersOn, ...accountsOn, ...named, ...others(extra)];
+    value = compose();
   }
 
   function removeDevice(address) {
     extra = others(extra).filter((entry) => entry !== address).join(', ');
-    value = [...listenersOn, ...accountsOn, ...named, ...others(extra)];
+    value = compose();
   }
 
   const LISTENERS = [
@@ -87,7 +92,31 @@
       .map((entry) => entry.slice('account:'.length))
       .filter((name) => !accounts.some((a) => a.toLowerCase() === name.toLowerCase())),
   ]);
-  let extra = $state(value.filter((v) => !nameOf(v) && !isListener(v) && !isAccount(v)).join(', '));
+  // Every IPv4 and IPv6 address. The chip is on when both are listed.
+  const EVERYONE = ['0.0.0.0/0', '::/0'];
+  const isEveryone = (entry) => EVERYONE.includes(String(entry).trim());
+  const everyoneOn = $derived(
+    everyone && EVERYONE.every((e) => value.some((v) => String(v).trim() === e)),
+  );
+  let extra = $state(
+    value
+      .filter((v) => !nameOf(v) && !isListener(v) && !isAccount(v) && !(everyoneOn && isEveryone(v)))
+      .join(', '),
+  );
+
+  // The typed entries, less the ones the Everyone chip stands for.
+  function typedEntries() {
+    return others(extra).filter((v) => !(everyoneOn && isEveryone(v)));
+  }
+
+  // The list the server stores, from the chips and the typed text.
+  function compose({ l = listenersOn, a = accountsOn, n = named, e = everyoneOn } = {}) {
+    return [...new Set([...l, ...a, ...n, ...(e ? EVERYONE : []), ...typedEntries()])];
+  }
+
+  function toggleEveryone() {
+    value = compose({ e: !everyoneOn });
+  }
 
   function others(text) {
     return text
@@ -97,17 +126,17 @@
   }
 
   function rebuild() {
-    return [...listenersOn, ...accountsOn, ...named, ...others(extra)];
+    return compose();
   }
 
   function toggle(name) {
     const next = named.includes(name) ? named.filter((n) => n !== name) : [...named, name];
-    value = [...listenersOn, ...accountsOn, ...next, ...others(extra)];
+    value = compose({ n: next });
   }
 
   function toggleListener(key) {
     const next = listenersOn.includes(key) ? listenersOn.filter((k) => k !== key) : [...listenersOn, key];
-    value = [...next, ...accountsOn, ...named, ...others(extra)];
+    value = compose({ l: next });
   }
 
   function toggleAccount(name) {
@@ -115,12 +144,12 @@
     const next = accountsOn.includes(entry)
       ? accountsOn.filter((a) => a !== entry)
       : [...accountsOn, entry];
-    value = [...listenersOn, ...next, ...named, ...others(extra)];
+    value = compose({ a: next });
   }
 
   function typed(e) {
     extra = e.currentTarget.value;
-    value = [...listenersOn, ...accountsOn, ...named, ...others(extra)];
+    value = compose();
   }
 </script>
 
@@ -132,6 +161,16 @@
         {n.name}
       </label>
     {/each}
+  {/if}
+  {#if everyone}
+    <label
+      class="chip"
+      class:on={everyoneOn}
+      title="0.0.0.0/0 and ::/0: anyone may connect and use recursion on this listener, whatever Recursion Access says"
+    >
+      <input type="checkbox" checked={everyoneOn} onchange={toggleEveryone} />
+      Everyone (May Use Recursion)
+    </label>
   {/if}
   {#if listeners}
     {#each LISTENERS as l (l.key)}

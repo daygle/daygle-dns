@@ -362,7 +362,8 @@ listen = "0.0.0.0"
 port = 443
 # TLS handshake timeout in seconds (1..=600; default 10).
 # handshake_timeout_secs = 10
-# As [dot]: who may use this listener; empty serves everyone.
+# As [dot]: who may use this listener; empty lets anyone connect, with
+# recursion following recursion_access.
 # allowed_networks = ["192.168.0.0/16"]
 # May reuse the same certificate as DoT.
 cert_path = "/etc/daygle-dns/certs/server.crt"
@@ -378,7 +379,8 @@ endpoint = "/dns-query"
 enabled = false
 listen = "0.0.0.0"
 port = 853
-# As [dot]: who may use this listener; empty serves everyone.
+# As [dot]: who may use this listener; empty lets anyone connect, with
+# recursion following recursion_access.
 # allowed_networks = ["192.168.0.0/16"]
 cert_path = "/etc/daygle-dns/certs/server.crt"
 key_path = "/etc/daygle-dns/certs/server.key"
