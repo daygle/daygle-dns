@@ -247,6 +247,7 @@ export const api = {
   resolver: () => request('GET', '/resolver'),
   resolverLookup: (name, type, fresh) => request('POST', '/resolver/lookup', { name, type, fresh }),
   refreshLocalRoot: () => request('POST', '/local-root/refresh'),
+  trustAnchors: () => request('GET', '/trust-anchors'),
   blocklistSources: () => request('GET', '/policy/blocklist/sources'),
   refreshBlocklistSources: () => request('POST', '/policy/blocklist/sources'),
   replaceBlocklistSources: (sources, renames = {}) =>

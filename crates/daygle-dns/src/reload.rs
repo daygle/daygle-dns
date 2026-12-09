@@ -108,6 +108,60 @@ impl Shared {
     }
 }
 
+/// Build a new recursive resolver from `config` (with its networks
+/// resolved) and swap it in, re-warming it from the current one's cache. A
+/// build that fails is logged and the current resolver stays.
+pub fn rebuild_resolver(shared: &Shared, config: &DaygleConfig) {
+    // Snapshot the current cache before it is replaced so the new
+    // resolver re-warms from it (entries keep their remaining TTLs).
+    let snapshot = crate::cache_snapshot_path(&config.authoritative.database);
+    if let Some(path) = &snapshot {
+        if let Some(old) = shared.resolver.load_full() {
+            if let Err(e) = old.persist_cache(path) {
+                warn!("cannot snapshot the previous cache: {e}");
+            }
+        }
+    }
+    let mut recursive = config.recursive.clone();
+    recursive.client_timeout_ms = config.server.client_timeout_ms;
+    match RecursiveResolver::build(
+        &recursive,
+        shared.metrics.clone(),
+        &config.authoritative.stub_zones,
+        Some(shared.local_root.clone()),
+    ) {
+        Ok(resolver) => {
+            if let Some(path) = &snapshot {
+                resolver.load_cache(path);
+            }
+            shared.resolver.store(Some(Arc::new(resolver)));
+            info!("recursive resolver reloaded");
+        }
+        Err(e) => warn!("recursive resolver reload failed, keeping previous: {e}"),
+    }
+}
+
+/// Rebuild the resolver whenever the RFC 5011 updates change the trusted
+/// root keys, so validation starts from the new ones.
+pub async fn rebuild_on_trust_anchor_change(
+    shared: Arc<Shared>,
+    manager: Arc<daygle_dns_recursive::trust_anchors::TrustAnchorManager>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = manager.changed() => {}
+        }
+        let _write = shared.config_write.lock().await;
+        let config = shared.config.load_full().with_networks_resolved();
+        if config.recursive.enabled {
+            info!("root trust anchors changed; rebuilding the resolver");
+            rebuild_resolver(&shared, &config);
+        }
+    }
+}
+
 /// The currently bound DNS listener addresses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListenerAddrs {
@@ -217,6 +271,11 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
     shared
         .local_root
         .set_settings(new.recursive.local_root_in_effect());
+    // RFC 5011 updates: a change that turns them on or off republishes the
+    // root keys, and the rebuild below (or the anchor watcher) uses them.
+    if let Some(manager) = daygle_dns_recursive::trust_anchors::manager() {
+        manager.apply(&new_r.recursive);
+    }
     // The recursor sizes its per-name-server wait from the Client Timeout
     // when it is built, so a change to it rebuilds it too whenever the
     // recursor runs (recursive mode, or a recursive client policy).
@@ -226,33 +285,7 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
             && old_r.server.client_timeout_ms != new_r.server.client_timeout_ms)
     {
         if new_r.recursive.enabled {
-            // Snapshot the current cache before it is replaced so the new
-            // resolver re-warms from it (entries keep their remaining TTLs).
-            let snapshot = crate::cache_snapshot_path(&new_r.authoritative.database);
-            if let Some(path) = &snapshot {
-                if let Some(old) = shared.resolver.load_full() {
-                    if let Err(e) = old.persist_cache(path) {
-                        warn!("cannot snapshot the previous cache: {e}");
-                    }
-                }
-            }
-            let mut recursive = new_r.recursive.clone();
-            recursive.client_timeout_ms = new_r.server.client_timeout_ms;
-            match RecursiveResolver::build(
-                &recursive,
-                shared.metrics.clone(),
-                &new_r.authoritative.stub_zones,
-                Some(shared.local_root.clone()),
-            ) {
-                Ok(resolver) => {
-                    if let Some(path) = &snapshot {
-                        resolver.load_cache(path);
-                    }
-                    shared.resolver.store(Some(Arc::new(resolver)));
-                    info!("recursive resolver reloaded");
-                }
-                Err(e) => warn!("recursive resolver reload failed, keeping previous: {e}"),
-            }
+            rebuild_resolver(shared, &new_r);
         } else {
             shared.resolver.store(None);
             info!("recursion disabled by reload");

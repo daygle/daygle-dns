@@ -30,7 +30,8 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   upstreams, with **DNSSEC validation**, aggressive NSEC caching (RFC 8198)
   and an optional local root zone (RFC 8806). **Negative trust anchors**
   (RFC 7646) keep a zone with broken signatures resolving, with an end date,
-  while every other name is still validated.
+  while every other name is still validated. The root trust anchors follow
+  the root zone's key rollovers by themselves (**RFC 5011**).
 - **Conditional forwarding** and **stub zones** for chosen domains.
 - **Prefetch** of popular names, **serve-stale** during upstream outages,
   and an optional cache snapshot that survives restarts.

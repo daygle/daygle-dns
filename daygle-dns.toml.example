@@ -133,6 +133,13 @@ dnssec_validate = true
 # negative_trust_anchors = [
 #   { domain = "broken.example", expires = "2026-12-31T00:00:00Z", reason = "expired RRSIGs" },
 # ]
+# Automated updates of the root trust anchors (RFC 5011): the root DNSKEY
+# RRset is checked about once a day; a new root key-signing key is trusted
+# once it has been published for 30 days, and a key the root revokes stops
+# being trusted. The state is kept in root-trust-anchors.json next to the
+# database. Off, the root keys built into this release are used. Requires
+# dnssec_validate. Settable in Settings -> Recursive.
+# trust_anchor_updates = true
 # Aggressive use of the validated cache (RFC 8198): a validated NSEC
 # record proves a whole range of names absent, so NXDOMAIN and NODATA
 # answers for names inside it are synthesized locally, with the SOA and

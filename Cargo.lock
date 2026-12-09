@@ -956,15 +956,19 @@ name = "daygle-dns-recursive"
 version = "1.0.0"
 dependencies = [
  "arc-swap",
+ "chrono",
+ "data-encoding",
  "daygle-dns-core",
  "futures-util",
  "hickory-proto",
  "hickory-resolver",
  "ipnet",
  "parking_lot 0.13.0",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

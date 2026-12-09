@@ -877,9 +877,11 @@ pub fn build(
     }
 
     let dnssec = if settings.dnssec_validate {
-        // The default config carries no trust anchor, which selects the
-        // built-in root key.
-        DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default())
+        // No trust anchor selects Hickory's built-in root keys; RFC 5011
+        // updates (see [`crate::trust_anchors`]) replace them.
+        let mut config = DnssecConfig::default();
+        config.trust_anchor = crate::trust_anchors::root_trust_anchors();
+        DnssecPolicy::ValidateWithStaticKey(config)
     } else {
         DnssecPolicy::SecurityUnaware
     };

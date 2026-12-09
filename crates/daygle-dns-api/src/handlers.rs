@@ -6897,6 +6897,38 @@ pub async fn local_root_refresh(State(state): State<AppState>) -> Response {
     StatusCode::ACCEPTED.into_response()
 }
 
+/// `GET /api/trust-anchors` - the root trust anchors kept current by RFC
+/// 5011 updates: each root key-signing key, its state and hold-down, and
+/// the last refresh of the root DNSKEY RRset.
+pub async fn trust_anchors_status() -> Response {
+    match daygle_dns_recursive::trust_anchors::manager() {
+        Some(manager) => Json(manager.status()).into_response(),
+        None => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "root trust anchor updates are not running",
+        ),
+    }
+}
+
+/// `POST /api/trust-anchors/refresh` - check the root DNSKEY RRset now
+/// instead of at the next scheduled refresh.
+pub async fn trust_anchors_refresh() -> Response {
+    let Some(manager) = daygle_dns_recursive::trust_anchors::manager() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "root trust anchor updates are not running",
+        );
+    };
+    if !manager.status().enabled {
+        return error_response(
+            StatusCode::CONFLICT,
+            "root trust anchor updates are off (they need DNSSEC validation and recursive.trust_anchor_updates)",
+        );
+    }
+    manager.refresh_now();
+    StatusCode::ACCEPTED.into_response()
+}
+
 /// `POST /api/cache/flush` body.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -8805,6 +8837,7 @@ pub struct RecursiveUpdate {
     pub dnssec_validate: Option<bool>,
     pub dnssec_reject_bogus: Option<bool>,
     pub aggressive_nsec: Option<bool>,
+    pub trust_anchor_updates: Option<bool>,
     pub prefetch_enabled: Option<bool>,
     pub prefetch_ttl_fraction_pct: Option<u32>,
     pub prefetch_min_queries: Option<u32>,
@@ -9044,6 +9077,9 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         if let Some(v) = r.aggressive_nsec {
             config.recursive.aggressive_nsec = v;
+        }
+        if let Some(v) = r.trust_anchor_updates {
+            config.recursive.trust_anchor_updates = v;
         }
         if let Some(v) = r.prefetch_enabled {
             config.recursive.prefetch_enabled = v;

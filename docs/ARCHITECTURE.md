@@ -289,6 +289,21 @@ same path for per-source status.
   a forwarding upstream said). Each anchor may carry an `expires` time and
   stops applying by itself once it passes; answers cached under it that the
   validator marked bogus are refused again from then on.
+- **Root trust anchors** are kept current by RFC 5011 updates
+  (`daygle-dns-recursive::trust_anchors`, `recursive.trust_anchor_updates`,
+  on by default). The state starts from Hickory's built-in root KSKs and is
+  saved as `root-trust-anchors.json` next to the database. About once a day
+  (half the DNSKEY TTL, between an hour and 15 days; hourly after a failure)
+  the root DNSKEY RRset is asked of the root servers (`root_hints`, over UDP
+  and TCP when truncated). Only an RRset signed by a trusted key counts: a
+  new KSK in it is AddPend for 30 days and then trusted, a trusted key no
+  longer published is Missing and stays trusted, and a key published with
+  the REVOKE bit that signs the RRset itself is Revoked at once and
+  forgotten 30 days later. The trusted keys are published process-wide;
+  every resolver build (the recursor and the forwarders) validates from
+  them, and a change rebuilds the resolver. Should every key end up
+  revoked, the built-in keys are used and an error is logged. The local
+  root zone's ZONEMD check still uses the built-in keys.
 - **Signing** (authoritative path) is per-zone: `POST /api/zones/:id/sign`
   generates a key with `authoritative.dnssec_algorithm` (ECDSA P-256 by
   default; ECDSA P-384 or Ed25519 also work), stores it as PKCS#8 in SQLite,

@@ -228,6 +228,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/resolver", &[("get", "Resolver stats")]),
     ("/resolver/lookup", &[("post", "Diagnostic lookup")]),
     ("/local-root/refresh", &[("post", "Local root refresh")]),
+    ("/trust-anchors", &[("get", "Root trust anchors")]),
+    (
+        "/trust-anchors/refresh",
+        &[("post", "Refresh root trust anchors")],
+    ),
     (
         "/networks",
         &[("get", "List networks"), ("post", "Save network")],
@@ -369,7 +374,7 @@ fn tag_for(path: &str) -> &'static str {
         "auth" | "users" => "auth",
         "zones" | "zone-aliases" | "record-weights" | "health-checks" => "zones",
         "policy" | "rpz" | "alerts" => "policy",
-        "cache" | "resolver" | "local-root" => "resolver",
+        "cache" | "resolver" | "local-root" | "trust-anchors" => "resolver",
         "split-horizon" | "networks" => "split horizon",
         "ai" => "ai",
         "config" => "settings",
@@ -3367,6 +3372,54 @@ fn resolver_schemas() -> Value {
                 "last_error_at": { "type": ["string", "null"], "description": "RFC 3339." }
             }
         },
+        "TrustAnchorStatus": {
+            "type": "object",
+            "description": "The root trust anchors kept current by RFC 5011 updates.",
+            "required": ["enabled", "keys"],
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Updates run (DNSSEC validation and \
+                        `recursive.trust_anchor_updates` on). Off, the built-in root keys \
+                        are used."
+                },
+                "keys": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["key_tag", "algorithm", "state", "trusted", "since"],
+                        "properties": {
+                            "key_tag": { "type": "integer" },
+                            "algorithm": { "type": "integer" },
+                            "state": {
+                                "type": "string",
+                                "enum": ["add_pend", "valid", "missing", "revoked"]
+                            },
+                            "trusted": { "type": "boolean" },
+                            "since": {
+                                "type": "string",
+                                "description": "When the key entered its state (RFC 3339)."
+                            },
+                            "trusted_from": {
+                                "type": "string",
+                                "description": "A pending key: when it becomes trusted if it \
+                                    stays published (RFC 3339)."
+                            },
+                            "forgotten_at": {
+                                "type": "string",
+                                "description": "A revoked key: when it is forgotten (RFC 3339)."
+                            }
+                        }
+                    }
+                },
+                "last_refresh": {
+                    "type": ["string", "null"],
+                    "description": "The last validated root DNSKEY RRset (RFC 3339)."
+                },
+                "last_error": { "type": ["string", "null"] },
+                "next_refresh": { "type": ["string", "null"], "description": "RFC 3339." }
+            }
+        },
         "FlushNameInput": {
             "type": "object",
             "additionalProperties": false,
@@ -4489,6 +4542,33 @@ fn resolver_operation(path: &str, method: &str) -> Option<Value> {
                 ),
                 "409": json!({
                     "description": "The local root zone is not enabled.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("get", "/trust-anchors") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "The root key-signing keys and their RFC 5011 state.",
+                    schema_ref("TrustAnchorStatus"),
+                ),
+                "503": json!({
+                    "description": "Trust anchor updates are not running in this process.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("post", "/trust-anchors/refresh") => Some(json!({
+            "responses": {
+                "202": empty_response(
+                    "The root DNSKEY RRset is being checked now instead of at the next refresh.",
+                ),
+                "409": json!({
+                    "description": "Trust anchor updates are off.",
+                    "content": { "application/json": { "schema": error } }
+                }),
+                "503": json!({
+                    "description": "Trust anchor updates are not running in this process.",
                     "content": { "application/json": { "schema": error } }
                 })
             }

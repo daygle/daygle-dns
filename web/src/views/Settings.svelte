@@ -46,6 +46,12 @@
   // Local editable copies (bound to the form inputs).
   let server = $state({});
   let recursive = $state({});
+  const ROOT_KEY_STATES = {
+    add_pend: 'new, waiting out the 30-day hold-down',
+    valid: 'trusted',
+    missing: 'trusted, no longer published',
+    revoked: 'revoked',
+  };
   let dot = $state({});
   let doh = $state({});
   let doq = $state({});
@@ -54,6 +60,8 @@
   // Root server addresses, one per line (empty: the built-in IANA roots).
   let rootHintsText = $state('');
   let trustAnchorsText = $state('');
+  // RFC 5011 state of the root keys (GET /trust-anchors), shown read-only.
+  let rootKeys = $state(null);
   // Per-client and per-domain query limits (`[rate_limit]`).
   let rateLimit_ = $state({});
   // Named networks (Clients -> Networks) for the pickers below.
@@ -376,6 +384,7 @@
       rootHintsText = (recursive.root_hints || []).join('\n');
       trustAnchorsText = formatTrustAnchors(recursive.negative_trust_anchors);
       savedBody = JSON.stringify(buildBody());
+      api.trustAnchors().then((s) => (rootKeys = s)).catch(() => (rootKeys = null));
     } catch (e) {
       error = formatApiError(e);
     }
@@ -429,7 +438,7 @@
       trustAnchorsText = formatTrustAnchors(r.negative_trust_anchors);
       recursive = {
         ...recursive,
-        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'case_randomization', 'rebinding_protection',
+        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'trust_anchor_updates', 'case_randomization', 'rebinding_protection',
           'opportunistic_encryption', 'use_system_config', 'timeout_secs', 'max_concurrent_lookups']),
         // An unset mode means: forwarding when upstreams exist, else recursive.
         mode: r.mode || (parseUpstreams(upstreamText).length ? 'forwarding' : 'recursive'),
@@ -505,6 +514,7 @@
         use_system_config: !!recursive.use_system_config,
         dnssec_validate: !!recursive.dnssec_validate,
         dnssec_reject_bogus: !!recursive.dnssec_reject_bogus,
+        trust_anchor_updates: !!recursive.trust_anchor_updates,
         max_concurrent_lookups: Number(recursive.max_concurrent_lookups),
         timeout_secs: Number(recursive.timeout_secs),
         root_hints: parseUpstreams(rootHintsText),
@@ -806,6 +816,7 @@
       <label class="check"><input type="checkbox" bind:checked={recursive.enabled} /> <span>Recursion Enabled</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.dnssec_validate} disabled={!recursive.enabled} /> <span>DNSSEC Validation</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.dnssec_reject_bogus} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Reject Answers That Fail Validation</span></label>
+      <label class="check"><input type="checkbox" bind:checked={recursive.trust_anchor_updates} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Automatic Root Key Updates</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.rebinding_protection} disabled={!recursive.enabled} /> <span>DNS Rebinding Protection</span></label>
     </div>
     {#if recursive.enabled}
@@ -844,6 +855,24 @@
         never marked authenticated. Give each an end date (midnight UTC) so it
         cannot outlive the fault; it stops applying by itself then.
       </p>
+      <p class="muted help">
+        Automatic root key updates (RFC 5011) follow the root zone's key
+        rollovers: a new root key is trusted once it has been published for
+        30 days, and a key the root revokes stops being trusted. Off, the
+        root keys built into this release are used.
+      </p>
+      {#if rootKeys?.enabled && rootKeys.keys?.length}
+        <ul class="muted help root-keys">
+          {#each rootKeys.keys as key (key.key_tag)}
+            <li>
+              Root key {key.key_tag}: {ROOT_KEY_STATES[key.state] || key.state}{#if key.trusted_from}, trusted from {key.trusted_from.slice(0, 10)}{/if}{#if key.forgotten_at}, forgotten on {key.forgotten_at.slice(0, 10)}{/if}
+            </li>
+          {/each}
+        </ul>
+        {#if rootKeys.last_error}
+          <p class="warn" role="status">The last root key check failed: {rootKeys.last_error}</p>
+        {/if}
+      {/if}
     {/if}
     {#if !recursive.enabled}
       <p class="help restart">
@@ -1546,6 +1575,7 @@
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
   .events { display: flex; flex-direction: column; gap: 8px; }
   .warn { margin: 8px 0 0; font-size: 0.85rem; color: var(--warn, var(--danger)); }
+  .root-keys { margin: 8px 0 0; padding-left: 1.2rem; }
   .stacked {
     display: flex;
     flex-direction: column;
