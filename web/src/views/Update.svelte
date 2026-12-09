@@ -483,11 +483,19 @@
           <p style="margin: 0">
             <strong>One-time bootstrap needed:</strong> the installed updater
             (from version {info.version}) predates the in-place updater, so an
-            update started here cannot complete on this host. Run the installer
-            command in the Manual Update Command card below once - it installs
-            the latest build and provisions the update helper - and one-click
-            updates (which then run the same installer for you) work from then
-            on.
+            update started here cannot complete on this host. Run this
+            installer command on the host once - it installs the latest build
+            and provisions the update helper - and one-click updates (which
+            then run the same installer for you) work from then on.
+          </p>
+          <div class="command-block" style="margin-top: 10px">
+            <code>{info.update_command}</code>
+            <button class="secondary" onclick={copyCommand} disabled={copied || busy}>
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <p class="muted small" style="margin: 10px 0 0">
+            <a href={info.install_script} target="_blank" rel="noreferrer">View the installer script</a>
           </p>
         </div>
       {:else if info.updater_outdated && info.latest_release}
@@ -584,28 +592,23 @@
     <div class="card" style="margin-bottom: 14px">
       <h3 style="margin: 0">Current Installation</h3>
       {@render installFooter(false)}
+      <p class="muted small" style="margin: 12px 0 8px">
+        Update Now is not available on this host. To update, run the installer
+        on the host: it builds the latest release and installs it in place,
+        keeping your configuration, zones, certificates and database.
+      </p>
+      <div class="command-block">
+        <code>{info.update_command}</code>
+        <button class="secondary" onclick={copyCommand} disabled={copied || busy}>
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <p class="muted small" style="margin: 10px 0 0">
+        <a href={info.install_script} target="_blank" rel="noreferrer">View the installer script</a>
+      </p>
     </div>
   {/if}
 
-  <div class="card" style="margin-bottom: 14px">
-    <h3 style="margin: 0 0 10px">Manual Update Command</h3>
-    <p class="muted small" style="margin-bottom: 10px">
-      Run this on the host to update all components the same way
-      <code>install.sh</code> does.
-    </p>
-    <div class="command-block">
-      <code>{info.update_command}</code>
-      <button class="secondary" onclick={copyCommand} disabled={copied || busy}>
-        {copied ? 'Copied' : 'Copy'}
-      </button>
-    </div>
-    {#if info.note}
-      <p class="muted small" style="margin-top: 10px">{info.note}</p>
-    {/if}
-    <p class="muted small" style="margin-top: 10px">
-      <a href={info.install_script} target="_blank" rel="noreferrer">View the installer script</a>
-    </p>
-  </div>
 {:else if busy}
   <div class="card">
     <p class="muted">Loading update details...</p>
