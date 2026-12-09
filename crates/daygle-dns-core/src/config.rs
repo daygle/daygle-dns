@@ -547,7 +547,8 @@ pub struct AlertSettings {
     /// automatic renewal failed.
     pub certificate_expiry: bool,
     /// DNSSEC: a key rollover started (the parent DS needs updating) or
-    /// signing failed.
+    /// signing failed; or the root keys (RFC 5011) changed (a new key, a
+    /// revocation) or have not been checked for a week.
     pub dnssec: bool,
     /// A newer Daygle DNS release is available.
     pub update_available: bool,

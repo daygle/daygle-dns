@@ -3417,6 +3417,11 @@ fn resolver_schemas() -> Value {
                     "description": "The last validated root DNSKEY RRset (RFC 3339)."
                 },
                 "last_error": { "type": ["string", "null"] },
+                "failing_since": {
+                    "type": ["string", "null"],
+                    "description": "The first failed refresh since the last successful one \
+                        (RFC 3339); a week of failures raises a `dnssec` alert."
+                },
                 "next_refresh": { "type": ["string", "null"], "description": "RFC 3339." }
             }
         },

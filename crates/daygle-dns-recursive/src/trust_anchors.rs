@@ -53,6 +53,12 @@ const RETRY_AFTER: i64 = 3600;
 const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Root servers asked per refresh before it counts as failed.
 const SERVERS_PER_REFRESH: usize = 4;
+/// How long refreshes may keep failing before an alert: a server that
+/// cannot check the root keys for weeks misses a new key's hold-down and
+/// stops validating anything once the root switches to it.
+pub const STALE_AFTER: i64 = 7 * 86400;
+/// The alert key for refreshes that keep failing.
+const STALE_ALERT: &str = "dnssec:root-trust-anchors-stale";
 
 /// Where a key stands (RFC 5011 section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +136,9 @@ pub struct AnchorState {
     /// Why the last refresh failed, cleared by a successful one.
     #[serde(default)]
     pub last_error: Option<String>,
+    /// The first failed refresh since the last successful one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<i64>,
 }
 
 /// A change a refresh made, for the log.
@@ -152,6 +161,7 @@ impl AnchorState {
                 .collect(),
             last_refresh: None,
             last_error: None,
+            failing_since: None,
         }
     }
 
@@ -258,6 +268,7 @@ impl AnchorState {
                  only their revocations were applied"
                     .to_string(),
             );
+            self.failing_since.get_or_insert(now);
             return Ok(changes);
         }
         let signers: Vec<String> = authenticators
@@ -353,6 +364,7 @@ impl AnchorState {
         self.keys = kept;
         self.last_refresh = Some(now);
         self.last_error = None;
+        self.failing_since = None;
         Ok(changes)
     }
 }
@@ -488,6 +500,8 @@ pub struct TrustAnchorStatus {
     pub keys: Vec<KeyStatus>,
     pub last_refresh: Option<String>,
     pub last_error: Option<String>,
+    /// The first failed refresh since the last successful one (RFC 3339).
+    pub failing_since: Option<String>,
     pub next_refresh: Option<String>,
 }
 
@@ -604,6 +618,7 @@ impl TrustAnchorManager {
                 .collect(),
             last_refresh: state.last_refresh.map(rfc3339),
             last_error: state.last_error,
+            failing_since: state.failing_since.map(rfc3339),
             next_refresh: (enabled && next > 0).then(|| rfc3339(next as i64)),
         }
     }
@@ -619,6 +634,15 @@ impl TrustAnchorManager {
                 // validator cannot start from nothing, so keep the built-in
                 // keys and say so loudly.
                 error!("no root trust anchor is trusted any more; using the built-in root keys");
+                daygle_dns_core::alerts::raise(
+                    daygle_dns_core::alerts::AlertKind::Dnssec,
+                    "dnssec:root-trust-anchors-none",
+                    "No root DNSSEC key is trusted any more",
+                    "Every root key-signing key this server trusted has been revoked and no \
+                     new one has finished its hold-down, so validation fell back to the root \
+                     keys built into this release. Check the root keys under \
+                     GET /api/trust-anchors.",
+                );
                 None
             } else {
                 Some(Arc::new(trusted))
@@ -674,10 +698,18 @@ impl TrustAnchorManager {
             let trusted_changed = state.trusted_set() != before;
             Ok((changes, trusted_changed, refresh_interval(&records, now)))
         });
-        match outcome {
+        let wait = match outcome {
             Ok((changes, trusted_changed, interval)) => {
                 for change in &changes {
                     log_change(change);
+                    if let Some((key, title, message)) = change_alert(change) {
+                        daygle_dns_core::alerts::raise(
+                            daygle_dns_core::alerts::AlertKind::Dnssec,
+                            key,
+                            title,
+                            message,
+                        );
+                    }
                 }
                 if trusted_changed && self.publish() {
                     self.changed.notify_one();
@@ -691,6 +723,7 @@ impl TrustAnchorManager {
                     let mut state = self.state.lock();
                     let first = state.last_error.is_none();
                     state.last_error = Some(e.clone());
+                    state.failing_since.get_or_insert(now);
                     first
                 };
                 if first {
@@ -701,7 +734,19 @@ impl TrustAnchorManager {
                 self.save();
                 RETRY_AFTER
             }
+        };
+        match stale_alert(&self.state.lock(), now) {
+            Some((title, message)) => {
+                daygle_dns_core::alerts::raise(
+                    daygle_dns_core::alerts::AlertKind::Dnssec,
+                    STALE_ALERT,
+                    title,
+                    message,
+                );
+            }
+            None => daygle_dns_core::alerts::resolve(STALE_ALERT),
         }
+        wait
     }
 
     /// Refresh while updates are on, until `shutdown`.
@@ -736,6 +781,66 @@ impl TrustAnchorManager {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+/// The alert for refreshes that have kept failing for [`STALE_AFTER`]:
+/// title and message.
+fn stale_alert(state: &AnchorState, now: i64) -> Option<(String, String)> {
+    let since = state.failing_since?;
+    if now - since < STALE_AFTER {
+        return None;
+    }
+    let days = (now - since) / 86400;
+    let last = state
+        .last_refresh
+        .map(rfc3339)
+        .unwrap_or_else(|| "never".to_string());
+    Some((
+        "The root DNSSEC keys cannot be checked".to_string(),
+        format!(
+            "Checking the root DNSKEY RRset (RFC 5011) has failed for {days} days; the last \
+             successful check was {last}. The last error: {}. A server that cannot check misses \
+             new root keys, and DNSSEC validation fails for every name once the root signs \
+             with one. Make sure this server can reach the root servers over DNS (UDP and TCP \
+             port 53).",
+            state.last_error.as_deref().unwrap_or("unknown"),
+        ),
+    ))
+}
+
+/// The alert for a key change worth an operator's attention: key, title
+/// and message.
+fn change_alert(change: &KeyChange) -> Option<(String, String, String)> {
+    let tag = change.key_tag;
+    let key = |what: &str| format!("dnssec:root-key:{tag}:{what}");
+    match (change.from, change.to) {
+        (None, Some(KeyState::AddPend)) => Some((
+            key("new"),
+            format!("New root DNSSEC key {tag} published"),
+            format!(
+                "The root zone publishes a new key-signing key, {tag}. It is trusted \
+                 automatically once it has been published for 30 days (RFC 5011); nothing \
+                 needs doing unless you did not expect a root key rollover."
+            ),
+        )),
+        (Some(KeyState::AddPend), Some(KeyState::AddPend)) => Some((
+            key("restarted"),
+            format!("Root DNSSEC key {tag}: hold-down restarted"),
+            format!(
+                "Every trusted key that vouched for the pending root key {tag} has been \
+                 revoked, so its 30-day hold-down starts over (RFC 5011 section 2.2)."
+            ),
+        )),
+        (_, Some(KeyState::Revoked)) => Some((
+            key("revoked"),
+            format!("Root DNSSEC key {tag} revoked"),
+            format!(
+                "The root zone revoked its key-signing key {tag}; this server no longer \
+                 trusts it (RFC 5011)."
+            ),
+        )),
+        _ => None,
     }
 }
 
@@ -1195,6 +1300,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state_of(&state, &b), Some(KeyState::Valid));
+    }
+
+    #[test]
+    fn failing_refreshes_alert_after_a_week_and_a_success_clears_them() {
+        let key = Key::new();
+        let mut state = state_trusting(&key);
+        state.last_error = Some("no answer".to_string());
+        state.failing_since = Some(START);
+        assert!(stale_alert(&state, START + 6 * DAY).is_none());
+        let (title, message) = stale_alert(&state, START + STALE_AFTER).unwrap();
+        assert!(title.contains("cannot be checked"), "{title}");
+        assert!(
+            message.contains("7 days") && message.contains("no answer"),
+            "{message}"
+        );
+        let now = START + 8 * DAY;
+        state
+            .observe(&answer(&[(&key, false)], &[(&key, false)], now), now)
+            .unwrap();
+        assert_eq!(state.failing_since, None);
+        assert!(stale_alert(&state, now).is_none());
+    }
+
+    #[test]
+    fn an_rrset_proving_only_revocations_still_counts_as_failing() {
+        let (old, other) = (Key::new(), Key::new());
+        let mut state = state_trusting(&old);
+        state
+            .keys
+            .push(ManagedKey::new(&other.public, KeyState::Missing, START));
+        state
+            .observe(&answer(&[(&old, true)], &[(&old, true)], START), START)
+            .unwrap();
+        assert_eq!(state.failing_since, Some(START));
+    }
+
+    #[test]
+    fn new_revoked_and_restarted_keys_alert_and_routine_changes_do_not() {
+        let change = |from, to| KeyChange {
+            key_tag: 4242,
+            from,
+            to,
+        };
+        let (key, title, _) = change_alert(&change(None, Some(KeyState::AddPend))).unwrap();
+        assert_eq!(key, "dnssec:root-key:4242:new");
+        assert!(title.contains("4242"), "{title}");
+        let (key, _, _) =
+            change_alert(&change(Some(KeyState::Valid), Some(KeyState::Revoked))).unwrap();
+        assert_eq!(key, "dnssec:root-key:4242:revoked");
+        let (key, _, _) =
+            change_alert(&change(Some(KeyState::AddPend), Some(KeyState::AddPend))).unwrap();
+        assert_eq!(key, "dnssec:root-key:4242:restarted");
+        assert!(change_alert(&change(Some(KeyState::AddPend), Some(KeyState::Valid))).is_none());
+        assert!(change_alert(&change(Some(KeyState::Valid), Some(KeyState::Missing))).is_none());
+        assert!(change_alert(&change(Some(KeyState::Revoked), None)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_keeps_failing_raises_the_alert() {
+        let raised = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = raised.clone();
+        daygle_dns_core::alerts::set_sender(Box::new(move |alert| {
+            if alert.key.starts_with("dnssec:root") {
+                seen.lock().push(alert.title.clone());
+            }
+            true
+        }));
+        // A port nothing listens on: the refresh fails at once.
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = closed.local_addr().unwrap();
+        drop(closed);
+        let key = Key::new();
+        let mut state = state_trusting(&key);
+        state.failing_since = Some(unix_now() - STALE_AFTER - DAY);
+        let manager = TrustAnchorManager {
+            path: None,
+            state: parking_lot::Mutex::new(state),
+            settings: parking_lot::Mutex::new(ProbeSettings {
+                enabled: true,
+                servers: vec![server],
+            }),
+            next_refresh: AtomicU64::new(0),
+            wake: tokio::sync::Notify::new(),
+            changed: tokio::sync::Notify::new(),
+            running: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(manager.refresh().await, RETRY_AFTER);
+        assert!(manager.status().failing_since.is_some());
+        let raised = raised.lock().clone();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(raised[0].contains("cannot be checked"), "{raised:?}");
     }
 
     #[test]
