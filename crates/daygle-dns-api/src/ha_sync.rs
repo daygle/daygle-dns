@@ -84,6 +84,7 @@ pub const SYNCED_SECTIONS: &[&str] = &[
     "display",
     "syslog",
     "log_export",
+    "telemetry",
     "dnstap",
     "dns64",
     "ecs",
