@@ -1,4 +1,5 @@
 <script>
+  import { untrack } from 'svelte';
   import { deviceNames, loadDeviceNames } from './devices.svelte.js';
 
   // Pick client networks: tick named networks (Clients -> Networks) and/or
@@ -98,11 +99,20 @@
   const everyoneOn = $derived(
     everyone && EVERYONE.every((e) => value.some((v) => String(v).trim() === e)),
   );
-  let extra = $state(
-    value
-      .filter((v) => !nameOf(v) && !isListener(v) && !isAccount(v) && !(everyoneOn && isEveryone(v)))
-      .join(', '),
-  );
+  // Entries shown in the typed text: not a chip of any kind.
+  const isTyped = (v) => !nameOf(v) && !isListener(v) && !isAccount(v) && !(everyoneOn && isEveryone(v));
+  let extra = $state(value.filter(isTyped).join(', '));
+  // Follow `value` when the parent replaces it (Discard Changes, Reload):
+  // the typed text otherwise kept the discarded addresses, and the next
+  // tick of a chip put them back into `value`. Typing updates `value` from
+  // `extra`, so the two agree then and the text is left as typed.
+  $effect.pre(() => {
+    const fromValue = value.filter(isTyped);
+    const fromText = untrack(() => others(extra).filter(isTyped));
+    if (fromValue.join('\n') !== fromText.join('\n')) {
+      extra = fromValue.join(', ');
+    }
+  });
 
   // The typed entries, less the ones the Everyone chip stands for.
   function typedEntries() {

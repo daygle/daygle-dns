@@ -520,9 +520,10 @@ PUT /api/config
 }
 ```
 
-Editable groups: `server` (listen/ipv6_only/port/udp_enabled/tcp_enabled/proxy_protocol,
+Editable groups: `server` (listen/ipv6_only/port/udp_enabled/tcp_enabled,
 and the stored, console-edited `client_timeout_ms` (1000-10000, applied live),
-`tcp_timeout_ms`, `tcp_max_connections` (1-65536) and `dns_cookies`), `recursive`
+`tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies` and
+`proxy_protocol`), `recursive`
 (enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/aggressive_nsec/cache_size/
 min_cache_ttl/max_cache_ttl/negative_cache_ttl/failure_cache_ttl/
 prefetch_* (including prefetch_window_secs)/serve_stale_secs/max_concurrent_lookups/
@@ -562,7 +563,7 @@ client_window_secs/domain_max_queries/domain_window_secs/exempt_loopback/
 client_ipv6_prefix, applied live). Runtime groups (`recursive`, `dot`, `doh`, `doq`,
 `policy`, `authoritative`, `ai`, `display`, `alerts`, `rrl`, `rate_limit`, `rpz`)
 are stored in the database and survive restarts and config-file edits, as
-are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`; the rest of
+are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`/`proxy_protocol`; the rest of
 `server.*` and `api.*` stay config-file-owned so a broken listener can always
 be fixed by editing the file. Those are applied to the running server when
 sent in a `PUT` but not stored, so they revert at the next restart; the
@@ -779,7 +780,7 @@ shared caches and goes to the upstream every time (which caches per
 network itself), and its answer is never kept for other clients. Clients
 with no subnet sent (private addresses) are cached as usual.
 
-`server.proxy_protocol` (file-only) lists the networks of trusted load
+`server.proxy_protocol` lists the networks of trusted load
 balancers that speak the PROXY protocol (HAProxy v1 or v2) on the TCP, DoT
 and DoH listeners. A connection from one of them must start with a PROXY
 header (5 s to send it, else it is closed); the client it names is used
@@ -787,6 +788,14 @@ everywhere a client address matters (recursion access, policies, rate
 limits, transfer and update ACLs, logs). A v2 `LOCAL` header (a health
 check) or `UNKNOWN` v1 header keeps the proxy's own address. Connections
 from other addresses are served directly. UDP and DoQ are not affected.
+Entries are addresses, CIDRs or network names from Clients → Networks; list
+only the load balancer's own address (usually a single /32), since every
+TCP/DoT/DoH client in a listed range must send a header. It is on the
+console's Settings page (Plain DNS); once saved there or through `PUT
+/api/config` it is stored in the database and the stored value wins over the
+file, like `tcp_timeout_ms`. An empty list saved there turns it off. Changing
+it rebinds the DNS listeners. `server.proxy_protocol_max_connections` stays
+file-only.
 
 `server.ipv6_only` (`false` by default; the console shows it but leaves it to the file) makes a `::` listen
 address, in `[server]` or in `[api]`, `[dot]`, `[doh]` or `[doq]`, accept
