@@ -149,6 +149,7 @@ const ROOT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const TLD: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 const AGENT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
 const BROKEN: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
+const ALIAS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 6);
 
 /// The report queries the agent's servers received.
 static REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -204,6 +205,19 @@ fn tld_server(qname: &str, _: RecordType) -> Reply {
             vec![a("ns.agent.test.", AGENT)],
         );
     }
+    // The alias zone's agent is logged by the same server.
+    if is_under(qname, "alias-agent.test.") {
+        return Reply::Referral(
+            vec![ns("alias-agent.test.", "ns.agent.test.")],
+            vec![a("ns.agent.test.", AGENT)],
+        );
+    }
+    if is_under(qname, "alias.test.") {
+        return Reply::Referral(
+            vec![ns("alias.test.", "ns.alias.test.")],
+            vec![a("ns.alias.test.", ALIAS)],
+        );
+    }
     if is_under(qname, "broken.test.") {
         return Reply::Referral(
             vec![ns("broken.test.", "ns.broken.test.")],
@@ -223,6 +237,21 @@ fn agent_server(qname: &str, qtype: RecordType) -> Reply {
         )]);
     }
     Reply::NxDomain("agent.test.")
+}
+
+/// `www.alias.test` is an alias of `cdn.broken.test`, in the zone that
+/// stops answering. This zone names an agent of its own, which must not
+/// hear about the target's failure.
+fn alias_server(qname: &str, _: RecordType) -> Reply {
+    match qname {
+        "www.alias.test." => Reply::Answer(vec![Record::from_rdata(
+            name(qname),
+            300,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(name("cdn.broken.test."))),
+        )]),
+        "ns.alias.test." => Reply::Answer(vec![a(qname, ALIAS)]),
+        _ => Reply::NxDomain("alias.test."),
+    }
 }
 
 /// Answers (naming the agent) everything but AAAA queries for hosts,
@@ -306,10 +335,11 @@ async fn spawn_hierarchy() -> u16 {
     loop {
         let root = tokio::net::UdpSocket::bind((ROOT, 0)).await.unwrap();
         let port = root.local_addr().unwrap().port();
-        let (Ok(tld), Ok(agent), Ok(broken)) = (
+        let (Ok(tld), Ok(agent), Ok(broken), Ok(alias)) = (
             tokio::net::UdpSocket::bind((TLD, port)).await,
             tokio::net::UdpSocket::bind((AGENT, port)).await,
             tokio::net::UdpSocket::bind((BROKEN, port)).await,
+            tokio::net::UdpSocket::bind((ALIAS, port)).await,
         ) else {
             continue;
         };
@@ -317,6 +347,7 @@ async fn spawn_hierarchy() -> u16 {
         spawn_fake(tld, tld_server, None);
         spawn_fake(agent, agent_server, None);
         spawn_fake(broken, broken_server, Some("agent.test."));
+        spawn_fake(alias, alias_server, Some("alias-agent.test."));
         return port;
     }
 }
@@ -371,6 +402,30 @@ async fn a_failed_lookup_is_reported_to_the_zones_agent() {
     assert!(
         wait_for_report("_er.28.www.broken.test.22._er.agent.test.").await,
         "no report; the agent saw {:?}",
+        REPORTS.lock().unwrap()
+    );
+
+    // An alias into the failing zone: the report is about the target, to
+    // the target zone's agent; the alias zone, which answered, hears
+    // nothing.
+    let reply = udp_query(udp, "www.alias.test.", RecordType::A).await;
+    assert!(
+        reply
+            .answers
+            .iter()
+            .any(|r| r.data.to_string() == "198.51.100.9"),
+        "no address through the alias: {reply:?}"
+    );
+    let reply = udp_query(udp, "www.alias.test.", RecordType::AAAA).await;
+    assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    assert!(
+        wait_for_report("_er.28.cdn.broken.test.22._er.agent.test.").await,
+        "no report on the target; the agent saw {:?}",
+        REPORTS.lock().unwrap()
+    );
+    assert!(
+        !REPORTS.lock().unwrap().iter().any(|r| r.contains("alias")),
+        "the alias was reported: {:?}",
         REPORTS.lock().unwrap()
     );
     shutdown(server).await;

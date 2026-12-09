@@ -1634,7 +1634,10 @@ Two settings, one per role:
   last 24 hours (never a parent zone's agent, and not from DS answers,
   which the parent serves), the report query is sent in the background, once an
   hour at most for each name, type and EDE code (`6` DNSSEC bogus, `22` no
-  reachable authority). Names holding an `_er` label are never reported.
+  reachable authority). A client name that is an alias is reported where
+  its CNAME chain failed: the last target the lookup asked for, to that
+  target's agent (the alias zone, which answered, is not told). Names
+  holding an `_er` label are never reported.
   Off by default because a report tells the zone's operator which names
   this server's clients looked up. Agents are learned in recursive mode
   only (a forwarder's upstream does not pass the option on).

@@ -295,7 +295,10 @@ same path for per-source status.
   keyed by the name asked (24 hours, at most 10,000 names; DS answers,
   served by the parent, are skipped). A client lookup that fails with
   SERVFAIL is reported only to the agent advertised for that exact name, so
-  a parent zone's agent never hears about its children, and `RecursiveResolver::report_error` resolves the TXT
+  a parent zone's agent never hears about its children. For an alias, the
+  CNAME links of authoritative answers and the queries the failed lookup
+  sent (a task-local scoped in `recursor::lookup_anchored`) give the last
+  target it asked for, and that name is the one reported. Then `RecursiveResolver::report_error` resolves the TXT
   report query in the background, one per name, type and EDE code an hour.
   On the authoritative side `authoritative.error_reporting_agent` is added
   to the OPT record of authoritative answers by the `CookieResponder`.

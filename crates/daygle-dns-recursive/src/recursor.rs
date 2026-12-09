@@ -558,6 +558,9 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
         let timeout = self.timeout;
         let sent = Instant::now();
         let traced_query = query.clone();
+        if let (true, Some(query)) = (reporting, query.as_ref()) {
+            crate::error_reporting::note_asked(query);
+        }
         let slot = begin_trace(server, traced_query.as_ref(), timeout);
         let replies = self
             .conn
@@ -996,10 +999,19 @@ pub async fn lookup_anchored(
 ) -> Result<Lookup> {
     // A silent name server is asked once per lookup, not once per question
     // it is asked (see [`SILENT_SERVERS`]).
+    // The queries it sends are remembered for an error report (RFC 9567)
+    // on the name where a CNAME chain failed.
+    let reported = crate::error_reporting::enabled().then(|| name.clone());
     SILENT_SERVERS
         .scope(
             Default::default(),
-            lookup_asking_once(slot, name, record_type, anchored),
+            crate::error_reporting::scope_lookup(async move {
+                let result = lookup_asking_once(slot, name, record_type, anchored).await;
+                if let (Err(_), Some(name)) = (&result, &reported) {
+                    crate::error_reporting::note_failure(name, record_type);
+                }
+                result
+            }),
         )
         .await
 }
