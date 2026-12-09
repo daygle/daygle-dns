@@ -3791,6 +3791,21 @@ pub struct ZoneTraffic {
     pub nxdomain: u64,
 }
 
+/// Encrypted queries grouped by the account name recorded at query time.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct DnsAccountTraffic {
+    pub with_account: u64,
+    pub without_account: u64,
+    pub top_accounts: Vec<DnsAccountActivity>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DnsAccountActivity {
+    pub account: String,
+    pub queries: u64,
+    pub blocked: u64,
+}
+
 /// A summary of the query log since a moment (for one client, or all).
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct QueryLogReport {
@@ -3828,6 +3843,8 @@ pub struct QueryLogReport {
     /// Queries by transport (`udp`, `tcp`, `tls`, `https`, `quic`, `h3`),
     /// most first.
     pub protocols: Vec<NameCount>,
+    /// Encrypted DNS queries by logged account name.
+    pub dns_accounts: DnsAccountTraffic,
     /// Response times of resolved queries (cache hits included).
     pub latency: LatencySummary,
     /// Resolved queries by response time: `under_10`, `10_50`, `50_200`,
@@ -3989,65 +4006,94 @@ impl ZoneStore {
         let qtypes = breakdown("qtype", "")?;
         let protocols = breakdown("protocol", "")?;
 
-        // Response times: only resolved queries; the server's own answers
-        // (zones, blocks) take no time worth reporting.
-        let resolved = format!("{filter} AND outcome = 'recursive'");
-        let (lat_n, lat_avg, lat_max): (i64, f64, i64) = conn.query_row(
-            &format!(
-                "SELECT COUNT(*), COALESCE(AVG(elapsed_ms), 0), COALESCE(MAX(elapsed_ms), 0)
-                 FROM query_logs WHERE {resolved}"
-            ),
-            params![since, client],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        // The value `fraction` of the way up the sorted response times.
-        let percentile = |fraction: f64| -> Result<u64> {
-            if lat_n == 0 {
-                return Ok(0);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(account, ''), COUNT(*), COALESCE(SUM(outcome = 'blocked'), 0)
+             FROM query_logs WHERE {filter} AND protocol IN ('tls', 'https', 'quic', 'h3')
+             GROUP BY 1 ORDER BY 2 DESC, 1"
+        ))?;
+        let mut dns_accounts = DnsAccountTraffic::default();
+        for row in stmt.query_map(params![since, client], |r| {
+            Ok(DnsAccountActivity {
+                account: r.get(0)?,
+                queries: r.get::<_, i64>(1)? as u64,
+                blocked: r.get::<_, i64>(2)? as u64,
+            })
+        })? {
+            let row = row?;
+            if row.account.is_empty() {
+                dns_accounts.without_account = row.queries;
+            } else {
+                dns_accounts.with_account += row.queries;
+                if dns_accounts.top_accounts.len() < top as usize {
+                    dns_accounts.top_accounts.push(row);
+                }
             }
-            let offset = ((lat_n as f64 * fraction) as i64).min(lat_n - 1);
-            let ms: i64 = conn.query_row(
-                &format!(
-                    "SELECT elapsed_ms FROM query_logs WHERE {resolved}
-                     ORDER BY elapsed_ms LIMIT 1 OFFSET ?3"
-                ),
-                params![since, client, offset],
-                |r| r.get(0),
-            )?;
-            Ok(ms.max(0) as u64)
+        }
+
+        // One histogram supplies the latency summary and buckets. In
+        // particular, we needn't sort individual queries once per percentile.
+        let resolved = format!("{filter} AND outcome = 'recursive'");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT MAX(0, elapsed_ms), COUNT(*) FROM query_logs WHERE {resolved}
+             GROUP BY 1 ORDER BY 1"
+        ))?;
+        let histogram = stmt
+            .query_map(params![since, client], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let queries_in_histogram: u64 = histogram.iter().map(|(_, count)| count).sum();
+        let mut seen = 0;
+        let mut durations = histogram.iter().peekable();
+        let mut at_rank = |rank| {
+            while let Some(&&(ms, count)) = durations.peek() {
+                if seen + count >= rank {
+                    return ms;
+                }
+                seen += count;
+                durations.next();
+            }
+            0
         };
+        // Standard median; rounded to the nearest whole millisecond.
+        let low = at_rank(queries_in_histogram.div_ceil(2));
+        let high = at_rank(queries_in_histogram / 2 + 1);
         let latency = LatencySummary {
-            queries: lat_n as u64,
-            average_ms: lat_avg.round().max(0.0) as u64,
-            median_ms: percentile(0.5)?,
-            p95_ms: percentile(0.95)?,
-            max_ms: lat_max.max(0) as u64,
+            queries: queries_in_histogram,
+            average_ms: if queries_in_histogram == 0 {
+                0
+            } else {
+                let total: u128 = histogram
+                    .iter()
+                    .map(|&(ms, count)| u128::from(ms) * u128::from(count))
+                    .sum();
+                ((total + u128::from(queries_in_histogram / 2)) / u128::from(queries_in_histogram))
+                    as u64
+            },
+            median_ms: low.midpoint(high) + ((low ^ high) & 1),
+            // 95th percentile by nearest rank; n - floor(n / 20) = ceil(.95n).
+            p95_ms: at_rank(queries_in_histogram - queries_in_histogram / 20),
+            max_ms: histogram.last().map_or(0, |&(ms, _)| ms),
         };
-        let (b10, b50, b200, b1000, over): (i64, i64, i64, i64, i64) = conn.query_row(
-            &format!(
-                "SELECT COALESCE(SUM(elapsed_ms < 10), 0),
-                        COALESCE(SUM(elapsed_ms >= 10 AND elapsed_ms < 50), 0),
-                        COALESCE(SUM(elapsed_ms >= 50 AND elapsed_ms < 200), 0),
-                        COALESCE(SUM(elapsed_ms >= 200 AND elapsed_ms < 1000), 0),
-                        COALESCE(SUM(elapsed_ms >= 1000), 0)
-                 FROM query_logs WHERE {resolved}"
-            ),
-            params![since, client],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        let latency_buckets = [
-            ("under_10", b10),
-            ("10_50", b50),
-            ("50_200", b200),
-            ("200_1000", b1000),
-            ("over_1000", over),
-        ]
-        .into_iter()
-        .map(|(name, count)| NameCount {
-            name: name.to_string(),
-            count: count as u64,
-        })
-        .collect();
+        let mut counts = [0; 5];
+        for (ms, count) in histogram {
+            let i = match ms {
+                0..10 => 0,
+                10..50 => 1,
+                50..200 => 2,
+                200..1000 => 3,
+                _ => 4,
+            };
+            counts[i] += count;
+        }
+        let latency_buckets = ["under_10", "10_50", "50_200", "200_1000", "over_1000"]
+            .into_iter()
+            .zip(counts)
+            .map(|(name, count)| NameCount {
+                name: name.to_string(),
+                count,
+            })
+            .collect();
         let mut stmt = conn.prepare(&format!(
             "SELECT qname, COUNT(*), AVG(elapsed_ms), MAX(elapsed_ms) FROM query_logs
              WHERE {resolved} GROUP BY qname HAVING COUNT(*) >= 3
@@ -4066,28 +4112,38 @@ impl ZoneStore {
 
         // Names first asked in the period: their earliest row in the whole
         // log (for this client, when there is one) falls inside it.
-        let first_seen = "SELECT qname, MIN(ts) AS first, COUNT(*) AS n,
-                                 COALESCE(SUM(outcome = 'blocked'), 0) AS b
-                          FROM query_logs WHERE ?2 IS NULL OR client = ?2
-                          GROUP BY qname HAVING MIN(ts) >= ?1";
-        let new_names_total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM ({first_seen})"),
-            params![since, client],
-            |r| r.get(0),
-        )?;
+        let history_filter = if client.is_some() {
+            "client = ?2"
+        } else {
+            "?2 IS NULL"
+        };
         let mut stmt = conn.prepare(&format!(
-            "SELECT qname, first, n, b FROM ({first_seen}) ORDER BY first DESC, qname LIMIT ?3"
+            "SELECT qname, MIN(ts) AS first, COUNT(*),
+                    COALESCE(SUM(outcome = 'blocked'), 0), COUNT(*) OVER ()
+             FROM query_logs WHERE {history_filter}
+             GROUP BY qname HAVING MIN(ts) >= ?1
+             ORDER BY first DESC, qname LIMIT ?3"
         ))?;
-        let new_names = stmt
-            .query_map(params![since, client, top], |r| {
-                Ok(NewName {
+        let mut new_names_total = 0;
+        let mut new_names = Vec::new();
+        // Even with top=0 a single result carries the untruncated count.
+        for row in stmt.query_map(params![since, client, top.max(1)], |r| {
+            Ok((
+                NewName {
                     name: r.get(0)?,
                     first_seen: r.get(1)?,
                     queries: r.get::<_, i64>(2)? as u64,
                     blocked: r.get::<_, i64>(3)? as u64,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+                },
+                r.get::<_, i64>(4)? as u64,
+            ))
+        })? {
+            let (row, total) = row?;
+            new_names_total = total;
+            if top > 0 {
+                new_names.push(row);
+            }
+        }
 
         // Hosted zones: each answered name goes to the longest zone or alias
         // it is in. (Suffix compare, not LIKE: `_` is a LIKE wildcard.)
@@ -4186,10 +4242,11 @@ impl ZoneStore {
             failing,
             qtypes,
             protocols,
+            dns_accounts,
             latency,
             latency_buckets,
             slowest,
-            new_names_total: new_names_total as u64,
+            new_names_total,
             new_names,
             zones,
         })
@@ -5725,7 +5782,7 @@ mod tests {
             LatencySummary {
                 queries: 4,
                 average_ms: 451,
-                median_ms: 600,
+                median_ms: 500,
                 p95_ms: 800,
                 max_ms: 800,
             }
@@ -5759,6 +5816,68 @@ mod tests {
             .map(|z| (z.zone.as_str(), z.queries))
             .collect();
         assert_eq!(zones, [("home.example", 2), ("lab.home.example", 1)]);
+    }
+
+    #[test]
+    fn query_log_report_counts_logged_encrypted_accounts_and_exact_latency_ranks() {
+        let s = store();
+        let since = "2026-10-20T00:00:00+00:00";
+        let rows: Vec<_> = (1..=20)
+            .map(|i| {
+                let (protocol, account) = match i {
+                    1..=4 => ("tls", Some("Phone")),
+                    5 => ("quic", Some("Tablet")),
+                    6 => ("h3", None),
+                    7 => ("https", Some("")),
+                    8 => ("unknown", Some("Phone")),
+                    9 => ("udp", Some("Phone")),
+                    _ => ("udp", None),
+                };
+                QueryLogRow {
+                    id: 0,
+                    ts: since.to_string(),
+                    client: if i <= 4 { "10.0.0.1" } else { "10.0.0.2" }.to_string(),
+                    qname: "example.test".to_string(),
+                    qtype: "A".to_string(),
+                    protocol: protocol.to_string(),
+                    outcome: "recursive".to_string(),
+                    rcode: None,
+                    elapsed_ms: i,
+                    block: None,
+                    account: account.map(str::to_string),
+                }
+            })
+            .collect();
+        s.insert_query_logs(&rows).unwrap();
+        s.insert_query_log(&QueryLogRow {
+            outcome: "blocked".to_string(),
+            ..rows[0].clone()
+        })
+        .unwrap();
+        let report = s.query_log_report(since, None, 1).unwrap();
+        assert_eq!(report.latency.median_ms, 11);
+        assert_eq!(report.latency.p95_ms, 19);
+        assert_eq!(report.latency.max_ms, 20);
+        assert_eq!(report.dns_accounts.with_account, 6);
+        assert_eq!(report.dns_accounts.without_account, 2);
+        assert_eq!(
+            report.dns_accounts.top_accounts,
+            [DnsAccountActivity {
+                account: "Phone".to_string(),
+                queries: 5,
+                blocked: 1,
+            }]
+        );
+        let one = s.query_log_report(since, Some("10.0.0.2"), 0).unwrap();
+        assert_eq!(one.dns_accounts.with_account, 1);
+        assert_eq!(one.dns_accounts.without_account, 2);
+        assert!(one.dns_accounts.top_accounts.is_empty());
+        assert_eq!(one.new_names_total, 1);
+        assert!(one.new_names.is_empty());
+        let empty = s.query_log_report(since, Some("10.0.0.3"), 10).unwrap();
+        assert_eq!(empty.dns_accounts, DnsAccountTraffic::default());
+        assert_eq!(empty.latency, LatencySummary::default());
+        assert_eq!(empty.new_names_total, 0);
     }
 
     #[test]
