@@ -448,32 +448,49 @@ pub async fn post(
     }
 }
 
-/// Send every buffered span; on failure, why a batch failed (its
-/// spans, and those still buffered, are dropped).
+/// Send the spans buffered when the pass starts (those that arrive
+/// meanwhile wait for the next pass, so a busy server cannot keep the
+/// exporter here). `None` when there were none; on failure, why a batch
+/// failed (its spans, and those still buffered, are dropped).
 async fn flush_spans(
     exporter: &OtelExporter,
     client: &reqwest::Client,
     settings: &TelemetrySettings,
-) -> Result<(), String> {
-    loop {
-        let spans = telemetry::drain(BATCH);
+) -> Option<Result<(), String>> {
+    let mut left = telemetry::buffered();
+    if left == 0 {
+        return None;
+    }
+    while left > 0 {
+        let spans = telemetry::drain(BATCH.min(left));
         if spans.is_empty() {
-            return Ok(());
+            break;
         }
+        left -= spans.len();
         let count = spans.len() as u64;
         let body = traces_body(settings, &exporter.host, &spans);
-        match post(client, settings, "v1/traces", &body).await {
-            Ok(()) => {
-                exporter.spans_sent.fetch_add(count, Ordering::Relaxed);
-            }
-            Err(e) => {
-                let rest = telemetry::drain(usize::MAX).len() as u64;
-                exporter
-                    .spans_dropped
-                    .fetch_add(count + rest, Ordering::Relaxed);
-                return Err(e);
-            }
+        if let Err(e) = post(client, settings, "v1/traces", &body).await {
+            let rest = telemetry::drain(usize::MAX).len() as u64;
+            exporter
+                .spans_dropped
+                .fetch_add(count + rest, Ordering::Relaxed);
+            return Some(Err(e));
         }
+        exporter.spans_sent.fetch_add(count, Ordering::Relaxed);
+    }
+    Some(Ok(()))
+}
+
+/// The outcome of a pass's requests: the first failure, else success;
+/// `None` when nothing was sent.
+fn combine(
+    first: Option<Result<(), String>>,
+    second: Option<Result<(), String>>,
+) -> Option<Result<(), String>> {
+    match (first, second) {
+        (Some(Err(e)), _) | (_, Some(Err(e))) => Some(Err(e)),
+        (None, None) => None,
+        _ => Some(Ok(())),
     }
 }
 
@@ -530,10 +547,12 @@ async fn run(exporter: Arc<OtelExporter>, logs: Arc<LogStore>, shutdown: Cancell
             if sent.is_ok() {
                 exporter.metric_exports.fetch_add(1, Ordering::Relaxed);
             }
-            result = result.and(sent);
+            result = combine(result, Some(sent));
         }
+        // A pass that sent nothing says nothing about the collector.
         match result {
-            Ok(()) => {
+            None => {}
+            Some(Ok(())) => {
                 if failing {
                     logs.info(
                         "telemetry",
@@ -543,7 +562,7 @@ async fn run(exporter: Arc<OtelExporter>, logs: Arc<LogStore>, shutdown: Cancell
                 failing = false;
                 exporter.set_error(None);
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 if !failing {
                     logs.warn(
                         "telemetry",
@@ -675,5 +694,102 @@ daygle_dns_uptime_seconds 12.5
             .get("startTimeUnixNano")
             .is_none());
         assert_eq!(metrics.len(), 4, "no stray families");
+    }
+
+    #[test]
+    fn a_pass_that_sent_nothing_has_no_outcome() {
+        let failed = || Some(Err("down".to_string()));
+        assert_eq!(combine(None, None), None);
+        assert_eq!(combine(Some(Ok(())), None), Some(Ok(())));
+        assert_eq!(combine(None, Some(Ok(()))), Some(Ok(())));
+        assert_eq!(combine(failed(), Some(Ok(()))), failed());
+        assert_eq!(combine(Some(Ok(())), failed()), failed());
+    }
+
+    #[tokio::test]
+    async fn a_flush_sends_only_what_was_buffered_when_it_began() {
+        // A collector that takes every request (and, while it does, more
+        // spans arrive, as on a busy server).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1 << 20];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        // More spans while the request is handled.
+                        for _ in 0..BATCH {
+                            telemetry::record(span());
+                        }
+                        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        telemetry::set_sample_ratio(1.0);
+        telemetry::drain(usize::MAX);
+        for _ in 0..BATCH * 2 {
+            telemetry::record(span());
+        }
+        let exporter = OtelExporter {
+            config: Arc::new(ArcSwap::from_pointee(DaygleConfig::default())),
+            metrics: Arc::new(String::new),
+            host: String::new(),
+            started: SystemTime::now(),
+            spans_sent: AtomicU64::new(0),
+            spans_dropped: AtomicU64::new(0),
+            metric_exports: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        };
+        let settings = TelemetrySettings {
+            endpoint: format!("http://{addr}"),
+            ..settings()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            flush_spans(&exporter, &client().unwrap(), &settings),
+        )
+        .await
+        .expect("the flush kept going");
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(
+            exporter.spans_sent.load(Ordering::Relaxed),
+            (BATCH * 2) as u64
+        );
+        // What arrived meanwhile waits for the next pass.
+        assert_eq!(telemetry::buffered(), BATCH * 2);
+        telemetry::drain(usize::MAX);
+        assert_eq!(
+            flush_spans(&exporter, &client().unwrap(), &settings).await,
+            None
+        );
+        telemetry::set_sample_ratio(0.0);
+    }
+
+    fn span() -> Span {
+        Span {
+            context: TraceContext {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+            },
+            parent: None,
+            name: "DNS A".into(),
+            kind: SpanKind::Server,
+            start: UNIX_EPOCH,
+            end: UNIX_EPOCH,
+            attributes: Vec::new(),
+            error: None,
+        }
     }
 }

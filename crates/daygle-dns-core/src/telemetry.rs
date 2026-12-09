@@ -176,6 +176,11 @@ pub fn record(span: Span) {
     buffer.push_back(span);
 }
 
+/// How many spans are buffered.
+pub fn buffered() -> usize {
+    BUFFER.lock().len()
+}
+
 /// Take up to `max` buffered spans, oldest first.
 pub fn drain(max: usize) -> Vec<Span> {
     let mut buffer = BUFFER.lock();
