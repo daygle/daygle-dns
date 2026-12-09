@@ -44,7 +44,7 @@
     },
     {
       id: 'device-blocks',
-      label: 'Blocks by Device',
+      label: 'Device Blocking',
       tagline: 'Pick a device to see what blocked its queries: blocklists, custom blocks, the AI scanner, and every other rule.',
     },
     {
@@ -91,10 +91,10 @@
   let deviceReport = $state(null);
   // The details card, for scrolling into view when Details is clicked.
   let detailsCard = $state(null);
-  // Bumped per request, like the Blocks by Device tab: clicking Details on
+  // Bumped per request, like the Device Blocking tab: clicking Details on
   // another device must not let the first answer land last.
   let deviceRequest = 0;
-  // The device picked on the Blocks by Device tab, its own report, and the
+  // The device picked on the Device Blocking tab, its own report, and the
   // devices it can pick from (busiest first).
   let blocksDevice = $state(null);
   let blocksReport = $state(null);
@@ -187,7 +187,7 @@
     }
   }
 
-  // The devices the Blocks by Device tab can pick from: every device seen in
+  // The devices the Device Blocking tab can pick from: every device seen in
   // the period, or the report's busiest clients while that list is loading.
   const blockDeviceOptions = $derived.by(() => {
     if (blocksDevices.length) {
@@ -287,7 +287,7 @@
     load();
   });
 
-  // The Blocks by Device tab lists every device seen in the period (the
+  // The Device Blocking tab lists every device seen in the period (the
   // report's own client list is cut to the busiest few).
   $effect(() => {
     if (tab !== 'device-blocks') return;
@@ -461,7 +461,7 @@
   {:else if tab === 'device-blocks'}
     <div class="card" style="margin-bottom: 14px">
       <div class="spread" style="margin-bottom: 10px; gap: 10px; flex-wrap: wrap">
-        <h3 style="margin: 0">Blocks by Device</h3>
+        <h3 style="margin: 0">Device Blocking</h3>
         <select
           bind:value={blocksDevice}
           onchange={(e) => loadBlocks(e.currentTarget.value)}
