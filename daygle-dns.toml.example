@@ -285,6 +285,24 @@ allow_dynamic_updates = false
 # Entries may name a [[networks]] network as well as an address.
 update_networks = []
 
+# GSS-TSIG (RFC 3645): updates signed with Kerberos, as Windows and Samba
+# domain members and `nsupdate -g` send. Point gss_tsig_keytab at a keytab
+# holding this server's DNS/<host>@REALM key (the host the zone's SOA names
+# as primary), and list who may update which zone as "zone=principal" ("*"
+# matches any run of characters). A principal listed that way may change any
+# record in the zone; with "self:" before it, only the records at its own
+# name (NAME$@REALM, a Windows machine account, owns name.<zone>;
+# host/<fqdn>@REALM owns <fqdn>), e.g.
+# ["example.com=self:*$@EXAMPLE.COM", "example.com=admin@EXAMPLE.COM"]. Such
+# a zone then takes only signed updates. Needs the system GSS-API library
+# (MIT Kerberos or Heimdal, e.g. the libgssapi-krb5-2 package); Linux and
+# the BSDs only.
+gss_tsig_keytab = ""
+# Accept with this principal's key only, e.g. "DNS/ns1.example.com@EXAMPLE.COM".
+# Empty accepts any key in the keytab.
+gss_tsig_principal = ""
+gss_tsig_update_zones = []
+
 # Secondary zones: replicated from a master via AXFR/IXFR. The zone's
 # records and SOA are re-pulled from the first reachable master on
 # refresh_secs. Master entries accept IP, IP:port, or [IPv6]:port for plain

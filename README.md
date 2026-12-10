@@ -16,7 +16,9 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   per-network ACLs, secondary zones pulled from masters, optionally over TLS
   (XoT, RFC 9103), **NOTIFY** (RFC 1996) and **catalog zones** (RFC 9432).
 - **Dynamic updates** (RFC 2136), written through to SQLite, and **TSIG**
-  (RFC 8945, HMAC-SHA256/384/512) for transfers and updates.
+  (RFC 8945, HMAC-SHA256/384/512) for transfers and updates, plus
+  Kerberos-signed updates (GSS-TSIG, RFC 3645) from Windows and Samba
+  domain members and `nsupdate -g`.
 - **Health-checked failover** (TCP, HTTP or HTTPS checks) and **weighted
   load balancing** for A/AAAA records.
 - **ALIAS (ANAME)** records at a zone apex, **AUTOPTR** records that answer
@@ -345,6 +347,28 @@ tsig_transfer_zones = ["internal.example.com=transfer-key"]
 When a TSIG key is bound to a zone, unsigned transfer/update requests are
 refused and all responses are signed. TSIG also covers secondaries pulling
 from masters - see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
+
+Dynamic updates can also be signed with **Kerberos** (GSS-TSIG, RFC 3645),
+as Windows and Samba domain members and `nsupdate -g` do. Give the server a
+keytab with its `DNS/<host>` key and say which principals may update which
+zone:
+
+```toml
+[authoritative]
+allow_dynamic_updates = true
+gss_tsig_keytab = "/etc/daygle-dns/dns.keytab"
+gss_tsig_update_zones = [
+  # Each domain member may update its own name (ws01.corp.example.com)...
+  "corp.example.com=self:*$@CORP.EXAMPLE.COM",
+  # ...and an administrator any record.
+  "corp.example.com=admin@CORP.EXAMPLE.COM",
+]
+```
+
+The zone's SOA should name the host the key is for: clients ask for a
+ticket to `DNS/<SOA primary>`, and the server warns at startup when
+`gss_tsig_principal` names another host. GSS-TSIG uses the system's GSS-API
+library (MIT Kerberos or Heimdal), loaded only when configured.
 
 ### Live reload
 

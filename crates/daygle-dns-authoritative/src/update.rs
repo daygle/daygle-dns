@@ -123,9 +123,12 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
     // When the zone requires a signed update, verify the request signature
     // before any zone state is read or modified.
     let required_key = catalog.tsig_update_key(&zone_name);
+    let gss_principals = crate::gss_tsig::update_patterns(&settings, &zone_name);
+    // What a GSS-TSIG client may change, once verified.
+    let mut gss_grant: Option<(String, crate::gss_tsig::Grant)> = None;
     // Neither a client allow-list nor a TSIG key: nothing would stop a
     // spoofed UDP update from anyone, so such a zone takes no updates.
-    if settings.update_networks.is_empty() && required_key.is_none() {
+    if settings.update_networks.is_empty() && required_key.is_none() && gss_principals.is_empty() {
         debug!(
             zone = %zone_name,
             client = %client,
@@ -140,7 +143,58 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
         )
         .await;
     }
-    if let Some(required) = required_key {
+    if crate::gss_tsig::is_gss_signed(update.as_slice()) {
+        // GSS-TSIG (RFC 3645): signed with a context the client made with
+        // its Kerberos credentials; its principal must be allowed here.
+        if gss_principals.is_empty() {
+            debug!(zone = %zone_name, "dynamic update refused: no GSS-TSIG principals for this zone");
+            return respond(
+                &mut response_tsig,
+                update,
+                response_edns,
+                response_handle,
+                ResponseCode::Refused,
+            )
+            .await;
+        }
+        match catalog
+            .gss_tsig()
+            .verify_request(update.as_slice(), update.metadata.id)
+        {
+            Ok(verified) => {
+                let allowed = crate::gss_tsig::grant(&settings, &zone_name, &verified.principal);
+                response_tsig = Some(ReplySigner::Gss(verified.signer));
+                if allowed.is_none() {
+                    info!(
+                        zone = %zone_name,
+                        principal = %verified.principal,
+                        "dynamic update refused: principal may not update this zone"
+                    );
+                    return respond(
+                        &mut response_tsig,
+                        update,
+                        response_edns,
+                        response_handle,
+                        ResponseCode::Refused,
+                    )
+                    .await;
+                }
+                debug!(zone = %zone_name, principal = %verified.principal, "dynamic update GSS-TSIG verified");
+                gss_grant = allowed.map(|grant| (verified.principal, grant));
+            }
+            Err(failure) => {
+                debug!(zone = %zone_name, ?failure, "dynamic update GSS-TSIG verification failed");
+                return respond(
+                    &mut response_tsig,
+                    update,
+                    response_edns,
+                    response_handle,
+                    ResponseCode::Refused,
+                )
+                .await;
+            }
+        }
+    } else if let Some(required) = required_key {
         match crate::tsig::verify_request(
             &crate::tsig::TsigKeyRing::from_configs(&settings.tsig_keys).unwrap_or_default(),
             update.as_slice(),
@@ -152,7 +206,7 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
                 ..
             } if key.name == required.name => {
                 debug!(zone = %zone_name, "dynamic update TSIG verified");
-                response_tsig = Some(response_context);
+                response_tsig = Some(ReplySigner::Hmac(response_context));
             }
             crate::tsig::TsigVerifyOutcome::Valid { .. } => {
                 debug!(zone = %zone_name, "dynamic update signed with wrong TSIG key");
@@ -188,6 +242,16 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
                 .await;
             }
         }
+    } else if !gss_principals.is_empty() {
+        debug!(zone = %zone_name, "dynamic update requires GSS-TSIG");
+        return respond(
+            &mut response_tsig,
+            update,
+            response_edns,
+            response_handle,
+            ResponseCode::Refused,
+        )
+        .await;
     }
 
     // From here on the zone is read, checked and changed: one update at a
@@ -315,6 +379,24 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
                 ResponseCode::NotZone,
             )
             .await;
+        }
+        if let Some((principal, grant)) = &gss_grant {
+            if !grant.covers(&name) {
+                info!(
+                    zone = %zone.name,
+                    %principal,
+                    name = %name,
+                    "dynamic update refused: principal may only update its own name"
+                );
+                return respond(
+                    &mut response_tsig,
+                    update,
+                    response_edns,
+                    response_handle,
+                    ResponseCode::Refused,
+                )
+                .await;
+            }
         }
         if let Err(code) = build_update(&zone, &name, record, &mut plan) {
             return respond(
@@ -692,9 +774,29 @@ fn update_client_allowed(networks: &[String], client: IpAddr) -> bool {
     })
 }
 
+/// Signs an update response with the key its request was signed with.
+enum ReplySigner {
+    /// A shared-secret TSIG key.
+    Hmac(hickory_proto::rr::TSigResponseContext),
+    /// A GSS-TSIG context.
+    Gss(crate::gss_tsig::GssResponseSigner),
+}
+
+impl ReplySigner {
+    fn sign(
+        self,
+        response: &[u8],
+    ) -> Result<Box<Record<hickory_proto::rr::rdata::tsig::TSIG>>, String> {
+        match self {
+            Self::Hmac(context) => context.sign(response).map_err(|e| e.to_string()),
+            Self::Gss(signer) => signer.sign(response),
+        }
+    }
+}
+
 /// Send an RFC 2136 update response with only a response code.
 async fn respond<R: ResponseHandler>(
-    response_tsig: &mut Option<hickory_proto::rr::TSigResponseContext>,
+    response_tsig: &mut Option<ReplySigner>,
     update: &Request,
     response_edns: Option<&Edns>,
     mut response_handle: R,

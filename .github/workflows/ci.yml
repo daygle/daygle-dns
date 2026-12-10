@@ -197,14 +197,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The HA root helper's tests validate the keepalived.conf it writes
-      # with the real keepalived (`keepalived -t`); the variable makes a
-      # missing keepalived fail those tests instead of skipping them.
-      - name: Install keepalived
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends keepalived
+      # with the real keepalived (`keepalived -t`), and the GSS-TSIG test
+      # (tests/gss_tsig.rs) runs a real MIT Kerberos KDC. The variables make
+      # a missing keepalived or KDC fail those tests instead of skipping them.
+      - name: Install keepalived and the MIT Kerberos KDC
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends keepalived krb5-kdc krb5-admin-server krb5-user
 
       - name: Run tests
         env:
           DAYGLE_DNS_TEST_KEEPALIVED: "1"
+          DAYGLE_REQUIRE_KDC: "1"
         run: cargo test --locked --workspace
 
   # The Rust tests hold the OpenAPI path table against the router, but they

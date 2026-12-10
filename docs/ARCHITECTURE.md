@@ -213,6 +213,25 @@ SOA), and reloads the catalog so the change is served immediately. Gated by
 allow-list; secondary zones are always refused. A successful update sends
 NOTIFY to the configured secondaries like any other zone change.
 
+**GSS-TSIG.** Updates may also be signed with Kerberos (RFC 3645), as
+Windows and Samba domain members and `nsupdate -g` do. A client first sends
+a TKEY query (RFC 2930, mode 3) carrying a GSS-API token for the server's
+`DNS/<host>` principal; the dispatcher hands it to `gss_tsig`, which accepts
+it with the keys in `authoritative.gss_tsig_keytab` and answers with the
+server's token, signing the reply that completes the context with it. The
+client then signs its updates with TSIG algorithm `gss-tsig`, the MAC being
+a GSS-API MIC; the update handler checks it (refusing replays, and
+contexts negotiated without replay detection), then the client's principal
+against `authoritative.gss_tsig_update_zones`, and signs its reply with the
+same context. A plain entry lets the principal change any record in the
+zone; a `self:` entry only the records at its own name (`name.<zone>` for a
+Windows machine account `NAME$@REALM`, `<fqdn>` for `host/<fqdn>@REALM`),
+checked for every record of the update before any is applied. Contexts are kept in memory only (up to
+1024, each for at most its ticket's lifetime and never past a day); a
+client whose context is gone negotiates a new one. The system GSS-API
+library (MIT Kerberos or Heimdal) is loaded when first needed (`gss`), so
+the server neither links nor needs Kerberos unless GSS-TSIG is used.
+
 ## Concurrency model
 
 - The Hickory `Catalog` is shared through `arc_swap::ArcSwap`, so the

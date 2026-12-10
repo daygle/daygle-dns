@@ -4788,6 +4788,30 @@ impl DaygleConfig {
                 )));
             }
         }
+        for binding in &self.authoritative.gss_tsig_update_zones {
+            match binding.split_once('=') {
+                Some((zone, principal))
+                    if !zone.trim().is_empty()
+                        && !principal
+                            .trim()
+                            .trim_start_matches("self:")
+                            .trim()
+                            .is_empty() => {}
+                _ => {
+                    return Err(DaygleError::Config(format!(
+                        "gss_tsig_update_zones entry '{binding}' must be 'zone=principal' or 'zone=self:principal'"
+                    )))
+                }
+            }
+        }
+        if !self.authoritative.gss_tsig_update_zones.is_empty()
+            && self.authoritative.gss_tsig_keytab.trim().is_empty()
+        {
+            return Err(DaygleError::Config(
+                "authoritative.gss_tsig_update_zones needs authoritative.gss_tsig_keytab"
+                    .to_string(),
+            ));
+        }
         if !(1..=4096).contains(&self.authoritative.ixfr_journal_depth) {
             return Err(DaygleError::Config(
                 "authoritative.ixfr_journal_depth must be between 1 and 4096".to_string(),
@@ -6054,6 +6078,23 @@ pub struct AuthoritativeSettings {
     /// Zones whose RFC 2136 updates must be TSIG-signed with the named key;
     /// unsigned updates are refused. Each entry is `zone=key-name`.
     pub tsig_update_zones: Vec<String>,
+    /// GSS-TSIG (RFC 3645): the keytab holding this server's Kerberos keys
+    /// (its `DNS/<host>@REALM` principal), so clients can sign updates with
+    /// their Kerberos credentials instead of a shared key. Needs the system
+    /// GSS-API library (MIT Kerberos or Heimdal). Empty turns it off.
+    pub gss_tsig_keytab: String,
+    /// The keytab principal to accept with, e.g. `DNS/ns1.example.com@EXAMPLE.COM`.
+    /// Empty accepts any key in the keytab.
+    pub gss_tsig_principal: String,
+    /// Zones that take GSS-TSIG-signed updates, and from whom: each entry is
+    /// `zone=principal`, where `*` in the principal matches any run of
+    /// characters (`example.com=admin@EXAMPLE.COM`). Such a principal may
+    /// change any record in the zone. With `self:` before the principal
+    /// (`example.com=self:*$@EXAMPLE.COM`), it may change only the records
+    /// at its own name: `name.<zone>` for a Windows machine account
+    /// `NAME$@REALM`, `<fqdn>` for a host principal `host/<fqdn>@REALM`.
+    /// A zone may be listed more than once.
+    pub gss_tsig_update_zones: Vec<String>,
     /// Stub zones: queries for names inside these zones are resolved
     /// directly against the zone's own nameservers (see [`StubZoneConfig`]).
     pub stub_zones: Vec<StubZoneConfig>,
@@ -6100,6 +6141,9 @@ impl Default for AuthoritativeSettings {
             tsig_keys: vec![],
             tsig_transfer_zones: vec![],
             tsig_update_zones: vec![],
+            gss_tsig_keytab: String::new(),
+            gss_tsig_principal: String::new(),
+            gss_tsig_update_zones: vec![],
             tsig_require_request_mac: true,
             stub_zones: vec![],
             empty_zones: RFC6303_ZONES.iter().map(|z| z.to_string()).collect(),
@@ -7840,6 +7884,26 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
         s.level = "warn".into();
         s.enabled = true;
         assert!(s.check().is_err(), "enabled needs a server");
+    }
+
+    #[test]
+    fn gss_tsig_bindings_are_checked() {
+        let mut config = DaygleConfig::default();
+        config.authoritative.gss_tsig_update_zones = vec!["example.com=*@EXAMPLE.COM".into()];
+        assert!(config.validate().is_err(), "bindings need a keytab");
+        config.authoritative.gss_tsig_keytab = "/etc/daygle-dns/dns.keytab".into();
+        assert!(config.validate().is_ok());
+        config.authoritative.gss_tsig_update_zones = vec!["example.com=self:*$@EXAMPLE.COM".into()];
+        assert!(config.validate().is_ok());
+        for bad in [
+            "example.com",
+            "example.com=",
+            "=admin@EXAMPLE.COM",
+            "example.com=self:",
+        ] {
+            config.authoritative.gss_tsig_update_zones = vec![bad.into()];
+            assert!(config.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -91,6 +91,8 @@ pub struct AuthorityCatalog {
     /// Dynamic updates run one at a time (RFC 2136 §3.7): prerequisites are
     /// checked against the zone as it will be when the update applies.
     pub(crate) update_lock: tokio::sync::Mutex<()>,
+    /// GSS-TSIG contexts clients established (RFC 3645).
+    gss_tsig: crate::gss_tsig::GssTsig,
     /// Signed zones as last built, by zone id (see [`SignedZone`]). Only
     /// touched under `reload_lock`.
     signed_zones: Mutex<HashMap<String, SignedZone>>,
@@ -409,6 +411,7 @@ impl AuthorityCatalog {
             changed_zones: Mutex::new(BTreeSet::new()),
             zones_changed: Arc::new(tokio::sync::Notify::new()),
             update_lock: tokio::sync::Mutex::new(()),
+            gss_tsig: crate::gss_tsig::GssTsig::default(),
             signed_zones: Mutex::default(),
         })
     }
@@ -467,6 +470,11 @@ impl AuthorityCatalog {
     /// Clone the store handle for best-effort background writes.
     pub fn store_handle(&self) -> ZoneStore {
         self.store.clone()
+    }
+
+    /// GSS-TSIG state (RFC 3645).
+    pub fn gss_tsig(&self) -> &crate::gss_tsig::GssTsig {
+        &self.gss_tsig
     }
 
     /// A snapshot of the authoritative settings. Returned owned (not a
