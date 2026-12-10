@@ -552,6 +552,47 @@ pub async fn get_status(State(state): State<AppState>) -> Response {
     Json(status_json(&state).await).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SyncedAiQuery {
+    /// `threat`, `label` or `exempt`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/ha/synced-ai`: the AI results this backup copied from the
+/// primary, read-only, so the console can show them as "From dns1's AI".
+pub async fn get_synced_ai(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<SyncedAiQuery>,
+) -> Response {
+    use daygle_dns_authoritative::ha_store::SyncedAiKind;
+    let kind = match query.kind.as_deref().unwrap_or("threat") {
+        "threat" => SyncedAiKind::Threat,
+        "label" => SyncedAiKind::Label,
+        "exempt" => SyncedAiKind::Exempt,
+        other => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("unknown kind {other:?}: use threat, label or exempt"),
+            )
+        }
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let now = chrono::Utc::now().timestamp();
+    let synced = &state.ha.synced_ai;
+    let (items, total) = synced.list(kind, query.q.as_deref().unwrap_or(""), limit, now);
+    Json(serde_json::json!({
+        "origin": synced.origin(),
+        "items": items,
+        "total": total,
+    }))
+    .into_response()
+}
+
 /// `GET /api/ha`
 pub async fn get_settings(State(state): State<AppState>) -> Response {
     let config = state.config.load_full();

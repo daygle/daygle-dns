@@ -3050,6 +3050,7 @@ GitHub and the staging directory) checks readiness beforehand.
 GET    /api/ha
 PUT    /api/ha
 GET    /api/ha/status
+GET    /api/ha/synced-ai
 POST   /api/ha/pairing-token
 POST   /api/ha/pair/probe
 POST   /api/ha/pair
@@ -3096,6 +3097,18 @@ badge reads:
   "helper_installed": true, "helper_error": null,
   "revision": 42, "sync": { ... }, "sync_error": null,
   "warnings": [] }
+```
+
+`GET /api/ha/synced-ai?kind=threat&q=&limit=100` (a backup) lists the AI
+results copied from the primary, read-only: `kind` is `threat` (blocked
+domains, the default), `label` (category labels) or `exempt` (domains the
+primary's AI marked "not a threat"); `q` filters by domain and `limit` is
+1 to 1000. Expired results are left out; the newest expiry comes first.
+
+```json
+{ "origin": "dns1", "total": 1,
+  "items": [ { "domain": "bad.example", "category": "malware",
+               "expires_at": 1792550000, "exact_host": false } ] }
 ```
 
 `POST /api/ha/pairing-token` (primary) returns a new HA peer token once,
