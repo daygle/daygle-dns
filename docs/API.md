@@ -487,8 +487,10 @@ Retention: the oldest rows are deleted beyond `logging.query_db_max_rows`
 rows (0 = no limit) and, when `logging.query_db_retention_days` is set,
 once older than that many days (checked every minute); whichever limit is
 reached first applies. `GET /api/querylogs/stats` returns `{"rows",
-"oldest", "database_bytes"}`: the number of kept rows, the oldest one's
-time (`null` when empty), and the size of the whole database file.
+"oldest", "query_log_bytes", "database_bytes"}`: the number of kept rows,
+the oldest one's time (`null` when empty), the size of the query log's own
+database file (`daygle-querylog.db` beside `daygle.db`), and the size of
+both files together.
 
 ### Configuration
 

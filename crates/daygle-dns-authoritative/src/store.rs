@@ -331,22 +331,6 @@ CREATE TABLE IF NOT EXISTS runtime_settings (
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS query_logs (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts         TEXT NOT NULL,
-    client     TEXT NOT NULL,
-    qname      TEXT NOT NULL,
-    qtype      TEXT NOT NULL,
-    protocol   TEXT NOT NULL,
-    outcome    TEXT NOT NULL,
-    rcode      TEXT,
-    elapsed_ms INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_query_logs_ts ON query_logs (ts DESC);
-CREATE INDEX IF NOT EXISTS idx_query_logs_qname ON query_logs (qname);
-CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs (client);
-
 CREATE TABLE IF NOT EXISTS dhcp_leases (
     address     TEXT PRIMARY KEY,
     scope       TEXT NOT NULL,
@@ -369,6 +353,49 @@ CREATE TABLE IF NOT EXISTS device_names (
 );
 "#;
 
+/// The query log, kept in a database file of its own (see
+/// [`query_log_path`]) so that heavy logging never waits on, or holds up,
+/// zone and settings writes. The `block_*` and `account` columns are added
+/// by [`migrate_query_log_columns`] to tables made by older versions.
+const QUERY_LOG_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS query_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT NOT NULL,
+    client     TEXT NOT NULL,
+    qname      TEXT NOT NULL,
+    qtype      TEXT NOT NULL,
+    protocol   TEXT NOT NULL,
+    outcome    TEXT NOT NULL,
+    rcode      TEXT,
+    elapsed_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_query_logs_ts ON query_logs (ts DESC);
+CREATE INDEX IF NOT EXISTS idx_query_logs_qname ON query_logs (qname);
+CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs (client);
+"#;
+
+/// The columns of a query-log row, in [`QUERY_LOG_SCHEMA`] order plus the
+/// migrated ones (everything but `id`).
+const QUERY_LOG_COLUMNS: &str = "ts, client, qname, qtype, protocol, outcome, rcode, elapsed_ms,
+     block_source, block_group, block_matched, block_reason, account";
+
+/// Where the query log of the database at `database` is kept: next to it,
+/// named after it (`daygle.db` keeps its log in `daygle-querylog.db`).
+/// `None` for an in-memory database, whose log is in memory too.
+pub fn query_log_path(database: &str) -> Option<std::path::PathBuf> {
+    if database.is_empty() || database == ":memory:" {
+        return None;
+    }
+    let path = Path::new(database);
+    let stem = path.file_stem()?.to_string_lossy();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}-querylog.{}", ext.to_string_lossy()),
+        None => format!("{stem}-querylog"),
+    };
+    Some(path.with_file_name(name))
+}
+
 /// SQLite-backed storage for zones and records.
 ///
 /// The store owns one writing [`rusqlite::Connection`] behind a mutex, and,
@@ -382,6 +409,11 @@ CREATE TABLE IF NOT EXISTS device_names (
 pub struct ZoneStore {
     conn: Arc<Mutex<Connection>>,
     readers: Option<Arc<ReadPool>>,
+    /// The query log's own database (see [`QUERY_LOG_SCHEMA`]): its writer
+    /// and read connections.
+    log_conn: Arc<Mutex<Connection>>,
+    log_readers: Option<Arc<ReadPool>>,
+    log_path: Option<std::path::PathBuf>,
     journal_depth: Arc<AtomicUsize>,
 }
 
@@ -453,6 +485,39 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Open (or create) the writer connection of a database file, in WAL
+/// mode and readable by its owner only; `":memory:"` opens a private
+/// in-memory database.
+fn open_writer(path: &str) -> Result<Connection> {
+    if path == ":memory:" {
+        return Ok(Connection::open_in_memory()?);
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let conn = Connection::open(path)?;
+    restrict_permissions(Path::new(path))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    enable_wal(&conn)?;
+    Ok(conn)
+}
+
+/// The read connections of a database file whose schema is in place.
+fn open_readers(path: &str) -> Result<ReadPool> {
+    // The `-wal` and `-shm` files hold the same data as the database.
+    // SQLite creates them with the database's own mode; this makes sure of
+    // it (the `-wal` file exists once the schema has been written).
+    for suffix in ["-wal", "-shm"] {
+        let side = std::path::PathBuf::from(format!("{path}{suffix}"));
+        if side.exists() {
+            restrict_permissions(&side)?;
+        }
+    }
+    ReadPool::open(path)
+}
+
 impl std::fmt::Debug for ZoneStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZoneStore").finish_non_exhaustive()
@@ -463,40 +528,33 @@ impl ZoneStore {
     /// Open (or create) the database at `path`. An in-memory database is used
     /// when `path` is `":memory:"`.
     pub fn open(path: &str) -> Result<Self> {
-        let conn = if path == ":memory:" {
-            Connection::open_in_memory()?
-        } else {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            let conn = Connection::open(path)?;
-            restrict_permissions(Path::new(path))?;
-            conn.busy_timeout(BUSY_TIMEOUT)?;
-            enable_wal(&conn)?;
-            conn
-        };
+        let conn = open_writer(path)?;
+        let log_path = query_log_path(path);
+        let log_conn =
+            match &log_path {
+                Some(log_path) => open_writer(log_path.to_str().ok_or_else(|| {
+                    DaygleError::Config("database path is not valid UTF-8".into())
+                })?)?,
+                None => open_writer(":memory:")?,
+            };
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
             readers: None,
+            log_conn: Arc::new(Mutex::new(log_conn)),
+            log_readers: None,
+            log_path,
             journal_depth: Arc::new(AtomicUsize::new(64)),
         };
         store.init()?;
         // Opened after the schema and migrations, which they must see. An
         // in-memory database is private to its connection, so it has none.
         if path != ":memory:" {
-            // The `-wal` and `-shm` files hold the same data as the
-            // database. SQLite creates them with the database's own mode;
-            // this makes sure of it (the `-wal` file exists once the schema
-            // has been written).
-            for suffix in ["-wal", "-shm"] {
-                let side = std::path::PathBuf::from(format!("{path}{suffix}"));
-                if side.exists() {
-                    restrict_permissions(&side)?;
-                }
-            }
-            store.readers = Some(Arc::new(ReadPool::open(path)?));
+            store.readers = Some(Arc::new(open_readers(path)?));
+        }
+        if let Some(log_path) = store.log_path.clone() {
+            store.log_readers = Some(Arc::new(open_readers(
+                log_path.to_str().unwrap_or_default(),
+            )?));
         }
         Ok(store)
     }
@@ -549,6 +607,30 @@ impl ZoneStore {
         }
     }
 
+    /// Lock the query log's writer connection.
+    fn lock_log_conn(
+        &self,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, Connection>, DaygleError> {
+        self.log_conn
+            .lock()
+            .map_err(|e| DaygleError::Internal(format!("query log lock poisoned: {e}")))
+    }
+
+    /// A connection for reading the query log: one of its read connections,
+    /// or the writer for an in-memory database.
+    fn log_read_conn(&self) -> std::result::Result<ConnGuard<'_>, DaygleError> {
+        match &self.log_readers {
+            Some(pool) => ConnGuard::reader(pool.get()?),
+            None => self.lock_log_conn().map(ConnGuard::writer),
+        }
+    }
+
+    /// Run `f` with the query log's writer locked (for backups).
+    pub(crate) fn with_log_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.lock_log_conn()?;
+        f(&conn)
+    }
+
     /// Run `f` with the connection locked (for whole-database operations
     /// such as backups).
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -557,11 +639,16 @@ impl ZoneStore {
     }
 
     fn init(&self) -> Result<()> {
+        {
+            let log = self.lock_log_conn()?;
+            log.execute_batch(QUERY_LOG_SCHEMA)?;
+            migrate_query_log_columns(&log)?;
+        }
         let conn = self.lock_conn()?;
         conn.execute_batch(SCHEMA)?;
         migrate_zone_metadata(&conn)?;
         migrate_record_metadata(&conn)?;
-        migrate_query_log_block_reasons(&conn)?;
+        self.move_query_log_out(&conn)?;
         crate::accounts::migrate(&conn)?;
         migrate_split_horizon_records(&conn)?;
         migrate_split_horizon_timestamps(&conn)?;
@@ -588,6 +675,55 @@ impl ZoneStore {
              DELETE FROM secondary_zones WHERE zone_id NOT IN (SELECT id FROM zones);
              PRAGMA foreign_keys = ON;",
         )?;
+        Ok(())
+    }
+
+    /// Databases made before the query log had a file of its own (and
+    /// backups, which carry it inside) keep it in a `query_logs` table:
+    /// move its rows to the query log's database and drop the table.
+    fn move_query_log_out(&self, conn: &Connection) -> Result<()> {
+        let legacy: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'query_logs')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !legacy {
+            return Ok(());
+        }
+        migrate_query_log_columns(conn)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {QUERY_LOG_COLUMNS} FROM query_logs ORDER BY id"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut log = self.lock_log_conn()?;
+        let tx = log.transaction()?;
+        let mut moved = 0usize;
+        {
+            let mut insert = tx.prepare(&format!(
+                "INSERT INTO query_logs ({QUERY_LOG_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            ))?;
+            while let Some(row) = rows.next()? {
+                let values = (0..13)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                insert.execute(rusqlite::params_from_iter(values))?;
+                moved += 1;
+            }
+        }
+        // Committed before the table is dropped: an interruption between the
+        // two can only copy rows twice, never lose them.
+        tx.commit()?;
+        drop(rows);
+        drop(stmt);
+        drop(log);
+        conn.execute_batch("DROP TABLE query_logs")?;
+        if moved > 0 {
+            tracing::info!(
+                rows = moved,
+                "moved the query log into its own database file"
+            );
+        }
         Ok(())
     }
 
@@ -3771,7 +3907,7 @@ impl ZoneStore {
     /// The clients in the query log from `since` (RFC 3339) on, busiest
     /// first, at most `limit`.
     pub fn recent_clients(&self, since: &str, limit: usize) -> Result<Vec<ClientActivity>> {
-        let conn = self.read_conn()?;
+        let conn = self.log_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT client, COUNT(*), COALESCE(SUM(outcome = 'blocked'), 0), MAX(ts)
              FROM query_logs WHERE ts >= ?1
@@ -3971,7 +4107,21 @@ impl ZoneStore {
         client: Option<&str>,
         top: usize,
     ) -> Result<QueryLogReport> {
-        let conn = self.read_conn()?;
+        // Hosted zone names and aliases, from the main database, for the
+        // per-zone breakdown below: `[[name, zone], ...]` as JSON.
+        let zone_names = {
+            let main = self.read_conn()?;
+            let mut stmt = main.prepare(
+                "SELECT json_group_array(json_array(n, zone)) FROM (
+                     SELECT lower(rtrim(name, '.')) AS n, name AS zone FROM zones
+                     UNION ALL
+                     SELECT lower(rtrim(a.name, '.')), z.name
+                     FROM zone_aliases a JOIN zones z ON z.id = a.zone_id
+                 )",
+            )?;
+            stmt.query_row([], |r| r.get::<_, String>(0))?
+        };
+        let conn = self.log_read_conn()?;
         let filter = if client.is_some() {
             "ts >= ?1 AND client = ?2"
         } else {
@@ -4248,10 +4398,7 @@ impl ZoneStore {
         // it is in. (Suffix compare, not LIKE: `_` is a LIKE wildcard.)
         let mut stmt = conn.prepare(&format!(
             "WITH names AS (
-                 SELECT lower(rtrim(name, '.')) AS n, name AS zone FROM zones
-                 UNION ALL
-                 SELECT lower(rtrim(a.name, '.')), z.name
-                 FROM zone_aliases a JOIN zones z ON z.id = a.zone_id
+                 SELECT value ->> 0 AS n, value ->> 1 AS zone FROM json_each(?4)
              ),
              asked AS (
                  SELECT qname, COUNT(*) AS c, COALESCE(SUM(rcode = 'NXDOMAIN'), 0) AS nx
@@ -4269,7 +4416,7 @@ impl ZoneStore {
              GROUP BY zone ORDER BY 2 DESC, 1 LIMIT ?3"
         ))?;
         let zones = stmt
-            .query_map(params![since, client, top], |r| {
+            .query_map(params![since, client, top, zone_names], |r| {
                 Ok(ZoneTraffic {
                     zone: r.get(0)?,
                     queries: r.get::<_, i64>(1)? as u64,
@@ -4353,7 +4500,7 @@ impl ZoneStore {
 
     /// Append one query-log entry.
     pub fn insert_query_log(&self, entry: &QueryLogRow) -> Result<()> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_log_conn()?;
         insert_query_log_row(&conn, entry)
     }
 
@@ -4362,7 +4509,7 @@ impl ZoneStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut conn = self.lock_conn()?;
+        let mut conn = self.lock_log_conn()?;
         let tx = conn.transaction()?;
         for entry in entries {
             insert_query_log_row(&tx, entry)?;
@@ -4456,7 +4603,7 @@ impl ZoneStore {
         let offset = (page - 1).saturating_mul(per_page);
 
         let params_ref: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|p| p.as_ref()).collect();
-        let conn = self.read_conn()?;
+        let conn = self.log_read_conn()?;
         let count: u64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM query_logs {where_clause}"),
             rusqlite::params_from_iter(params_ref.iter().copied()),
@@ -4494,7 +4641,7 @@ impl ZoneStore {
     /// Delete every query-log row (the console's Clear button). Returns the
     /// number of deleted rows.
     pub fn clear_query_logs(&self) -> Result<usize> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_log_conn()?;
         Ok(conn.execute("DELETE FROM query_logs", [])?)
     }
 
@@ -4506,7 +4653,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.read_conn()?;
+        let conn = self.log_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT qname FROM query_logs
              WHERE ts >= ?1
@@ -4530,7 +4677,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.read_conn()?;
+        let conn = self.log_read_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT qname FROM query_logs
              WHERE ts >= ?1 AND outcome = 'recursive' AND rcode IN ('NOERROR', 'NXDOMAIN')
@@ -4554,7 +4701,7 @@ impl ZoneStore {
         let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
             .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
             .to_rfc3339();
-        let conn = self.read_conn()?;
+        let conn = self.log_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT qname, GROUP_CONCAT(DISTINCT client) FROM query_logs
              WHERE ts >= ?1
@@ -4586,7 +4733,7 @@ impl ZoneStore {
         if max == 0 {
             return Ok(0);
         }
-        let conn = self.lock_conn()?;
+        let conn = self.lock_log_conn()?;
         // The id of the row just past the kept window: everything at or below
         // it is surplus. (A single DELETE with subqueries on the same table is
         // unsafe here: SQLite may re-evaluate them mid-scan as rows vanish.)
@@ -4606,28 +4753,40 @@ impl ZoneStore {
     /// Delete query-log rows older than `before` (RFC 3339, UTC as the log
     /// writes it), returning how many went. Uses the `ts` index.
     pub fn delete_query_logs_before(&self, before: &str) -> Result<usize> {
-        let conn = self.lock_conn()?;
+        let conn = self.lock_log_conn()?;
         Ok(conn.execute("DELETE FROM query_logs WHERE ts < ?1", [before])?)
     }
 
-    /// How big the query log is: its rows, the oldest row's time, and the
-    /// size of the whole database file (settings, zones and logs together).
+    /// How big the query log is: its rows, the oldest row's time, the size
+    /// of its database file, and of both files (settings, zones and logs)
+    /// together.
     pub fn query_log_stats(&self) -> Result<QueryLogStats> {
-        let conn = self.read_conn()?;
+        let main_bytes = {
+            let main = self.read_conn()?;
+            database_size(&main)?
+        };
+        let conn = self.log_read_conn()?;
         // MAX(id) - MIN(id) would be cheaper but overcounts after deletes in
         // the middle; COUNT(*) on the rowid table is quick enough.
         let (rows, oldest): (i64, Option<String>) =
             conn.query_row("SELECT COUNT(*), MIN(ts) FROM query_logs", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
-        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let log_bytes = database_size(&conn)?;
         Ok(QueryLogStats {
             rows: rows as u64,
             oldest,
-            database_bytes: (page_count * page_size).max(0) as u64,
+            query_log_bytes: log_bytes,
+            database_bytes: main_bytes + log_bytes,
         })
     }
+}
+
+/// The size of a connection's main database, from its page count.
+fn database_size(conn: &Connection) -> Result<u64> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok((page_count * page_size).max(0) as u64)
 }
 
 /// See [`ZoneStore::query_log_stats`].
@@ -4636,6 +4795,9 @@ pub struct QueryLogStats {
     pub rows: u64,
     /// RFC 3339; `None` when the log is empty.
     pub oldest: Option<String>,
+    /// The query log's own database file.
+    pub query_log_bytes: u64,
+    /// Both database files: settings and zones, and the query log.
     pub database_bytes: u64,
 }
 
@@ -5289,13 +5451,15 @@ fn block_reason_columns(
     })
 }
 
-/// Keep why a query was blocked (older databases lack the columns).
-fn migrate_query_log_block_reasons(conn: &Connection) -> Result<()> {
+/// Add the query-log columns older versions lack: why a query was blocked
+/// and the DNS account that asked.
+fn migrate_query_log_columns(conn: &Connection) -> Result<()> {
     for column in [
         "block_source",
         "block_group",
         "block_matched",
         "block_reason",
+        "account",
     ] {
         let has: bool = conn.query_row(
             "SELECT EXISTS(
@@ -6293,6 +6457,109 @@ mod tests {
         assert_eq!(stats.oldest.as_deref(), Some("2026-10-01T00:00:00+00:00"));
         s.clear_query_logs().unwrap();
         assert_eq!(s.query_log_stats().unwrap().oldest, None);
+    }
+
+    fn log_row(ts: &str, qname: &str) -> QueryLogRow {
+        QueryLogRow {
+            id: 0,
+            ts: ts.to_string(),
+            client: "10.0.0.1".to_string(),
+            qname: qname.to_string(),
+            qtype: "A".to_string(),
+            protocol: "udp".to_string(),
+            outcome: "recursive".to_string(),
+            rcode: None,
+            elapsed_ms: 1,
+            block: None,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn query_log_has_a_file_of_its_own() {
+        assert_eq!(
+            query_log_path("/var/lib/daygle/daygle.db").unwrap(),
+            Path::new("/var/lib/daygle/daygle-querylog.db")
+        );
+        assert_eq!(query_log_path("data").unwrap(), Path::new("data-querylog"));
+        assert!(query_log_path(":memory:").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("own.db");
+        let s = ZoneStore::open(db.to_str().unwrap()).unwrap();
+        s.insert_query_logs(&[log_row("2026-10-20T00:00:00+00:00", "a.example")])
+            .unwrap();
+        let main = Connection::open(&db).unwrap();
+        let in_main: bool = main
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'query_logs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!in_main, "the main database still has a query_logs table");
+        let log = Connection::open(dir.path().join("own-querylog.db")).unwrap();
+        let rows: i64 = log
+            .query_row("SELECT COUNT(*) FROM query_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let stats = s.query_log_stats().unwrap();
+        assert!(stats.query_log_bytes > 0);
+        assert!(stats.database_bytes > stats.query_log_bytes);
+    }
+
+    #[test]
+    fn a_query_log_write_does_not_hold_up_zone_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ZoneStore::open(dir.path().join("w.db").to_str().unwrap()).unwrap();
+        // A long log write (a retention trim) in progress...
+        let log = s.lock_log_conn().unwrap();
+        log.execute_batch("BEGIN IMMEDIATE; DELETE FROM query_logs;")
+            .unwrap();
+        // ...and a zone is still created.
+        let other = s.clone();
+        let created = std::thread::spawn(move || {
+            other
+                .create_zone(&ZoneInput {
+                    name: "free.test".to_string(),
+                    ..Default::default()
+                })
+                .is_ok()
+        });
+        assert!(created.join().unwrap());
+        log.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_query_log_in_the_main_database_is_moved_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            // The layout older versions wrote: the log inside the database,
+            // without the later columns.
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE query_logs (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+                     client TEXT NOT NULL, qname TEXT NOT NULL, qtype TEXT NOT NULL,
+                     protocol TEXT NOT NULL, outcome TEXT NOT NULL, rcode TEXT,
+                     elapsed_ms INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO query_logs (ts, client, qname, qtype, protocol, outcome)
+                     VALUES ('2026-10-01T00:00:00+00:00', '10.0.0.1', 'first.example', 'A', 'udp', 'recursive'),
+                            ('2026-10-02T00:00:00+00:00', '10.0.0.2', 'second.example', 'A', 'udp', 'blocked');",
+            )
+            .unwrap();
+        }
+        let s = ZoneStore::open(db.to_str().unwrap()).unwrap();
+        let (rows, total) = s.search_query_logs(&QueryLogFilter::default()).unwrap();
+        assert_eq!(total, 2);
+        let mut names: Vec<_> = rows.iter().map(|r| r.qname.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["first.example", "second.example"]);
+        drop(s);
+        // Only once: opening again leaves the moved rows alone.
+        let s = ZoneStore::open(db.to_str().unwrap()).unwrap();
+        assert_eq!(s.query_log_stats().unwrap().rows, 2);
     }
 
     #[test]
