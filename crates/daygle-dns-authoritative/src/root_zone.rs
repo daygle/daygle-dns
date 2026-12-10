@@ -24,6 +24,7 @@ use arc_swap::ArcSwapOption;
 use daygle_dns_core::config::{parse_master_addr, LocalRootSettings};
 use daygle_dns_core::LocalRootView;
 use hickory_proto::dnssec::rdata::DNSSECRData;
+use hickory_proto::dnssec::TrustAnchors;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{
@@ -358,8 +359,13 @@ struct Progress {
     last_error_at: Option<u64>,
 }
 
+/// Supplies the root keys the zone must be signed by: `None` for Hickory's
+/// built-in keys.
+pub type AnchorSource = Arc<dyn Fn() -> Option<Arc<TrustAnchors>> + Send + Sync>;
+
 /// Keeps the local root zone current and serves it on loopback.
 pub struct LocalRoot {
+    anchor_source: RwLock<Option<AnchorSource>>,
     settings: RwLock<LocalRootSettings>,
     zone: ArcSwapOption<RootZone>,
     progress: Mutex<Progress>,
@@ -374,6 +380,7 @@ impl LocalRoot {
     /// `cache_path` is where the verified zone is kept between restarts.
     pub fn new(settings: LocalRootSettings, cache_path: Option<PathBuf>) -> Self {
         Self {
+            anchor_source: RwLock::new(None),
             settings: RwLock::new(settings),
             zone: ArcSwapOption::empty(),
             progress: Mutex::new(Progress::default()),
@@ -416,9 +423,43 @@ impl LocalRoot {
             .clone()
     }
 
+    /// Verify the zone against the keys `source` returns (the RFC 5011
+    /// managed root keys) instead of the built-in ones.
+    pub fn set_anchor_source(&self, source: AnchorSource) {
+        *self
+            .anchor_source
+            .write()
+            .expect("local root lock poisoned") = Some(source);
+        self.anchors_changed();
+    }
+
+    /// The trusted root keys changed: check the copy being served again, so
+    /// a key no longer trusted stops vouching for it, and look for a newer
+    /// copy.
+    pub fn anchors_changed(&self) {
+        if let Some(zone) = self.zone.load_full() {
+            if let Err(e) = verify_zone(&Name::root(), &zone.records, &self.anchor(), unix_now()) {
+                warn!(error = %e, serial = zone.serial, "local root zone no longer verifies with the trusted root keys");
+                self.zone.store(None);
+                self.record_error(format!(
+                    "the copy no longer verifies with the trusted root keys: {e}"
+                ));
+            }
+        }
+        self.wake.notify_one();
+    }
+
     fn anchor(&self) -> TrustAnchor {
-        match &self.settings().test_trust_anchor {
-            Some(key) => TrustAnchor::Key(key.clone()),
+        if let Some(key) = &self.settings().test_trust_anchor {
+            return TrustAnchor::Key(key.clone());
+        }
+        let source = self
+            .anchor_source
+            .read()
+            .expect("local root lock poisoned")
+            .clone();
+        match source.and_then(|source| source()) {
+            Some(anchors) => TrustAnchor::Set(anchors),
             None => TrustAnchor::BuiltinRoot,
         }
     }
@@ -894,6 +935,44 @@ mod tests {
         assert_eq!(decoded.len(), zone.record_count());
         verify_zone(&Name::root(), &decoded, &TrustAnchor::Key(anchor), now).unwrap();
         assert!(RootZone::decode(b"garbage").is_err());
+    }
+
+    #[test]
+    fn managed_root_keys_decide_whether_the_copy_is_kept() {
+        let now = unix_now();
+        let (records, key) = test_root(now);
+        let public = hickory_proto::dnssec::PublicKeyBuf::new(
+            key,
+            hickory_proto::dnssec::Algorithm::ECDSAP256SHA256,
+        );
+        let mut with_key = TrustAnchors::empty();
+        with_key.insert(&public);
+        let current = Arc::new(ArcSwapOption::from_pointee(with_key));
+        let root = LocalRoot::new(LocalRootSettings::default(), None);
+        // Without a source the built-in root keys are used.
+        assert!(matches!(root.anchor(), TrustAnchor::BuiltinRoot));
+        root.zone
+            .store(Some(Arc::new(RootZone::build(records, now).unwrap())));
+
+        let source = current.clone();
+        root.set_anchor_source(Arc::new(move || source.load_full()));
+        assert!(matches!(root.anchor(), TrustAnchor::Set(_)));
+        // Still signed by a trusted key: kept.
+        assert!(root.zone.load().is_some());
+
+        // The key is no longer trusted: the copy is dropped.
+        current.store(Some(Arc::new(TrustAnchors::empty())));
+        root.anchors_changed();
+        assert!(root.zone.load().is_none());
+        assert!(root
+            .status()
+            .last_error
+            .unwrap()
+            .contains("trusted root keys"));
+
+        // A source with no managed set falls back to the built-in keys.
+        current.store(None);
+        assert!(matches!(root.anchor(), TrustAnchor::BuiltinRoot));
     }
 
     #[test]

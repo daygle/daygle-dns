@@ -50,7 +50,7 @@ pub use dnssec::{DnssecMaintenance, MaintenanceConfig};
 pub use health::HealthMonitor;
 pub use model::{Record, RecordInput, SigningKeyRecord, Zone, ZoneInput};
 pub use notify::{NotifyHooks, NotifyInbound, NotifySender};
-pub use root_zone::{LocalRoot, LocalRootStatus};
+pub use root_zone::{AnchorSource, LocalRoot, LocalRootStatus};
 pub use secondary::SecondaryRefresher;
 pub use split_horizon::{SplitHorizonIndex, SplitHorizonMatch};
 pub use store::{

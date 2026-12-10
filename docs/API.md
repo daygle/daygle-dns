@@ -652,8 +652,9 @@ copy of the root zone (RFC 8806; the console's **Secondary ROOT Zone**). It is
 transferred over AXFR from `sources` (IP, IP:port or [IPv6]:port, tried in
 order; empty uses ICANN's transfer servers and the root servers that allow
 transfers) and accepted only when its ZONEMD digest (RFC 8976) matches and
-the ZONEMD and DNSKEY records are signed by a key matching the built-in root
-trust anchor. The verified copy is cached next to the database, refreshed on
+the ZONEMD and DNSKEY records are signed by a key matching a trusted root
+key (the RFC 5011 managed keys; the built-in ones while
+`trust_anchor_updates` is off). The verified copy is cached next to the database, refreshed on
 the zone's SOA refresh interval, and dropped when it cannot be refreshed
 within the SOA expire time. In recursive mode the resolver's root queries are
 answered from it; in forwarding mode names under top-level domains the root

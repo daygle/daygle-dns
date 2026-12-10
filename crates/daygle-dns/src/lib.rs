@@ -581,6 +581,10 @@ pub async fn bind_with(
         trust_anchor_state_path(&config.authoritative.database),
         &resolved.recursive,
     );
+    // The local root zone is accepted only when signed by one of them.
+    local_root.set_anchor_source(Arc::new(
+        daygle_dns_recursive::trust_anchors::root_trust_anchors,
+    ));
 
     // Recursive.
     let resolver = if config.recursive.enabled {

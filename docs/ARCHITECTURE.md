@@ -351,7 +351,9 @@ same path for per-source status.
   every resolver build (the recursor and the forwarders) validates from
   them, and a change rebuilds the resolver. Should every key end up
   revoked, the built-in keys are used and an error is logged. The local
-  root zone's ZONEMD check still uses the built-in keys.
+  root zone (RFC 8806) is accepted only when its DNSKEY RRset is signed by
+  one of the same trusted keys; a change checks the copy being served again
+  and drops it when no trusted key signs it any more.
 - **Signing** (authoritative path) is per-zone: `POST /api/zones/:id/sign`
   generates a key with `authoritative.dnssec_algorithm` (ECDSA P-256 by
   default; ECDSA P-384 or Ed25519 also work), stores it as PKCS#8 in SQLite,
