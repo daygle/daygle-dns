@@ -17,13 +17,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::*;
 use daygle_dns_authoritative::gss::Context;
 use daygle_dns_authoritative::gss_tsig::{Tkey, TKEY};
-use daygle_dns_authoritative::model::ZoneInput;
+use daygle_dns_authoritative::model::{RecordInput, ZoneInput};
 use hickory_proto::op::update_message::UpdateMessage;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::tsig::{
     make_tsig_record, message_tbs, signed_bitmessage_to_buf, TsigAlgorithm, TSIG,
 };
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, PTR};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -310,10 +310,16 @@ async fn gss_tsig_updates_from_kerberos_principals() {
         format!("gss.test=alice@{REALM}"),
         format!("other.test=bob@{REALM}"),
         format!("self.test=self:*$@{REALM}"),
+        format!("2.0.192.in-addr.arpa=self:*$@{REALM}"),
     ];
     let server = spawn(config).await;
-    for zone in ["gss.test", "other.test", "self.test"] {
-        server
+    for zone in [
+        "gss.test",
+        "other.test",
+        "self.test",
+        "2.0.192.in-addr.arpa",
+    ] {
+        let created = server
             .catalog
             .store()
             .create_zone(&ZoneInput {
@@ -321,6 +327,24 @@ async fn gss_tsig_updates_from_kerberos_principals() {
                 ..Default::default()
             })
             .unwrap();
+        if zone == "2.0.192.in-addr.arpa" {
+            // Another machine's PTR, which WS01 must not touch.
+            server
+                .catalog
+                .store()
+                .upsert_record(
+                    &created.id,
+                    &RecordInput {
+                        name: "22".into(),
+                        rtype: "PTR".into(),
+                        content: "ws02.self.test.".into(),
+                        ttl: 60,
+                        priority: 0,
+                        disabled: false,
+                    },
+                )
+                .unwrap();
+        }
     }
     server.catalog.reload().unwrap();
     let tcp = server.tcp_addr.unwrap();
@@ -478,4 +502,102 @@ async fn gss_tsig_updates_from_kerberos_principals() {
         Message::from_vec(&raw).unwrap().response_code,
         ResponseCode::Refused
     );
+
+    // In a reverse zone, a `self:` entry lets the machine manage the PTR
+    // records that point at its own name, and nothing else.
+    let reverse = "2.0.192.in-addr.arpa.";
+    let ptr = |address: &str, target: &str| {
+        Record::from_rdata(
+            Name::from_ascii(address).unwrap(),
+            60,
+            RData::PTR(PTR(Name::from_ascii(target).unwrap())),
+        )
+    };
+    let send = |message: Message, context: &mut Context| {
+        let (wire, _) = sign(&message, context, &machine_key);
+        wire
+    };
+    let mut message = Message::new(0x301, MessageType::Query, OpCode::Update);
+    message.add_zone(Query::query(
+        Name::from_ascii(reverse).unwrap(),
+        RecordType::SOA,
+    ));
+    message.add_update(ptr("21.2.0.192.in-addr.arpa.", "ws01.self.test."));
+    let raw = tcp_exchange(tcp, &send(message, &mut machine)).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::NoError
+    );
+    let answer = udp_query(udp, "21.2.0.192.in-addr.arpa.", RecordType::PTR).await;
+    assert_eq!(answer.answers.len(), 1, "its own PTR is added");
+    // A PTR to another machine's name, or another type at an address:
+    // refused.
+    let mut message = Message::new(0x302, MessageType::Query, OpCode::Update);
+    message.add_zone(Query::query(
+        Name::from_ascii(reverse).unwrap(),
+        RecordType::SOA,
+    ));
+    message.add_update(ptr("23.2.0.192.in-addr.arpa.", "ws02.self.test."));
+    let raw = tcp_exchange(tcp, &send(message, &mut machine)).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    let mut message = Message::new(0x303, MessageType::Query, OpCode::Update);
+    message.add_zone(Query::query(
+        Name::from_ascii(reverse).unwrap(),
+        RecordType::SOA,
+    ));
+    message.add_update(Record::from_rdata(
+        Name::from_ascii("24.2.0.192.in-addr.arpa.").unwrap(),
+        60,
+        RData::A(A([192, 0, 2, 24].into())),
+    ));
+    let raw = tcp_exchange(tcp, &send(message, &mut machine)).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    // Clearing the address that holds another machine's PTR: refused, and
+    // the PTR stays.
+    let mut message = Message::new(0x304, MessageType::Query, OpCode::Update);
+    message.add_zone(Query::query(
+        Name::from_ascii(reverse).unwrap(),
+        RecordType::SOA,
+    ));
+    let mut clear = Record::from_rdata(
+        Name::from_ascii("22.2.0.192.in-addr.arpa.").unwrap(),
+        0,
+        RData::Update0(RecordType::PTR),
+    );
+    clear.dns_class = DNSClass::ANY;
+    message.add_update(clear);
+    let raw = tcp_exchange(tcp, &send(message, &mut machine)).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    let answer = udp_query(udp, "22.2.0.192.in-addr.arpa.", RecordType::PTR).await;
+    assert_eq!(answer.answers.len(), 1, "the other machine's PTR stays");
+    // Clearing its own address, as Windows does before re-registering:
+    // allowed.
+    let mut message = Message::new(0x305, MessageType::Query, OpCode::Update);
+    message.add_zone(Query::query(
+        Name::from_ascii(reverse).unwrap(),
+        RecordType::SOA,
+    ));
+    let mut clear = Record::from_rdata(
+        Name::from_ascii("21.2.0.192.in-addr.arpa.").unwrap(),
+        0,
+        RData::Update0(RecordType::PTR),
+    );
+    clear.dns_class = DNSClass::ANY;
+    message.add_update(clear);
+    let raw = tcp_exchange(tcp, &send(message, &mut machine)).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::NoError
+    );
+    let answer = udp_query(udp, "21.2.0.192.in-addr.arpa.", RecordType::PTR).await;
+    assert!(answer.answers.is_empty(), "its own PTR is removed");
 }

@@ -226,7 +226,12 @@ against `authoritative.gss_tsig_update_zones`, and signs its reply with the
 same context. A plain entry lets the principal change any record in the
 zone; a `self:` entry only the records at its own name (`name.<zone>` for a
 Windows machine account `NAME$@REALM`, `<fqdn>` for `host/<fqdn>@REALM`),
-checked for every record of the update before any is applied. Contexts are kept in memory only (up to
+checked for every record of the update before any is applied. In a reverse
+zone a `self:` entry allows only PTR records pointing at the principal's own
+forward name (for a machine account, `name.<realm>` and `name.<zone>` for
+each forward zone it may update itself in); deleting a PTR RRset, or all
+records at an address, is allowed only when everything there is such a
+PTR. Contexts are kept in memory only (up to
 1024, each for at most its ticket's lifetime and never past a day); a
 client whose context is gone negotiates a new one. The system GSS-API
 library (MIT Kerberos or Heimdal) is loaded when first needed (`gss`), so

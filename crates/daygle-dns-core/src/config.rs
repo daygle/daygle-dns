@@ -6093,6 +6093,10 @@ pub struct AuthoritativeSettings {
     /// (`example.com=self:*$@EXAMPLE.COM`), it may change only the records
     /// at its own name: `name.<zone>` for a Windows machine account
     /// `NAME$@REALM`, `<fqdn>` for a host principal `host/<fqdn>@REALM`.
+    /// In a reverse zone (`in-addr.arpa`, `ip6.arpa`), a `self:` entry
+    /// allows only PTR records pointing at the principal's own forward
+    /// name: `<fqdn>`, or for a machine account `name.<realm>` and
+    /// `name.<zone>` for each forward zone a `self:` entry lets it update.
     /// A zone may be listed more than once.
     pub gss_tsig_update_zones: Vec<String>,
     /// Stub zones: queries for names inside these zones are resolved

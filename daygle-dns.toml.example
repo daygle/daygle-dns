@@ -292,8 +292,9 @@ update_networks = []
 # matches any run of characters). A principal listed that way may change any
 # record in the zone; with "self:" before it, only the records at its own
 # name (NAME$@REALM, a Windows machine account, owns name.<zone>;
-# host/<fqdn>@REALM owns <fqdn>), e.g.
-# ["example.com=self:*$@EXAMPLE.COM", "example.com=admin@EXAMPLE.COM"]. Such
+# host/<fqdn>@REALM owns <fqdn>; in a reverse zone, only PTR records pointing
+# at that name), e.g. ["example.com=self:*$@EXAMPLE.COM",
+# "2.0.192.in-addr.arpa=self:*$@EXAMPLE.COM", "example.com=admin@EXAMPLE.COM"]. Such
 # a zone then takes only signed updates. Needs the system GSS-API library
 # (MIT Kerberos or Heimdal, e.g. the libgssapi-krb5-2 package); Linux and
 # the BSDs only.

@@ -360,6 +360,8 @@ gss_tsig_keytab = "/etc/daygle-dns/dns.keytab"
 gss_tsig_update_zones = [
   # Each domain member may update its own name (ws01.corp.example.com)...
   "corp.example.com=self:*$@CORP.EXAMPLE.COM",
+  # ...and the PTR records pointing at it...
+  "10.in-addr.arpa=self:*$@CORP.EXAMPLE.COM",
   # ...and an administrator any record.
   "corp.example.com=admin@CORP.EXAMPLE.COM",
 ]
