@@ -4791,10 +4791,15 @@ impl DaygleConfig {
         for binding in &self.authoritative.gss_tsig_update_zones {
             match binding.split_once('=') {
                 Some((zone, principal))
-                    if !zone.trim().is_empty() && !principal.trim().is_empty() => {}
+                    if !zone.trim().is_empty()
+                        && !principal
+                            .trim()
+                            .trim_start_matches("self:")
+                            .trim()
+                            .is_empty() => {}
                 _ => {
                     return Err(DaygleError::Config(format!(
-                        "gss_tsig_update_zones entry '{binding}' must be 'zone=principal'"
+                        "gss_tsig_update_zones entry '{binding}' must be 'zone=principal' or 'zone=self:principal'"
                     )))
                 }
             }
@@ -6083,9 +6088,12 @@ pub struct AuthoritativeSettings {
     pub gss_tsig_principal: String,
     /// Zones that take GSS-TSIG-signed updates, and from whom: each entry is
     /// `zone=principal`, where `*` in the principal matches any run of
-    /// characters (`example.com=*@EXAMPLE.COM`, `example.com=host/*@EXAMPLE.COM`).
-    /// A zone may be listed more than once. Any client named here may
-    /// change any record in the zone.
+    /// characters (`example.com=admin@EXAMPLE.COM`). Such a principal may
+    /// change any record in the zone. With `self:` before the principal
+    /// (`example.com=self:*$@EXAMPLE.COM`), it may change only the records
+    /// at its own name: `name.<zone>` for a Windows machine account
+    /// `NAME$@REALM`, `<fqdn>` for a host principal `host/<fqdn>@REALM`.
+    /// A zone may be listed more than once.
     pub gss_tsig_update_zones: Vec<String>,
     /// Stub zones: queries for names inside these zones are resolved
     /// directly against the zone's own nameservers (see [`StubZoneConfig`]).
@@ -7885,7 +7893,14 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
         assert!(config.validate().is_err(), "bindings need a keytab");
         config.authoritative.gss_tsig_keytab = "/etc/daygle-dns/dns.keytab".into();
         assert!(config.validate().is_ok());
-        for bad in ["example.com", "example.com=", "=admin@EXAMPLE.COM"] {
+        config.authoritative.gss_tsig_update_zones = vec!["example.com=self:*$@EXAMPLE.COM".into()];
+        assert!(config.validate().is_ok());
+        for bad in [
+            "example.com",
+            "example.com=",
+            "=admin@EXAMPLE.COM",
+            "example.com=self:",
+        ] {
             config.authoritative.gss_tsig_update_zones = vec![bad.into()];
             assert!(config.validate().is_err(), "{bad}");
         }

@@ -105,6 +105,7 @@ fn realm(dir: &Path) -> Kdc {
         format!("addprinc -randkey {SERVICE}"),
         format!("ktadd -k {} {SERVICE}", keytab.display()),
         format!("addprinc -pw alice-password alice@{REALM}"),
+        format!("addprinc -pw ws01-password WS01$@{REALM}"),
     ] {
         run(Command::new("kadmin.local").args(["-q", &query]));
     }
@@ -117,9 +118,20 @@ fn realm(dir: &Path) -> Kdc {
         .expect("start krb5kdc");
     let kdc = Kdc { child };
     // kinit retries until the KDC is up.
+    kinit(
+        &format!("alice@{REALM}"),
+        "alice-password",
+        &dir.join("ccache"),
+    );
+    kdc
+}
+
+/// Log `principal` in, into the ticket cache `ccache`.
+fn kinit(principal: &str, password: &str, ccache: &Path) {
     for attempt in 0.. {
         let mut kinit = Command::new("kinit")
-            .arg(format!("alice@{REALM}"))
+            .arg(principal)
+            .env("KRB5CCNAME", format!("FILE:{}", ccache.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -129,11 +141,11 @@ fn realm(dir: &Path) -> Kdc {
             .stdin
             .take()
             .unwrap()
-            .write_all(b"alice-password\n")
+            .write_all(format!("{password}\n").as_bytes())
             .unwrap();
         let output = kinit.wait_with_output().unwrap();
         if output.status.success() {
-            break;
+            return;
         }
         assert!(
             attempt < 50,
@@ -142,7 +154,6 @@ fn realm(dir: &Path) -> Kdc {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    kdc
 }
 
 fn now() -> u64 {
@@ -298,9 +309,10 @@ async fn gss_tsig_updates_from_kerberos_principals() {
     config.authoritative.gss_tsig_update_zones = vec![
         format!("gss.test=alice@{REALM}"),
         format!("other.test=bob@{REALM}"),
+        format!("self.test=self:*$@{REALM}"),
     ];
     let server = spawn(config).await;
-    for zone in ["gss.test", "other.test"] {
+    for zone in ["gss.test", "other.test", "self.test"] {
         server
             .catalog
             .store()
@@ -392,6 +404,75 @@ async fn gss_tsig_updates_from_kerberos_principals() {
     verify_reply(&raw, &mut context, Some(&mac));
     let message = update("gss.test.", 0x105, "late.gss.test.", [192, 0, 2, 11]);
     let (wire, _) = sign(&message, &mut context, &key_name);
+    let raw = tcp_exchange(tcp, &wire).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+
+    // A Windows-style machine account under a `self:` entry may update its
+    // own name only.
+    kinit(
+        &format!("WS01$@{REALM}"),
+        "ws01-password",
+        &dir.path().join("ccache2"),
+    );
+    std::env::set_var(
+        "KRB5CCNAME",
+        format!("FILE:{}", dir.path().join("ccache2").display()),
+    );
+    let machine_key = Name::from_ascii("4321.sig-ns.test.").unwrap();
+    let mut machine = negotiate(tcp, &machine_key).await;
+    let message = update("self.test.", 0x201, "ws01.self.test.", [192, 0, 2, 21]);
+    let (wire, mac) = sign(&message, &mut machine, &machine_key);
+    let raw = tcp_exchange(tcp, &wire).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::NoError
+    );
+    verify_reply(&raw, &mut machine, Some(&mac));
+    assert_eq!(
+        udp_query(udp, "ws01.self.test.", RecordType::A)
+            .await
+            .answers
+            .len(),
+        1
+    );
+    // Another machine's name, alone or alongside its own: refused, and
+    // nothing is applied.
+    let message = update("self.test.", 0x202, "ws02.self.test.", [192, 0, 2, 22]);
+    let (wire, _) = sign(&message, &mut machine, &machine_key);
+    let raw = tcp_exchange(tcp, &wire).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    let mut message = update("self.test.", 0x203, "ws01.self.test.", [192, 0, 2, 23]);
+    message.add_update(Record::from_rdata(
+        Name::from_ascii("ws02.self.test.").unwrap(),
+        60,
+        RData::A(A([192, 0, 2, 24].into())),
+    ));
+    let (wire, _) = sign(&message, &mut machine, &machine_key);
+    let raw = tcp_exchange(tcp, &wire).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    assert!(udp_query(udp, "ws02.self.test.", RecordType::A)
+        .await
+        .answers
+        .is_empty());
+    assert_eq!(
+        udp_query(udp, "ws01.self.test.", RecordType::A)
+            .await
+            .answers
+            .len(),
+        1
+    );
+    // The zone's other names, its apex included, are out of reach too.
+    let message = update("self.test.", 0x204, "self.test.", [192, 0, 2, 25]);
+    let (wire, _) = sign(&message, &mut machine, &machine_key);
     let raw = tcp_exchange(tcp, &wire).await;
     assert_eq!(
         Message::from_vec(&raw).unwrap().response_code,

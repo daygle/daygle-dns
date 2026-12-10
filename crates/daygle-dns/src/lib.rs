@@ -340,6 +340,25 @@ pub async fn bind_with(
             Ok(()) => logs.info("dns", "GSS-TSIG dynamic updates are ready".to_string()),
             Err(e) => logs.warn("dns", format!("GSS-TSIG dynamic updates cannot work: {e}")),
         }
+        let mismatches =
+            daygle_dns_authoritative::gss_tsig::primary_mismatches(&config.authoritative, |zone| {
+                store
+                    .find_zone_by_name(zone)
+                    .ok()
+                    .flatten()
+                    .map(|z| z.primary_ns)
+            });
+        for (zone, primary) in mismatches {
+            logs.warn(
+                "dns",
+                format!(
+                    "GSS-TSIG updates to {zone} will fail: clients ask for a ticket to DNS/{} \
+                     (the zone's SOA primary), but gss_tsig_principal is {}",
+                    primary.trim_end_matches('.'),
+                    config.authoritative.gss_tsig_principal.trim()
+                ),
+            );
+        }
     }
     // Shared, atomically-swappable runtime config.
     let config_swap = Arc::new(ArcSwap::from(config.clone()));

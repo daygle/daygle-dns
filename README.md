@@ -357,12 +357,18 @@ zone:
 [authoritative]
 allow_dynamic_updates = true
 gss_tsig_keytab = "/etc/daygle-dns/dns.keytab"
-gss_tsig_update_zones = ["corp.example.com=*$@CORP.EXAMPLE.COM"]
+gss_tsig_update_zones = [
+  # Each domain member may update its own name (ws01.corp.example.com)...
+  "corp.example.com=self:*$@CORP.EXAMPLE.COM",
+  # ...and an administrator any record.
+  "corp.example.com=admin@CORP.EXAMPLE.COM",
+]
 ```
 
 The zone's SOA should name the host the key is for: clients ask for a
-ticket to `DNS/<SOA primary>`. GSS-TSIG uses the system's GSS-API library
-(MIT Kerberos or Heimdal), loaded only when configured.
+ticket to `DNS/<SOA primary>`, and the server warns at startup when
+`gss_tsig_principal` names another host. GSS-TSIG uses the system's GSS-API
+library (MIT Kerberos or Heimdal), loaded only when configured.
 
 ### Live reload
 

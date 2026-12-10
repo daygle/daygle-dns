@@ -124,6 +124,8 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
     // before any zone state is read or modified.
     let required_key = catalog.tsig_update_key(&zone_name);
     let gss_principals = crate::gss_tsig::update_patterns(&settings, &zone_name);
+    // What a GSS-TSIG client may change, once verified.
+    let mut gss_grant: Option<(String, crate::gss_tsig::Grant)> = None;
     // Neither a client allow-list nor a TSIG key: nothing would stop a
     // spoofed UDP update from anyone, so such a zone takes no updates.
     if settings.update_networks.is_empty() && required_key.is_none() && gss_principals.is_empty() {
@@ -160,11 +162,9 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
             .verify_request(update.as_slice(), update.metadata.id)
         {
             Ok(verified) => {
-                let allowed = gss_principals.iter().any(|pattern| {
-                    crate::gss_tsig::principal_matches(pattern, &verified.principal)
-                });
+                let allowed = crate::gss_tsig::grant(&settings, &zone_name, &verified.principal);
                 response_tsig = Some(ReplySigner::Gss(verified.signer));
-                if !allowed {
+                if allowed.is_none() {
                     info!(
                         zone = %zone_name,
                         principal = %verified.principal,
@@ -180,6 +180,7 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
                     .await;
                 }
                 debug!(zone = %zone_name, principal = %verified.principal, "dynamic update GSS-TSIG verified");
+                gss_grant = allowed.map(|grant| (verified.principal, grant));
             }
             Err(failure) => {
                 debug!(zone = %zone_name, ?failure, "dynamic update GSS-TSIG verification failed");
@@ -378,6 +379,24 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
                 ResponseCode::NotZone,
             )
             .await;
+        }
+        if let Some((principal, grant)) = &gss_grant {
+            if !grant.covers(&name) {
+                info!(
+                    zone = %zone.name,
+                    %principal,
+                    name = %name,
+                    "dynamic update refused: principal may only update its own name"
+                );
+                return respond(
+                    &mut response_tsig,
+                    update,
+                    response_edns,
+                    response_handle,
+                    ResponseCode::Refused,
+                )
+                .await;
+            }
         }
         if let Err(code) = build_update(&zone, &name, record, &mut plan) {
             return respond(

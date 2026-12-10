@@ -372,7 +372,11 @@ impl GssTsig {
         let step = match step {
             Ok(step) => step,
             Err(e) => {
-                info!(key = %key_name, "GSS-TSIG negotiation failed: {e}");
+                info!(
+                    key = %key_name,
+                    "GSS-TSIG negotiation failed: {e} (clients ask for a ticket to \
+                     DNS/<the zone's SOA primary>, which the keytab must hold)"
+                );
                 lock(&self.sessions).remove(&key);
                 answer.error = BADKEY;
                 return Reply::tkey(id, key_name, answer, None);
@@ -586,8 +590,110 @@ pub fn principal_matches(pattern: &str, principal: &str) -> bool {
     true
 }
 
+/// What a client may change in a zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    /// Any record.
+    Zone,
+    /// Only records at these names (lowercase ASCII, no trailing dot).
+    Names(Vec<String>),
+}
+
+impl Grant {
+    /// Whether the grant covers records at `name` (lowercase ASCII, no
+    /// trailing dot).
+    pub fn covers(&self, name: &str) -> bool {
+        match self {
+            Self::Zone => true,
+            Self::Names(names) => names.iter().any(|n| n == name),
+        }
+    }
+}
+
+/// The prefix of a `gss_tsig_update_zones` entry that limits the
+/// principal to its own name.
+const SELF_PREFIX: &str = "self:";
+
+/// The name a principal owns in `zone` (lowercase ASCII, no trailing dot):
+/// a Windows machine account `NAME$@REALM` owns `name.<zone>`, and a host
+/// principal `host/<fqdn>@REALM` owns `<fqdn>` when it is in the zone. Other
+/// principals (people, services) own none.
+pub fn owned_name(principal: &str, zone: &str) -> Option<String> {
+    let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+    let (primary, _realm) = principal.rsplit_once('@')?;
+    let name = if let Some(machine) = primary.strip_suffix('$') {
+        if machine.is_empty() || machine.contains(['/', '.']) {
+            return None;
+        }
+        format!("{}.{zone}", machine.to_ascii_lowercase())
+    } else {
+        let (service, host) = primary.split_once('/')?;
+        if !service.eq_ignore_ascii_case("host") || host.contains('/') {
+            return None;
+        }
+        host.trim_end_matches('.').to_ascii_lowercase()
+    };
+    (name.ends_with(&format!(".{zone}")) && !name.starts_with('.')).then_some(name)
+}
+
+/// What `principal` may change in `zone_name` under the zone's
+/// `gss_tsig_update_zones` entries; `None` when nothing. A plain entry
+/// grants the whole zone; a `self:` entry only the principal's own name.
+pub fn grant(settings: &AuthoritativeSettings, zone_name: &str, principal: &str) -> Option<Grant> {
+    let mut names = Vec::new();
+    for pattern in update_patterns(settings, zone_name) {
+        match pattern.strip_prefix(SELF_PREFIX) {
+            None if principal_matches(&pattern, principal) => return Some(Grant::Zone),
+            Some(pattern) if principal_matches(pattern.trim(), principal) => {
+                if let Some(name) = owned_name(principal, zone_name) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!names.is_empty()).then_some(Grant::Names(names))
+}
+
+/// The zones in `gss_tsig_update_zones` whose SOA primary is not the host
+/// of `gss_tsig_principal` (`DNS/<host>@REALM`), each with that primary.
+/// Clients ask for a ticket to `DNS/<SOA primary>`, which only that
+/// principal's key can accept, so updates to these zones would fail. Empty
+/// when no principal is set (any key in the keytab may then match).
+pub fn primary_mismatches(
+    settings: &AuthoritativeSettings,
+    primary_of: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let principal = settings.gss_tsig_principal.trim();
+    let primary = principal
+        .rsplit_once('@')
+        .map_or(principal, |(primary, _)| primary);
+    let Some((_, host)) = primary.split_once('/') else {
+        return Vec::new();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut zones: Vec<String> = settings
+        .gss_tsig_update_zones
+        .iter()
+        .filter_map(|binding| binding.split_once('='))
+        .map(|(zone, _)| zone.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    zones.sort();
+    zones.dedup();
+    zones
+        .into_iter()
+        .filter_map(|zone| {
+            let primary = primary_of(&zone)?;
+            let short = primary.trim_end_matches('.').to_ascii_lowercase();
+            (short != host).then_some((zone, primary))
+        })
+        .collect()
+}
+
 /// The principal patterns allowed to update `zone_name`
-/// (`gss_tsig_update_zones`).
+/// (`gss_tsig_update_zones`), `self:` prefix included.
 pub fn update_patterns(settings: &AuthoritativeSettings, zone_name: &str) -> Vec<String> {
     settings
         .gss_tsig_update_zones
@@ -641,6 +747,84 @@ mod tests {
         assert_eq!(gss.contexts(), 1, "the expired context is dropped");
         assert!(gss.live("new.").is_some());
         assert!(gss.live("missing.").is_none());
+    }
+
+    #[test]
+    fn self_entries_grant_only_the_principals_own_name() {
+        let settings = AuthoritativeSettings {
+            gss_tsig_update_zones: vec![
+                "corp.test=self:*$@CORP.TEST".into(),
+                "corp.test=self:host/*@CORP.TEST".into(),
+                "corp.test=admin@CORP.TEST".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            grant(&settings, "corp.test", "admin@CORP.TEST"),
+            Some(Grant::Zone)
+        );
+        let ws = grant(&settings, "corp.test", "WS01$@CORP.TEST").unwrap();
+        assert_eq!(ws, Grant::Names(vec!["ws01.corp.test".into()]));
+        assert!(ws.covers("ws01.corp.test"));
+        assert!(!ws.covers("ws02.corp.test"));
+        assert!(!ws.covers("corp.test"));
+        assert_eq!(
+            grant(&settings, "corp.test.", "host/Srv.Corp.Test@CORP.TEST"),
+            Some(Grant::Names(vec!["srv.corp.test".into()]))
+        );
+        // A host outside the zone, a person, another realm: nothing.
+        assert_eq!(
+            grant(&settings, "corp.test", "host/srv.other.test@CORP.TEST"),
+            None
+        );
+        assert_eq!(grant(&settings, "corp.test", "bob@CORP.TEST"), None);
+        assert_eq!(grant(&settings, "corp.test", "WS01$@EVIL.TEST"), None);
+        assert_eq!(grant(&settings, "other.test", "admin@CORP.TEST"), None);
+    }
+
+    #[test]
+    fn primaries_that_do_not_match_the_principal() {
+        let mut settings = AuthoritativeSettings {
+            gss_tsig_update_zones: vec![
+                "a.test=admin@TEST".into(),
+                "b.test=admin@TEST".into(),
+                "B.test.=self:*$@TEST".into(),
+                "c.test=admin@TEST".into(),
+            ],
+            ..Default::default()
+        };
+        let primary = |zone: &str| match zone {
+            "a.test" => Some("NS1.test.".to_string()),
+            "b.test" => Some("vm.".to_string()),
+            _ => None,
+        };
+        assert!(
+            primary_mismatches(&settings, primary).is_empty(),
+            "no principal set"
+        );
+        settings.gss_tsig_principal = "DNS/ns1.test@TEST".into();
+        assert_eq!(
+            primary_mismatches(&settings, primary),
+            vec![("b.test".to_string(), "vm.".to_string())]
+        );
+    }
+
+    #[test]
+    fn owned_names() {
+        assert_eq!(
+            owned_name("WS01$@CORP.TEST", "corp.test."),
+            Some("ws01.corp.test".into())
+        );
+        assert_eq!(owned_name("$@CORP.TEST", "corp.test"), None);
+        assert_eq!(owned_name("a.b$@CORP.TEST", "corp.test"), None);
+        assert_eq!(
+            owned_name("host/corp.test@CORP.TEST", "corp.test"),
+            None,
+            "not the apex"
+        );
+        assert_eq!(owned_name("DNS/ns.corp.test@CORP.TEST", "corp.test"), None);
+        assert_eq!(owned_name("host/a/b@CORP.TEST", "corp.test"), None);
+        assert_eq!(owned_name("alice", "corp.test"), None);
     }
 
     #[test]

@@ -220,9 +220,13 @@ a TKEY query (RFC 2930, mode 3) carrying a GSS-API token for the server's
 it with the keys in `authoritative.gss_tsig_keytab` and answers with the
 server's token, signing the reply that completes the context with it. The
 client then signs its updates with TSIG algorithm `gss-tsig`, the MAC being
-a GSS-API MIC; the update handler checks it (refusing replays), then the
-client's principal against `authoritative.gss_tsig_update_zones`, and signs
-its reply with the same context. Contexts are kept in memory only (up to
+a GSS-API MIC; the update handler checks it (refusing replays, and
+contexts negotiated without replay detection), then the client's principal
+against `authoritative.gss_tsig_update_zones`, and signs its reply with the
+same context. A plain entry lets the principal change any record in the
+zone; a `self:` entry only the records at its own name (`name.<zone>` for a
+Windows machine account `NAME$@REALM`, `<fqdn>` for `host/<fqdn>@REALM`),
+checked for every record of the update before any is applied. Contexts are kept in memory only (up to
 1024, each for at most its ticket's lifetime and never past a day); a
 client whose context is gone negotiates a new one. The system GSS-API
 library (MIT Kerberos or Heimdal) is loaded when first needed (`gss`), so
