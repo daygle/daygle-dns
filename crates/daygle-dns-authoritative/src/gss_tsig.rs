@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 use daygle_dns_core::config::AuthoritativeSettings;
 
 use crate::gss;
+use crate::model::Record as ZoneRecord;
 use crate::tsig::TsigFailure;
 
 /// The TKEY record type (RFC 2930), which hickory does not model.
@@ -597,17 +598,98 @@ pub enum Grant {
     Zone,
     /// Only records at these names (lowercase ASCII, no trailing dot).
     Names(Vec<String>),
+    /// In a reverse zone: only PTR records pointing at these names (the
+    /// principal's own forward names, lowercase ASCII, no trailing dot).
+    Pointers(Vec<String>),
 }
 
 impl Grant {
     /// Whether the grant covers records at `name` (lowercase ASCII, no
-    /// trailing dot).
+    /// trailing dot), whatever their data.
     pub fn covers(&self, name: &str) -> bool {
         match self {
             Self::Zone => true,
             Self::Names(names) => names.iter().any(|n| n == name),
+            Self::Pointers(_) => false,
         }
     }
+
+    /// Whether the grant allows `change`, one record of an update's update
+    /// section at `name` (lowercase ASCII, no trailing dot). `existing`
+    /// holds the zone's records: deleting a whole RRset, or everything at a
+    /// name, is allowed under [`Grant::Pointers`] only when all it would
+    /// remove are PTRs to the principal's own names.
+    pub fn allows(&self, name: &str, change: &Record, existing: &[ZoneRecord]) -> bool {
+        let Self::Pointers(targets) = self else {
+            return self.covers(name);
+        };
+        let own = |target: &str| {
+            let target = target.trim_end_matches('.').to_ascii_lowercase();
+            targets.contains(&target)
+        };
+        match change.dns_class {
+            // Add, or delete one record: a PTR to an own name.
+            DNSClass::IN | DNSClass::NONE => match &change.data {
+                RData::PTR(ptr) => own(&ptr.0.to_ascii()),
+                _ => false,
+            },
+            // Delete the PTR RRset, or everything at the name.
+            DNSClass::ANY if matches!(change.record_type(), RecordType::PTR | RecordType::ANY) => {
+                existing
+                    .iter()
+                    .filter(|r| r.name.trim_end_matches('.').eq_ignore_ascii_case(name))
+                    .all(|r| r.rtype.eq_ignore_ascii_case("PTR") && own(r.content.trim()))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether `zone` is a reverse-mapping zone (under `in-addr.arpa` or
+/// `ip6.arpa`).
+pub fn is_reverse_zone(zone: &str) -> bool {
+    let zone = zone.trim_end_matches('.').to_ascii_lowercase();
+    ["in-addr.arpa", "ip6.arpa"]
+        .iter()
+        .any(|arpa| zone == *arpa || zone.ends_with(&format!(".{arpa}")))
+}
+
+/// The forward names `principal` owns, for its PTR records: `<fqdn>` for
+/// `host/<fqdn>@REALM`; for a Windows machine account `NAME$@REALM`,
+/// `name.<realm>` (an Active Directory domain is named after its realm),
+/// and `name.<zone>` for each forward zone a `self:` entry lets it update.
+fn forward_names(settings: &AuthoritativeSettings, principal: &str) -> Vec<String> {
+    let Some((primary, realm)) = principal.rsplit_once('@') else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if primary.ends_with('$') {
+        if let Some(name) = owned_name(principal, &realm.to_ascii_lowercase()) {
+            names.push(name);
+        }
+    } else if let Some(name) = primary
+        .split_once('/')
+        .and_then(|(_, host)| owned_name(principal, host.split_once('.')?.1))
+    {
+        names.push(name);
+    }
+    for binding in &settings.gss_tsig_update_zones {
+        let Some((zone, pattern)) = binding.split_once('=') else {
+            continue;
+        };
+        let Some(pattern) = pattern.trim().strip_prefix(SELF_PREFIX) else {
+            continue;
+        };
+        if is_reverse_zone(zone) || !principal_matches(pattern.trim(), principal) {
+            continue;
+        }
+        if let Some(name) = owned_name(principal, zone.trim()) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// The prefix of a `gss_tsig_update_zones` entry that limits the
@@ -638,13 +720,18 @@ pub fn owned_name(principal: &str, zone: &str) -> Option<String> {
 
 /// What `principal` may change in `zone_name` under the zone's
 /// `gss_tsig_update_zones` entries; `None` when nothing. A plain entry
-/// grants the whole zone; a `self:` entry only the principal's own name.
+/// grants the whole zone; a `self:` entry only the principal's own name,
+/// or in a reverse zone only PTR records pointing at it.
 pub fn grant(settings: &AuthoritativeSettings, zone_name: &str, principal: &str) -> Option<Grant> {
     let mut names = Vec::new();
     for pattern in update_patterns(settings, zone_name) {
         match pattern.strip_prefix(SELF_PREFIX) {
             None if principal_matches(&pattern, principal) => return Some(Grant::Zone),
             Some(pattern) if principal_matches(pattern.trim(), principal) => {
+                if is_reverse_zone(zone_name) {
+                    let targets = forward_names(settings, principal);
+                    return (!targets.is_empty()).then_some(Grant::Pointers(targets));
+                }
                 if let Some(name) = owned_name(principal, zone_name) {
                     if !names.contains(&name) {
                         names.push(name);
@@ -807,6 +894,159 @@ mod tests {
             primary_mismatches(&settings, primary),
             vec![("b.test".to_string(), "vm.".to_string())]
         );
+    }
+
+    fn ptr(name: &str, target: &str, class: DNSClass) -> Record {
+        let mut record = Record::from_rdata(
+            Name::from_ascii(name).unwrap(),
+            60,
+            RData::PTR(hickory_proto::rr::rdata::PTR(
+                Name::from_ascii(target).unwrap(),
+            )),
+        );
+        record.dns_class = class;
+        record
+    }
+
+    fn delete(name: &str, rtype: RecordType) -> Record {
+        let mut record =
+            Record::from_rdata(Name::from_ascii(name).unwrap(), 0, RData::Update0(rtype));
+        record.dns_class = DNSClass::ANY;
+        record
+    }
+
+    fn stored(name: &str, rtype: &str, content: &str) -> ZoneRecord {
+        ZoneRecord {
+            id: String::new(),
+            zone_id: String::new(),
+            name: name.into(),
+            rtype: rtype.into(),
+            content: content.into(),
+            ttl: 60,
+            priority: 0,
+            disabled: false,
+            last_modified_at: String::new(),
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn reverse_zones() {
+        assert!(is_reverse_zone("2.0.192.in-addr.arpa."));
+        assert!(is_reverse_zone("8.b.d.0.1.0.0.2.IP6.ARPA"));
+        assert!(!is_reverse_zone("corp.test"));
+        assert!(!is_reverse_zone("notin-addr.arpa"));
+    }
+
+    #[test]
+    fn self_entries_in_reverse_zones_grant_ptrs_to_own_names() {
+        let settings = AuthoritativeSettings {
+            gss_tsig_update_zones: vec![
+                "corp.test=self:*$@CORP.TEST".into(),
+                "lab.test=self:*$@CORP.TEST".into(),
+                "2.0.192.in-addr.arpa=self:*$@CORP.TEST".into(),
+                "2.0.192.in-addr.arpa=self:host/*@CORP.TEST".into(),
+            ],
+            ..Default::default()
+        };
+        let zone = "2.0.192.in-addr.arpa";
+        // The realm's domain and each forward zone it may update itself in.
+        assert_eq!(
+            grant(&settings, zone, "WS01$@CORP.TEST"),
+            Some(Grant::Pointers(vec![
+                "ws01.corp.test".into(),
+                "ws01.lab.test".into()
+            ]))
+        );
+        assert_eq!(
+            grant(&settings, zone, "host/srv.corp.test@CORP.TEST"),
+            Some(Grant::Pointers(vec!["srv.corp.test".into()]))
+        );
+        assert_eq!(grant(&settings, zone, "bob@CORP.TEST"), None);
+
+        let ws01 = grant(&settings, zone, "WS01$@CORP.TEST").unwrap();
+        let at = "21.2.0.192.in-addr.arpa";
+        let other = "22.2.0.192.in-addr.arpa";
+        let existing = vec![
+            stored(at, "PTR", "ws01.corp.test."),
+            stored(other, "PTR", "ws02.corp.test."),
+        ];
+        // Adding or deleting a PTR to its own name, at any address.
+        assert!(ws01.allows(
+            at,
+            &ptr("21.2.0.192.in-addr.arpa.", "ws01.corp.test.", DNSClass::IN),
+            &existing
+        ));
+        assert!(ws01.allows(
+            at,
+            &ptr("21.2.0.192.in-addr.arpa.", "WS01.Lab.Test.", DNSClass::IN),
+            &existing
+        ));
+        assert!(ws01.allows(
+            other,
+            &ptr(
+                "22.2.0.192.in-addr.arpa.",
+                "ws01.corp.test.",
+                DNSClass::NONE
+            ),
+            &existing
+        ));
+        // A PTR to another name, or another type: no.
+        assert!(!ws01.allows(
+            at,
+            &ptr("21.2.0.192.in-addr.arpa.", "ws02.corp.test.", DNSClass::IN),
+            &existing
+        ));
+        assert!(!ws01.allows(
+            other,
+            &ptr(
+                "22.2.0.192.in-addr.arpa.",
+                "ws02.corp.test.",
+                DNSClass::NONE
+            ),
+            &existing
+        ));
+        let a = Record::from_rdata(
+            Name::from_ascii("21.2.0.192.in-addr.arpa.").unwrap(),
+            60,
+            RData::A(hickory_proto::rr::rdata::A([192, 0, 2, 21].into())),
+        );
+        assert!(!ws01.allows(at, &a, &existing));
+        // Clearing a name: only when all it holds are its own PTRs.
+        assert!(ws01.allows(
+            at,
+            &delete("21.2.0.192.in-addr.arpa.", RecordType::PTR),
+            &existing
+        ));
+        assert!(ws01.allows(
+            at,
+            &delete("21.2.0.192.in-addr.arpa.", RecordType::ANY),
+            &existing
+        ));
+        assert!(!ws01.allows(
+            other,
+            &delete("22.2.0.192.in-addr.arpa.", RecordType::PTR),
+            &existing
+        ));
+        assert!(!ws01.allows(
+            at,
+            &delete("21.2.0.192.in-addr.arpa.", RecordType::TXT),
+            &existing
+        ));
+        let mixed = vec![
+            stored(at, "PTR", "ws01.corp.test."),
+            stored(at, "TXT", "\"x\""),
+        ];
+        assert!(!ws01.allows(
+            at,
+            &delete("21.2.0.192.in-addr.arpa.", RecordType::ANY),
+            &mixed
+        ));
+        assert!(ws01.allows(
+            "23.2.0.192.in-addr.arpa",
+            &delete("23.2.0.192.in-addr.arpa.", RecordType::PTR),
+            &existing
+        ));
     }
 
     #[test]

@@ -381,11 +381,12 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
             .await;
         }
         if let Some((principal, grant)) = &gss_grant {
-            if !grant.covers(&name) {
+            if !grant.allows(&name, record, &records) {
                 info!(
                     zone = %zone.name,
                     %principal,
                     name = %name,
+                    rtype = %record.record_type(),
                     "dynamic update refused: principal may only update its own name"
                 );
                 return respond(
