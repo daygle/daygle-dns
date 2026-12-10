@@ -821,6 +821,7 @@ dependencies = [
  "hickory-proto",
  "hickory-server",
  "ipnet",
+ "libc",
  "rand",
  "reqwest",
  "rusqlite",

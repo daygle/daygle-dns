@@ -1357,6 +1357,24 @@ impl DnsDispatcher {
             )
             .await;
         }
+        // GSS-TSIG key negotiation (RFC 3645 TKEY). Like an update, the
+        // reply may be signed, so nothing may change it after it is made.
+        if request.metadata.op_code == OpCode::Query
+            && request.queries.queries().first().map(|q| q.query_type())
+                == Some(daygle_dns_authoritative::gss_tsig::TKEY)
+        {
+            let edns = crate::cookies::response_edns(
+                request.edns.as_ref(),
+                cookie_reply.as_deref(),
+                keepalive,
+            );
+            let settings = self.catalog.settings();
+            return self
+                .catalog
+                .gss_tsig()
+                .handle_tkey(&settings, request, edns.as_ref(), response_handle)
+                .await;
+        }
         // RFC 8482: a UDP `ANY` answer is cut down to one RRset before RRL
         // counts it, and before the cookie layer adds its option.
         let response_handle = crate::minimal_any::MinimalAnyResponder::new(

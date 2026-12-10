@@ -196,7 +196,16 @@ jobs:
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # A Kerberos KDC for the GSS-TSIG test (tests/gss_tsig.rs), which
+      # fails rather than skips here.
+      - name: Install the MIT Kerberos KDC
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends krb5-kdc krb5-admin-server krb5-user
+
       - name: Run tests
+        env:
+          DAYGLE_REQUIRE_KDC: "1"
         run: cargo test --locked --workspace
 
   # The Rust tests hold the OpenAPI path table against the router, but they

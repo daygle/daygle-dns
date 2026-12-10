@@ -980,8 +980,10 @@ not HTTP): `UPDATE` messages for hosted primary zones are applied atomically
 with write-through to SQLite and served immediately after a catalog reload.
 They are gated by `authoritative.allow_dynamic_updates` (default off) and the
 `authoritative.update_networks` client allow-list (when it is empty, only
-zones bound to a TSIG key in `authoritative.tsig_update_zones` take updates,
-signed ones only), and are always refused for secondary zones. Prerequisites (value-dependent / value-independent /
+zones bound to a TSIG key in `authoritative.tsig_update_zones`, or to
+Kerberos principals in `authoritative.gss_tsig_update_zones` (GSS-TSIG,
+RFC 3645, with the TKEY negotiation it starts with), take updates, signed
+ones only), and are always refused for secondary zones. Prerequisites (value-dependent / value-independent /
 not-exists forms) are fully checked; failed updates return their RFC 2136
 RCODE (YXDOMAIN, YXRRSet, NXDOMAIN, NXRRSet, NOTAUTH, ...).
 

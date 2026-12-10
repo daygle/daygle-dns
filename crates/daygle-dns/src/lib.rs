@@ -333,6 +333,14 @@ pub async fn bind_with(
     import_zone_files(&catalog, &config, &logs)?;
 
     catalog.set_networks(config.all_networks())?;
+    // GSS-TSIG needs the system GSS-API library and a readable keytab:
+    // say now if it cannot work, not at the first client's TKEY.
+    if !config.authoritative.gss_tsig_keytab.trim().is_empty() {
+        match catalog.gss_tsig().check(&config.authoritative) {
+            Ok(()) => logs.info("dns", "GSS-TSIG dynamic updates are ready".to_string()),
+            Err(e) => logs.warn("dns", format!("GSS-TSIG dynamic updates cannot work: {e}")),
+        }
+    }
     // Shared, atomically-swappable runtime config.
     let config_swap = Arc::new(ArcSwap::from(config.clone()));
 

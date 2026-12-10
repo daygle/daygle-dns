@@ -27,6 +27,8 @@ pub mod backup;
 pub mod catalog;
 pub mod catalog_zone;
 pub mod dnssec;
+pub mod gss;
+pub mod gss_tsig;
 pub mod ha_store;
 pub mod health;
 pub mod model;
