@@ -8,6 +8,7 @@
   import { display, setDisplayDefaults, timeZoneOptions, DATE_FORMAT_OPTIONS, TIME_FORMAT_OPTIONS, previewDateTime, formatDateTime } from '../datetime.svelte.js';
   import { THEME_OPTIONS } from '../theme.svelte.js';
   import { formatTrustAnchors, lapsedTrustAnchors, parseTrustAnchors } from '../trustAnchors.js';
+  import { ha, syncedReadOnly, mixedNotice } from '../ha.svelte.js';
 
   let config = $state(null);
   let notice = $state(null);
@@ -27,7 +28,24 @@
     ['alerts', 'Notifications'],
     ['backup', 'Backup'],
   ];
-  const pageTabs = TABS.map(([id, label]) => ({ id, label }));
+  // On an HA backup the resolver, rate limits and notifications come from
+  // the primary; General, DNS Listeners and Logging mix this node's own
+  // values (console access, ports, certificate files, the query log) with
+  // synced ones, and the server refuses only a change to a synced value.
+  const SYNCED_TABS = ['recursive', 'rate-limiting', 'alerts'];
+  const OWN_VALUES = {
+    general: 'how this console is reached',
+    listeners: 'ports and certificate files',
+    logging: 'the query log settings',
+  };
+  const pageTabs = $derived(
+    TABS.map(([id, label]) => ({
+      id,
+      label,
+      readOnly: SYNCED_TABS.includes(id) ? syncedReadOnly(ha.status) : '',
+      notice: OWN_VALUES[id] ? mixedNotice(ha.status, OWN_VALUES[id]) : '',
+    })),
+  );
 
   const TAGLINES = {
     general: 'How the web console is reached (HTTP, HTTPS or both), and how dates, times and colours are shown by default.',

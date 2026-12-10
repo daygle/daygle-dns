@@ -2,6 +2,7 @@
   import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
+  import { ha, syncedReadOnly } from '../ha.svelte.js';
   import Blocklists from './Blocklists.svelte';
   import DomainLists from './DomainLists.svelte';
   import ResponseFilters from './ResponseFilters.svelte';
@@ -51,11 +52,16 @@
 
   let tab = $state('blocklists');
   const current = $derived(TABS.find((t) => t.id === tab));
+  // On an HA backup every filtering list and rule comes from the primary;
+  // the domain check is a test and stays usable.
+  const pageTabs = $derived(
+    TABS.map((t) => (t.id === 'domain-check' ? t : { ...t, readOnly: syncedReadOnly(ha.status) })),
+  );
 </script>
 
 <PageHeader icon={icons.filtering} title="Filtering" tagline={current.tagline} />
 
-<PageTabs label="Filtering" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
+<PageTabs label="Filtering" tabs={pageTabs} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if tab === 'blocklists'}
   <Blocklists />

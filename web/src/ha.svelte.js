@@ -4,7 +4,14 @@
 
 import { api } from './api.js';
 
-export { backupBanner } from './haBanner.js';
+export {
+  backupBanner,
+  syncedReadOnly,
+  usersReadOnly,
+  mixedNotice,
+  isBackup,
+  primaryName,
+} from './haBanner.js';
 
 export const ha = $state({ status: null });
 
