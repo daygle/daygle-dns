@@ -8,6 +8,8 @@
   import AiVerdicts from './AiVerdicts.svelte';
   import AiSettings from './AiSettings.svelte';
   import AiLlm from './AiLlm.svelte';
+  import AiSynced from './AiSynced.svelte';
+  import { ha, isBackup } from '../ha.svelte.js';
 
   // `canEdit` is false for read-only accounts, who get no Settings tab.
   let { canEdit = true } = $props();
@@ -73,6 +75,7 @@
   {:else if current.id === 'settings'}
     <AiSettings />
   {:else if current.id === 'threats'}
+    {#if isBackup(ha.status)}<AiSynced />{/if}
     <AiThreats />
   {:else if current.id === 'tuning'}
     <AiTuning />

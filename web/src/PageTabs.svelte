@@ -57,9 +57,34 @@
       tabindex="0"
       hidden={active !== tab.id}
     >
-      {#if active === tab.id}{@render children()}{/if}
+      {#if active === tab.id}{@render panel(tab)}{/if}
     </div>
   {/each}
 {:else}
-  {@render children()}
+  {@render panel(tabs[0])}
 {/if}
+
+<!-- A tab may carry `readOnly` (a message: its controls are disabled, as on
+     an HA backup for what the primary manages) or `notice` (a message
+     shown above an editable panel). -->
+{#snippet panel(tab)}
+  {#if tab?.readOnly}
+    <p class="tab-note" role="note">{tab.readOnly}</p>
+    <fieldset class="read-only" disabled>{@render children()}</fieldset>
+  {:else}
+    {#if tab?.notice}<p class="tab-note" role="note">{tab.notice}</p>{/if}
+    {@render children()}
+  {/if}
+{/snippet}
+
+<style>
+  .tab-note {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--warn);
+    background: var(--panel-2);
+    border-radius: 4px;
+    font-size: 0.86rem;
+  }
+  fieldset.read-only { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
+</style>

@@ -6,6 +6,8 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDateTime } from '../datetime.svelte.js';
+  import PageTabs from '../PageTabs.svelte';
+  import { ha, usersReadOnly } from '../ha.svelte.js';
 
   let users = $state([]);
   let loading = $state(true);
@@ -247,6 +249,15 @@
   tagline="Accounts that can sign in to this console. Administrators can change everything; Read-Only accounts can view the console but change nothing except their own password and preferences."
 />
 
+<!-- One panel: read-only on an HA backup that takes its users from the
+     primary. -->
+<PageTabs
+  label="Users"
+  tabs={[{ id: 'users', label: 'Users', readOnly: usersReadOnly(ha.status) }]}
+  active="users"
+  onSelect={() => {}}
+>
+
 {#if notice}
   <div class="card" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
 {/if}
@@ -448,6 +459,8 @@
     </div>
   </Modal>
 {/if}
+
+</PageTabs>
 
 <style>
   tr.clickable { cursor: pointer; }

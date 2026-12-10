@@ -9031,11 +9031,6 @@ pub async fn update_settings(
     State(state): State<AppState>,
     axum::Json(update): axum::Json<SettingsUpdate>,
 ) -> Response {
-    // A backup takes its settings from the primary: only its own sections
-    // (AI, web console, DHCP, logging, update checks) are edited here.
-    if let Some(refused) = crate::ha_sync::refuse_synced_settings(&state, &update) {
-        return refused;
-    }
     // Once an update starts, keep its serialization guards alive through
     // the blocking storage work even if the HTTP client disconnects.
     tokio::spawn(apply_settings_update(state, update))
@@ -9950,6 +9945,16 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         if let Some(v) = a.llm_release_after_scan {
             config.ai.llm_release_after_scan = v;
         }
+    }
+
+    // A backup takes its settings from the primary: only its own sections
+    // (AI, web console, DHCP, logging, update checks) and per-node values
+    // (ports, file paths) are edited here. The console sends every section
+    // with each save, so what is refused is a change to a synced value,
+    // not the presence of a synced section.
+    if let Some(refused) = crate::ha_sync::refuse_synced_change(&state, &old_config, &config).await
+    {
+        return refused;
     }
 
     // Only a real change touches the running engine: the console sends the

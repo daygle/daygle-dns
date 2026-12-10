@@ -2,6 +2,7 @@
   import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
+  import { ha, syncedReadOnly, isBackup, primaryName } from '../ha.svelte.js';
   import Devices from './Devices.svelte';
   import Accounts from './Accounts.svelte';
   import Networks from './Networks.svelte';
@@ -54,11 +55,25 @@
 
   let tab = $state('devices');
   const current = $derived(TABS.find((t) => t.id === tab));
+  // On an HA backup these come from the primary. The device list stays
+  // browsable (its search and filters); naming a device is refused there.
+  const pageTabs = $derived(
+    TABS.map((t) =>
+      t.id === 'devices'
+        ? {
+            ...t,
+            notice: isBackup(ha.status)
+              ? `Device names are managed on ${primaryName(ha.status)} and copied to this backup: they cannot be changed here.`
+              : '',
+          }
+        : { ...t, readOnly: syncedReadOnly(ha.status) },
+    ),
+  );
 </script>
 
 <PageHeader icon={icons.clients} title="Clients" tagline={current.tagline} />
 
-<PageTabs label="Clients" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
+<PageTabs label="Clients" tabs={pageTabs} active={tab} onSelect={(id) => (tab = id)}>
 
 {#if tab === 'devices'}
   <Devices />
