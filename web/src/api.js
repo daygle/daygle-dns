@@ -285,6 +285,8 @@ export const api = {
   // High availability (docs/HA.md): settings, status, pairing and sync.
   ha: () => request('GET', '/ha'),
   haStatus: () => request('GET', '/ha/status'),
+  // A backup's AI results copied from the primary (query: kind, q, limit).
+  haSyncedAi: (query) => request('GET', `/ha/synced-ai?${query}`),
   saveHa: (settings) => request('PUT', '/ha', settings),
   haPairingToken: () => request('POST', '/ha/pairing-token', {}),
   haProbe: (url) => request('POST', '/ha/pair/probe', { url }),

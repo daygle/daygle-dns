@@ -343,6 +343,10 @@ const PATHS: &[(&str, &[Operation])] = &[
         ],
     ),
     ("/ha/status", &[("get", "High availability status")]),
+    (
+        "/ha/synced-ai",
+        &[("get", "AI results synced from the primary")],
+    ),
     ("/ha/pairing-token", &[("post", "New HA pairing token")]),
     (
         "/ha/pair/probe",

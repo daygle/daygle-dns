@@ -588,20 +588,37 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
 }
 
 /// `PUT /api/config` on a backup: only this node's own sections.
-pub(crate) fn refuse_synced_settings(
+pub(crate) async fn refuse_synced_change(
     state: &AppState,
-    update: &crate::handlers::SettingsUpdate,
+    old: &DaygleConfig,
+    new: &DaygleConfig,
 ) -> Option<Response> {
-    if !state.config.load().ha.is_backup() {
+    if !old.ha.is_backup() {
         return None;
     }
-    let value = serde_json::to_value(update).ok()?;
-    let touched = value
-        .as_object()?
-        .iter()
-        .filter(|(_, v)| !v.is_null())
-        .any(|(k, _)| !LOCAL_SECTIONS.contains(&k.as_str()));
-    touched.then(|| ha::backup_conflict(state))
+    // The certificates that arrive by sync: an assignment of one of those
+    // is the primary's to make; any other is this node's own.
+    let synced: BTreeSet<String> = run_blocking({
+        let state = state.clone();
+        move || ha::synced_certificates(&state).into_keys().collect()
+    })
+    .await;
+    synced_settings_differ(old, new, &synced).then(|| ha::backup_conflict(state))
+}
+
+/// Whether `new` changes anything a backup takes from its primary.
+pub(crate) fn synced_settings_differ(
+    old: &DaygleConfig,
+    new: &DaygleConfig,
+    synced_certificates: &BTreeSet<String>,
+) -> bool {
+    let before = serde_json::to_value(synced_settings(old, synced_certificates));
+    let after = serde_json::to_value(synced_settings(new, synced_certificates));
+    match (before, after) {
+        (Ok(before), Ok(after)) => before != after,
+        // Cannot tell: refuse rather than let a synced change through.
+        _ => true,
+    }
 }
 
 // ---- TLS: the pinned client ------------------------------------------
@@ -1495,6 +1512,31 @@ mod tests {
         assert!(parse_snapshot(newer)
             .unwrap_err()
             .contains("upgrade this backup"));
+    }
+
+    #[test]
+    fn a_backup_may_change_only_its_own_values() {
+        let mut old = DaygleConfig::default();
+        old.ha.enabled = true;
+        old.ha.role = daygle_dns_core::ha::HaRole::Backup;
+        let synced: BTreeSet<String> = ["service".to_string()].into();
+        let differ = |change: &dyn Fn(&mut DaygleConfig)| {
+            let mut new = old.clone();
+            change(&mut new);
+            synced_settings_differ(&old, &new, &synced)
+        };
+        // Saving everything unchanged is not a change.
+        assert!(!differ(&|_| {}));
+        // Its own sections and per-node values.
+        assert!(!differ(&|c| c.web.https_enabled = true));
+        assert!(!differ(&|c| c.logging.query_db_retention_days = 3));
+        assert!(!differ(&|c| c.ai.enabled = !c.ai.enabled));
+        assert!(!differ(&|c| c.dot.port = 8853));
+        assert!(!differ(&|c| c.dot.certificate = "node-own".into()));
+        // What the primary decides.
+        assert!(differ(&|c| c.display.time_zone = "Europe/London".into()));
+        assert!(differ(&|c| c.recursive.enabled = !c.recursive.enabled));
+        assert!(differ(&|c| c.doh.certificate = "service".into()));
     }
 
     #[test]

@@ -35,6 +35,10 @@ struct Host {
     keepalived: PathBuf,
     sysctl: PathBuf,
     bin: PathBuf,
+    /// Run the real keepalived (from /usr/sbin) instead of a stub. Its
+    /// script security needs the check and notify scripts to exist, so
+    /// those become /bin/true.
+    real: bool,
 }
 
 impl Host {
@@ -67,7 +71,26 @@ impl Host {
             root,
             ha,
             bin,
+            real: false,
         }
+    }
+
+    /// A host whose keepalived is the real one, or None when it is not
+    /// installed. Set DAYGLE_DNS_TEST_KEEPALIVED=1 (CI does) to make a
+    /// missing keepalived a failure instead.
+    fn with_real_keepalived() -> Option<Host> {
+        let installed = Path::new("/usr/sbin/keepalived").exists();
+        if !installed {
+            assert!(
+                std::env::var_os("DAYGLE_DNS_TEST_KEEPALIVED").is_none(),
+                "DAYGLE_DNS_TEST_KEEPALIVED is set but /usr/sbin/keepalived is missing"
+            );
+            eprintln!("keepalived is not installed: real-keepalived checks not run");
+            return None;
+        }
+        let mut host = Host::new(None);
+        host.real = true;
+        Some(host)
     }
 
     fn run(&self, request: &str) -> bool {
@@ -75,18 +98,33 @@ impl Host {
         let script =
             fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ha-apply.sh"))
                 .unwrap()
-                .replace("__DAYGLE_DNS_EXE__", "/usr/local/bin/daygle-dns")
+                .replace(
+                    "__DAYGLE_DNS_EXE__",
+                    if self.real {
+                        "/bin/true"
+                    } else {
+                        "/usr/local/bin/daygle-dns"
+                    },
+                )
                 .replace("__DAYGLE_DNS_CONFIG__", "/etc/daygle-dns/daygle-dns.toml")
                 .replace("__DAYGLE_DNS_HA_DIR__", &self.ha.display().to_string())
                 .replace(
                     "__DAYGLE_DNS_NOTIFY__",
-                    "/usr/local/lib/daygle-dns/ha-notify.sh",
+                    if self.real {
+                        "/bin/true"
+                    } else {
+                        "/usr/local/lib/daygle-dns/ha-notify.sh"
+                    },
                 )
                 .replace("__DAYGLE_DNS_USER__", &current_user());
         fs::write(self.root.join("ha-apply.sh"), script).unwrap();
         // Keep only the stubs and the basic tools: the package managers on
         // the real PATH must never be reached.
-        let path = format!("{}:/usr/bin:/bin", self.bin.display());
+        let path = if self.real {
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin.display())
+        } else {
+            format!("{}:/usr/bin:/bin", self.bin.display())
+        };
         let output = Command::new("sh")
             .arg(self.root.join("ha-apply.sh"))
             .env("PATH", path)
@@ -291,4 +329,62 @@ fn disable_removes_only_daygles_configuration() {
     assert!(host.conf().unwrap().starts_with(HEADER));
     assert!(host.run("action=disable\n"));
     assert_eq!(host.conf().unwrap(), "# mine\n");
+}
+
+/// The interface the default route uses (keepalived refuses loopback).
+fn default_interface() -> String {
+    fs::read_to_string("/proc/net/route")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            (fields.next()? == "00000000").then(|| name.to_string())
+        })
+        .expect("a default route")
+}
+
+#[test]
+fn real_keepalived_accepts_the_rendering() {
+    let Some(host) = Host::with_real_keepalived() else {
+        return;
+    };
+    let iface = default_interface();
+    assert!(
+        host.run(&request(&[("interface", iface.as_str())])),
+        "{:?}",
+        host.last_error()
+    );
+    assert!(host.conf().unwrap().starts_with(HEADER));
+
+    let Some(host) = Host::with_real_keepalived() else {
+        return;
+    };
+    assert!(
+        host.run(&request(&[
+            ("interface", iface.as_str()),
+            ("virtual_address", "fd00::53/64"),
+            ("peer_address", "fd00::7"),
+            ("vrrp_password", ""),
+        ])),
+        "{:?}",
+        host.last_error()
+    );
+}
+
+#[test]
+fn real_keepalived_rejection_keeps_the_old_configuration() {
+    let Some(host) = Host::with_real_keepalived() else {
+        return;
+    };
+    let iface = default_interface();
+    assert!(host.run(&request(&[("interface", iface.as_str())])));
+    let good = host.conf().unwrap();
+    // A valid name for an interface this host does not have.
+    assert!(!host.run(&request(&[("interface", "daygle-nosuch")])));
+    assert_eq!(host.conf().unwrap(), good, "the old configuration stays");
+    let error = host.last_error().unwrap();
+    assert!(error.contains("keepalived rejected"), "{error}");
+    assert!(error.contains("daygle-nosuch"), "{error}");
 }

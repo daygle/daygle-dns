@@ -154,6 +154,70 @@ impl SyncedAi {
         )
     }
 
+    /// The synced results of one kind for the console, newest expiry
+    /// first: at most `limit`, those containing `query` (case-insensitive)
+    /// when it is not empty, still in force at `now`. Returns the page and
+    /// how many matched in all.
+    pub fn list(
+        &self,
+        kind: SyncedAiKind,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> (Vec<serde_json::Value>, usize) {
+        let query = query.trim().to_ascii_lowercase();
+        let wanted = |domain: &str| query.is_empty() || domain.contains(&query);
+        let mut rows: Vec<(i64, serde_json::Value)> = match kind {
+            SyncedAiKind::Threat => self
+                .blocks
+                .load()
+                .iter()
+                .filter(|(d, b)| b.expires_at > now && wanted(d))
+                .map(|(d, b)| {
+                    (
+                        b.expires_at,
+                        serde_json::json!({
+                            "domain": d,
+                            "category": b.category,
+                            "expires_at": b.expires_at,
+                            "exact_host": b.exact_host,
+                        }),
+                    )
+                })
+                .collect(),
+            SyncedAiKind::Label => self
+                .categories
+                .load()
+                .iter()
+                .filter(|(d, c)| c.expires_at > now && wanted(d))
+                .map(|(d, c)| {
+                    (
+                        c.expires_at,
+                        serde_json::json!({
+                            "domain": d,
+                            "category": c.category,
+                            "expires_at": c.expires_at,
+                        }),
+                    )
+                })
+                .collect(),
+            SyncedAiKind::Exempt => self
+                .exemptions
+                .load()
+                .iter()
+                .filter(|d| wanted(d))
+                .map(|d| (i64::MAX, serde_json::json!({ "domain": d })))
+                .collect(),
+        };
+        let total = rows.len();
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1["domain"].as_str().cmp(&b.1["domain"].as_str()))
+        });
+        rows.truncate(limit);
+        (rows.into_iter().map(|(_, v)| v).collect(), total)
+    }
+
     /// Why `domain` is (or is not) blocked by the synced results: the
     /// matching threat or label and its expiry, or an exemption. `None`
     /// when nothing synced mentions it.
@@ -273,6 +337,34 @@ mod tests {
             exact_host: false,
             can_block: true,
         }
+    }
+
+    #[test]
+    fn list_shows_unexpired_results_newest_expiry_first() {
+        let synced = SyncedAi::new();
+        let now = 1_000_000;
+        synced.set(
+            SyncedAiKind::Threat,
+            &[
+                result("a.test", now + 10),
+                result("b.test", now + 20),
+                result("gone.test", now - 1),
+                result("other.example", now + 30),
+            ],
+        );
+        let (items, total) = synced.list(SyncedAiKind::Threat, "TEST", 1, now);
+        assert_eq!(total, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["domain"], "b.test");
+        assert_eq!(items[0]["category"], "malware");
+        let (items, total) = synced.list(SyncedAiKind::Threat, "", 10, now);
+        assert_eq!(total, 3);
+        assert_eq!(items[0]["domain"], "other.example");
+        let (items, _) = synced.list(SyncedAiKind::Label, "", 10, now);
+        assert!(items.is_empty());
+        synced.set(SyncedAiKind::Exempt, &[result("fine.test", 0)]);
+        let (items, total) = synced.list(SyncedAiKind::Exempt, "fine", 10, now);
+        assert_eq!((total, items[0]["domain"].as_str()), (1, Some("fine.test")));
     }
 
     #[tokio::test]

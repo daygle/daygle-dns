@@ -3,7 +3,10 @@
 //! The primary serves its console over HTTPS; the backup pairs with a
 //! pairing token and the pinned certificate fingerprint, pulls settings and
 //! tables, refuses local edits to synced data (409), receives only the
-//! certificates marked shared, and can be promoted.
+//! certificates marked shared, and can be promoted. It applies what the
+//! primary's AI found (with its own AI off), blocks with the primary's
+//! lists, downloads subscribed lists itself, and still saves its own local
+//! settings.
 
 mod common;
 
@@ -42,10 +45,18 @@ struct Pair {
 }
 
 async fn pair() -> Pair {
+    pair_with(|_| {}).await
+}
+
+/// A pair whose primary starts from `tweak`ed settings (the backup always
+/// starts from the defaults).
+async fn pair_with(tweak: impl FnOnce(&mut daygle_dns_core::config::DaygleConfig)) -> Pair {
     let client = client();
     let pdir = tempfile::tempdir().unwrap();
     let bdir = tempfile::tempdir().unwrap();
-    let primary = spawn(base_config(&pdir.path().join("daygle-dns.db"))).await;
+    let mut primary_config = base_config(&pdir.path().join("daygle-dns.db"));
+    tweak(&mut primary_config);
+    let primary = spawn(primary_config).await;
     let backup = spawn(base_config(&bdir.path().join("daygle-dns.db"))).await;
     let primary_http = format!("http://{}/api", primary.api_addr);
     let backup_http = format!("http://{}/api", backup.api_addr);
@@ -321,4 +332,305 @@ async fn ha_check_follows_the_server() {
     shutdown(server).await;
     let down = daygle_dns::ha_check::check(&cfg, Duration::from_millis(300)).await;
     assert!(down.is_err(), "{down:?}");
+}
+
+/// Poll `query` on the backup's DNS until it answers `want` (a sync applies
+/// settings to the running engine, which may take a moment to publish).
+async fn wait_rcode(
+    server: &daygle_dns::BoundServer,
+    name: &str,
+    want: hickory_proto::op::ResponseCode,
+) -> bool {
+    let udp = server.addrs().udp.expect("udp listener");
+    for _ in 0..50 {
+        let msg = udp_query(udp, name, hickory_proto::rr::RecordType::A).await;
+        if msg.response_code == want {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A hand-entered list has no URL to download from, so it arrives with its
+/// contents and blocks on the backup; the backup still saves its own local
+/// settings, while a synced change is refused even when sent along with them.
+#[tokio::test]
+async fn backup_blocks_the_primary_list_and_keeps_its_own_settings() {
+    use hickory_proto::op::ResponseCode;
+    let pair = pair().await;
+    let client = client();
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.primary_http))
+            .json(&json!({
+                "policy": { "blocklist": ["handlisted.test"] },
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(wait_rcode(&pair.primary, "handlisted.test.", ResponseCode::NXDomain).await);
+    pair.sync().await;
+    assert_eq!(
+        config(&pair.backup_http).await["policy"]["blocklist"],
+        json!(["handlisted.test"])
+    );
+    assert!(wait_rcode(&pair.backup, "handlisted.test.", ResponseCode::NXDomain).await);
+
+    // The console's Settings page sends every section it shows: the synced
+    // ones unchanged, the backup's own changed. That is the backup's to make.
+    let whole = config(&pair.backup_http).await;
+    let before_ai = whole["ai"].clone();
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "logging": { "query_log_retention_days": 3 },
+                "display": whole["display"],
+                "policy": { "blocklist": whole["policy"]["blocklist"] },
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        config(&pair.backup_http).await["logging"]["query_log_retention_days"],
+        json!(3)
+    );
+
+    // Its own value with a synced one: refused whole, nothing saved.
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "logging": { "query_log_retention_days": 5 },
+                "policy": { "blocklist": [] },
+            })),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    let after = config(&pair.backup_http).await;
+    assert_eq!(after["logging"]["query_log_retention_days"], json!(3));
+    assert_eq!(after["policy"]["blocklist"], json!(["handlisted.test"]));
+
+    // The primary's AI settings never reach the backup.
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.primary_http))
+            .json(&json!({
+                "ai": { "mode": "enforce" },
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    assert_eq!(config(&pair.backup_http).await["ai"], before_ai);
+
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+/// Blocklist subscriptions sync, their contents do not: the backup
+/// downloads the list itself, and keeps blocking with the primary stopped.
+#[tokio::test]
+async fn backup_downloads_subscribed_lists_itself() {
+    use hickory_proto::op::ResponseCode;
+    let list = ListServer::spawn("0.0.0.0 subscribed.test\n").await;
+    let pair = pair().await;
+    let client = client();
+    let (status, body) = send(
+        client
+            .put(format!("{}/policy/blocklist/sources", pair.primary_http))
+            .json(&json!({ "sources": [{
+                "name": "subscribed",
+                "url": format!("http://{list}/hosts"),
+                "format": "hosts",
+                "refresh_secs": 3600,
+                "enabled": true,
+            }] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    shutdown(pair.primary).await;
+    assert!(wait_rcode(&pair.backup, "subscribed.test.", ResponseCode::NXDomain).await);
+    let backup_fetches = list.hits().await;
+    assert!(
+        backup_fetches >= 2,
+        "both nodes fetched the list: {backup_fetches}"
+    );
+    shutdown(pair.backup).await;
+}
+
+/// The sync endpoints answer only the configured peer address, even with
+/// the right token.
+#[tokio::test]
+async fn sync_endpoints_refuse_other_addresses() {
+    let pair = pair().await;
+    let client = client();
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&json!({
+                "enabled": true,
+                "role": "primary",
+                "node_name": "dns1",
+                "interface": "lo",
+                "virtual_address": VIP,
+                "peer_address": "127.0.0.2",
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = send(
+        client
+            .get(format!("{}/api/ha/sync/revision", pair.primary_https))
+            .bearer_auth(&pair.token),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    // And so the backup's pull fails, saying why, without changing anything.
+    let (status, body) = send(client.post(format!("{}/ha/sync/now", pair.backup_http))).await;
+    assert_ne!(status, 200, "{body}");
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+/// What the primary's AI found, applied by a backup whose own AI is off:
+/// a threat it blocks in enforce mode blocks on the backup, a "not a
+/// threat" correction lifts it at the next sync, and train mode syncs no
+/// blocks at all.
+#[tokio::test]
+async fn backup_applies_the_primary_ai_results() {
+    use hickory_proto::op::ResponseCode;
+    let pair = pair_with(|cfg| {
+        cfg.ai.enabled = true;
+        cfg.ai.mode = daygle_dns_core::config::AiMode::Enforce;
+    })
+    .await;
+    let client = client();
+    let (status, body) = send(client.post(format!("{}/ai/override", pair.primary_http)).json(&json!({
+        "domain": "ai-threat.test", "action": "category", "category": "malware", "reason": "",
+    })))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // The primary blocks it first; then the backup, with its own AI off.
+    assert!(wait_rcode(&pair.primary, "ai-threat.test.", ResponseCode::NXDomain).await);
+    assert!(config(&pair.backup_http).await["ai"]["enabled"] == json!(false));
+    pair.sync().await;
+    assert!(wait_rcode(&pair.backup, "ai-threat.test.", ResponseCode::NXDomain).await);
+    let (status, listed) = send(client.get(format!(
+        "{}/ha/synced-ai?kind=threat&q=ai-threat",
+        pair.backup_http
+    )))
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["origin"], json!("dns1"));
+    assert_eq!(listed["items"][0]["domain"], json!("ai-threat.test"));
+
+    // "Not a threat" on the primary lifts the block on the backup.
+    let (status, body) = send(
+        client
+            .post(format!("{}/ai/override", pair.primary_http))
+            .json(&json!({
+                "domain": "ai-threat.test", "action": "not_threat", "reason": "a test",
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    let (_, listed) =
+        send(client.get(format!("{}/ha/synced-ai?kind=threat", pair.backup_http))).await;
+    assert_eq!(listed["total"], json!(0), "{listed}");
+    assert!(wait_rcode(&pair.backup, "ai-threat.test.", ResponseCode::Refused).await);
+
+    // A filtering group's AI category block works on the backup through
+    // the synced labels (the group itself is synced too).
+    let (status, body) = send(client.post(format!("{}/policy/blocking", pair.primary_http)).json(&json!({
+        "name": "lan", "enabled": true, "clients": ["127.0.0.1"], "blocked_categories": ["gambling"],
+    })))
+    .await;
+    assert!(status == 200 || status == 201, "{status} {body}");
+    let (status, body) = send(
+        client
+            .post(format!("{}/ai/override", pair.primary_http))
+            .json(&json!({
+                "domain": "bets.test", "action": "category", "category": "gambling", "reason": "",
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    let (_, listed) = send(client.get(format!(
+        "{}/ha/synced-ai?kind=label&q=bets",
+        pair.backup_http
+    )))
+    .await;
+    assert_eq!(
+        listed["items"][0]["category"],
+        json!("gambling"),
+        "{listed}"
+    );
+    assert!(wait_rcode(&pair.backup, "bets.test.", ResponseCode::NXDomain).await);
+
+    // Train mode on the primary: no threat blocks are synced.
+    let (status, body) = send(client.post(format!("{}/ai/override", pair.primary_http)).json(&json!({
+        "domain": "other-threat.test", "action": "category", "category": "malware", "reason": "",
+    })))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.primary_http))
+            .json(&json!({ "ai": { "mode": "train" } })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    let (_, listed) =
+        send(client.get(format!("{}/ha/synced-ai?kind=threat", pair.backup_http))).await;
+    assert_eq!(listed["total"], json!(0), "{listed}");
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+/// A tiny HTTP server for a blocklist, counting its requests.
+struct ListServer {
+    addr: std::net::SocketAddr,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Display for ListServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.addr.fmt(f)
+    }
+}
+
+impl ListServer {
+    async fn spawn(body: &'static str) -> Self {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self { addr, hits }
+    }
+
+    async fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }

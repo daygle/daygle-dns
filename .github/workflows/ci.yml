@@ -196,15 +196,18 @@ jobs:
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # A Kerberos KDC for the GSS-TSIG test (tests/gss_tsig.rs), which
-      # fails rather than skips here.
-      - name: Install the MIT Kerberos KDC
+      # The HA root helper's tests validate the keepalived.conf it writes
+      # with the real keepalived (`keepalived -t`), and the GSS-TSIG test
+      # (tests/gss_tsig.rs) runs a real MIT Kerberos KDC. The variables make
+      # a missing keepalived or KDC fail those tests instead of skipping them.
+      - name: Install keepalived and the MIT Kerberos KDC
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends krb5-kdc krb5-admin-server krb5-user
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends keepalived krb5-kdc krb5-admin-server krb5-user
 
       - name: Run tests
         env:
+          DAYGLE_DNS_TEST_KEEPALIVED: "1"
           DAYGLE_REQUIRE_KDC: "1"
         run: cargo test --locked --workspace
 

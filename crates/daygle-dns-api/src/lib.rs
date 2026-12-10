@@ -1004,6 +1004,7 @@ pub fn router(state: AppState) -> Router {
         .route("/audit", get(handlers::audit_log))
         .route("/ha", get(ha::get_settings).put(ha::put_settings))
         .route("/ha/status", get(ha::get_status))
+        .route("/ha/synced-ai", get(ha::get_synced_ai))
         .route("/ha/pairing-token", post(ha::new_pairing_token))
         .route("/ha/pair/probe", post(ha::pair_probe))
         .route("/ha/pair", post(ha::pair))
