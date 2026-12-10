@@ -142,7 +142,8 @@ pub fn rebuild_resolver(shared: &Shared, config: &DaygleConfig) {
 }
 
 /// Rebuild the resolver whenever the RFC 5011 updates change the trusted
-/// root keys, so validation starts from the new ones.
+/// root keys, so validation starts from the new ones, and check the local
+/// root zone copy against them again.
 pub async fn rebuild_on_trust_anchor_change(
     shared: Arc<Shared>,
     manager: Arc<daygle_dns_recursive::trust_anchors::TrustAnchorManager>,
@@ -153,6 +154,7 @@ pub async fn rebuild_on_trust_anchor_change(
             _ = shutdown.cancelled() => return,
             _ = manager.changed() => {}
         }
+        shared.local_root.anchors_changed();
         let _write = shared.config_write.lock().await;
         let config = shared.config.load_full().with_networks_resolved();
         if config.recursive.enabled {
