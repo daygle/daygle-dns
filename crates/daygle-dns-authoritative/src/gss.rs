@@ -331,6 +331,19 @@ fn release_name(lib: &Library, name: &mut Name) {
     }
 }
 
+/// Whether an established context's flags make it fit for GSS-TSIG: it
+/// must protect integrity, and detect replays, or a captured signed
+/// update could be applied again while its timestamp is fresh.
+fn usable(flags: OmUint32) -> Result<(), String> {
+    if flags & INTEG_FLAG == 0 {
+        return Err("the context does not provide integrity".to_string());
+    }
+    if flags & REPLAY_FLAG == 0 {
+        return Err("the client did not ask for replay detection".to_string());
+    }
+    Ok(())
+}
+
 /// Credentials to accept contexts with: the keys of a keytab.
 pub struct Acceptor {
     cred: Cred,
@@ -470,8 +483,8 @@ impl Context {
             None
         };
         release_name(lib, &mut source);
-        if complete && flags & INTEG_FLAG == 0 {
-            return Err("the context does not provide integrity".to_string());
+        if complete {
+            usable(flags)?;
         }
         Ok(Step {
             token,
@@ -582,5 +595,22 @@ impl Drop for Context {
             // SAFETY: a context the library made, deleted once.
             unsafe { (lib.delete_sec_context)(&mut minor, &mut self.ctx, std::ptr::null_mut()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contexts_need_integrity_and_replay_detection() {
+        assert!(usable(INTEG_FLAG | REPLAY_FLAG).is_ok());
+        assert!(usable(INTEG_FLAG | REPLAY_FLAG | MUTUAL_FLAG | SEQUENCE_FLAG).is_ok());
+        assert!(usable(INTEG_FLAG).is_err(), "no replay detection");
+        assert!(
+            usable(INTEG_FLAG | SEQUENCE_FLAG).is_err(),
+            "no replay detection"
+        );
+        assert!(usable(REPLAY_FLAG).is_err(), "no integrity");
     }
 }

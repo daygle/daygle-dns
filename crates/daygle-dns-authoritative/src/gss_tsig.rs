@@ -216,6 +216,18 @@ impl GssTsig {
         sessions.insert(key, session);
     }
 
+    /// The unexpired context kept as `key`; an expired one is dropped, so
+    /// its name can be negotiated again.
+    fn live(&self, key: &str) -> Option<Arc<Mutex<Session>>> {
+        let mut sessions = lock(&self.sessions);
+        let session = sessions.get(key)?.clone();
+        if lock(&session).expires <= Instant::now() {
+            sessions.remove(key);
+            return None;
+        }
+        Some(session)
+    }
+
     /// How many contexts are kept.
     pub fn contexts(&self) -> usize {
         lock(&self.sessions).len()
@@ -342,7 +354,7 @@ impl GssTsig {
         mut answer: Tkey,
     ) -> Reply {
         let key = key_of(&key_name);
-        let existing = lock(&self.sessions).get(&key).cloned();
+        let existing = self.live(&key);
         let session = match existing {
             // A name already in use for a ready context is not reused.
             Some(session) if lock(&session).peer.is_some() => {
@@ -609,6 +621,26 @@ mod tests {
         assert_eq!(&bytes[..10], b"\x08gss-tsig\x00");
         assert_eq!(Tkey::parse(&bytes), Some(tkey));
         assert_eq!(Tkey::parse(&bytes[..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn an_expired_context_frees_its_name() {
+        let gss = GssTsig::default();
+        let session = |peer: Option<&str>, expires: Instant| {
+            Arc::new(Mutex::new(Session {
+                context: gss::Context::new(),
+                peer: peer.map(str::to_string),
+                expires,
+            }))
+        };
+        let past = Instant::now() - Duration::from_secs(1);
+        let future = Instant::now() + Duration::from_secs(3600);
+        lock(&gss.sessions).insert("old.".into(), session(Some("alice@TEST"), past));
+        lock(&gss.sessions).insert("new.".into(), session(Some("alice@TEST"), future));
+        assert!(gss.live("old.").is_none());
+        assert_eq!(gss.contexts(), 1, "the expired context is dropped");
+        assert!(gss.live("new.").is_some());
+        assert!(gss.live("missing.").is_none());
     }
 
     #[test]
