@@ -1604,7 +1604,8 @@ pub async fn query_logs(
 }
 
 /// `GET /api/querylogs/stats` - how big the query log is: `{"rows",
-/// "oldest", "database_bytes"}` (the whole database file's size).
+/// "oldest", "query_log_bytes", "database_bytes"}` (the query log's own
+/// file, and both database files together).
 pub async fn query_log_stats(State(state): State<AppState>) -> Response {
     run_blocking(move || match state.catalog.store().query_log_stats() {
         Ok(stats) => Json(stats).into_response(),

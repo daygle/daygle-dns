@@ -458,7 +458,9 @@ sudo -u daygle-dns daygle-dns backup /var/lib/daygle-dns/before-upgrade.db
 
 Don't copy `daygle.db` with `cp` while the server is running: the database is
 in WAL mode, so recent changes may still be in `daygle.db-wal` beside it, and
-a plain copy can miss them.
+a plain copy can miss them. The query log is kept in a file of its own,
+`daygle-querylog.db`, so heavy logging does not slow zone and settings
+changes; `daygle-dns backup --query-logs` includes it in the backup.
 
 Installations on systemd can also be upgraded **from the web console**: the
 console's updater downloads and verifies a release into

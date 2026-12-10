@@ -41,7 +41,12 @@ Also composed by the binary:
   connection, and the read-only methods (query log pages, reports, stats,
   the audit log, every `list_*`) use a pool of four `query_only` connections,
   so console and API reads neither wait for a write such as a query-log batch
-  or retention trim nor hold one up. It also owns the split-horizon index
+  or retention trim nor hold one up. The query log has a database file of
+  its own beside it (`daygle.db` keeps it in `daygle-querylog.db`), with
+  its own writer and read connections, so heavy logging and its retention
+  trims never wait on, or hold up, zone and settings writes; a log kept
+  inside the main database by an older version (or brought back by a
+  restore) is moved there when the database is opened. It also owns the split-horizon index
   (`SplitHorizonIndex`): stored client networks + domain entries are
   pre-resolved into a per-query lookup structure that maps `(client IP,
   qname, query type)` to the synthetic records to serve.
