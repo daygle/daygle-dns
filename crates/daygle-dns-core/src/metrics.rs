@@ -34,6 +34,12 @@ pub struct Metrics {
     pub rrl_would_limit: AtomicU64,
     /// Queries a response policy zone acted on.
     pub rpz_hits: AtomicU64,
+    /// CNAME inspections skipped when the client answer budget ran out.
+    pub checks_skipped_cname: AtomicU64,
+    /// Response filter checks skipped when the client answer budget ran out.
+    pub checks_skipped_filter: AtomicU64,
+    /// Safe Browsing checks skipped when the client answer budget ran out.
+    pub checks_skipped_safe_browsing: AtomicU64,
     /// DNSSEC-validated answers (recursive path).
     pub dnssec_validated: AtomicU64,
     /// Total bytes of DNS requests received.
@@ -355,6 +361,24 @@ impl Metrics {
             "Queries a response policy zone acted on.",
         );
         let _ = writeln!(out, "daygle_dns_rpz_hits_total {}", get(&self.rpz_hits));
+
+        family(
+            &mut out,
+            "checks_skipped_total",
+            "counter",
+            "Post-lookup checks skipped because the client answer budget ran out.",
+        );
+        for (check, counter) in [
+            ("cname_inspection", &self.checks_skipped_cname),
+            ("response_filter", &self.checks_skipped_filter),
+            ("safe_browsing", &self.checks_skipped_safe_browsing),
+        ] {
+            let _ = writeln!(
+                out,
+                "daygle_dns_checks_skipped_total{{check=\"{check}\"}} {}",
+                get(counter)
+            );
+        }
 
         family(
             &mut out,
