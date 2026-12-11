@@ -2151,7 +2151,8 @@ impl DnsDispatcher {
                     )
                     .await
                     .unwrap_or_else(|_| {
-                        debug!(query = %qname, "CNAME inspection outlasted the client answer budget; the answer is served uninspected");
+                        self.metrics.inc(&self.metrics.checks_skipped_cname);
+                        warn!(query = %qname, "CNAME inspection outlasted the client answer budget; the answer is served uninspected");
                         None
                     });
                     if let Some((target, decision)) = inspected {
@@ -2307,7 +2308,8 @@ impl DnsDispatcher {
                     )
                     .await
                     .unwrap_or_else(|_| {
-                        debug!(query = %qname, "response filter check outlasted the client answer budget; the answer is served unfiltered");
+                        self.metrics.inc(&self.metrics.checks_skipped_filter);
+                        warn!(query = %qname, "response filter check outlasted the client answer budget; the answer is served unfiltered");
                         None
                     });
                     if blocked.is_none() {
@@ -2317,7 +2319,8 @@ impl DnsDispatcher {
                         )
                         .await
                         .unwrap_or_else(|_| {
-                            debug!(query = %qname, "Safe Browsing check outlasted the client answer budget; the answer is served unfiltered");
+                            self.metrics.inc(&self.metrics.checks_skipped_safe_browsing);
+                            warn!(query = %qname, "Safe Browsing check outlasted the client answer budget; the answer is served unfiltered");
                             None
                         });
                     }
