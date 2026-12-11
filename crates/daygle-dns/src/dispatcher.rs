@@ -353,6 +353,14 @@ impl DnsDispatcher {
         })
     }
 
+    /// The time left before `deadline`, zero once the client's answer
+    /// budget is spent. Every stage that can wait uses this, never a fresh
+    /// Client Timeout, so the stages add up to one budget rather than one
+    /// each.
+    fn budget_left(deadline: Instant) -> Duration {
+        deadline.saturating_duration_since(Instant::now())
+    }
+
     /// Use the shared recursive admission gate for this server.
     pub fn with_recursive_admission(mut self, admission: Arc<RecursiveAdmission>) -> Self {
         self.recursive_admission = admission;
@@ -1204,6 +1212,12 @@ impl DnsDispatcher {
         mut response_handle: R,
     ) -> ResponseInfo {
         let started = Instant::now();
+        // One answer budget for the whole query. The lookup and every
+        // optional check that runs after it (CNAME inspection, RPZ,
+        // response filters, DNS64) share it, so no stage can wait out a
+        // second Client Timeout and hold the response past
+        // `server.client_timeout_ms`.
+        let deadline = started + self.client_timeout();
         self.metrics.inc(&self.metrics.total_queries);
         self.metrics
             .add(&self.metrics.bytes_in, request.as_slice().len() as u64);
@@ -2082,7 +2096,7 @@ impl DnsDispatcher {
         // proofs of an RFC 8198 synthesis), for its response.
         let mut negative_answer = None;
         let client_timeout = self.client_timeout();
-        let lookup = match tokio::time::timeout(client_timeout, lookup_task).await {
+        let lookup = match tokio::time::timeout(Self::budget_left(deadline), lookup_task).await {
             Ok(Ok(((result, stale), answer))) => {
                 negative_answer = answer;
                 result.map(|lookup| (lookup, stale))
@@ -2128,10 +2142,19 @@ impl DnsDispatcher {
                 // put on a first-party subdomain, `metrics.shop.example ->
                 // tracker.example`). An allowlisted query name is trusted.
                 if policy.cname_inspection() && !trusted {
-                    if let Some((target, decision)) = self
-                        .blocked_cname_target(&policy, client, listener, lookup.answers())
-                        .await
-                    {
+                    // Inside the answer budget: every CNAME target is a
+                    // policy evaluation, and a long chain must not add time
+                    // past the Client Timeout the client waits under.
+                    let inspected = tokio::time::timeout(
+                        Self::budget_left(deadline),
+                        self.blocked_cname_target(&policy, client, listener, lookup.answers()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        debug!(query = %qname, "CNAME inspection outlasted the client answer budget; the answer is served uninspected");
+                        None
+                    });
+                    if let Some((target, decision)) = inspected {
                         debug!(query = %qname, %target, reason = %decision.reason, "blocked by CNAME inspection");
                         self.metrics.inc(&self.metrics.blocked);
                         if decision.action == Action::Block {
@@ -2235,10 +2258,11 @@ impl DnsDispatcher {
                     }
                     // NSDNAME/NSIP triggers need the domain's name servers:
                     // looked up (from the cache, mostly) only when a zone
-                    // has such triggers, within the client timeout.
+                    // has such triggers, within what is left of the client
+                    // answer budget (not a fresh Client Timeout).
                     let ns = if rpz.checks_name_servers() {
                         tokio::time::timeout(
-                            self.client_timeout(),
+                            Self::budget_left(deadline),
                             self.name_servers_of(
                                 Arc::clone(&resolver),
                                 client,
@@ -2273,11 +2297,29 @@ impl DnsDispatcher {
                 // and conditional forwarders and stub zones (the operator's
                 // own infrastructure), are trusted.
                 if !trusted && !resolver.is_zone_routed(&qname) {
-                    let mut blocked = self
-                        .filter_response(client, &qname, listener, lookup.answers())
-                        .await;
+                    // These can go to the network (RDAP for newly registered
+                    // domains, Google Safe Browsing), so they share what is
+                    // left of the answer budget instead of waiting out their
+                    // own timeouts after the lookup already used it.
+                    let mut blocked = tokio::time::timeout(
+                        Self::budget_left(deadline),
+                        self.filter_response(client, &qname, listener, lookup.answers()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        debug!(query = %qname, "response filter check outlasted the client answer budget; the answer is served unfiltered");
+                        None
+                    });
                     if blocked.is_none() {
-                        blocked = self.safe_browsing_block(client, &qname, listener).await;
+                        blocked = tokio::time::timeout(
+                            Self::budget_left(deadline),
+                            self.safe_browsing_block(client, &qname, listener),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            debug!(query = %qname, "Safe Browsing check outlasted the client answer budget; the answer is served unfiltered");
+                            None
+                        });
                     }
                     if let Some(block) = blocked {
                         debug!(query = %qname, reason = %block.reason, "answer blocked by a response filter");
@@ -2310,7 +2352,14 @@ impl DnsDispatcher {
                 {
                     if let Some(dns64) = self.dns64_for(client, request) {
                         if let Some(records) = self
-                            .synthesize_aaaa(&dns64, resolver.clone(), client, &qname, &authorities)
+                            .synthesize_aaaa(
+                                &dns64,
+                                resolver.clone(),
+                                client,
+                                &qname,
+                                &authorities,
+                                Self::budget_left(deadline),
+                            )
                             .await
                         {
                             answers = records;
@@ -2410,7 +2459,14 @@ impl DnsDispatcher {
                 if code == ResponseCode::NoError && info.query.query_type() == RecordType::AAAA {
                     if let Some(dns64) = self.dns64_for(client, request) {
                         if let Some(records) = self
-                            .synthesize_aaaa(&dns64, resolver.clone(), client, &qname, &[])
+                            .synthesize_aaaa(
+                                &dns64,
+                                resolver.clone(),
+                                client,
+                                &qname,
+                                &[],
+                                Self::budget_left(deadline),
+                            )
                             .await
                         {
                             self.observe(
@@ -2955,6 +3011,7 @@ impl DnsDispatcher {
         client: IpAddr,
         qname: &str,
         aaaa_authorities: &[Record],
+        budget: Duration,
     ) -> Option<Vec<Record>> {
         let negative_ttl = aaaa_authorities
             .iter()
@@ -2976,7 +3033,7 @@ impl DnsDispatcher {
                 .await
             })
         };
-        let lookup = tokio::time::timeout(self.client_timeout(), lookup_task)
+        let lookup = tokio::time::timeout(budget, lookup_task)
             .await
             .ok()?
             .ok()?
