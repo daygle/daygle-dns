@@ -5298,11 +5298,27 @@ pub async fn update_zone_soa(
 }
 
 pub async fn list_records(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    run_blocking(move || match state.catalog.store().list_records(&id) {
-        Ok(records) => Json(records).into_response(),
-        Err(e) => map_err(e),
+    run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
+        match state.catalog.store().list_records(&id) {
+            Ok(records) => Json(records).into_response(),
+            Err(e) => map_err(e),
+        }
     })
     .await
+}
+
+/// `404` when the zone id in the path names no zone: a deleted or mistyped id
+/// must not look like an empty zone, and must not reach a write that fails on
+/// the database's foreign key instead.
+fn require_zone(store: &ZoneStore, zone_id: &str) -> Option<Response> {
+    match store.get_zone(zone_id) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(error_response(StatusCode::NOT_FOUND, "zone not found")),
+        Err(e) => Some(map_err(e)),
+    }
 }
 
 fn reject_secondary_mutation(store: &ZoneStore, zone_id: &str) -> Option<Response> {
@@ -6693,6 +6709,9 @@ pub async fn sign_zone(
     body: Option<Json<SignZoneBody>>,
 ) -> Response {
     run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
             return response;
         }
@@ -6707,6 +6726,9 @@ pub async fn sign_zone(
 
 pub async fn unsign_zone(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
             return response;
         }
