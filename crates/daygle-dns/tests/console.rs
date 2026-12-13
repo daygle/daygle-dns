@@ -34,6 +34,21 @@ async fn spawn_with_users(dir: &tempfile::TempDir, config_path: Option<PathBuf>)
     bind_with_config(cfg, config_path).await
 }
 
+/// Spawn a server with one admin account and DNSSEC signing on, so a zone can
+/// be signed and unsigned for real.
+async fn spawn_with_users_and_dnssec(dir: &tempfile::TempDir) -> BoundServer {
+    let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
+    cfg.server.port = free_port();
+    cfg.api.port = free_port();
+    cfg.authoritative.dnssec_enabled = true;
+    cfg.api.users = vec![daygle_dns_core::config::ApiUser {
+        username: "admin".to_string(),
+        password_hash: daygle_dns_core::auth::hash_password_with("secret", 100),
+        role: daygle_dns_core::config::Role::Admin,
+    }];
+    spawn(cfg).await
+}
+
 /// Spawn a server with an admin and a read-only viewer account.
 /// Low PBKDF2 iterations keep logins fast; verification uses the stored
 /// count, so this is safe.
@@ -2783,7 +2798,7 @@ async fn newly_exposed_settings_apply_and_persist() {
 #[tokio::test]
 async fn an_unknown_zone_id_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
-    let server = spawn_with_users(&dir, None).await;
+    let server = spawn_with_users_and_dnssec(&dir).await;
     let (token, _) = login(server.api_addr, "admin", "secret").await;
     let client = reqwest::Client::new();
     let base = api_url(server.api_addr, "");
@@ -2848,12 +2863,10 @@ async fn an_unknown_zone_id_is_not_found() {
             .send()
             .await
             .unwrap();
-        // DNSSEC is off in this configuration, so the handler refuses the
-        // work; what matters is that a real zone is not reported missing.
         let status = resp.status();
-        assert_ne!(
+        assert_eq!(
             status,
-            404,
+            204,
             "{path} on a real zone: {}",
             resp.text().await.unwrap_or_default()
         );
