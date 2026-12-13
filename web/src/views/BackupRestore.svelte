@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
+  import { saveBlob } from '../download.js';
 
   // Settings -> Backup: download a backup of the database, and stage one to
   // restore on the next restart. Independent of the Settings form.
@@ -27,12 +28,7 @@
     notice = null;
     try {
       const { blob, filename } = await api.downloadBackup(includeLogs);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveBlob(blob, filename);
       notice = `Backup saved as ${filename}.`;
     } catch (e) {
       error = formatApiError(e);

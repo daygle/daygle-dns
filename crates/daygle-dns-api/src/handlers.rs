@@ -52,8 +52,8 @@ pub(crate) fn map_err(e: daygle_dns_core::error::DaygleError) -> Response {
 const MAX_PASSWORD_LEN: usize = 1024;
 
 /// Concurrent PBKDF2 computations. Each takes a CPU core for a noticeable
-/// time (210k iterations), so bound them: a login flood then queues here
-/// instead of starving the DNS listeners of CPU.
+/// time (600k iterations, OWASP's current recommendation), so bound them: a
+/// login flood then queues here instead of starving the DNS listeners of CPU.
 static PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Run a PBKDF2 job on the blocking pool (never on an async worker thread,
@@ -101,9 +101,10 @@ fn log_safe(value: &str) -> String {
 
 /// Serialize a configuration for the browser with secrets removed: password
 /// hashes, the static API token, TSIG shared secrets, the SMTP password, the
-/// log export authorization and the Safe Browsing API key are write-only and
-/// never echoed back, not even to admins (viewers can read this endpoint, and
-/// a TSIG secret authorizes zone transfers and dynamic updates).
+/// log export authorization, the Safe Browsing API key and the HA VRRP
+/// password are write-only and never echoed back, not even to admins (viewers
+/// can read this endpoint, and a TSIG secret authorizes zone transfers and
+/// dynamic updates while a VRRP password authorizes floating-address takeover).
 fn redacted_config_json(
     config: &daygle_dns_core::config::DaygleConfig,
 ) -> std::result::Result<serde_json::Value, serde_json::Error> {
@@ -144,6 +145,16 @@ fn redacted_config_json(
             .is_some_and(|p| !p.trim().is_empty());
         telemetry.insert(
             "headers".to_string(),
+            serde_json::json!(if set { REDACTED } else { "" }),
+        );
+    }
+    if let Some(ha) = value.get_mut("ha").and_then(|a| a.as_object_mut()) {
+        let set = ha
+            .get("vrrp_password")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        ha.insert(
+            "vrrp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
         );
     }
@@ -696,12 +707,18 @@ pub(crate) fn validate_config_update(
 // ---- Status / metrics / logs / config -----------------------------------
 
 pub async fn status(State(state): State<AppState>) -> Response {
-    let zones = match state.catalog.store().count_zones() {
-        Ok(n) => n,
-        Err(e) => return map_err(e),
-    };
-    let records = match state.catalog.store().count_records() {
-        Ok(n) => n,
+    // The dashboard polls this endpoint while queries are served: its SQLite
+    // work belongs on the blocking pool, not on an async worker.
+    let store = state.catalog.store().clone();
+    let counted = run_blocking(move || {
+        let zones = store.count_zones()?;
+        let records = store.count_records()?;
+        let users = store.count_console_users().is_ok_and(|n| n > 0);
+        Ok::<_, daygle_dns_core::error::DaygleError>((zones, records, users))
+    })
+    .await;
+    let (zones, records, users_configured) = match counted {
+        Ok(counted) => counted,
         Err(e) => return map_err(e),
     };
     let config = state.config.load_full();
@@ -728,11 +745,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "dot_enabled": config.dot.enabled,
         "doh_enabled": config.doh.enabled,
         "doq_enabled": config.doq.enabled,
-        "users_configured": state
-            .catalog
-            .store()
-            .count_console_users()
-            .is_ok_and(|n| n > 0),
+        "users_configured": users_configured,
         "setup_pending": setup_pending(&state),
         "api_enabled": config.api.enabled,
         // Update availability (both null on hosts that cannot self-update):
@@ -10085,6 +10098,11 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             || old_config.doh != config.doh
             || old_config.doq != config.doq);
     state.config.store(Arc::new(config.clone()));
+    // Advisory problems in the saved settings (settings that cannot all take
+    // effect together) go to the Server Log, as they do at startup.
+    for warning in config.warnings() {
+        state.logs.warn("api", warning);
+    }
     // A fusion mode names the score the gate compares, and every stored
     // assessment records the mode it was scored under. The configuration is
     // persisted and published first, so a row is only ever re-scored under a

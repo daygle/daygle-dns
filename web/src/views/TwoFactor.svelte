@@ -3,6 +3,7 @@
   import qrcode from 'qrcode-generator';
   import { api, formatApiError } from '../api.js';
   import { copyText } from '../clipboard.js';
+  import { saveText } from '../download.js';
 
   // Two-factor login for the signed-in account (Account page): turn it on
   // (scan a QR code, confirm a code, keep the recovery codes), make new
@@ -93,16 +94,11 @@
 
   function downloadCodes() {
     const text = `Daygle DNS recovery codes\nEach code signs you in once, instead of an authenticator app code.\n\n${codes.join('\n')}\n`;
-    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'daygle-dns-recovery-codes.txt';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveText(text, 'text/plain', 'daygle-dns-recovery-codes.txt');
   }
 
   // Group the secret in fours for typing it into an app by hand.
-  const spacedSecret = $derived(setup ? setup.secret.match(/.{1,4}/g).join(' ') : '');
+  const spacedSecret = $derived(setup ? (setup.secret.match(/.{1,4}/g) || []).join(' ') : '');
 </script>
 
 <div class="card panel">

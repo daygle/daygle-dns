@@ -8,6 +8,7 @@
   import { duration } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { saveText } from '../download.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -531,12 +532,7 @@
     clearMessages();
     try {
       const text = await api.exportZone(zone.id);
-      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${zone.name}.zone`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveText(text, 'text/plain', `${zone.name}.zone`);
     } catch (e) {
       error = formatApiError(e);
     }

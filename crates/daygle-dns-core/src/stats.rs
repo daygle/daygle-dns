@@ -241,18 +241,19 @@ where
     m.insert(key.to_owned(), 1);
 }
 
-fn top<K: ToString>(map: &Mutex<HashMap<K, u64>>, n: usize) -> Vec<TopEntry> {
+fn top<K: ToString + Ord>(map: &Mutex<HashMap<K, u64>>, n: usize) -> Vec<TopEntry> {
     let m = map.lock();
-    let mut rows: Vec<TopEntry> = m
-        .iter()
-        .map(|(k, c)| TopEntry {
+    // Rank the keys before formatting them: the map can hold thousands of
+    // entries while the caller shows a handful.
+    let mut rows: Vec<(&K, u64)> = m.iter().map(|(k, c)| (k, *c)).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    rows.into_iter()
+        .take(n)
+        .map(|(k, count)| TopEntry {
             key: k.to_string(),
-            count: *c,
+            count,
         })
-        .collect();
-    rows.sort_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
-    rows.truncate(n);
-    rows
+        .collect()
 }
 
 /// Keep only the [`TOP_KEEP`] highest-count keys (deterministic tiebreak by

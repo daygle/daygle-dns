@@ -2,7 +2,8 @@
 //!
 //! Supported syntax:
 //! - `$ORIGIN example.com.` and `$TTL 3600`
-//! - records with optional TTL and class: `www 300 IN A 192.0.2.1`
+//! - records with optional TTL and class, in either order: `www 300 IN A
+//!   192.0.2.1` and `www IN 300 A 192.0.2.1`
 //! - `@` as the origin shorthand
 //! - `;` comments and blank lines
 //! - parentheses `(` `)` for multi-line RDATA
@@ -53,37 +54,49 @@ pub fn parse_zone_file(text: &str) -> Result<Vec<RecordInput>> {
         let (owner, mut rest) = split_owner(line, &origin, &last_owner)?;
         last_owner = owner.clone();
 
-        // Optional TTL.
+        // Optional TTL and class, in either order (RFC 1035 §5.1 allows
+        // `www IN 300 A ...` as well as `www 300 IN A ...`), then TYPE RDATA.
         let mut ttl = default_ttl;
-        let (first, remainder) = split_first(&rest);
-        if let Some(f) = first.as_deref() {
-            if f.chars().all(|c| c.is_ascii_digit()) {
-                ttl = f.parse().unwrap_or(default_ttl);
+        let mut saw_ttl = false;
+        let mut saw_class = false;
+        loop {
+            let (first, remainder) = split_first(&rest);
+            let Some(token) = first else {
+                break;
+            };
+            if token.chars().all(|c| c.is_ascii_digit()) {
+                if saw_ttl {
+                    return Err(DaygleError::InvalidRecord(format!(
+                        "duplicate TTL in '{line}'"
+                    )));
+                }
+                saw_ttl = true;
+                // A value past u32 is an error, not a silent fallback.
+                ttl = token
+                    .parse()
+                    .map_err(|_| DaygleError::InvalidRecord(format!("bad TTL in '{line}'")))?;
                 rest = remainder;
-            }
-        }
-
-        // Optional class (IN / CH / HS). Only IN is served; still accept and
-        // skip it.
-        if let (Some(first), remainder) = split_first(&rest) {
-            if matches!(
-                first.to_ascii_uppercase().as_str(),
+            } else if matches!(
+                token.to_ascii_uppercase().as_str(),
                 "IN" | "CH" | "HS" | "CLASS1" | "CLASS3" | "CLASS4"
             ) {
+                if saw_class {
+                    return Err(DaygleError::InvalidRecord(format!(
+                        "duplicate class in '{line}'"
+                    )));
+                }
+                saw_class = true;
                 rest = remainder;
+            } else {
+                break;
             }
         }
 
-        // Now: TYPE RDATA
         let (rtype, rdata) = rest
             .split_once(char::is_whitespace)
             .ok_or_else(|| DaygleError::InvalidRecord(format!("missing rdata in '{line}'")))?;
         let rtype = rtype.trim().to_ascii_uppercase();
         let content = rdata.trim().to_string();
-
-        if rtype != "SOA" && rtype != "TXT" {
-            // sanity: drop stray comments already handled by logical_lines
-        }
 
         records.push(RecordInput {
             name: owner,
@@ -215,6 +228,18 @@ fn logical_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ttl_and_class_can_appear_once_in_either_order() {
+        for fields in ["IN 300", "300 IN"] {
+            let line = format!("www.example.com. {fields} A 192.0.2.1");
+            assert_eq!(parse_zone_file(&line).unwrap()[0].ttl, 300);
+        }
+        for fields in ["300 IN 400", "IN 300 IN", "IN 4294967296"] {
+            let line = format!("www.example.com. {fields} A 192.0.2.1");
+            assert!(parse_zone_file(&line).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn parses_simple_zone() {

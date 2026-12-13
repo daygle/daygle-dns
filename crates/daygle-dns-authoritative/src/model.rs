@@ -133,6 +133,36 @@ fn default_ttl() -> u32 {
     3600
 }
 
+/// The stored (presentation) form of `rdata`, which `RData::try_from_str`
+/// accepts back. TXT is written one quoted character-string at a time:
+/// hickory's `Display` joins them with no separator, so a value of
+/// `["v=spf1", "-all"]` would be stored (and served) as the single string
+/// `v=spf1-all`.
+pub fn rdata_to_content(rdata: &hickory_proto::rr::RData) -> String {
+    let hickory_proto::rr::RData::TXT(txt) = rdata else {
+        return rdata.to_string();
+    };
+    let mut out = String::new();
+    for (i, part) in txt.txt_data.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        for ch in String::from_utf8_lossy(part).chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+    if txt.txt_data.is_empty() {
+        out.push_str("\"\"");
+    }
+    out
+}
+
 /// The set of record types Daygle understands.
 pub const KNOWN_RECORD_TYPES: &[&str] = &[
     "A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "SRV", "PTR", "CAA", "HTTPS", "SVCB", "DS",

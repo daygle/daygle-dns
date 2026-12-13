@@ -146,6 +146,21 @@ pub async fn handle_update_with_notify<R: ResponseHandler>(
     if crate::gss_tsig::is_gss_signed(update.as_slice()) {
         // GSS-TSIG (RFC 3645): signed with a context the client made with
         // its Kerberos credentials; its principal must be allowed here.
+        //
+        // A zone with a TSIG key bound to it takes TSIG-signed updates only:
+        // a Kerberos principal must not bypass that shared secret when both
+        // kinds of access are configured for the same zone.
+        if required_key.is_some() {
+            debug!(zone = %zone_name, "dynamic update refused: this zone requires its TSIG key");
+            return respond(
+                &mut response_tsig,
+                update,
+                response_edns,
+                response_handle,
+                ResponseCode::Refused,
+            )
+            .await;
+        }
         if gss_principals.is_empty() {
             debug!(zone = %zone_name, "dynamic update refused: no GSS-TSIG principals for this zone");
             return respond(
@@ -636,7 +651,7 @@ fn build_update(
                 plan.adds.push(RecordInput {
                     name: format!("{name}."),
                     rtype: rtype.to_string(),
-                    content: rdata_to_content(rtype, &record.data),
+                    content: crate::model::rdata_to_content(&record.data),
                     ttl: record.ttl,
                     priority: 0,
                     disabled: false,
@@ -669,7 +684,7 @@ fn build_update(
                 plan.deletes.push(DeleteSpec {
                     name: name.to_string(),
                     rtype: Some(rtype.to_string()),
-                    content: Some(rdata_to_content(rtype, &record.data)),
+                    content: Some(crate::model::rdata_to_content(&record.data)),
                 });
             }
             Ok(())
@@ -743,17 +758,6 @@ fn synthesized_soa_content(zone: &Zone) -> String {
         zone.expire,
         zone.minimum,
     )
-}
-
-/// Canonical content string for storage, matching the zone-file form that
-/// `RData::try_from_str` accepts. TXT values must be quoted so whitespace is
-/// preserved through the parse round-trip.
-fn rdata_to_content(rtype: RecordType, rdata: &RData) -> String {
-    if rtype == RecordType::TXT {
-        let escaped = rdata.to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        return format!("\"{escaped}\"");
-    }
-    rdata.to_string()
 }
 
 fn name_in_zone(name: &str, zone_name: &str) -> bool {
@@ -872,11 +876,21 @@ mod tests {
         // A single TXT character-string with a space, as parsed from the wire.
         let rdata = RData::try_from_str(RecordType::TXT, "\"hello world\"").unwrap();
         assert_eq!(rdata.to_string(), "hello world");
-        let content = rdata_to_content(RecordType::TXT, &rdata);
+        let content = crate::model::rdata_to_content(&rdata);
         assert_eq!(content, "\"hello world\"");
         // The stored content round-trips through try_from_str unchanged.
         let round = RData::try_from_str(RecordType::TXT, &content).unwrap();
         assert_eq!(round.to_string(), "hello world");
+    }
+
+    #[test]
+    fn txt_content_preserves_character_strings() {
+        let input = r#""v=spf1 " "-all""#;
+        let rdata = RData::try_from_str(RecordType::TXT, input).unwrap();
+        let content = crate::model::rdata_to_content(&rdata);
+        assert_eq!(content, input);
+        let round = RData::try_from_str(RecordType::TXT, &content).unwrap();
+        assert_eq!(round, rdata);
     }
 
     #[test]

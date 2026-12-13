@@ -121,7 +121,9 @@ export const api = {
   // `err.data.two_factor` set.
   login: async (username, password, code = '') => {
     const data = await request('POST', '/auth/login', { username, password, code }, { noLoginRedirect: true });
-    if (data?.token) {
+    // The stored user, not the token, is what the shell reads as signed in
+    // (the token is for clients that cannot hold the session cookie).
+    if (data?.username) {
       localStorage.setItem(
         USER_KEY,
         JSON.stringify({ username: data.username, role: data.role || 'admin' }),
@@ -180,7 +182,7 @@ export const api = {
       { noLoginRedirect: true },
     )
       .then((data) => {
-        if (data?.token) {
+        if (data?.username) {
           localStorage.setItem(
             USER_KEY,
             JSON.stringify({ username: data.username, name: data.name, email: data.email, role: data.role || 'admin' }),

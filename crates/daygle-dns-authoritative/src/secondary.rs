@@ -310,7 +310,7 @@ impl SecondaryRefresher {
         let wire = crate::catalog::encode_transfer(&records[..records.len() - 1])?;
 
         // Apply the transfer: extract SOA metadata, store the rest.
-        let (soa, inputs) = records_to_inputs(zone_name, &records);
+        let (soa, inputs) = records_to_inputs(&records);
         if let Some((mname, rname, serial, refresh, retry, expire, minimum)) = soa {
             self.store.set_zone_soa(
                 zone_id, &mname, &rname, serial, refresh, retry, expire, minimum,
@@ -478,7 +478,7 @@ fn record_key(record: &Record) -> (String, String, String, u32) {
     )
 }
 
-fn records_to_inputs(zone: &Name, records: &[Record]) -> (Option<SoaFields>, Vec<RecordInput>) {
+fn records_to_inputs(records: &[Record]) -> (Option<SoaFields>, Vec<RecordInput>) {
     let mut soa = None;
     let mut inputs = Vec::with_capacity(records.len());
     for record in records {
@@ -512,7 +512,7 @@ fn records_to_inputs(zone: &Name, records: &[Record]) -> (Option<SoaFields>, Vec
         inputs.push(RecordInput {
             name,
             rtype,
-            content: record.data.to_string(),
+            content: crate::model::rdata_to_content(&record.data),
             ttl: record.ttl,
             priority: 0,
             disabled: false,
@@ -520,7 +520,6 @@ fn records_to_inputs(zone: &Name, records: &[Record]) -> (Option<SoaFields>, Vec
     }
     // The store synthesizes the SOA from zone metadata, so never store an SOA
     // record in the records table.
-    let _ = zone;
     (soa, inputs)
 }
 

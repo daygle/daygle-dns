@@ -32,6 +32,11 @@ use tracing::{info, warn};
 /// How long a client may take to finish the TLS handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// TLS handshakes allowed to wait at once on the console listener. A peer
+/// that opens connections and never finishes the handshake can then not
+/// hold an unbounded number of fds and tasks.
+const MAX_PENDING_HANDSHAKES: usize = 64;
+
 /// The addresses the web listeners are bound to (the first, when
 /// `api.listen` names several).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -230,6 +235,7 @@ impl WebServer {
         // up the others.
         let tls = self.tls.clone();
         let accepting = stop.clone();
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
         tokio::spawn(async move {
             loop {
                 let (stream, peer) = tokio::select! {
@@ -243,6 +249,11 @@ impl WebServer {
                         }
                     },
                 };
+                // Too many handshakes already waiting: close this one
+                // rather than spawn another task.
+                let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let Some(config) = tls.load_full() else {
                     continue;
                 };
@@ -254,6 +265,7 @@ impl WebServer {
                     {
                         let _ = tx.send((tls_stream, peer)).await;
                     }
+                    drop(permit);
                 });
             }
         });

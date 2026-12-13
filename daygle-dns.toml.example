@@ -295,9 +295,12 @@ update_networks = []
 # host/<fqdn>@REALM owns <fqdn>; in a reverse zone, only PTR records pointing
 # at that name), e.g. ["example.com=self:*$@EXAMPLE.COM",
 # "2.0.192.in-addr.arpa=self:*$@EXAMPLE.COM", "example.com=admin@EXAMPLE.COM"]. Such
-# a zone then takes only signed updates. Needs the system GSS-API library
-# (MIT Kerberos or Heimdal, e.g. the libgssapi-krb5-2 package); Linux and
-# the BSDs only.
+# a zone then takes only signed updates. A zone takes TSIG or GSS-TSIG, not
+# both: if the same zone is also in tsig_update_zones (above), its TSIG key
+# wins, GSS-signed updates there are refused, and the server warns at startup
+# that the GSS-TSIG entries for that zone have no effect. Needs the system
+# GSS-API library (MIT Kerberos or Heimdal, e.g. the libgssapi-krb5-2
+# package); Linux and the BSDs only.
 gss_tsig_keytab = ""
 # Accept with this principal's key only, e.g. "DNS/ns1.example.com@EXAMPLE.COM".
 # Empty accepts any key in the keytab.

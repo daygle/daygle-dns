@@ -372,6 +372,11 @@ ticket to `DNS/<SOA primary>`, and the server warns at startup when
 `gss_tsig_principal` names another host. GSS-TSIG uses the system's GSS-API
 library (MIT Kerberos or Heimdal), loaded only when configured.
 
+A zone uses TSIG or GSS-TSIG, not both. If a zone is named in both
+`tsig_update_zones` and `gss_tsig_update_zones`, its TSIG key wins: only
+TSIG-signed updates are accepted there, and the server says at startup that
+the zone's GSS-TSIG entries have no effect.
+
 ### Live reload
 
 With `server.reload_enabled = true` (the default), Daygle DNS polls the config

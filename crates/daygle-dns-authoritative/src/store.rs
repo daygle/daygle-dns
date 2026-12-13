@@ -4998,12 +4998,17 @@ fn insert_record_in_tx(
             AddMode::Lenient => Ok(Added::Skipped),
         };
     }
-    if input.ttl > MAX_TTL {
+    let ttl = if input.ttl <= MAX_TTL {
+        input.ttl
+    } else if mode == AddMode::Strict {
         return Err(DaygleError::InvalidRecord(format!(
             "TTL {} is over the largest allowed, {MAX_TTL} (RFC 2181)",
             input.ttl
         )));
-    }
+    } else {
+        // RFC 2181 section 8 treats a received TTL with its high bit set as zero.
+        0
+    };
 
     let name = qualify_name(&input.name, zone_name)?;
     crate::validate_owner_name(&name)?;
@@ -5033,7 +5038,7 @@ fn insert_record_in_tx(
         })?;
         // A record too large for one DNS message would be stored and then fail
         // every transfer that reached it, so it is refused where it is written.
-        crate::model::check_record_fits_a_message(&name, input.ttl, &rdata)
+        crate::model::check_record_fits_a_message(&name, ttl, &rdata)
             .map_err(DaygleError::InvalidRecord)?;
         if !input.disabled {
             if let Some(existing) = identical_record(tx, zone_id, &name, &rtype, &content)? {
@@ -5070,7 +5075,7 @@ fn insert_record_in_tx(
         name,
         rtype,
         content,
-        ttl: input.ttl,
+        ttl,
         priority: input.priority,
         disabled: input.disabled,
         last_modified_at: Utc::now().to_rfc3339(),
@@ -8424,6 +8429,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("TTL"));
+        s.replace_records(&zone.id, &[long], AddMode::Lenient)
+            .unwrap();
+        let records = s.list_records(&zone.id).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].ttl, 0);
     }
 
     /// An update deleting one RR finds it however the console spelled it.

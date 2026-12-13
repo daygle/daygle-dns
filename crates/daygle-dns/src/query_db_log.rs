@@ -108,6 +108,8 @@ async fn run_writer(
         Vec::with_capacity(BATCH_MAX_ROWS);
     // Trim by age on the first tick, then once a minute.
     let mut ticks_to_age_trim = 0u32;
+    // Whether rows reached the table since the last row-count trim.
+    let mut wrote_since_trim = false;
 
     loop {
         tokio::select! {
@@ -117,9 +119,14 @@ async fn run_writer(
                 break;
             }
             _ = tick.tick() => {
-                flush(&store, &mut pending).await;
+                wrote_since_trim |= flush(&store, &mut pending).await;
                 let logging = config.load().logging.clone();
-                trim(&store, logging.query_db_max_rows).await;
+                // Only a write can push the table past the cap. A server with
+                // the database log off, or a quiet one, runs no trim at all.
+                if wrote_since_trim {
+                    trim(&store, logging.query_db_max_rows).await;
+                    wrote_since_trim = false;
+                }
                 if ticks_to_age_trim == 0 {
                     trim_by_age(&store, logging.query_db_retention_days).await;
                     ticks_to_age_trim = AGE_TRIM_TICKS;
@@ -143,7 +150,7 @@ async fn run_writer(
                             account: entry.account,
                         });
                         if pending.len() >= BATCH_MAX_ROWS {
-                            flush(&store, &mut pending).await;
+                            wrote_since_trim |= flush(&store, &mut pending).await;
                         }
                     }
                     // All handles dropped: final flush and exit.
@@ -161,15 +168,15 @@ async fn run_writer(
     }
 }
 
-/// Write one batch of rows. The SQLite INSERT txn is synchronous work on a
-/// shared connection, so it runs on a blocking thread to keep async workers
-/// free for query serving.
+/// Write one batch of rows, returning whether any were written. The SQLite
+/// INSERT txn is synchronous work on a shared connection, so it runs on a
+/// blocking thread to keep async workers free for query serving.
 async fn flush(
     store: &daygle_dns_authoritative::ZoneStore,
     pending: &mut Vec<daygle_dns_authoritative::QueryLogRow>,
-) {
+) -> bool {
     if pending.is_empty() {
-        return;
+        return false;
     }
     let batch = std::mem::take(pending);
     let res = tokio::task::spawn_blocking({
@@ -178,15 +185,21 @@ async fn flush(
     })
     .await;
     match res {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => debug!(error = %e, "query db log write failed; batch dropped"),
-        Err(e) => debug!(error = %e, "query db log write join failed; batch dropped"),
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            debug!(error = %e, "query db log write failed; batch dropped");
+            false
+        }
+        Err(e) => {
+            debug!(error = %e, "query db log write join failed; batch dropped");
+            false
+        }
     }
 }
 
-/// Opportunistically keep the query-log table bounded (`query_db_max_rows`).
-/// Cheap enough at the 2 Hz cadence, and like `flush` runs off the async
-/// runtime. 0 keeps everything.
+/// Opportunistically keep the query-log table bounded (`query_db_max_rows`),
+/// after a write. Like `flush` it runs off the async runtime. 0 keeps
+/// everything.
 async fn trim(store: &daygle_dns_authoritative::ZoneStore, max_rows: usize) {
     if max_rows == 0 {
         return;
