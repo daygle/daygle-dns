@@ -10098,6 +10098,11 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             || old_config.doh != config.doh
             || old_config.doq != config.doq);
     state.config.store(Arc::new(config.clone()));
+    // Advisory problems in the saved settings (settings that cannot all take
+    // effect together) go to the Server Log, as they do at startup.
+    for warning in config.warnings() {
+        state.logs.warn("api", warning);
+    }
     // A fusion mode names the score the gate compares, and every stored
     // assessment records the mode it was scored under. The configuration is
     // persisted and published first, so a row is only ever re-scored under a

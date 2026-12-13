@@ -306,18 +306,33 @@ async fn gss_tsig_updates_from_kerberos_principals() {
     let mut config = base_config(&dir.path().join("daygle-dns.db"));
     config.authoritative.allow_dynamic_updates = true;
     config.authoritative.gss_tsig_keytab = dir.path().join("dns.keytab").display().to_string();
+    // both.test is bound to a TSIG key as well: its TSIG key wins over its
+    // GSS-TSIG entry below.
+    config.authoritative.tsig_keys = vec![daygle_dns_core::config::TsigKeyConfig {
+        name: "update-key".into(),
+        algorithm: "hmac-sha256".into(),
+        secret: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into(),
+    }];
+    config.authoritative.tsig_update_zones = vec!["both.test=update-key".into()];
     config.authoritative.gss_tsig_update_zones = vec![
         format!("gss.test=alice@{REALM}"),
         format!("other.test=bob@{REALM}"),
         format!("self.test=self:*$@{REALM}"),
         format!("2.0.192.in-addr.arpa=self:*$@{REALM}"),
+        format!("both.test=alice@{REALM}"),
     ];
+    assert!(
+        config.warnings().iter().any(|w| w.contains("both.test")),
+        "the overlap is reported: {:?}",
+        config.warnings()
+    );
     let server = spawn(config).await;
     for zone in [
         "gss.test",
         "other.test",
         "self.test",
         "2.0.192.in-addr.arpa",
+        "both.test",
     ] {
         let created = server
             .catalog
@@ -383,6 +398,21 @@ async fn gss_tsig_updates_from_kerberos_principals() {
     verify_reply(&raw, &mut context, Some(&mac));
     let answer = udp_query(udp, "host.other.test.", RecordType::A).await;
     assert!(answer.answers.is_empty());
+
+    // A zone named in both tsig_update_zones and gss_tsig_update_zones takes
+    // TSIG-signed updates only, so alice's GSS-TSIG entry there has no
+    // effect: her update is refused and nothing is applied.
+    let message = update("both.test.", 0x106, "host.both.test.", [192, 0, 2, 12]);
+    let (wire, _) = sign(&message, &mut context, &key_name);
+    let raw = tcp_exchange(tcp, &wire).await;
+    assert_eq!(
+        Message::from_vec(&raw).unwrap().response_code,
+        ResponseCode::Refused
+    );
+    assert!(udp_query(udp, "host.both.test.", RecordType::A)
+        .await
+        .answers
+        .is_empty());
 
     // Unsigned, or with a broken signature: refused.
     let message = update("gss.test.", 0x103, "unsigned.gss.test.", [192, 0, 2, 9]);

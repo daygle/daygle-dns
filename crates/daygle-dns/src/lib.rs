@@ -333,6 +333,11 @@ pub async fn bind_with(
     import_zone_files(&catalog, &config, &logs)?;
 
     catalog.set_networks(config.all_networks())?;
+    // Valid settings that cannot all take effect together: say so now, not
+    // only when a client's update is refused.
+    for warning in config.warnings() {
+        logs.warn("config", warning);
+    }
     // GSS-TSIG needs the system GSS-API library and a readable keytab:
     // say now if it cannot work, not at the first client's TKEY.
     if !config.authoritative.gss_tsig_keytab.trim().is_empty() {

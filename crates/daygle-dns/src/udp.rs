@@ -52,7 +52,8 @@ const RECV_BUFFER: usize = 65_535;
 /// Query tasks allowed in flight at once. Each task is born from one
 /// datagram, so without a cap a flood (with forged source addresses, which
 /// the per-client rate limiter cannot see) would grow the task set without
-/// bound. Far above what a busy listener needs.
+/// bound. Far above what a busy listener needs. Each drop is counted in
+/// `daygle_dns_udp_dropped_total`.
 const MAX_IN_FLIGHT: usize = 1024;
 
 /// The local address a datagram was sent to, and the interface it came in
@@ -76,6 +77,7 @@ pub fn enable_destination_info(socket: &UdpSocket) -> io::Result<()> {
 /// ([`enable_destination_info`] must have been called on it).
 pub async fn serve_udp(socket: UdpSocket, handler: DnsDispatcher, shutdown: CancellationToken) {
     let socket = Arc::new(socket);
+    let metrics = handler.metrics();
     let mut buf = vec![0u8; RECV_BUFFER];
     let mut queries = JoinSet::new();
     loop {
@@ -100,6 +102,7 @@ pub async fn serve_udp(socket: UdpSocket, handler: DnsDispatcher, shutdown: Canc
             continue;
         }
         if queries.len() >= MAX_IN_FLIGHT {
+            metrics.inc(&metrics.udp_dropped);
             debug!(%src, "UDP query dropped: too many in flight");
             continue;
         }

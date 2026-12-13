@@ -479,6 +479,12 @@ impl DnsDispatcher {
         &self.accounts
     }
 
+    /// The process-wide counters, for listeners that must count work they
+    /// drop before a query reaches the dispatcher.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
+    }
+
     /// Turn DNS cookies (RFC 7873) on or off.
     pub fn with_cookies(mut self, enabled: bool) -> Self {
         self.cookies = Arc::new(crate::cookies::Cookies::new(enabled));

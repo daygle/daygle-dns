@@ -4263,6 +4263,43 @@ impl DaygleConfig {
             .map_err(|e| DaygleError::Config(format!("cannot serialize config: {e}")))
     }
 
+    /// Advisory problems: settings that are valid on their own but cannot
+    /// all take effect together. Unlike [`Self::validate`] these never stop
+    /// the server; the startup log and the Server Log after a console save
+    /// report each one.
+    pub fn warnings(&self) -> Vec<String> {
+        let settings = &self.authoritative;
+        let zone_name = |binding: &str| {
+            binding
+                .split_once('=')
+                .map(|(zone, _)| zone.trim().trim_end_matches('.').to_ascii_lowercase())
+        };
+        let mut tsig_zones: Vec<String> = settings
+            .tsig_update_zones
+            .iter()
+            .filter_map(|binding| zone_name(binding))
+            .collect();
+        tsig_zones.sort();
+        tsig_zones.dedup();
+        let mut both: Vec<String> = settings
+            .gss_tsig_update_zones
+            .iter()
+            .filter_map(|binding| zone_name(binding))
+            .filter(|zone| tsig_zones.binary_search(zone).is_ok())
+            .collect();
+        both.sort();
+        both.dedup();
+        both.into_iter()
+            .map(|zone| {
+                format!(
+                    "authoritative: {zone} has a TSIG key (tsig_update_zones) and GSS-TSIG \
+                     principals (gss_tsig_update_zones). A zone with a TSIG key takes \
+                     TSIG-signed updates only, so its GSS-TSIG entries have no effect."
+                )
+            })
+            .collect()
+    }
+
     /// Enforce cross-field invariants (ports, upstreams, etc.).
     pub fn validate(&self) -> Result<()> {
         self.ha.check().map_err(DaygleError::Config)?;
@@ -7908,6 +7945,32 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
             config.authoritative.gss_tsig_update_zones = vec![bad.into()];
             assert!(config.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_zone_bound_to_both_tsig_and_gss_tsig_is_reported() {
+        let mut config = DaygleConfig::default();
+        config.authoritative.tsig_keys = vec![TsigKeyConfig {
+            name: "update-key".into(),
+            algorithm: "hmac-sha256".into(),
+            secret: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into(),
+        }];
+        config.authoritative.tsig_update_zones = vec!["example.com=update-key".into()];
+        assert!(config.validate().is_ok());
+        assert!(config.warnings().is_empty(), "a TSIG key alone is fine");
+        config.authoritative.gss_tsig_keytab = "/etc/daygle-dns/dns.keytab".into();
+        config.authoritative.gss_tsig_update_zones = vec!["other.com=admin@EXAMPLE.COM".into()];
+        assert!(
+            config.warnings().is_empty(),
+            "another zone is not an overlap"
+        );
+        // Same zone, written differently: still an overlap.
+        config.authoritative.gss_tsig_update_zones =
+            vec!["Example.COM.=admin@EXAMPLE.COM".into(), "example.com=bob@EXAMPLE.COM".into()];
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1, "one warning per zone: {warnings:?}");
+        assert!(warnings[0].contains("example.com"), "{warnings:?}");
+        assert!(warnings[0].contains("GSS-TSIG"), "{warnings:?}");
     }
 
     #[test]

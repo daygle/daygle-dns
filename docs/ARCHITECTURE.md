@@ -242,6 +242,12 @@ client whose context is gone negotiates a new one. The system GSS-API
 library (MIT Kerberos or Heimdal) is loaded when first needed (`gss`), so
 the server neither links nor needs Kerberos unless GSS-TSIG is used.
 
+A zone takes TSIG or GSS-TSIG, not both. When a zone is named in
+`authoritative.tsig_update_zones`, its TSIG key is required and a GSS-signed
+update to it is refused, so entries for the same zone in
+`gss_tsig_update_zones` have no effect. `DaygleConfig::warnings` names every
+such zone, and the server logs each one at startup and after a console save.
+
 ## Concurrency model
 
 - The Hickory `Catalog` is shared through `arc_swap::ArcSwap`, so the
