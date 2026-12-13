@@ -470,9 +470,9 @@ fn is_sync_path(path: &str) -> bool {
 }
 
 /// The gate for `/api/ha/sync/*`: `None` for every other path. `Some(Ok)`
-/// lets the request through without a console session; `Some(Err)` is the
-/// refusal.
-pub(crate) fn peer_gate(state: &AppState, req: &Request) -> Option<Result<(), Response>> {
+/// lets the request through without a console session and marks it
+/// [`crate::HaPeer`] for the audit log; `Some(Err)` is the refusal.
+pub(crate) fn peer_gate(state: &AppState, req: &mut Request) -> Option<Result<(), Response>> {
     let path = req.uri().path();
     if !is_sync_path(path) {
         return None;
@@ -506,6 +506,7 @@ pub(crate) fn peer_gate(state: &AppState, req: &Request) -> Option<Result<(), Re
             return refuse(StatusCode::METHOD_NOT_ALLOWED, "POST only");
         }
         return if config.ha.is_backup() {
+            req.extensions_mut().insert(crate::HaPeer);
             Some(Ok(()))
         } else {
             refuse(StatusCode::CONFLICT, "this node is not a backup")
@@ -528,6 +529,7 @@ pub(crate) fn peer_gate(state: &AppState, req: &Request) -> Option<Result<(), Re
     {
         return refuse(StatusCode::UNAUTHORIZED, "wrong HA peer token");
     }
+    req.extensions_mut().insert(crate::HaPeer);
     Some(Ok(()))
 }
 
