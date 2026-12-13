@@ -174,6 +174,8 @@ jobs:
           scripts/test-release-readiness.sh
           scripts/prepare-signed-release.sh
           scripts/test-signed-release.sh
+          scripts/check-main-ci.sh
+          scripts/test-main-ci.sh
 
       - name: Parse the scripts as POSIX sh
         run: |
@@ -183,10 +185,11 @@ jobs:
             echo "sh -n $script: ok"
           done
 
-      - name: Test release selection and publication
+      - name: Test release selection, gate and publication
         run: |
           bash scripts/test-manual-release.sh
           bash scripts/test-release-readiness.sh
+          bash scripts/test-main-ci.sh
 
       - name: Verify signed release apply and rejection paths
         run: sh scripts/test-signed-release.sh
