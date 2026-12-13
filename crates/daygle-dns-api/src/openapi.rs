@@ -369,7 +369,10 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/ha/sync/ai-labels", &[("get", "HA synced AI labels")]),
     (
         "/ha/sync/dhcp-leases",
-        &[("get", "HA DHCP leases for the backup")],
+        &[
+            ("get", "HA DHCP leases for the backup"),
+            ("post", "HA DHCP leases from the backup"),
+        ],
     ),
     ("/ha/sync/notify", &[("post", "Notify backup of a change")]),
 ];

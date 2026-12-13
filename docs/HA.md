@@ -230,7 +230,8 @@ With **DHCP failover** (a checkbox on the primary's HA page,
   are read-only. Each node keeps its own test ports (`port_v4`, `port_v6`).
 - The backup copies the primary's bound leases on every poll
   (`ha.sync_interval_secs`), so after a takeover it renews devices' leases
-  and does not hand their addresses to others.
+  and does not hand their addresses to others (and sends its own back; see
+  below).
 - Only the node holding the floating address serves DHCP; the other is on
   **Standby** (DHCP page and HA page). keepalived moving the address moves
   DHCP with it within about two seconds.
@@ -241,9 +242,11 @@ With **DHCP failover** (a checkbox on the primary's HA page,
   warns. List the floating address instead.
 - Leave a scope's interface empty (matched by subnet) unless both nodes use
   the same interface names.
-- Leases flow from the primary to the backup only. When the primary takes
-  the address back, it learns of the backup's new leases as devices renew
-  them, and the ping check covers the rest.
+- Leases go both ways on every poll: the backup sends the primary the
+  leases it handed out while it held the address, so the primary knows them
+  when it takes the address back. Each side keeps whichever lease of an
+  address runs longer. Leases given out between the last poll and a
+  switchover are covered by the ping check.
 - Turning DHCP failover off turns DHCP off on the backup (two servers with
   the same scopes and no shared leases would hand addresses out twice).
 - A promoted backup serves DHCP with the settings and leases it copied.

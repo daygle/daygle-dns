@@ -3161,6 +3161,7 @@ GET    /api/ha/sync/revision
 GET    /api/ha/sync/snapshot
 GET    /api/ha/sync/ai-labels?offset=N
 GET    /api/ha/sync/dhcp-leases
+POST   /api/ha/sync/dhcp-leases
 POST   /api/ha/sync/notify
 ```
 
@@ -3170,7 +3171,9 @@ dgl_ha_...`) from a connection whose socket address is `peer_address` (a
 PROXY protocol or forwarded address does not count), and only while HA is
 on. Anything else is `401` or `403`. The revision, snapshot, labels and DHCP
 leases (`{ "failover": true, "leases": [...] }`, the leases bound now, empty
-without DHCP failover) are served by the primary; `notify` (`202`) is served by a backup and is
+without DHCP failover) are served by the primary, which also takes the
+backup's leases by `POST /api/ha/sync/dhcp-leases` with `{ "leases": [...] }`
+(`{ "merged": N }`; `409` while DHCP failover is off; not in the audit log); `notify` (`202`) is served by a backup and is
 accepted from the primary's address alone, since it only wakes the backup
 to pull. The snapshot carries a `schema` number; a backup refuses one newer
 than it understands.

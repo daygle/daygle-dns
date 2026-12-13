@@ -98,6 +98,8 @@ fn skipped(method: &Method, path: &str) -> bool {
                 | "/policy/blocking/test"
                 | "/update/dismiss"
                 | "/update/check"
+                // The HA backup hands over its DHCP leases on every poll.
+                | "/ha/sync/dhcp-leases"
         )
 }
 
