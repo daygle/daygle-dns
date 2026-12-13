@@ -189,6 +189,23 @@ impl DhcpService {
         changed
     }
 
+    /// DHCP failover: the bound leases this node gave out itself that the
+    /// other node has not been seen to hold (never copies of its own).
+    pub fn unshared_leases(&self) -> Vec<DhcpLease> {
+        let now = chrono::Utc::now().timestamp();
+        self.state
+            .lock()
+            .leases
+            .unshared(now)
+            .into_iter()
+            .map(|l| DhcpLease {
+                dns_name: String::new(),
+                dns_records: Vec::new(),
+                ..l
+            })
+            .collect()
+    }
+
     /// The leases bound to a device now, for the other node.
     pub fn bound_leases(&self) -> Vec<DhcpLease> {
         let now = chrono::Utc::now().timestamp();

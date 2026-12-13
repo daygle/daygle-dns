@@ -1296,6 +1296,48 @@ async fn dhcp_failover_copies_settings_and_leases_and_only_the_vip_holder_serves
         .unwrap()
         .starts_with("Standby"));
 
+    // A new device gets its lease from the backup while it serves; the
+    // primary learns of it with the next poll, before it takes the address
+    // back.
+    let mac2 = [2, 0, 0, 0, 0, 0x43];
+    let offer = dhcp_v4(backup_port, &mac2, MessageType::Discover, None)
+        .await
+        .expect("an offer from the backup");
+    let ip2 = offer.yiaddr();
+    let ack = dhcp_v4(backup_port, &mac2, MessageType::Request, Some(ip2))
+        .await
+        .expect("an ACK from the backup");
+    assert!(ack.opts().has_msg_type(MessageType::Ack));
+    pair.sync().await;
+    let leases = dhcp_status(&pair.primary_http).await["leases"].clone();
+    assert!(
+        leases
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["address"] == json!(ip2.to_string()) && l["state"] == json!("bound")),
+        "{leases}"
+    );
+    // Once the primary holds it, the backup's copy no longer goes back: a
+    // lease deleted on the primary stays deleted.
+    let (status, body) =
+        send(client.delete(format!("{}/dhcp/leases/{ip2}", pair.primary_http))).await;
+    assert!(status < 300, "{status} {body}");
+    pair.sync().await;
+    pair.sync().await;
+    let leases = dhcp_status(&pair.primary_http).await["leases"].clone();
+    assert!(
+        !leases
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["address"] == json!(ip2.to_string()) && l["state"] == json!("bound")),
+        "{leases}"
+    );
+    // The lease exchange is not an operator's change: no audit entry.
+    let (_, audit) = send(client.get(format!("{}/audit", pair.primary_http))).await;
+    assert!(!audit.to_string().contains("dhcp-leases"), "{audit}");
+
     // Failover off on the primary: DHCP goes off on the backup (two
     // servers without shared leases would hand addresses out twice).
     settings["dhcp_failover"] = json!(false);
