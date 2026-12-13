@@ -1593,11 +1593,12 @@ impl ZoneStore {
                 }
             }
             None => {
-                let next = zone.serial.wrapping_add(1).max(1);
-                tx.execute(
-                    "UPDATE zones SET serial = ?2, last_modified_at = ?3 WHERE id = ?1",
-                    params![zone_id, next, Utc::now().to_rfc3339()],
-                )?;
+                // Read inside this transaction, never from the zone snapshot
+                // taken before its write lock: two updates that start
+                // together would otherwise both read the same serial and
+                // write the same next value, so one change never reaches a
+                // secondary (RFC 2136 §3.4.2.2 requires the serial to grow).
+                bump_serial_in(&tx, zone_id)?;
             }
         }
 
@@ -7548,6 +7549,58 @@ mod tests {
                 "{rtype} '{content}' must be rejected"
             );
         }
+    }
+
+    /// Updates that start together must not write the same next serial: each
+    /// one reads the serial inside its own transaction, not from the zone
+    /// snapshot that was read before its write lock was taken. Read from the
+    /// snapshot, two updates could both see serial N and both store N+1, so a
+    /// secondary comparing serials never learned about one of the changes.
+    #[test]
+    fn concurrent_dynamic_updates_never_share_a_serial() {
+        const THREADS: u32 = 8;
+        const EACH: u32 = 25;
+
+        let s = store();
+        let zone = s
+            .create_zone(&ZoneInput {
+                name: "example.com".to_string(),
+                ..zone_input_defaults()
+            })
+            .unwrap();
+        let before = zone.serial;
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let store = s.clone();
+                let zone_id = zone.id.clone();
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        let plan = DynamicUpdate {
+                            adds: vec![RecordInput {
+                                name: format!("t{thread}-{i}.example.com."),
+                                rtype: "A".to_string(),
+                                content: format!("192.0.2.{}", (thread * EACH + i) % 254 + 1),
+                                ttl: 60,
+                                priority: 0,
+                                disabled: false,
+                            }],
+                            deletes: Vec::new(),
+                            soa: None,
+                        };
+                        store.apply_dynamic_updates(&zone_id, &plan).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            s.get_zone(&zone.id).unwrap().unwrap().serial,
+            before + THREADS * EACH,
+            "every update must advance the serial"
+        );
     }
 
     #[test]
