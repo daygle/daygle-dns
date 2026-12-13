@@ -659,3 +659,288 @@ impl ListServer {
         self.hits.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
+
+/// A synced AI threat blocks until its `expires_at` and then stops, on a
+/// backup restarted while the primary is away (it keeps what it stored).
+#[tokio::test]
+async fn synced_ai_threats_stop_blocking_when_they_expire() {
+    use daygle_dns_authoritative::ha_store::{SyncedAiKind, SyncedAiResult};
+    use hickory_proto::op::ResponseCode;
+    let pair = pair().await;
+    pair.sync().await;
+    let db = pair._dirs.1.path().join("daygle-dns.db");
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+
+    // Long enough that a slow runner still restarts the backup and checks it
+    // well before the threat expires.
+    let expires_at = chrono::Utc::now().timestamp() + 10;
+    daygle_dns_authoritative::ZoneStore::open(&db.to_string_lossy())
+        .unwrap()
+        .replace_synced_ai_results(
+            SyncedAiKind::Threat,
+            &[SyncedAiResult {
+                domain: "expiring.test".into(),
+                category: "malware".into(),
+                expires_at,
+                exact_host: false,
+                can_block: true,
+            }],
+        )
+        .unwrap();
+    let backup = spawn(base_config(&db)).await;
+    assert!(wait_rcode(&backup, "www.expiring.test.", ResponseCode::NXDomain).await);
+    assert!(
+        chrono::Utc::now().timestamp() < expires_at,
+        "the checks before expiry ran before it"
+    );
+    let api = format!("http://{}/api", backup.api_addr);
+    let (_, listed) = send(client().get(format!("{api}/ha/synced-ai?kind=threat"))).await;
+    assert_eq!(listed["origin"], json!("dns1"), "{listed}");
+    assert_eq!(listed["total"], json!(1), "{listed}");
+
+    let wait = expires_at - chrono::Utc::now().timestamp() + 1;
+    tokio::time::sleep(std::time::Duration::from_secs(wait.max(0) as u64)).await;
+    assert!(wait_rcode(&backup, "www.expiring.test.", ResponseCode::Refused).await);
+    let (_, listed) = send(client().get(format!("{api}/ha/synced-ai?kind=threat"))).await;
+    assert_eq!(listed["total"], json!(0), "{listed}");
+    shutdown(backup).await;
+}
+
+/// A shared certificate the primary renews is served by the backup's DoT
+/// listener after the next sync, without a restart; the backup's own
+/// console certificate is never touched.
+#[tokio::test]
+async fn backup_dot_serves_the_renewed_shared_certificate() {
+    let pair = pair().await;
+    let client = client();
+    // The backup's own console over HTTPS, with its own certificate.
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({ "web": { "https_enabled": true, "https_port": free_port() } })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let backup_console =
+        send(client.get(format!("{}/ha", pair.backup_http))).await.1["console_fingerprint"].clone();
+    assert!(backup_console.is_string(), "{backup_console}");
+
+    let put_cert = |pem: &(String, String)| {
+        pair.primary
+            .catalog
+            .store()
+            .put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
+                name: "service".to_string(),
+                server_name: "dns.daygle.test".to_string(),
+                cert_pem: pem.0.clone(),
+                key_pem: pem.1.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+    };
+    let first = daygle_dns_dot::generate_self_signed_pem("dns.daygle.test").unwrap();
+    put_cert(&first);
+    let (status, body) = send(
+        client
+            .put(format!(
+                "{}/ha/certificates/service/shared",
+                pair.primary_http
+            ))
+            .json(&json!({ "shared": true })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = send(client.put(format!("{}/config", pair.primary_http)).json(&json!({
+        "dot": { "enabled": true, "certificate": "service", "server_name": "dns.daygle.test" },
+    })))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    assert_eq!(
+        config(&pair.backup_http).await["dot"]["certificate"],
+        json!("service")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let served_by = |pem: &str, file: &str| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, pem).unwrap();
+        path
+    };
+    let first_path = served_by(&first.0, "first.pem");
+    let dot = wait_for_dot(&pair.backup).await;
+    assert!(
+        dot_answers(dot, &first_path).await,
+        "the backup serves the shared certificate"
+    );
+
+    // The primary renews it; the backup picks the new one up on sync.
+    let renewed = daygle_dns_dot::generate_self_signed_pem("dns.daygle.test").unwrap();
+    put_cert(&renewed);
+    pair.sync().await;
+    let renewed_path = served_by(&renewed.0, "renewed.pem");
+    let mut served = false;
+    for _ in 0..50 {
+        let dot = pair.backup.addrs().dot.expect("DoT keeps listening");
+        if dot_answers(dot, &renewed_path).await {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        served,
+        "the renewed certificate is served without a restart"
+    );
+    assert!(!dot_answers(pair.backup.addrs().dot.unwrap(), &first_path).await);
+
+    // The backup's console certificate is its own.
+    let after =
+        send(client.get(format!("{}/ha", pair.backup_http))).await.1["console_fingerprint"].clone();
+    assert_eq!(after, backup_console);
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+async fn wait_for_dot(server: &daygle_dns::BoundServer) -> std::net::SocketAddr {
+    for _ in 0..50 {
+        if let Some(addr) = server.addrs().dot {
+            return addr;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the backup never started its DoT listener");
+}
+
+/// Whether a DoT query to `addr`, trusting only the certificate in
+/// `trusted`, gets an answer.
+async fn dot_answers(addr: std::net::SocketAddr, trusted: &std::path::Path) -> bool {
+    use rustls_pki_types::pem::PemObject as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls::pki_types::CertificateDer::pem_file_iter(trusted).unwrap() {
+        roots.add(c.unwrap()).unwrap();
+    }
+    // The server under test builds with ring (deprecated in rustls 0.23.48).
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"dot".to_vec()];
+    let Ok(tcp) = tokio::net::TcpStream::connect(addr).await else {
+        return false;
+    };
+    let Ok(mut stream) = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
+        .connect(
+            rustls::pki_types::ServerName::try_from("dns.daygle.test").unwrap(),
+            tcp,
+        )
+        .await
+    else {
+        return false;
+    };
+    let bytes = query_message("example.test.", hickory_proto::rr::RecordType::A)
+        .to_vec()
+        .unwrap();
+    let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&bytes);
+    if stream.write_all(&framed).await.is_err() {
+        return false;
+    }
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await.is_ok()
+}
+
+/// A primary that sends a newer snapshot schema is refused before anything
+/// is applied, and the backup says to upgrade. The stand-in "primary" holds
+/// the real primary's certificate, so the pinned fingerprint still matches.
+#[tokio::test]
+async fn a_newer_snapshot_schema_is_refused() {
+    let pair = pair().await;
+    pair.sync().await;
+    let client = client();
+    let before = config(&pair.backup_http).await;
+    let cert = pair
+        .primary
+        .catalog
+        .store()
+        .get_tls_certificate("web-console")
+        .unwrap()
+        .expect("the primary's console certificate");
+    let port: u16 = pair
+        .primary_https
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    shutdown(pair.primary).await;
+    let _newer = NewerPrimary::spawn(port, &cert.cert_pem, &cert.key_pem).await;
+
+    let (status, body) = send(client.post(format!("{}/ha/sync/now", pair.backup_http))).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("upgrade this backup"), "{body}");
+    let (_, ha) = send(client.get(format!("{}/ha/status", pair.backup_http))).await;
+    assert!(
+        ha["sync"]["last_error"]
+            .to_string()
+            .contains("upgrade this backup"),
+        "{ha}"
+    );
+    assert_eq!(config(&pair.backup_http).await, before);
+    shutdown(pair.backup).await;
+}
+
+/// Answers every HTTPS request with a revision and snapshot from schema 99.
+struct NewerPrimary;
+
+impl NewerPrimary {
+    async fn spawn(port: u16, cert_pem: &str, key_pem: &str) -> Self {
+        use rustls_pki_types::pem::PemObject as _;
+        let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .map(|c| c.unwrap())
+            .collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let Ok(mut stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "schema": 99, "revision": 1000, "labels_digest": "",
+                        "node_name": "dns1", "settings": {}, "tables": {},
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        NewerPrimary
+    }
+}
