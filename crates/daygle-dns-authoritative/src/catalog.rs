@@ -1087,8 +1087,26 @@ fn build_catalog(
                         r
                     })
                     .collect();
+                // Transfers (and IXFR, which applies its deltas to them)
+                // get the whole zone as the master sent it, never the
+                // records failover leaves out of answers for now.
+                let mut whole = match wire.as_ref().map(|w| secondary_zone(&origin, w)) {
+                    Some(Ok((handler, _))) => handler,
+                    _ => ZoneData::new(
+                        origin.clone(),
+                        zone_rrsets(&zone, &records)?,
+                        ZoneType::Secondary,
+                        AxfrPolicy::Deny,
+                        None,
+                    )
+                    .map_err(DaygleError::InvalidRecord)?,
+                };
+                transfer_sets.insert(
+                    zone_key(&zone.name),
+                    Arc::new(whole.records_get_mut().clone()),
+                );
                 let records = failover(records, &checked, unhealthy);
-                let mut handler = ZoneData::new(
+                let handler = ZoneData::new(
                     origin.clone(),
                     zone_rrsets(&zone, &records)?,
                     ZoneType::Secondary,
@@ -1096,10 +1114,6 @@ fn build_catalog(
                     None,
                 )
                 .map_err(DaygleError::InvalidRecord)?;
-                transfer_sets.insert(
-                    zone_key(&zone.name),
-                    Arc::new(handler.records_get_mut().clone()),
-                );
                 catalog.upsert(lower, vec![Arc::new(handler) as Arc<dyn ZoneHandler>]);
                 for alias in zone_aliases.get(&zone.id).into_iter().flatten() {
                     let renamed = alias_records(&zone_key(&zone.name), alias, &records);

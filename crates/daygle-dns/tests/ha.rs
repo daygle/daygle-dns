@@ -1069,6 +1069,21 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
             .any(|c| c["address"] == json!("127.0.0.1") && c["healthy"] == json!(false)),
         "{checks}"
     );
+    // What it transfers (and applies IXFR deltas to) is still the whole
+    // zone: the address failover leaves out of answers comes back with
+    // the next delta otherwise lost for good.
+    let (_, transferred) = pair
+        .backup
+        .catalog
+        .transfer_records("lb.test")
+        .unwrap()
+        .expect("the copied zone transfers");
+    let www: Vec<String> = transferred
+        .iter()
+        .filter(|r| r.name.to_ascii() == "www.lb.test.")
+        .map(|r| r.data.to_string())
+        .collect();
+    assert_eq!(www.len(), 2, "{www:?}");
 
     // A weight removed on the primary is removed on the backup.
     store.set_record_weight(&weighted.id, 0).unwrap();
