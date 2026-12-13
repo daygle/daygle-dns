@@ -24,7 +24,7 @@
   import { ha, refreshHa, backupBanner } from './ha.svelte.js';
   import { icons } from './icons.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
-  import { canSeeTab } from './navigation.js';
+  import { canSeeTab, SECTIONS, TABS } from './navigation.js';
 
   let view = $state('status');
   let checkingSetup = $state(getStoredUser() === null);
@@ -243,38 +243,12 @@
     recordZoneId = zoneId;
   }
 
-  // The sidebar, in sections: what the server is doing, the DNS it serves,
-  // and running the server itself; About and Donate sit at the foot.
-  const SECTIONS = [
-    { id: 'monitor', label: 'Monitor' },
-    { id: 'dns', label: 'DNS' },
-    { id: 'server', label: 'Server' },
-    { id: 'info', label: null },
-  ];
+  // The sidebar entries and their sections live in navigation.js, next to the
+  // role rule and its test.
   // `$derived`: the filter has to re-run when the role changes (a sign-in
   // or sign-out on this page), or the sidebar keeps the tabs of the role the
   // console booted with.
-  const tabs = $derived(
-    [
-      { id: 'status', label: 'Status', icon: icons.status, section: 'monitor' },
-      { id: 'reports', label: 'Reports', icon: icons.reports, section: 'monitor' },
-      { id: 'logs', label: 'Logs', icon: icons.logs, section: 'monitor' },
-      { id: 'zones', label: 'Zones', icon: icons.zones, adminOnly: true, section: 'dns' },
-      { id: 'filtering', label: 'Filtering', icon: icons.filtering, adminOnly: true, section: 'dns' },
-      { id: 'clients', label: 'Clients', icon: icons.clients, adminOnly: true, section: 'dns' },
-      { id: 'dhcp', label: 'DHCP', icon: icons.dhcp, section: 'dns' },
-      { id: 'ai', label: 'AI', icon: icons.ai, adminOnly: true, section: 'dns' },
-      { id: 'cache', label: 'Cache', icon: icons.cache, section: 'dns' },
-      { id: 'lookup', label: 'Lookup', icon: icons.lookup, adminOnly: true, section: 'dns' },
-      { id: 'settings', label: 'Settings', icon: icons.settings, adminOnly: true, section: 'server' },
-      { id: 'certificates', label: 'Certificates', icon: icons.certificates, section: 'server' },
-      { id: 'users', label: 'Users', icon: icons.users, adminOnly: true, section: 'server' },
-      { id: 'ha', label: 'High Availability', icon: icons.ha, adminOnly: true, section: 'server' },
-      { id: 'update', label: 'Update', icon: icons.update, section: 'server' },
-      { id: 'about', label: 'About', icon: icons.about, section: 'info' },
-      { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
-    ].filter((t) => canSeeTab(t, user?.role)),
-  );
+  const tabs = $derived(TABS.filter((t) => canSeeTab(t, user?.role)));
   const navSections = $derived(
     SECTIONS.map((s) => ({ ...s, items: tabs.filter((t) => t.section === s.id) })).filter(
       (s) => s.items.length,
