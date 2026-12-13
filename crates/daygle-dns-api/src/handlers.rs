@@ -101,10 +101,12 @@ fn log_safe(value: &str) -> String {
 
 /// Serialize a configuration for the browser with secrets removed: password
 /// hashes, the static API token, TSIG shared secrets, the SMTP password, the
-/// log export authorization, the Safe Browsing API key and the HA VRRP
-/// password are write-only and never echoed back, not even to admins (viewers
-/// can read this endpoint, and a TSIG secret authorizes zone transfers and
-/// dynamic updates while a VRRP password authorizes floating-address takeover).
+/// alert webhook URL, the log export authorization, the Safe Browsing API key
+/// and the HA VRRP password are write-only and never echoed back, not even to
+/// admins (viewers can read this endpoint, a TSIG secret authorizes zone
+/// transfers and dynamic updates, a VRRP password authorizes floating-address
+/// takeover, and a Slack-style webhook URL lets anyone holding it post into the
+/// operator's alert channel).
 fn redacted_config_json(
     config: &daygle_dns_core::config::DaygleConfig,
 ) -> std::result::Result<serde_json::Value, serde_json::Error> {
@@ -126,6 +128,14 @@ fn redacted_config_json(
         alerts.insert(
             "smtp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
+        );
+        let webhook = alerts
+            .get("webhook_url")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        alerts.insert(
+            "webhook_url".to_string(),
+            serde_json::json!(if webhook { REDACTED } else { "" }),
         );
     }
     if let Some(export) = value.get_mut("log_export").and_then(|a| a.as_object_mut()) {
@@ -184,7 +194,8 @@ fn redacted_config_json(
 }
 
 /// Alert settings as submitted, trimmed, with the redaction placeholder
-/// standing for the stored SMTP password.
+/// standing for the stored SMTP password or webhook URL (a console that saves
+/// the redacted configuration back unchanged must not erase either).
 fn normalize_alerts(
     input: &daygle_dns_core::config::AlertSettings,
     stored: &daygle_dns_core::config::AlertSettings,
@@ -194,8 +205,13 @@ fn normalize_alerts(
     } else {
         input.smtp_password.clone()
     };
+    let webhook_url = if input.webhook_url == REDACTED {
+        stored.webhook_url.clone()
+    } else {
+        input.webhook_url.trim().to_string()
+    };
     daygle_dns_core::config::AlertSettings {
-        webhook_url: input.webhook_url.trim().to_string(),
+        webhook_url,
         smtp_server: input.smtp_server.trim().to_string(),
         smtp_security: input.smtp_security.trim().to_ascii_lowercase(),
         smtp_username: input.smtp_username.trim().to_string(),
@@ -649,9 +665,14 @@ pub async fn test_dnstap(
     }
 }
 
-fn config_response(config: &daygle_dns_core::config::DaygleConfig) -> Response {
+fn config_response(config: &daygle_dns_core::config::DaygleConfig, show_users: bool) -> Response {
     match redacted_config_json(config) {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            if !show_users {
+                value["api"]["users"] = serde_json::json!([]);
+            }
+            Json(value).into_response()
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot serialize config: {e}"),
@@ -3911,15 +3932,20 @@ pub async fn ai_update_threat_feeds(State(state): State<AppState>) -> Response {
     Json(serde_json::json!({"requested": true})).into_response()
 }
 
-pub async fn config(State(state): State<AppState>) -> Response {
-    config_response(&state.config.load_full())
+pub async fn config(
+    State(state): State<AppState>,
+    session: Option<axum::Extension<crate::Session>>,
+) -> Response {
+    // Only the admin console needs to identify accounts seeded from the file.
+    let show_users = session.is_some_and(|s| s.role == daygle_dns_core::config::Role::Admin);
+    config_response(&state.config.load_full(), show_users)
 }
 
 /// `GET /api/config/defaults` - the built-in default configuration, in the
 /// same shape as `GET /api/config`, so the console can reset a settings tab
 /// without duplicating the defaults.
 pub async fn config_defaults() -> Response {
-    config_response(&daygle_dns_core::config::DaygleConfig::default())
+    config_response(&daygle_dns_core::config::DaygleConfig::default(), false)
 }
 
 /// Re-read the configuration file and apply policy/upstream/listener changes
@@ -10309,7 +10335,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         "api",
         "settings updated via the console".to_string(),
     );
-    config_response(&state.config.load_full())
+    config_response(&state.config.load_full(), true)
 }
 
 // ---- Managed TLS certificates --------------------------------------------
