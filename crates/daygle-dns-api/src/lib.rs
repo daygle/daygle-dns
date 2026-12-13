@@ -399,6 +399,11 @@ pub struct SocketPeer(pub std::net::SocketAddr);
 #[derive(Debug, Clone, Copy)]
 pub struct SecureTransport;
 
+/// Marks a request the HA peer authenticated at [`ha_sync::peer_gate`], so
+/// the audit log names the peer rather than an anonymous open request.
+#[derive(Debug, Clone, Copy)]
+pub struct HaPeer;
+
 /// The token of an `Authorization: Bearer` header. The scheme is
 /// case-insensitive (RFC 9110 §11.1); the token itself is not touched.
 pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -1235,6 +1240,9 @@ fn is_privileged_read(path: &str) -> bool {
             | "/backup"
             | "/backup/restore"
             | "/audit"
+            | "/ai/llm"
+            | "/ha"
+            | "/ha/status"
     )
 }
 
@@ -1260,7 +1268,9 @@ async fn require_auth(
 ) -> Response {
     // Within the nested router axum strips the `/api` prefix, so match both
     // the full and stripped forms of the login paths.
-    let path = req.uri().path();
+    // Owned: the peer gate below marks the request (a mutable borrow of it),
+    // and the path is still needed afterwards.
+    let path = req.uri().path().to_string();
     // The root update step scores models before and after a bundle install
     // without a console login: it presents the per-start token the service
     // wrote to its updates staging directory, which only that account and
@@ -1288,7 +1298,7 @@ async fn require_auth(
     }
     // The HA sync endpoints take the HA peer token from the HA peer only,
     // never a console session.
-    match ha_sync::peer_gate(&state, &req) {
+    match ha_sync::peer_gate(&state, &mut req) {
         Some(Ok(())) => return next.run(req).await,
         Some(Err(refused)) => return refused,
         None => {}
@@ -1335,7 +1345,7 @@ async fn require_auth(
     if static_token_ok {
         return next.run(req).await;
     }
-    let privileged_read = is_privileged_read(path);
+    let privileged_read = is_privileged_read(&path);
 
     // When users are configured, a valid login session is required for every
     // method. In legacy token-only mode, GETs stay open.
@@ -1365,7 +1375,7 @@ async fn require_auth(
                 );
             // Read-only accounts can end their own session and manage
             // their own credentials, display preferences and table columns.
-            let own_path = path.strip_prefix("/api").unwrap_or(path);
+            let own_path = path.strip_prefix("/api").unwrap_or(&path);
             let is_own_account_change = matches!(
                 own_path,
                 "/auth/logout" | "/auth/password" | "/auth/preferences" | "/auth/columns"
