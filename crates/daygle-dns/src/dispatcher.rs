@@ -1778,7 +1778,8 @@ impl DnsDispatcher {
                             target: format!("{target}."),
                             ttl,
                         };
-                        let (code, records, why) = self.resolve_alias(alias, client, qtype).await;
+                        let (code, records, why) =
+                            self.resolve_alias(alias, client, qtype, deadline).await;
                         rcode = code;
                         ede = why;
                         answers.extend(records.into_iter().map(|(ttl, rdata)| {
@@ -1855,7 +1856,7 @@ impl DnsDispatcher {
         if matches!(info.query.query_type(), RecordType::A | RecordType::AAAA) {
             if let Some(alias) = self.catalog.alias(&qname) {
                 let (rcode, records, ede) = self
-                    .resolve_alias(alias, client, info.query.query_type())
+                    .resolve_alias(alias, client, info.query.query_type(), deadline)
                     .await;
                 self.metrics.inc(&self.metrics.authoritative);
                 self.observe(
@@ -3579,6 +3580,10 @@ impl DnsDispatcher {
         started: Instant,
     ) -> ResponseInfo {
         use daygle_dns_authoritative::rpz::RpzAction;
+        // The client's answer budget: an answer-triggered Local rule runs
+        // after the lookup, so its ALIAS lookup must share that budget
+        // rather than start a fresh Client Timeout of its own.
+        let deadline = started + self.client_timeout();
         debug!(query = %qname, zone = %hit.zone, trigger = %hit.trigger, action = hit.action.label(), "response policy zone");
         self.metrics.inc(&self.metrics.rpz_hits);
         self.metrics.inc(&self.metrics.blocked);
@@ -3661,7 +3666,8 @@ impl DnsDispatcher {
                         target: target.to_ascii(),
                         ttl,
                     };
-                    let (rcode, records, _) = self.resolve_alias(alias, client, qtype).await;
+                    let (rcode, records, _) =
+                        self.resolve_alias(alias, client, qtype, deadline).await;
                     if rcode == ResponseCode::NoError {
                         answers.extend(
                             records
@@ -3702,11 +3708,16 @@ impl DnsDispatcher {
     /// the target is hosted (following ALIAS chains a few steps), otherwise
     /// through the resolver. Returns the response code, the answers' TTLs
     /// (capped by the ALIAS's) and data, and an EDE for a failure.
+    ///
+    /// The resolver lookup waits only until `deadline`, the client's answer
+    /// budget, never a fresh Client Timeout, so a rule that runs after the
+    /// lookup cannot hold the answer past `server.client_timeout_ms`.
     async fn resolve_alias(
         &self,
         alias: daygle_dns_authoritative::catalog::Alias,
         client: IpAddr,
         rtype: RecordType,
+        deadline: Instant,
     ) -> (ResponseCode, Vec<(u32, RData)>, Option<Ede>) {
         let mut target = alias.target;
         let mut ttl = alias.ttl;
@@ -3768,7 +3779,7 @@ impl DnsDispatcher {
                 .await
             })
         };
-        let lookup = tokio::time::timeout(self.client_timeout(), lookup_task).await;
+        let lookup = tokio::time::timeout(Self::budget_left(deadline), lookup_task).await;
         match lookup {
             Ok(Ok((Ok(found), _stale))) => (
                 ResponseCode::NoError,
