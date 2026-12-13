@@ -137,6 +137,21 @@ async fn alerts_reach_the_webhook() {
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = format!("http://{}/list.txt", closed.local_addr().unwrap());
     drop(closed);
+    // A failed delivery uses the same error string as the server log.
+    let resp = client
+        .post(format!("{base}/alerts/test"))
+        .json(&serde_json::json!({
+            "alerts": { "webhook_url": format!("{dead}/secret-path?key=secret-query") },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let error = resp.text().await.unwrap();
+    assert!(error.contains("webhook"));
+    assert!(!error.contains("secret-path"));
+    assert!(!error.contains("secret-query"));
+
     let source = serde_json::json!({
         "name": "Dead List",
         "url": dead,

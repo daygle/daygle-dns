@@ -1229,12 +1229,12 @@ fn is_privileged_read(path: &str) -> bool {
         path,
         "/policy/blocklist/sources/validate"
             | "/update/preflight"
+            | "/accounts"
+            | "/users"
             | "/host-stats"
             | "/backup"
             | "/backup/restore"
             | "/audit"
-            | "/accounts"
-            | "/users"
     )
 }
 

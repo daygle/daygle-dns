@@ -94,7 +94,17 @@ async fn send_webhook(url: &str, alert: &Alert) -> Result<(), String> {
         .json(&body)
         .send()
         .await
-        .map_err(|e| describe(&e))?;
+        // Delivery failures reach viewer-readable logs. Neither the request
+        // URL nor a nested transport error may expose webhook credentials.
+        .map_err(|e| {
+            if e.is_timeout() {
+                "webhook request timed out"
+            } else if e.is_connect() {
+                "cannot connect to webhook server"
+            } else {
+                "webhook request failed"
+            }
+        })?;
     if response.status().is_success() {
         Ok(())
     } else {

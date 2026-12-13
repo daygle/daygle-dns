@@ -665,9 +665,14 @@ pub async fn test_dnstap(
     }
 }
 
-fn config_response(config: &daygle_dns_core::config::DaygleConfig) -> Response {
+fn config_response(config: &daygle_dns_core::config::DaygleConfig, show_users: bool) -> Response {
     match redacted_config_json(config) {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            if !show_users {
+                value["api"]["users"] = serde_json::json!([]);
+            }
+            Json(value).into_response()
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot serialize config: {e}"),
@@ -3927,15 +3932,20 @@ pub async fn ai_update_threat_feeds(State(state): State<AppState>) -> Response {
     Json(serde_json::json!({"requested": true})).into_response()
 }
 
-pub async fn config(State(state): State<AppState>) -> Response {
-    config_response(&state.config.load_full())
+pub async fn config(
+    State(state): State<AppState>,
+    session: Option<axum::Extension<crate::Session>>,
+) -> Response {
+    // Only the admin console needs to identify accounts seeded from the file.
+    let show_users = session.is_some_and(|s| s.role == daygle_dns_core::config::Role::Admin);
+    config_response(&state.config.load_full(), show_users)
 }
 
 /// `GET /api/config/defaults` - the built-in default configuration, in the
 /// same shape as `GET /api/config`, so the console can reset a settings tab
 /// without duplicating the defaults.
 pub async fn config_defaults() -> Response {
-    config_response(&daygle_dns_core::config::DaygleConfig::default())
+    config_response(&daygle_dns_core::config::DaygleConfig::default(), false)
 }
 
 /// Re-read the configuration file and apply policy/upstream/listener changes
@@ -10303,7 +10313,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         "api",
         "settings updated via the console".to_string(),
     );
-    config_response(&state.config.load_full())
+    config_response(&state.config.load_full(), true)
 }
 
 // ---- Managed TLS certificates --------------------------------------------
