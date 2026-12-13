@@ -995,18 +995,37 @@ fn build_catalog(
     // Kept only for zones still signed in this build.
     let previous = std::mem::take(signed_zones);
     let mut catalog = Catalog::new();
-    let weights = store.list_record_weights()?;
+    // An HA backup also applies what the primary keeps beside the records
+    // of the zones it copies (weights, failover priorities, health checks,
+    // aliases): a zone transfer does not carry them.
+    let synced = store.served_zone_extras()?;
+    let mut weights = store.list_record_weights()?;
+    weights.extend(synced.weights.clone());
     let mut zone_aliases: HashMap<String, Vec<String>> = HashMap::new();
-    for alias in store.list_zone_aliases()? {
-        zone_aliases
-            .entry(alias.zone_id)
-            .or_default()
-            .push(alias.name);
+    let mut alias_names: std::collections::HashSet<String> = Default::default();
+    for alias in store
+        .list_zone_aliases()?
+        .into_iter()
+        .chain(synced.aliases.clone())
+    {
+        if alias_names.insert(alias.name.clone()) {
+            zone_aliases
+                .entry(alias.zone_id)
+                .or_default()
+                .push(alias.name);
+        }
     }
     let checked: std::collections::HashSet<String> = store
         .list_health_checks()?
         .into_iter()
+        .chain(synced.checks.iter().cloned())
         .map(|(check, _)| check.record_id)
+        .collect();
+    let synced_ids: std::collections::HashSet<&String> = synced
+        .weights
+        .keys()
+        .chain(synced.priorities.keys())
+        .chain(synced.checks.iter().map(|(check, _)| &check.record_id))
         .collect();
     let data = store.load_catalog_data()?;
     let secondary_ids: std::collections::HashSet<String> = store
@@ -1052,7 +1071,58 @@ fn build_catalog(
         let lower = LowerName::from(origin.clone());
 
         if secondary_ids.contains(&zone.id) {
-            let handler = match store.transfer_data(&zone.id)? {
+            let wire = store.transfer_data(&zone.id)?;
+            // The primary's weights and failover apply to a copied zone as
+            // they do on the primary: only when it is unsigned (picking or
+            // dropping records would break the master's signatures).
+            if records.iter().any(|r| synced_ids.contains(&r.id))
+                && !wire.as_deref().is_some_and(transfer_is_signed)
+            {
+                let records: Vec<DbRecord> = records
+                    .into_iter()
+                    .map(|mut r| {
+                        if let Some(priority) = synced.priorities.get(&r.id) {
+                            r.priority = *priority;
+                        }
+                        r
+                    })
+                    .collect();
+                // Transfers (and IXFR, which applies its deltas to them)
+                // get the whole zone as the master sent it, never the
+                // records failover leaves out of answers for now.
+                let mut whole = match wire.as_ref().map(|w| secondary_zone(&origin, w)) {
+                    Some(Ok((handler, _))) => handler,
+                    _ => ZoneData::new(
+                        origin.clone(),
+                        zone_rrsets(&zone, &records)?,
+                        ZoneType::Secondary,
+                        AxfrPolicy::Deny,
+                        None,
+                    )
+                    .map_err(DaygleError::InvalidRecord)?,
+                };
+                transfer_sets.insert(
+                    zone_key(&zone.name),
+                    Arc::new(whole.records_get_mut().clone()),
+                );
+                let records = failover(records, &checked, unhealthy);
+                let handler = ZoneData::new(
+                    origin.clone(),
+                    zone_rrsets(&zone, &records)?,
+                    ZoneType::Secondary,
+                    AxfrPolicy::Deny,
+                    None,
+                )
+                .map_err(DaygleError::InvalidRecord)?;
+                catalog.upsert(lower, vec![Arc::new(handler) as Arc<dyn ZoneHandler>]);
+                for alias in zone_aliases.get(&zone.id).into_iter().flatten() {
+                    let renamed = alias_records(&zone_key(&zone.name), alias, &records);
+                    alias_zones.push((zone.clone(), alias.clone(), renamed));
+                }
+                indexed.push((records, true));
+                continue;
+            }
+            let handler = match wire {
                 // As the master sent it: its signatures stay valid only if
                 // every record is served byte for byte as signed.
                 Some(wire) => match secondary_zone(&origin, &wire) {
@@ -1361,6 +1431,15 @@ fn signed_zone(
 /// A transferred record too large to be encoded into one DNS message could
 /// never travel in an answer, so it is left out and returned to be reported
 /// with the record table's oversized rows (see [`served_records`]).
+/// Whether a stored transfer holds signatures (the master signs the zone).
+fn transfer_is_signed(wire: &[u8]) -> bool {
+    decode_transfer(wire).is_ok_and(|records| {
+        records
+            .iter()
+            .any(|r| matches!(r.data, RData::DNSSEC(DNSSECRData::RRSIG(_))))
+    })
+}
+
 fn secondary_zone(origin: &Name, wire: &[u8]) -> Result<(ZoneData, Vec<OversizedRecord>)> {
     let mut map: BTreeMap<RrKey, RecordSet> = BTreeMap::new();
     let mut rrsigs = Vec::new();

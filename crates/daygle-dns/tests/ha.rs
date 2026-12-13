@@ -12,6 +12,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 const VIP: &str = "10.53.0.5/24";
 
@@ -943,4 +944,379 @@ impl NewerPrimary {
         });
         NewerPrimary
     }
+}
+
+/// The A addresses in an answer, sorted.
+fn a_addresses(msg: &hickory_proto::op::Message) -> Vec<String> {
+    let mut out: Vec<String> = msg
+        .answers
+        .iter()
+        .filter_map(|r| match &r.data {
+            hickory_proto::rr::RData::A(a) => Some(a.0.to_string()),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Poll `name` on `server` until it answers exactly `want`.
+async fn wait_for_addresses(server: &daygle_dns::BoundServer, name: &str, want: &[&str]) {
+    let udp = server.addrs().udp.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..100 {
+        got = a_addresses(&udp_query(udp, name, hickory_proto::rr::RecordType::A).await);
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    panic!("{name}: still {got:?}, want {want:?}");
+}
+
+/// A zone transfer carries records only. The primary's weights, failover
+/// priorities, health checks and aliases come with the sync and apply to
+/// the backup's copy of the zone: it answers as the primary does, and runs
+/// the health checks itself.
+#[tokio::test]
+async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliases() {
+    use daygle_dns_authoritative::model::{HealthCheck, RecordInput, ZoneInput};
+    let pair = pair_with(|cfg| cfg.authoritative.axfr_enabled = true).await;
+    let store = pair.primary.catalog.store();
+    let zone = store
+        .create_zone(&ZoneInput {
+            name: "lb.test".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let add = |name: &str, content: &str, priority: u16| {
+        store
+            .upsert_record(
+                &zone.id,
+                &RecordInput {
+                    name: name.to_string(),
+                    rtype: "A".to_string(),
+                    content: content.to_string(),
+                    ttl: 30,
+                    priority,
+                    disabled: false,
+                },
+            )
+            .unwrap()
+    };
+    // Failover: 127.0.0.1 first, 127.0.0.2 when its service is down.
+    let first = add("www", "127.0.0.1", 0);
+    let second = add("www", "127.0.0.2", 10);
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let _second_service = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    for record in [&first, &second] {
+        store
+            .set_health_check(&HealthCheck {
+                record_id: record.id.clone(),
+                kind: "tcp".to_string(),
+                port,
+                path: String::new(),
+                host: String::new(),
+                interval_secs: 1,
+            })
+            .unwrap();
+    }
+    // Load balancing: only the weighted address takes a share.
+    let weighted = add("web", "192.0.2.1", 0);
+    add("web", "192.0.2.2", 0);
+    store.set_record_weight(&weighted.id, 5).unwrap();
+    store
+        .set_zone_aliases(&zone.id, &["lb-alias.test".to_string()])
+        .unwrap();
+    pair.primary.catalog.reload().unwrap();
+    wait_for_addresses(&pair.primary, "web.lb.test.", &["192.0.2.1"]).await;
+
+    // The backup copies the zone by zone transfer.
+    let master = pair.primary.tcp_addr.unwrap().to_string();
+    let (status, body) = send(
+        client()
+            .post(format!("{}/zones", pair.backup_http))
+            .json(&json!({
+                "name": "lb.test", "zone_type": "secondary", "masters": [master], "refresh_secs": 1,
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Records alone: every address, and no alias.
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1", "192.0.2.2"]).await;
+    let udp = pair.backup.addrs().udp.unwrap();
+    let alias = udp_query(udp, "www.lb-alias.test.", hickory_proto::rr::RecordType::A).await;
+    assert!(a_addresses(&alias).is_empty(), "{alias:?}");
+
+    // With the sync, the backup answers as the primary does.
+    pair.sync().await;
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(&pair.backup, "www.lb.test.", &["127.0.0.1"]).await;
+    wait_for_addresses(&pair.backup, "www.lb-alias.test.", &["127.0.0.1"]).await;
+
+    // It runs the health checks itself: the first service stops, the
+    // backup fails over on its own.
+    drop(service);
+    wait_for_addresses(&pair.backup, "www.lb.test.", &["127.0.0.2"]).await;
+    let (_, checks) = send(client().get(format!("{}/health-checks", pair.backup_http))).await;
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["address"] == json!("127.0.0.1") && c["healthy"] == json!(false)),
+        "{checks}"
+    );
+    // What it transfers (and applies IXFR deltas to) is still the whole
+    // zone: the address failover leaves out of answers comes back with
+    // the next delta otherwise lost for good.
+    let (_, transferred) = pair
+        .backup
+        .catalog
+        .transfer_records("lb.test")
+        .unwrap()
+        .expect("the copied zone transfers");
+    let www: Vec<String> = transferred
+        .iter()
+        .filter(|r| r.name.to_ascii() == "www.lb.test.")
+        .map(|r| r.data.to_string())
+        .collect();
+    assert_eq!(www.len(), 2, "{www:?}");
+
+    // A weight removed on the primary is removed on the backup.
+    store.set_record_weight(&weighted.id, 0).unwrap();
+    pair.primary.catalog.reload().unwrap();
+    pair.sync().await;
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1", "192.0.2.2"]).await;
+
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+/// One DHCPv4 exchange for `mac` through a loopback "relay" (a client on
+/// loopback cannot be broadcast to).
+async fn dhcp_v4(
+    port: u16,
+    mac: &[u8; 6],
+    kind: dhcproto::v4::MessageType,
+    requested: Option<std::net::Ipv4Addr>,
+) -> Option<dhcproto::v4::Message> {
+    use dhcproto::{v4, Decodable, Encodable};
+    use std::net::Ipv4Addr;
+    let mut msg = v4::Message::new(
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::LOCALHOST,
+        mac,
+    );
+    msg.opts_mut().insert(v4::DhcpOption::MessageType(kind));
+    if let Some(ip) = requested {
+        msg.opts_mut()
+            .insert(v4::DhcpOption::RequestedIpAddress(ip));
+    }
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    relay
+        .send_to(&msg.to_vec().unwrap(), ("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+        .await
+        .ok()?
+        .unwrap();
+    Some(v4::Message::from_bytes(&buf[..n]).unwrap())
+}
+
+async fn dhcp_status(api: &str) -> Value {
+    send(client().get(format!("{api}/dhcp"))).await.1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dhcp_failover_copies_settings_and_leases_and_only_the_vip_holder_serves() {
+    use dhcproto::v4::MessageType;
+    use std::net::Ipv4Addr;
+    let primary_port = free_udp_port();
+    let backup_port = free_udp_port();
+    let scope = json!({
+        "name": "lan",
+        "enabled": true,
+        "subnet": "127.0.0.0/24",
+        "range_start": "127.0.0.100",
+        "range_end": "127.0.0.200",
+        "dns_servers": ["10.53.0.5"],
+    });
+    let pair = pair_with(|cfg| {
+        cfg.dhcp = serde_json::from_value(json!({
+            "enabled": true,
+            "port_v4": primary_port,
+            "scopes": [scope],
+        }))
+        .unwrap();
+    })
+    .await;
+    let client = client();
+    pair.primary.set_holds_virtual_address(Some(true));
+    pair.backup.set_holds_virtual_address(Some(false));
+    // The backup's own test port (each node keeps its own), set before
+    // its DHCP settings come from the primary.
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "dhcp": { "enabled": false, "port_v4": backup_port },
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Failover on, on the primary.
+    let (_, ha) = send(client.get(format!("{}/ha", pair.primary_http))).await;
+    let mut settings = ha["settings"].clone();
+    settings["dhcp_failover"] = json!(true);
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&settings),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"]["dhcp"]["failover"], json!(true));
+
+    // The primary holds the floating address: it serves.
+    assert!(dhcp_status(&pair.primary_http).await["status"]["v4"]
+        .as_str()
+        .unwrap()
+        .starts_with("Listening"),);
+    let mac = [2, 0, 0, 0, 0, 0x42];
+    let offer = dhcp_v4(primary_port, &mac, MessageType::Discover, None)
+        .await
+        .expect("an offer from the primary");
+    let ip = offer.yiaddr();
+    assert_eq!(ip, Ipv4Addr::new(127, 0, 0, 100));
+    let ack = dhcp_v4(primary_port, &mac, MessageType::Request, Some(ip))
+        .await
+        .expect("an ACK from the primary");
+    assert!(ack.opts().has_msg_type(MessageType::Ack));
+
+    // The backup takes the settings (keeping its own port) and the lease,
+    // and stays on standby.
+    pair.sync().await;
+    let backup_dhcp = config(&pair.backup_http).await["dhcp"].clone();
+    assert_eq!(backup_dhcp["enabled"], json!(true));
+    assert_eq!(
+        backup_dhcp["scopes"][0]["range_start"],
+        json!("127.0.0.100")
+    );
+    assert_eq!(backup_dhcp["port_v4"], json!(backup_port));
+    let mut held = false;
+    for _ in 0..50 {
+        let status = dhcp_status(&pair.backup_http).await;
+        held = status["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["address"] == json!("127.0.0.100") && l["state"] == json!("bound"));
+        if held
+            && status["status"]["v4"]
+                .as_str()
+                .unwrap()
+                .starts_with("Standby")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(held, "the backup has the primary's lease");
+    let status = dhcp_status(&pair.backup_http).await;
+    assert!(
+        status["status"]["v4"]
+            .as_str()
+            .unwrap()
+            .starts_with("Standby"),
+        "{status}"
+    );
+    assert!(dhcp_v4(backup_port, &mac, MessageType::Discover, None)
+        .await
+        .is_none());
+    let (_, ha) = send(client.get(format!("{}/ha/status", pair.backup_http))).await;
+    assert_eq!(ha["dhcp"]["failover"], json!(true));
+    assert!(ha["dhcp"]["standby"]
+        .as_str()
+        .unwrap()
+        .contains("10.53.0.5"));
+    assert!(
+        !ha["warnings"]
+            .to_string()
+            .contains("DHCP is enabled on both nodes"),
+        "{ha}"
+    );
+
+    // The backup's DHCP settings are the primary's to change.
+    let (status, _) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "dhcp": { "enabled": false, "port_v4": backup_port },
+            })),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // The floating address moves: the backup serves, and renews the
+    // device's lease; the primary stands by.
+    pair.primary.set_holds_virtual_address(Some(false));
+    pair.backup.set_holds_virtual_address(Some(true));
+    let mut ack = None;
+    for _ in 0..50 {
+        ack = dhcp_v4(backup_port, &mac, MessageType::Request, Some(ip)).await;
+        if ack.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let ack = ack.expect("the backup answers once it holds the floating address");
+    assert!(ack.opts().has_msg_type(MessageType::Ack));
+    assert_eq!(ack.yiaddr(), ip);
+    for _ in 0..50 {
+        if dhcp_status(&pair.primary_http).await["status"]["v4"]
+            .as_str()
+            .unwrap()
+            .starts_with("Standby")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(dhcp_status(&pair.primary_http).await["status"]["v4"]
+        .as_str()
+        .unwrap()
+        .starts_with("Standby"));
+
+    // Failover off on the primary: DHCP goes off on the backup (two
+    // servers without shared leases would hand addresses out twice).
+    settings["dhcp_failover"] = json!(false);
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&settings),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    assert_eq!(
+        config(&pair.backup_http).await["dhcp"]["enabled"],
+        json!(false)
+    );
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }

@@ -600,7 +600,7 @@ impl ZoneStore {
 
     /// A connection for a read-only method: one of the read connections, or
     /// the writer for an in-memory database.
-    fn read_conn(&self) -> std::result::Result<ConnGuard<'_>, DaygleError> {
+    pub(crate) fn read_conn(&self) -> std::result::Result<ConnGuard<'_>, DaygleError> {
         match &self.readers {
             Some(pool) => ConnGuard::reader(pool.get()?),
             None => self.lock_conn().map(ConnGuard::writer),
@@ -5774,7 +5774,7 @@ fn migrate_dnssec_keys(conn: &Connection) -> Result<()> {
 /// and its breakdowns, a search's count and its page) sees one snapshot,
 /// not a log batch or retention trim that commits between them. In WAL
 /// mode the snapshot does not block the writer.
-struct ConnGuard<'a> {
+pub(crate) struct ConnGuard<'a> {
     conn: std::sync::MutexGuard<'a, Connection>,
     snapshot: bool,
 }

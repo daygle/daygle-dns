@@ -41,6 +41,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use daygle_dns_authoritative::ha_store::{SyncRow, SyncedAiKind, SyncedAiResult, USER_TABLES};
 use daygle_dns_core::config::{DaygleConfig, RuntimeSettings};
+use daygle_dns_core::dhcp::{DhcpLease, DhcpSettings};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -66,7 +67,7 @@ pub const LOCAL_SECTIONS: &[&str] = &[
     // This node's part in the pair.
     "ha",      // The AI's settings: the backup may not be able to run it at all.
     "ai",      // How this node's own console is reached (its own certificate).
-    "web",     // DHCP leases are not shared; DHCP failover is out of scope.
+    "web",     // Copied only with DHCP failover (see [`Snapshot::dhcp`]).
     "dhcp",    // Each node updates itself.
     "updates", // Query log storage holds a local directory.
     "logging",
@@ -128,6 +129,9 @@ pub struct SyncState {
     /// Whether the snapshot carried the console users.
     pub users_synced: bool,
     pub primary_dhcp_enabled: bool,
+    /// The primary turned on DHCP failover: its `[dhcp]` is copied here and
+    /// this node serves DHCP only while it holds the floating address.
+    pub dhcp_failover: bool,
 }
 
 /// A certificate shared with the backup, private key included.
@@ -175,6 +179,27 @@ pub struct Snapshot {
     /// The catalog zone the primary publishes (the backup follows it).
     pub catalog_zone: String,
     pub dhcp_enabled: bool,
+    /// What the primary keeps beside its zones' records (weights, failover
+    /// priorities, health checks, aliases): a zone transfer does not carry
+    /// them. Absent from an older primary's snapshot.
+    #[serde(default)]
+    pub zone_extras: Vec<daygle_dns_authoritative::ha_store::ZoneExtra>,
+    /// The primary's `ha.dhcp_failover`.
+    #[serde(default)]
+    pub dhcp_failover: bool,
+    /// With DHCP failover, the primary's `[dhcp]` (its test ports left
+    /// out: those stay each node's own).
+    #[serde(default)]
+    pub dhcp: Option<DhcpSettings>,
+}
+
+/// `[dhcp]` as the other node gets it.
+fn shared_dhcp(settings: &DhcpSettings) -> DhcpSettings {
+    DhcpSettings {
+        port_v4: 0,
+        port_v6: 0,
+        ..settings.clone()
+    }
 }
 
 /// What the backup copies of `config`: [`RuntimeSettings::capture`] minus
@@ -359,6 +384,9 @@ fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<Sy
             ai,
             catalog_zone: config.authoritative.catalog_zone.clone(),
             dhcp_enabled: config.dhcp.enabled,
+            zone_extras: store.export_zone_extras()?,
+            dhcp_failover: config.ha.dhcp_failover,
+            dhcp: config.ha.dhcp_failover.then(|| shared_dhcp(&config.dhcp)),
         },
         labels,
     ))
@@ -445,6 +473,17 @@ pub async fn get_ai_labels(
         "items": items,
     }))
     .into_response()
+}
+
+/// `GET /api/ha/sync/dhcp-leases`: with DHCP failover, the leases bound
+/// now (the backup takes them in on every poll).
+pub async fn get_dhcp_leases(State(state): State<AppState>) -> Response {
+    let failover = state.config.load().ha.dhcp_failover;
+    let leases = match (&state.dhcp, failover) {
+        (Some(dhcp), true) => dhcp.bound_leases(),
+        _ => Vec::new(),
+    };
+    Json(serde_json::json!({ "failover": failover, "leases": leases })).into_response()
 }
 
 /// `POST /api/ha/sync/notify` (backup): the primary changed something;
@@ -605,7 +644,9 @@ pub(crate) async fn refuse_synced_change(
         move || ha::synced_certificates(&state).into_keys().collect()
     })
     .await;
-    synced_settings_differ(old, new, &synced).then(|| ha::backup_conflict(state))
+    let dhcp_synced =
+        sync_state(state).dhcp_failover && shared_dhcp(&old.dhcp) != shared_dhcp(&new.dhcp);
+    (dhcp_synced || synced_settings_differ(old, new, &synced)).then(|| ha::backup_conflict(state))
 }
 
 /// Whether `new` changes anything a backup takes from its primary.
@@ -857,6 +898,9 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
     }
     let rev = revision["revision"].as_u64().unwrap_or(0);
     if !force && previous.revision == Some(rev) {
+        if previous.dhcp_failover {
+            pull_dhcp_leases(state, &client, &base, &secrets.peer_token).await?;
+        }
         return Ok(SyncOutcome {
             revision: rev,
             applied: false,
@@ -877,12 +921,37 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
         None
     };
     apply_snapshot(state, &snapshot, labels).await?;
+    if snapshot.dhcp_failover {
+        pull_dhcp_leases(state, &client, &base, &secrets.peer_token).await?;
+    }
     Ok(SyncOutcome {
         revision: snapshot.revision,
         applied: true,
         primary_node: snapshot.node_name.clone(),
         catalog_zone: snapshot.catalog_zone.clone(),
     })
+}
+
+/// DHCP failover: take in the leases the primary holds, so this node knows
+/// them if it takes over.
+async fn pull_dhcp_leases(
+    state: &AppState,
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+) -> Result<(), String> {
+    let Some(dhcp) = &state.dhcp else {
+        return Ok(());
+    };
+    let body = get_json(client, &format!("{base}/api/ha/sync/dhcp-leases"), token).await?;
+    let leases: Vec<DhcpLease> = serde_json::from_value(body["leases"].clone())
+        .map_err(|e| format!("bad DHCP leases from the primary: {e}"))?;
+    let dhcp = dhcp.clone();
+    let changed = run_blocking(move || dhcp.merge_leases(leases)).await;
+    if changed > 0 {
+        tracing::debug!("took in {changed} DHCP leases from the primary");
+    }
+    Ok(())
 }
 
 /// Read a snapshot, refusing one from a newer schema before anything else.
@@ -963,6 +1032,8 @@ pub async fn apply_snapshot(
             }
         }
     }
+    apply_zone_extras(state, snapshot).await?;
+    apply_dhcp(state, snapshot).await?;
     apply_ai(state, snapshot, labels).await?;
     let mut sync = sync_state(state);
     sync.revision = Some(snapshot.revision);
@@ -970,6 +1041,7 @@ pub async fn apply_snapshot(
     sync.synced_at = now();
     sync.users_synced = snapshot.users;
     sync.primary_dhcp_enabled = snapshot.dhcp_enabled;
+    sync.dhcp_failover = snapshot.dhcp_failover;
     put_sync_state(state, &sync);
     let message = format!(
         "Synced revision {} from {}",
@@ -997,6 +1069,41 @@ pub async fn apply_snapshot(
             status: 200,
         },
     );
+    Ok(())
+}
+
+/// Store the primary's zone extras and rebuild the zones when they changed
+/// (they are matched to the copied zones as the zones are built).
+async fn apply_zone_extras(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
+    let extras = snapshot.zone_extras.clone();
+    let st = state.clone();
+    let changed = run_blocking(move || -> Result<bool, String> {
+        let store = st.catalog.store();
+        let mut stored = store.synced_zone_extras().map_err(|e| e.to_string())?;
+        stored.sort_by(|a, b| {
+            (&a.zone, &a.kind, &a.name, &a.rtype, &a.content)
+                .cmp(&(&b.zone, &b.kind, &b.name, &b.rtype, &b.content))
+        });
+        if stored == extras {
+            return Ok(false);
+        }
+        store
+            .replace_synced_zone_extras(&extras)
+            .map_err(|e| e.to_string())?;
+        st.catalog.reload().map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await?;
+    if changed {
+        state.logs.info(
+            "ha",
+            format!(
+                "applied {} zone weight, failover, health check and alias settings from {}",
+                snapshot.zone_extras.len(),
+                snapshot.node_name
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -1154,6 +1261,63 @@ async fn apply_tables(state: &AppState, snapshot: &Snapshot) -> Result<(), Strin
             );
         }
     }
+    Ok(())
+}
+
+/// DHCP failover: take the primary's `[dhcp]` (this node keeps its own test
+/// ports). When the primary turns failover off, DHCP goes off here: two
+/// nodes serving the same scopes without shared leases hand out the same
+/// addresses twice.
+async fn apply_dhcp(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
+    let was = sync_state(state).dhcp_failover;
+    let _write = state.config_write.lock().await;
+    let old = (*state.config.load_full()).clone();
+    let mut new = old.clone();
+    match &snapshot.dhcp {
+        Some(dhcp) if snapshot.dhcp_failover => {
+            new.dhcp = DhcpSettings {
+                port_v4: old.dhcp.port_v4,
+                port_v6: old.dhcp.port_v6,
+                ..dhcp.clone()
+            };
+            if let Err(msg) = new.dhcp.check() {
+                return Err(format!(
+                    "the primary's DHCP settings do not validate here: {msg}"
+                ));
+            }
+        }
+        _ if was => new.dhcp.enabled = false,
+        _ => return Ok(()),
+    }
+    if new.dhcp == old.dhcp {
+        return Ok(());
+    }
+    let store = state.catalog.store().clone();
+    let captured = RuntimeSettings::capture(&new);
+    run_blocking(move || store.put_runtime_settings(&captured))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.config.store(Arc::new(new.clone()));
+    if let Some(dhcp) = &state.dhcp {
+        // On standby first (unless this node holds the floating address),
+        // so the new scopes are not served for a moment by both nodes.
+        let holds = ha::holds_vip(state, &new.ha);
+        let standby = ha::dhcp_standby(&new.ha, snapshot.dhcp_failover, holds);
+        let (dhcp, settings) = (dhcp.clone(), new.dhcp.clone());
+        run_blocking(move || {
+            dhcp.set_standby(standby);
+            dhcp.apply(&settings);
+        })
+        .await;
+    }
+    state.logs.info(
+        "ha",
+        if snapshot.dhcp_failover {
+            "Took the primary's DHCP settings (DHCP failover)".to_string()
+        } else {
+            "DHCP failover was turned off on the primary: DHCP is off on this node now".to_string()
+        },
+    );
     Ok(())
 }
 
@@ -1420,6 +1584,46 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
     }
 }
 
+/// How often the DHCP standby gate looks at the floating address.
+const DHCP_GATE: Duration = Duration::from_secs(2);
+
+/// Why DHCP must not serve here at startup, before the gate first runs.
+pub fn initial_dhcp_standby(
+    store: &daygle_dns_authoritative::ZoneStore,
+    config: &DaygleConfig,
+) -> Option<String> {
+    let synced: SyncState = store
+        .get_named_setting(SYNC_STATE_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let holds = config.ha.enabled && ha::holds_virtual_address(&config.ha);
+    ha::dhcp_standby(&config.ha, synced.dhcp_failover, holds)
+}
+
+/// DHCP failover: serve DHCP only while this node holds the floating
+/// address.
+pub async fn run_dhcp_gate(state: AppState, shutdown: CancellationToken) {
+    let Some(dhcp) = state.dhcp.clone() else {
+        return;
+    };
+    loop {
+        let config = state.config.load_full();
+        let synced = config.ha.is_backup() && {
+            let state = state.clone();
+            run_blocking(move || sync_state(&state).dhcp_failover).await
+        };
+        let holds = ha::holds_vip(&state, &config.ha);
+        let standby = ha::dhcp_standby(&config.ha, synced, holds);
+        let dhcp = dhcp.clone();
+        run_blocking(move || dhcp.set_standby(standby)).await;
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(DHCP_GATE) => {}
+        }
+    }
+}
+
 /// Best-effort: tell the backup to pull now.
 async fn notify_backup(url: &str) -> bool {
     let Ok(client) = unverified_client() else {
@@ -1504,6 +1708,9 @@ mod tests {
             ai: AiResults::default(),
             catalog_zone: String::new(),
             dhcp_enabled: false,
+            zone_extras: Vec::new(),
+            dhcp_failover: false,
+            dhcp: None,
         };
         let value = serde_json::to_value(&snapshot).unwrap();
         let back = parse_snapshot(value.clone()).unwrap();

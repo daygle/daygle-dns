@@ -153,10 +153,11 @@ was and shows the error on the HA page.
 |---|---|
 | Recursion, encrypted DNS, policy and blocklists, RPZ, DNS64, ECS, RRL, rate limits, DDR, block page, alerts, reports, syslog, log export, OpenTelemetry export, dnstap, display, networks | `[ha]` itself |
 | DNS accounts, blocking groups, split horizon, device names | `[ai]` (each node runs its own model, or none) |
-| Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]`, `[dhcp]` |
+| Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]` |
 | AI results (see below) | Ports, certificate file paths and anything else only in the TOML file |
-| Certificates marked **Shared with backup** | Query logs, statistics, DHCP leases |
-| | Zone data (replicated by catalog zone and zone transfer instead) |
+| Certificates marked **Shared with backup** | Query logs, statistics |
+| `[dhcp]` and the DHCP leases, with **DHCP failover** on (see DHCP) | `[dhcp]` and the leases otherwise |
+| Record weights, failover priorities, health checks, zone aliases (see Zones) | Zone records (replicated by catalog zone and zone transfer instead) |
 
 On the backup, synced sections are read-only: the console shows a banner
 ("This is the backup (dns2). Settings are managed on dns1 and copied
@@ -174,6 +175,22 @@ backup as a secondary and stays current. A zone the backup already has
 (for example from before pairing) is left alone: delete it there to let the
 catalog zone take it over. Turning NOTIFY on for the first time
 needs a restart of the primary, and the page says so.
+
+A zone transfer carries DNS records only. What the primary keeps beside a
+zone's records comes with the sync instead, and the backup applies it to
+its copy of the zone, so it answers as the primary does:
+
+- **Load-balancing weights** on A/AAAA records;
+- **Failover priorities and health checks**: the backup runs the checks
+  itself, so it leaves a failing address out of its answers even while the
+  primary is down;
+- **Zone aliases**.
+
+They are matched to the backup's copy by owner name, type and content, so
+the backup's own zones, and any zone it hosts itself under the same name,
+are never touched. As on the primary, weights and failover apply only to
+unsigned zones: a signed zone is served exactly as the primary signed it.
+A promoted backup keeps applying them to the zones it copied.
 
 ### AI results
 
@@ -201,8 +218,35 @@ offers **Make local**, which turns it into the backup's own certificate.
 
 ### DHCP
 
-DHCP is not synced and should run on one node only (or on two nodes with
-split, non-overlapping pools). The HA page warns when both nodes serve DHCP.
+Without DHCP failover, DHCP is each node's own: run it on one node only, or
+on both with split, non-overlapping pools. The HA page warns when both nodes
+serve DHCP.
+
+With **DHCP failover** (a checkbox on the primary's HA page,
+`ha.dhcp_failover`):
+
+- The backup copies the primary's `[dhcp]` section (scopes, reservations,
+  options, the DNS zone for lease names); on the backup the DHCP settings
+  are read-only. Each node keeps its own test ports (`port_v4`, `port_v6`).
+- The backup copies the primary's bound leases on every poll
+  (`ha.sync_interval_secs`), so after a takeover it renews devices' leases
+  and does not hand their addresses to others.
+- Only the node holding the floating address serves DHCP; the other is on
+  **Standby** (DHCP page and HA page). keepalived moving the address moves
+  DHCP with it within about two seconds.
+- For 30 minutes after taking over, a node pings an address before offering
+  it: a device may hold one the other node handed out after the last lease
+  sync. An address that answers is skipped for an hour.
+- A scope with no DNS servers hands out each node's own address; the HA page
+  warns. List the floating address instead.
+- Leave a scope's interface empty (matched by subnet) unless both nodes use
+  the same interface names.
+- Leases flow from the primary to the backup only. When the primary takes
+  the address back, it learns of the backup's new leases as devices renew
+  them, and the ping check covers the rest.
+- Turning DHCP failover off turns DHCP off on the backup (two servers with
+  the same scopes and no shared leases would hand addresses out twice).
+- A promoted backup serves DHCP with the settings and leases it copied.
 
 ### Promoting the backup
 

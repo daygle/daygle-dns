@@ -954,3 +954,6 @@ sync_interval_secs = 60
 sync_users = true
 # Let the root helper install keepalived (apt-get/dnf) when it is missing.
 install_keepalived = true
+# Primary: DHCP failover. The backup copies [dhcp] and the leases, and only
+# the node holding the floating address serves DHCP.
+dhcp_failover = false

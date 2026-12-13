@@ -84,6 +84,41 @@ impl Leases {
         }
     }
 
+    /// DHCP failover: take in the other node's bound leases. Each replaces
+    /// this table's entry for its address unless that entry is bound and
+    /// runs at least as long; this node's DNS bookkeeping for the address is
+    /// kept, so its records can still be removed. Expired leases are
+    /// skipped. Returns how many entries changed.
+    pub fn merge(&mut self, incoming: Vec<DhcpLease>, now: i64) -> usize {
+        let mut changed = 0;
+        for mut lease in incoming {
+            if lease.state != BOUND || lease.expires <= now {
+                continue;
+            }
+            let keep_ours = self
+                .by_address
+                .get(&lease.address)
+                .is_some_and(|ours| ours.state == BOUND && ours.expires >= lease.expires);
+            if keep_ours {
+                continue;
+            }
+            match self.by_address.get(&lease.address) {
+                Some(ours) if ours.client_id == lease.client_id => {
+                    lease.dns_name = ours.dns_name.clone();
+                    lease.dns_records = ours.dns_records.clone();
+                }
+                _ => {
+                    lease.dns_name.clear();
+                    lease.dns_records.clear();
+                }
+            }
+            self.changed.insert(lease.address);
+            self.by_address.insert(lease.address, lease);
+            changed += 1;
+        }
+        changed
+    }
+
     /// Forget the lease on `address`.
     pub fn remove(&mut self, address: &IpAddr) -> Option<DhcpLease> {
         let removed = self.by_address.remove(address);
@@ -222,6 +257,46 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn merge_takes_the_longer_bound_lease() {
+        let mut leases = Leases::default();
+        let mut ours = lease(ip("10.0.0.5"), "lan", "a", "", "", BOUND, 500);
+        ours.dns_name = "a.home.arpa".into();
+        ours.dns_records = vec!["r1".into()];
+        leases.put(ours);
+        leases.put(lease(ip("10.0.0.6"), "lan", "b", "", "", BOUND, 900));
+        leases.take_changes();
+        let mut theirs_a = lease(ip("10.0.0.5"), "lan", "a", "", "", BOUND, 800);
+        theirs_a.dns_records = vec!["elsewhere".into()];
+        let changed = leases.merge(
+            vec![
+                // Runs longer than ours: taken, our DNS bookkeeping kept.
+                theirs_a,
+                // Shorter than ours: ours stays.
+                lease(ip("10.0.0.6"), "lan", "b", "", "", BOUND, 700),
+                // New to us.
+                lease(ip("10.0.0.7"), "lan", "c", "", "", BOUND, 600),
+                // Expired, or not bound: skipped.
+                lease(ip("10.0.0.8"), "lan", "d", "", "", BOUND, 50),
+                lease(ip("10.0.0.9"), "lan", "e", "", "", OFFERED, 600),
+            ],
+            100,
+        );
+        assert_eq!(changed, 2);
+        let a = leases.get(&ip("10.0.0.5")).unwrap();
+        assert_eq!(
+            (a.expires, a.dns_records.clone()),
+            (800, vec!["r1".to_string()])
+        );
+        assert_eq!(leases.get(&ip("10.0.0.6")).unwrap().expires, 900);
+        assert!(leases.get(&ip("10.0.0.7")).unwrap().dns_records.is_empty());
+        assert!(leases.get(&ip("10.0.0.8")).is_none());
+        assert!(leases.get(&ip("10.0.0.9")).is_none());
+        // Now held: nobody else is offered the merged address.
+        assert!(!leases.free_for(&ip("10.0.0.7"), "x", 200));
+        assert_eq!(leases.take_changes().len(), 2);
     }
 
     #[test]

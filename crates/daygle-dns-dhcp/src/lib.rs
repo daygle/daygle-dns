@@ -7,11 +7,13 @@
 //! - [`leases`] - the lease table.
 //! - [`ddns`] - DNS records for leases.
 //! - [`net`] - sockets and interfaces (Linux).
+//! - [`probe`] - is an address in use (ICMP echo).
 //! - [`service`] - the running service.
 
 pub mod ddns;
 pub mod leases;
 pub mod net;
+pub mod probe;
 pub mod service;
 pub mod v4;
 pub mod v6;

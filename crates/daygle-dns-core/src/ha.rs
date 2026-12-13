@@ -102,6 +102,10 @@ pub struct HaSettings {
     pub sync_users: bool,
     /// Ask the root helper to install keepalived when it is missing.
     pub install_keepalived: bool,
+    /// Primary: DHCP failover. The DHCP settings and leases are copied to
+    /// the backup, and each node serves DHCP only while it holds the
+    /// floating address, so exactly one of them answers.
+    pub dhcp_failover: bool,
 }
 
 impl Default for HaSettings {
@@ -120,6 +124,7 @@ impl Default for HaSettings {
             sync_interval_secs: 60,
             sync_users: true,
             install_keepalived: true,
+            dhcp_failover: false,
         }
     }
 }

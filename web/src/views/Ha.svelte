@@ -171,6 +171,10 @@
           <span class="muted">Synced AI results</span>
           <span>{status.synced_ai.threats} threats, {status.synced_ai.labels} labels, {status.synced_ai.exemptions} exemptions</span>
         {/if}
+        {#if status.dhcp?.failover}
+          <span class="muted">DHCP</span>
+          <span>{status.dhcp.standby ? 'Standby (the other node serves)' : 'Serving'}</span>
+        {/if}
       </div>
       {#if status.helper_error}
         <p class="err-text">keepalived: {status.helper_error}</p>
@@ -236,6 +240,9 @@
         </label>
       {/if}
     </div>
+    {#if form.role === 'primary'}
+      <label class="checkbox"><input type="checkbox" bind:checked={form.dhcp_failover} disabled={!isAdmin} /><span>DHCP failover: copy the DHCP settings and leases to the backup; only the node holding the floating address serves DHCP</span></label>
+    {/if}
     {#if form.role === 'backup'}
       <label class="checkbox"><input type="checkbox" bind:checked={form.sync_users} disabled={!isAdmin} /><span>Also copy console users, two-factor and API tokens</span></label>
     {/if}
