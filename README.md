@@ -437,8 +437,13 @@ for a minute on every pull request.
 
 ## Publishing a release
 
-Push a version tag such as `git push origin v1.0.133` from a tested commit.
-Let the Release workflow publish it. Publishing through the GitHub UI first
+1. Open [Actions → Create Release](https://github.com/daygle/daygle-dns/actions/workflows/release.yml).
+2. Click **Run workflow** and leave **main** selected.
+3. Enter the next version including the `v` (for example, `v1.0.133`) and click **Run workflow**.
+
+GitHub runs CI and both builds before tagging the selected commit. You can
+also push a version tag directly. Let the workflow publish the release.
+Publishing through the GitHub UI first
 makes the version visible immediately to older clients. The workflow runs CI,
 builds the binary and models, uploads them to a draft, checks GitHub's asset
 digests and uploads `release-ready.sha256` last. A failed draft can be retried.

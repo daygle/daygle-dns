@@ -158,6 +158,8 @@ jobs:
           crates/daygle-dns-api/src/ollama-setup.sh
           crates/daygle-dns-api/src/ha-apply.sh
           crates/daygle-dns-api/src/ha-notify.sh
+          scripts/manual-release.sh
+          scripts/test-manual-release.sh
           scripts/publish-release.sh
           scripts/test-release-readiness.sh
           scripts/prepare-signed-release.sh
@@ -172,7 +174,9 @@ jobs:
           done
 
       - name: Test release selection and publication
-        run: bash scripts/test-release-readiness.sh
+        run: |
+          bash scripts/test-manual-release.sh
+          bash scripts/test-release-readiness.sh
 
       - name: Verify signed release apply and rejection paths
         run: sh scripts/test-signed-release.sh

@@ -1,6 +1,13 @@
-name: Release
+name: Create Release
+run-name: Release ${{ inputs.version || github.ref_name }}
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'New version including v (for example, v1.0.133)'
+        required: true
+        type: string
   push:
     tags:
       - "v*"
@@ -13,11 +20,28 @@ permissions:
 # A re-pushed tag waits for the run already in flight instead of cancelling
 # it: cancelling mid-publish is what would leave a half-published release.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+
 jobs:
+  validate:
+    name: Check release version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the selected branch and version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/manual-release.sh check
+
   checks:
+    needs: validate
     uses: ./.github/workflows/ci.yml
 
   # The one binary published: a glibc build for distro-managed x86_64 hosts
@@ -26,6 +50,7 @@ jobs:
   # it is a ready-made download and the check that the tagged source builds
   # and reports the tagged version. Other platforms build from source.
   build-glibc-x86_64:
+    needs: validate
     name: Build linux-x86_64
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -36,7 +61,7 @@ jobs:
         # Rewrite Cargo.toml + Cargo.lock from the pushed tag (v1.2.7 -> 1.2.7)
         # and propagate it to web/package*.json, so the built binary, the API
         # and the dashboard all report the tagged version.
-        run: node scripts/set-version.mjs
+        run: node scripts/set-version.mjs "$RELEASE_TAG"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +76,7 @@ jobs:
         run: |
           ./target/release/daygle-dns --version
           built="$(./target/release/daygle-dns --version | awk '{print $2}')"
-          expected="${GITHUB_REF_NAME#v}"
+          expected="${RELEASE_TAG#v}"
           if [ "$built" != "$expected" ]; then
             echo "::error::binary reports $built but tag is $expected"
             exit 1
@@ -79,6 +104,7 @@ jobs:
   # starter + MiniLM verifier files) from the console without a binary
   # update. Flat contents: manifest.json + whitelisted model files.
   build-models-bundle:
+    needs: validate
     name: Build AI models bundle
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -100,7 +126,7 @@ jobs:
         run: |
           set -eu
           {
-            printf '{"version":"%s","files":[' "${GITHUB_REF_NAME#v}"
+            printf '{"version":"%s","files":[' "${RELEASE_TAG#v}"
             first=1
             for f in daygle-starter.bin starter-training.txt all-MiniLM-L6-v2-int8.onnx minilm-tokenizer.json minilm-centroids.json; do
               sha="$(sha256sum "$f" | cut -d' ' -f1)"
@@ -147,6 +173,11 @@ jobs:
         with:
           path: source
           persist-credentials: false
+      - name: Tag the tested commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash source/scripts/manual-release.sh tag
       - name: Publish only verified assets
         env:
           GH_TOKEN: ${{ github.token }}
