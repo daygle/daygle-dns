@@ -218,7 +218,8 @@ previous release.
 
 The two harnesses are ordinary integration tests. The dedicated `Shell
 scripts` CI job runs both of them, ShellCheck, and `sh -n` over every shipped
-script:
+script. The release workflow runs this job too, because it covers the scripts
+that publish a release:
 
 | Test | What it proves |
 | --- | --- |

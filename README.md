@@ -441,12 +441,19 @@ for a minute on every pull request.
 2. Click **Run workflow** and leave **main** selected.
 3. Enter the next version including the `v` (for example, `v1.0.133`) and click **Run workflow**.
 
-GitHub runs CI and both builds before tagging the selected commit. You can
-also push a version tag directly. Let the workflow publish the release.
-Publishing through the GitHub UI first
-makes the version visible immediately to older clients. The workflow runs CI,
-builds the binary and models, uploads them to a draft, checks GitHub's asset
-digests and uploads `release-ready.sha256` last. A failed draft can be retried.
+GitHub runs the release checks and both builds before it tags the selected
+commit. You can also push a version tag directly. Let the workflow publish the
+release. Publishing through the GitHub UI first makes the version visible
+immediately to older clients.
+
+At release time the workflow runs the console bundle check, the tests and the
+shell script check. It then builds the binary and models, uploads them to a
+draft, checks GitHub's asset digests and uploads `release-ready.sha256` last. A
+failed draft can be retried. The formatting, clippy, minimum Rust version,
+OpenAPI and fuzz checks run on every push to `main` instead. Before it builds,
+the workflow reads that commit's CI run on `main` and stops when the run is
+missing, red or still running.
+
 The checksum list is a readiness signal. [Release signing](docs/RELEASE-SIGNING.md)
 remains separate.
 
