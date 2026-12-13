@@ -884,6 +884,16 @@ mod tests {
     }
 
     #[test]
+    fn txt_content_preserves_character_strings() {
+        let input = r#""v=spf1 " "-all""#;
+        let rdata = RData::try_from_str(RecordType::TXT, input).unwrap();
+        let content = crate::model::rdata_to_content(&rdata);
+        assert_eq!(content, input);
+        let round = RData::try_from_str(RecordType::TXT, &content).unwrap();
+        assert_eq!(round, rdata);
+    }
+
+    #[test]
     fn apex_soa_is_always_present() {
         let zone = Zone {
             id: "z".to_string(),
