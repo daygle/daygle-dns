@@ -672,7 +672,9 @@ async fn synced_ai_threats_stop_blocking_when_they_expire() {
     shutdown(pair.primary).await;
     shutdown(pair.backup).await;
 
-    let expires_at = chrono::Utc::now().timestamp() + 3;
+    // Long enough that a slow runner still restarts the backup and checks it
+    // well before the threat expires.
+    let expires_at = chrono::Utc::now().timestamp() + 10;
     daygle_dns_authoritative::ZoneStore::open(&db.to_string_lossy())
         .unwrap()
         .replace_synced_ai_results(
@@ -688,6 +690,10 @@ async fn synced_ai_threats_stop_blocking_when_they_expire() {
         .unwrap();
     let backup = spawn(base_config(&db)).await;
     assert!(wait_rcode(&backup, "www.expiring.test.", ResponseCode::NXDomain).await);
+    assert!(
+        chrono::Utc::now().timestamp() < expires_at,
+        "the checks before expiry ran before it"
+    );
     let api = format!("http://{}/api", backup.api_addr);
     let (_, listed) = send(client().get(format!("{api}/ha/synced-ai?kind=threat"))).await;
     assert_eq!(listed["origin"], json!("dns1"), "{listed}");
