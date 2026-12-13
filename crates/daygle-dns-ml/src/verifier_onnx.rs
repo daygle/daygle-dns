@@ -231,10 +231,7 @@ impl MiniLmVerifier {
         }
         let encoding = encodings.remove(0);
 
-        let ids: Vec<i64> = tokenizers::pipeline::Token::cast_slice(encoding.ids())
-            .iter()
-            .map(|&v| v as i64)
-            .collect();
+        let ids: Vec<i64> = encoding.ids().iter().map(|&v| v as i64).collect();
         // `None` means "uniform": the mask is all ones and every type id is 0,
         // which is what the model needs for an unpadded input.
         let seq_len = ids.len();
