@@ -3417,7 +3417,7 @@ impl ZoneStore {
         )
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(ref failure, _)
-                if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+                if failure.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
             {
                 DaygleError::AlreadyExists(format!("user '{username}'"))
             }
