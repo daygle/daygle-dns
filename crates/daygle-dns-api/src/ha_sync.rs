@@ -508,14 +508,26 @@ pub async fn post_dhcp_leases(
     let Some(dhcp) = state.dhcp.clone() else {
         return Json(serde_json::json!({ "merged": 0 })).into_response();
     };
-    let merged = run_blocking(move || dhcp.merge_leases(body.leases)).await;
+    let (merged, held) = run_blocking(move || {
+        let sent: BTreeSet<std::net::IpAddr> = body.leases.iter().map(|l| l.address).collect();
+        let merged = dhcp.merge_leases(body.leases);
+        // What this node now holds of them, so the backup stops sending
+        // them (and does not undo a later release here).
+        let held: Vec<DhcpLease> = dhcp
+            .bound_leases()
+            .into_iter()
+            .filter(|l| sent.contains(&l.address))
+            .collect();
+        (merged, held)
+    })
+    .await;
     if merged > 0 {
         state.logs.info(
             "ha",
             format!("Took in {merged} DHCP leases from the backup"),
         );
     }
-    Json(serde_json::json!({ "merged": merged })).into_response()
+    Json(serde_json::json!({ "merged": merged, "leases": held })).into_response()
 }
 
 /// `POST /api/ha/sync/notify` (backup): the primary changed something;
@@ -967,9 +979,10 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
 }
 
 /// DHCP failover: take in the leases the primary holds, so this node knows
-/// them if it takes over, and hand it this node's (those it gave out while
-/// it held the floating address), so the primary knows them when it takes
-/// the address back.
+/// them if it takes over, and hand it those this node gave out itself while
+/// it held the floating address and the primary does not hold yet, so the
+/// primary knows them when it takes the address back. Copies of the
+/// primary's own leases never go back (one it released stays released).
 async fn exchange_dhcp_leases(
     state: &AppState,
     client: &reqwest::Client,
@@ -989,12 +1002,15 @@ async fn exchange_dhcp_leases(
             if changed > 0 {
                 tracing::debug!("took in {changed} DHCP leases from the primary");
             }
-            dhcp.bound_leases()
+            dhcp.unshared_leases()
         })
         .await
     };
     // Best effort: the leases go back on the next poll, and an older
     // primary does not take them at all.
+    if ours.is_empty() {
+        return Ok(());
+    }
     let sent = client
         .post(format!("{base}/api/ha/sync/dhcp-leases"))
         .bearer_auth(token)
@@ -1002,7 +1018,15 @@ async fn exchange_dhcp_leases(
         .send()
         .await;
     match sent {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => {
+            // The primary holds these now: stop sending them.
+            let held: Vec<DhcpLease> = match resp.json::<serde_json::Value>().await {
+                Ok(body) => serde_json::from_value(body["leases"].clone()).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            let dhcp = dhcp.clone();
+            run_blocking(move || dhcp.merge_leases(held)).await;
+        }
         Ok(resp) => tracing::debug!(
             "the primary did not take this node's DHCP leases: {}",
             resp.status()

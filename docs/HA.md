@@ -243,8 +243,10 @@ With **DHCP failover** (a checkbox on the primary's HA page,
 - Leave a scope's interface empty (matched by subnet) unless both nodes use
   the same interface names.
 - Leases go both ways on every poll: the backup sends the primary the
-  leases it handed out while it held the address, so the primary knows them
-  when it takes the address back. Each side keeps whichever lease of an
+  leases it handed out while it held the address (until the primary holds
+  them; never copies of the primary's own, so a lease released or deleted
+  on the primary stays gone), so the primary knows them when it takes the
+  address back. Each side keeps whichever lease of an
   address runs longer. Leases given out between the last poll and a
   switchover are covered by the ping check.
 - Turning DHCP failover off turns DHCP off on the backup (two servers with

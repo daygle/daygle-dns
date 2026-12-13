@@ -3173,7 +3173,11 @@ on. Anything else is `401` or `403`. The revision, snapshot, labels and DHCP
 leases (`{ "failover": true, "leases": [...] }`, the leases bound now, empty
 without DHCP failover) are served by the primary, which also takes the
 backup's leases by `POST /api/ha/sync/dhcp-leases` with `{ "leases": [...] }`
-(`{ "merged": N }`; `409` while DHCP failover is off; not in the audit log); `notify` (`202`) is served by a backup and is
+(`{ "merged": N, "leases": [...] }`, `leases` being those of them it now
+holds; `409` while DHCP failover is off; not in the audit log). The backup
+sends only leases it gave out itself that the primary does not hold yet, never
+copies of the primary's own, so a lease released on the primary stays
+released; `notify` (`202`) is served by a backup and is
 accepted from the primary's address alone, since it only wakes the backup
 to pull. The snapshot carries a `schema` number; a backup refuses one newer
 than it understands.
