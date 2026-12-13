@@ -1039,6 +1039,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ha/sync/revision", get(ha_sync::get_revision))
         .route("/ha/sync/snapshot", get(ha_sync::get_snapshot))
         .route("/ha/sync/ai-labels", get(ha_sync::get_ai_labels))
+        .route("/ha/sync/dhcp-leases", get(ha_sync::get_dhcp_leases))
         .route("/ha/sync/notify", post(ha_sync::notify))
         // Inside the authorization layer: refused requests are not recorded.
         .layer(middleware::from_fn_with_state(state.clone(), audit::audit))

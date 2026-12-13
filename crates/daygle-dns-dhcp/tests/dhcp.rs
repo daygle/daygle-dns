@@ -259,3 +259,103 @@ async fn dhcpv6_hands_out_an_address() {
         .any(|l| l.address == IpAddr::V6(addr.addr) && l.state == "bound"));
     shutdown.cancel();
 }
+
+/// A DISCOVER through the loopback "relay" for `mac`.
+fn discover(mac: &[u8; 6]) -> Vec<u8> {
+    let mut msg = v4::Message::new(
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::LOCALHOST,
+        mac,
+    );
+    msg.opts_mut()
+        .insert(v4::DhcpOption::MessageType(v4::MessageType::Discover));
+    msg.to_vec().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standby_stops_serving_and_a_takeover_skips_addresses_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _catalog) = service(&dir);
+    let shutdown = CancellationToken::new();
+    service.start(shutdown.clone());
+    let port = free_port("127.0.0.1:0");
+    let settings = DhcpSettings {
+        enabled: true,
+        port_v4: port,
+        scopes: vec![DhcpScope {
+            name: "lo".to_string(),
+            subnet: "127.0.0.0/24".to_string(),
+            range_start: "127.0.0.100".to_string(),
+            range_end: "127.0.0.200".to_string(),
+            ..DhcpScope::default()
+        }],
+        ..DhcpSettings::default()
+    };
+
+    // On standby (the other node holds the floating address): configured,
+    // but nothing listens, and the status says why.
+    service.set_standby(Some("the other node holds 10.0.0.5".to_string()));
+    service.apply(&settings);
+    assert_eq!(
+        service.status().v4,
+        "Standby: the other node holds 10.0.0.5"
+    );
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok());
+
+    // The other node's leases are kept meanwhile.
+    let now = chrono::Utc::now().timestamp();
+    let theirs = daygle_dns_core::dhcp::DhcpLease {
+        address: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 150)),
+        scope: "lo".to_string(),
+        client_id: "02:00:00:00:00:99".to_string(),
+        hw_address: "02:00:00:00:00:99".to_string(),
+        hostname: "phone".to_string(),
+        state: "bound".to_string(),
+        expires: now + 3600,
+        dns_name: String::new(),
+        dns_records: Vec::new(),
+        updated_at: String::new(),
+    };
+    assert_eq!(service.merge_leases(vec![theirs.clone()]), 1);
+    assert_eq!(service.merge_leases(vec![theirs]), 0);
+    assert!(service
+        .leases()
+        .iter()
+        .any(|l| l.address == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 150))));
+
+    // Taking over: it listens, and pings an address before offering it.
+    service.set_standby(None);
+    assert!(
+        service.status().v4.starts_with("Listening"),
+        "{:?}",
+        service.status()
+    );
+    assert!(service.probing());
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("127.0.0.1:{port}").parse().unwrap();
+    let offer =
+        v4::Message::from_bytes(&exchange(&relay, server, &discover(&[2, 0, 0, 0, 0, 8])).await)
+            .unwrap();
+    assert!(offer.opts().has_msg_type(v4::MessageType::Offer));
+    let in_use: Vec<IpAddr> = service
+        .leases()
+        .iter()
+        .filter(|l| l.state == "declined")
+        .map(|l| l.address)
+        .collect();
+    if daygle_dns_dhcp::probe::in_use(Ipv4Addr::LOCALHOST, daygle_dns_dhcp::probe::PROBE_TIMEOUT)
+        .await
+    {
+        // Every loopback address answers: three are found in use and
+        // skipped, then the next is offered.
+        assert_eq!(in_use.len(), 3, "{in_use:?}");
+        assert_eq!(offer.yiaddr(), Ipv4Addr::new(127, 0, 0, 103));
+    } else {
+        // No ping socket on this host: offered unprobed.
+        assert!(in_use.is_empty());
+        assert_eq!(offer.yiaddr(), Ipv4Addr::new(127, 0, 0, 100));
+    }
+    shutdown.cancel();
+}

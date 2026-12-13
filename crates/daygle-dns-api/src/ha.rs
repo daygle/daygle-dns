@@ -84,6 +84,10 @@ pub struct HaRuntime {
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     /// Backup: the last sync's outcome, kept in memory too.
     pub(crate) last_error: parking_lot::Mutex<String>,
+    /// Tests: whether this node holds the floating address, in place of
+    /// looking at the interfaces.
+    #[doc(hidden)]
+    pub holds_override: parking_lot::Mutex<Option<bool>>,
 }
 
 impl Default for HaRuntime {
@@ -95,6 +99,7 @@ impl Default for HaRuntime {
             revision_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             last_error: parking_lot::Mutex::new(String::new()),
+            holds_override: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -218,13 +223,39 @@ pub fn default_interface() -> Option<String> {
 }
 
 /// Whether this host has the floating address now.
-fn holds_virtual_address(settings: &HaSettings) -> bool {
+pub(crate) fn holds_virtual_address(settings: &HaSettings) -> bool {
     let Ok(vip) = daygle_dns_core::ha::parse_virtual_address(&settings.virtual_address) else {
         return false;
     };
     interface_addresses()
         .iter()
         .any(|(_, ip)| *ip == vip.addr())
+}
+
+/// Whether this node has the floating address now (HA on).
+pub(crate) fn holds_vip(state: &AppState, settings: &HaSettings) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    let forced = *state.ha.holds_override.lock();
+    forced.unwrap_or_else(|| holds_virtual_address(settings))
+}
+
+/// DHCP failover: why this node must not serve DHCP now, or `None`.
+/// `synced_failover` is whether the primary turned failover on (as a
+/// backup last synced it); a primary goes by its own setting.
+pub fn dhcp_standby(settings: &HaSettings, synced_failover: bool, holds: bool) -> Option<String> {
+    let failover = match settings.role {
+        HaRole::Primary => settings.dhcp_failover,
+        HaRole::Backup => synced_failover,
+    };
+    if !settings.enabled || !failover || holds {
+        return None;
+    }
+    let vip = daygle_dns_core::ha::parse_virtual_address(&settings.virtual_address)
+        .map(|n| n.addr().to_string())
+        .unwrap_or_default();
+    Some(format!("the other node holds the floating address {vip}"))
 }
 
 /// SHA-256 of a PEM certificate chain's first certificate, lowercase hex.
@@ -481,7 +512,7 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     let vip = daygle_dns_core::ha::parse_virtual_address(&ha.virtual_address)
         .map(|n| n.addr().to_string())
         .unwrap_or_default();
-    let holds = ha.enabled && holds_virtual_address(ha);
+    let holds = holds_vip(state, ha);
     let peer = if ha.enabled {
         peer_reachable(state, ha).await
     } else {
@@ -495,11 +526,39 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     };
     let (threats, labels, exemptions) = state.ha.synced_ai.counts();
     let mut warnings = warnings(&config);
-    if ha.is_backup() && sync.primary_dhcp_enabled && config.dhcp.enabled {
+    if ha.is_backup() && sync.primary_dhcp_enabled && config.dhcp.enabled && !sync.dhcp_failover {
         warnings.push(
-            "DHCP is enabled on both nodes. Leases are not shared (DHCP failover is not supported): turn DHCP off on one of them."
+            "DHCP is enabled on both nodes and they do not share leases: turn on DHCP failover on the primary's High Availability page, or turn DHCP off on one of them."
                 .to_string(),
         );
+    }
+    let failover = ha.enabled
+        && match ha.role {
+            HaRole::Primary => ha.dhcp_failover,
+            HaRole::Backup => sync.dhcp_failover,
+        };
+    if failover && config.dhcp.enabled {
+        let own: Vec<&str> = config
+            .dhcp
+            .scopes
+            .iter()
+            .filter(|s| s.enabled && s.dns_servers.is_empty())
+            .map(|s| s.name.as_str())
+            .chain(
+                config
+                    .dhcp
+                    .scopes_v6
+                    .iter()
+                    .filter(|s| s.enabled && s.dns_servers.is_empty())
+                    .map(|s| s.name.as_str()),
+            )
+            .collect();
+        if !own.is_empty() {
+            warnings.push(format!(
+                "DHCP failover: scope(s) {} list no DNS servers, so each node hands out its own address. List the floating address {vip} so clients keep working whichever node answered.",
+                own.join(", ")
+            ));
+        }
     }
     if ha.is_backup() {
         warnings.extend(crate::ha_sync::certificate_warnings(state, &sync));
@@ -542,6 +601,13 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
             "labels": labels,
             "exemptions": exemptions,
             "origin": state.ha.synced_ai.origin(),
+        },
+        "dhcp": {
+            "failover": match ha.role {
+                HaRole::Primary => ha.dhcp_failover,
+                HaRole::Backup => sync.dhcp_failover,
+            },
+            "standby": state.dhcp.as_ref().and_then(|d| d.standby()),
         },
         "warnings": warnings,
     })
@@ -1166,5 +1232,30 @@ mod tests {
         assert_eq!(n.len(), 64);
         assert!(display_fingerprint(&n).starts_with("AB:CD:00"));
         assert!(normalize_fingerprint("abc").is_none());
+    }
+
+    #[test]
+    fn dhcp_serves_only_on_the_vip_holder_with_failover() {
+        let mut ha = HaSettings {
+            enabled: true,
+            virtual_address: "10.0.0.5/24".to_string(),
+            ..HaSettings::default()
+        };
+        // Without failover DHCP is the node's own business.
+        assert_eq!(dhcp_standby(&ha, true, false), None);
+        ha.dhcp_failover = true;
+        assert_eq!(dhcp_standby(&ha, false, true), None);
+        assert_eq!(
+            dhcp_standby(&ha, false, false).as_deref(),
+            Some("the other node holds the floating address 10.0.0.5")
+        );
+        // A backup goes by the primary's setting, not its own.
+        ha.role = HaRole::Backup;
+        assert_eq!(dhcp_standby(&ha, false, false), None);
+        assert!(dhcp_standby(&ha, true, false).is_some());
+        assert_eq!(dhcp_standby(&ha, true, true), None);
+        // HA off: always serves.
+        ha.enabled = false;
+        assert_eq!(dhcp_standby(&ha, true, false), None);
     }
 }

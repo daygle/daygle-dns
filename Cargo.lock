@@ -743,6 +743,7 @@ dependencies = [
  "daygle-dns-ml",
  "daygle-dns-policy",
  "daygle-dns-recursive",
+ "dhcproto",
  "getrandom 0.4.4",
  "h2",
  "hickory-proto",

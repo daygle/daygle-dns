@@ -9,6 +9,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { ha, isBackup, syncedReadOnly } from '../ha.svelte.js';
 
   const LEASE_COLUMNS = [
     { key: 'address', label: 'Address', locked: true },
@@ -20,8 +21,11 @@
   ];
   const showL = (key) => !isHidden('dhcp-leases', key);
 
-  // Viewers are read-only (the server refuses their changes).
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  // DHCP failover: a backup takes its DHCP settings from the primary.
+  const synced = $derived(isBackup(ha.status) && !!ha.status?.dhcp?.failover);
+  // Viewers are read-only (the server refuses their changes), as is a
+  // backup's synced DHCP.
+  const isAdmin = $derived(getStoredUser()?.role !== 'viewer' && !synced);
 
   const TABS = [
     {
@@ -304,6 +308,14 @@
 
 <PageTabs label="DHCP" tabs={TABS} active={tab} onSelect={(id) => (tab = id)}>
 
+{#if synced}
+  <div class="card" style="margin-bottom: 14px">
+    <p class="muted" style="margin: 0">
+      DHCP failover: {syncedReadOnly(ha.status)} The leases are copied too.
+      {ha.status?.dhcp?.standby ? 'The primary serves DHCP now; this node takes over when it holds the floating address.' : 'This node holds the floating address and serves DHCP now.'}
+    </p>
+  </div>
+{/if}
 {#if notice}
   <div class="card" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
 {/if}

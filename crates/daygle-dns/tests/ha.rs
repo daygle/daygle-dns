@@ -12,6 +12,7 @@ mod common;
 
 use common::*;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 const VIP: &str = "10.53.0.5/24";
 
@@ -1093,4 +1094,229 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
 
     shutdown(pair.primary).await;
     shutdown(pair.backup).await;
+}
+
+/// One DHCPv4 exchange for `mac` through a loopback "relay" (a client on
+/// loopback cannot be broadcast to).
+async fn dhcp_v4(
+    port: u16,
+    mac: &[u8; 6],
+    kind: dhcproto::v4::MessageType,
+    requested: Option<std::net::Ipv4Addr>,
+) -> Option<dhcproto::v4::Message> {
+    use dhcproto::{v4, Decodable, Encodable};
+    use std::net::Ipv4Addr;
+    let mut msg = v4::Message::new(
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::LOCALHOST,
+        mac,
+    );
+    msg.opts_mut().insert(v4::DhcpOption::MessageType(kind));
+    if let Some(ip) = requested {
+        msg.opts_mut()
+            .insert(v4::DhcpOption::RequestedIpAddress(ip));
+    }
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    relay
+        .send_to(&msg.to_vec().unwrap(), ("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
+        .await
+        .ok()?
+        .unwrap();
+    Some(v4::Message::from_bytes(&buf[..n]).unwrap())
+}
+
+async fn dhcp_status(api: &str) -> Value {
+    send(client().get(format!("{api}/dhcp"))).await.1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dhcp_failover_copies_settings_and_leases_and_only_the_vip_holder_serves() {
+    use dhcproto::v4::MessageType;
+    use std::net::Ipv4Addr;
+    let primary_port = free_udp_port();
+    let backup_port = free_udp_port();
+    let scope = json!({
+        "name": "lan",
+        "enabled": true,
+        "subnet": "127.0.0.0/24",
+        "range_start": "127.0.0.100",
+        "range_end": "127.0.0.200",
+        "dns_servers": ["10.53.0.5"],
+    });
+    let pair = pair_with(|cfg| {
+        cfg.dhcp = serde_json::from_value(json!({
+            "enabled": true,
+            "port_v4": primary_port,
+            "scopes": [scope],
+        }))
+        .unwrap();
+    })
+    .await;
+    let client = client();
+    pair.primary.set_holds_virtual_address(Some(true));
+    pair.backup.set_holds_virtual_address(Some(false));
+    // The backup's own test port (each node keeps its own), set before
+    // its DHCP settings come from the primary.
+    let (status, body) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "dhcp": { "enabled": false, "port_v4": backup_port },
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Failover on, on the primary.
+    let (_, ha) = send(client.get(format!("{}/ha", pair.primary_http))).await;
+    let mut settings = ha["settings"].clone();
+    settings["dhcp_failover"] = json!(true);
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&settings),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"]["dhcp"]["failover"], json!(true));
+
+    // The primary holds the floating address: it serves.
+    assert!(dhcp_status(&pair.primary_http).await["status"]["v4"]
+        .as_str()
+        .unwrap()
+        .starts_with("Listening"),);
+    let mac = [2, 0, 0, 0, 0, 0x42];
+    let offer = dhcp_v4(primary_port, &mac, MessageType::Discover, None)
+        .await
+        .expect("an offer from the primary");
+    let ip = offer.yiaddr();
+    assert_eq!(ip, Ipv4Addr::new(127, 0, 0, 100));
+    let ack = dhcp_v4(primary_port, &mac, MessageType::Request, Some(ip))
+        .await
+        .expect("an ACK from the primary");
+    assert!(ack.opts().has_msg_type(MessageType::Ack));
+
+    // The backup takes the settings (keeping its own port) and the lease,
+    // and stays on standby.
+    pair.sync().await;
+    let backup_dhcp = config(&pair.backup_http).await["dhcp"].clone();
+    assert_eq!(backup_dhcp["enabled"], json!(true));
+    assert_eq!(
+        backup_dhcp["scopes"][0]["range_start"],
+        json!("127.0.0.100")
+    );
+    assert_eq!(backup_dhcp["port_v4"], json!(backup_port));
+    let mut held = false;
+    for _ in 0..50 {
+        let status = dhcp_status(&pair.backup_http).await;
+        held = status["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["address"] == json!("127.0.0.100") && l["state"] == json!("bound"));
+        if held
+            && status["status"]["v4"]
+                .as_str()
+                .unwrap()
+                .starts_with("Standby")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(held, "the backup has the primary's lease");
+    let status = dhcp_status(&pair.backup_http).await;
+    assert!(
+        status["status"]["v4"]
+            .as_str()
+            .unwrap()
+            .starts_with("Standby"),
+        "{status}"
+    );
+    assert!(dhcp_v4(backup_port, &mac, MessageType::Discover, None)
+        .await
+        .is_none());
+    let (_, ha) = send(client.get(format!("{}/ha/status", pair.backup_http))).await;
+    assert_eq!(ha["dhcp"]["failover"], json!(true));
+    assert!(ha["dhcp"]["standby"]
+        .as_str()
+        .unwrap()
+        .contains("10.53.0.5"));
+    assert!(
+        !ha["warnings"]
+            .to_string()
+            .contains("DHCP is enabled on both nodes"),
+        "{ha}"
+    );
+
+    // The backup's DHCP settings are the primary's to change.
+    let (status, _) = send(
+        client
+            .put(format!("{}/config", pair.backup_http))
+            .json(&json!({
+                "dhcp": { "enabled": false, "port_v4": backup_port },
+            })),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // The floating address moves: the backup serves, and renews the
+    // device's lease; the primary stands by.
+    pair.primary.set_holds_virtual_address(Some(false));
+    pair.backup.set_holds_virtual_address(Some(true));
+    let mut ack = None;
+    for _ in 0..50 {
+        ack = dhcp_v4(backup_port, &mac, MessageType::Request, Some(ip)).await;
+        if ack.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let ack = ack.expect("the backup answers once it holds the floating address");
+    assert!(ack.opts().has_msg_type(MessageType::Ack));
+    assert_eq!(ack.yiaddr(), ip);
+    for _ in 0..50 {
+        if dhcp_status(&pair.primary_http).await["status"]["v4"]
+            .as_str()
+            .unwrap()
+            .starts_with("Standby")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(dhcp_status(&pair.primary_http).await["status"]["v4"]
+        .as_str()
+        .unwrap()
+        .starts_with("Standby"));
+
+    // Failover off on the primary: DHCP goes off on the backup (two
+    // servers without shared leases would hand addresses out twice).
+    settings["dhcp_failover"] = json!(false);
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&settings),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    assert_eq!(
+        config(&pair.backup_http).await["dhcp"]["enabled"],
+        json!(false)
+    );
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }

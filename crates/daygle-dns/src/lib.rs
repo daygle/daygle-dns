@@ -109,9 +109,17 @@ pub struct BoundServer {
     reload_task: Option<tokio::task::JoinHandle<()>>,
     reload_tx: mpsc::Sender<ReloadCommand>,
     config_path: Option<PathBuf>,
+    ha: Arc<daygle_dns_api::ha::HaRuntime>,
 }
 
 impl BoundServer {
+    /// Tests: say whether this node holds the HA floating address (`None`:
+    /// look at the interfaces again).
+    #[doc(hidden)]
+    pub fn set_holds_virtual_address(&self, holds: Option<bool>) {
+        *self.ha.holds_override.lock() = holds;
+    }
+
     /// Clone the cancellation token used to shut every subsystem down.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
@@ -578,6 +586,11 @@ pub async fn bind_with(
     // DHCP (DNS -> DHCP): leases come from the zone database.
     let dhcp = daygle_dns_dhcp::DhcpService::new(catalog.clone(), logs.clone());
     dhcp.start(shutdown.clone());
+    // High Availability with DHCP failover: only the node holding the
+    // floating address serves (the gate task keeps this current).
+    dhcp.set_standby(daygle_dns_api::ha_sync::initial_dhcp_standby(
+        &store, &config,
+    ));
     dhcp.apply(&config.dhcp);
 
     // Root trust anchors kept current by RFC 5011 updates: loaded before the
@@ -999,6 +1012,11 @@ pub async fn bind_with(
         app_state.clone(),
         shutdown.clone(),
     ));
+    // DHCP failover: serve DHCP only while holding the floating address.
+    tokio::spawn(daygle_dns_api::ha_sync::run_dhcp_gate(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
     // Issue and renew ACME (Let's Encrypt) certificates in the background.
     tokio::spawn(daygle_dns_api::acme::run_renewals(
         app_state.clone(),
@@ -1076,6 +1094,7 @@ pub async fn bind_with(
         reload_task,
         reload_tx,
         config_path,
+        ha,
     })
 }
 
