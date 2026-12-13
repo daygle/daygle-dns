@@ -60,21 +60,13 @@ jobs:
     permissions:
       actions: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Require a green CI run on main
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -eu
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push")
-          if jq -e 'any(.workflow_runs[]; .head_branch == "main" and .conclusion == "success")' <<<"$runs" >/dev/null; then
-              echo "CI on main passed for $SHA."
-              exit 0
-          fi
-          jq -r '.workflow_runs[] | select(.head_branch == "main")
-                  | "\(.status)/\(.conclusion // "-") \(.html_url)"' <<<"$runs" >&2 || true
-          echo "::error::No green CI run on main for $SHA. Merge it to main, then wait for or re-run its CI."
-          exit 1
+        run: bash scripts/check-main-ci.sh
 
   # The one binary published: a glibc build for distro-managed x86_64 hosts
   # (Debian, Ubuntu, Fedora, Arch). Nothing downloads it automatically -
