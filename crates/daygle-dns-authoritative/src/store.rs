@@ -4999,10 +4999,16 @@ fn insert_record_in_tx(
         };
     }
     if input.ttl > MAX_TTL {
-        return Err(DaygleError::InvalidRecord(format!(
+        let message = format!(
             "TTL {} is over the largest allowed, {MAX_TTL} (RFC 2181)",
             input.ttl
-        )));
+        );
+        // A master may carry such a TTL on one record; it must not fail the
+        // whole transfer and leave the secondary on stale data forever.
+        return match mode {
+            AddMode::Strict => Err(DaygleError::InvalidRecord(message)),
+            AddMode::Lenient => Ok(Added::Skipped),
+        };
     }
 
     let name = qualify_name(&input.name, zone_name)?;

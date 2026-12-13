@@ -104,12 +104,7 @@ fn skipped(method: &Method, path: &str) -> bool {
 /// Who a request is from, and how they signed in: `session`, `api_token`,
 /// `static_token`, or `open` (authentication turned off).
 fn identify(state: &AppState, req: &Request) -> (String, &'static str) {
-    let bearer = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let bearer = crate::bearer_token(req.headers()).unwrap_or("");
     // The session `require_auth` authenticated (it runs first).
     if let Some(session) = req.extensions().get::<crate::Session>() {
         let via = if session.api_token.is_some() {

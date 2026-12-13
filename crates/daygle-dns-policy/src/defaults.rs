@@ -33,12 +33,20 @@ fn own_is_empty(group: &BlockingGroup, section: GroupSection) -> bool {
                 && group.block_regex.is_empty()
         }
         GroupSection::Security => {
-            !group.blocked_security.iter().any(|id| !is_privacy(id))
+            // A retired id is not a setting: ignoring it keeps the section
+            // following the Default group instead of silently overriding it.
+            !group
+                .blocked_security
+                .iter()
+                .any(|id| !security::is_retired(id) && !is_privacy(id))
                 && group.blocked_tlds.is_empty()
                 && !group.block_local_addresses
                 && !group.limit_payloads
         }
-        GroupSection::Privacy => !group.blocked_security.iter().any(|id| is_privacy(id)),
+        GroupSection::Privacy => !group
+            .blocked_security
+            .iter()
+            .any(|id| !security::is_retired(id) && is_privacy(id)),
         GroupSection::Services => group.blocked_services.is_empty(),
         GroupSection::Categories => group.blocked_categories.is_empty(),
         GroupSection::Blocklists => group.blocklists.is_empty(),

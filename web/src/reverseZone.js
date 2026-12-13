@@ -54,7 +54,14 @@ export function reverseRecordName(address) {
 // The reverse zone the server creates for a PTR owner name (from
 // reverseRecordName): its /24 for IPv4, its /64 for IPv6.
 export function defaultReverseZone(owner) {
-  return owner.split('.').slice(owner.endsWith('.in-addr.arpa') ? 1 : 16).join('.');
+  if (owner.endsWith('.in-addr.arpa')) {
+    return owner.split('.').slice(1).join('.');
+  }
+  if (owner.endsWith('.ip6.arpa')) {
+    return owner.split('.').slice(16).join('.');
+  }
+  // Not a reverse-lookup owner: there is no zone to derive.
+  return null;
 }
 
 // Expand an IPv6 address into its 32 hex nibbles, or null when invalid.

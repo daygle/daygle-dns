@@ -49,6 +49,12 @@ use crate::dot::error_message;
 /// The largest UDP payload, so no datagram is cut short.
 const RECV_BUFFER: usize = 65_535;
 
+/// Query tasks allowed in flight at once. Each task is born from one
+/// datagram, so without a cap a flood (with forged source addresses, which
+/// the per-client rate limiter cannot see) would grow the task set without
+/// bound. Far above what a busy listener needs.
+const MAX_IN_FLIGHT: usize = 1024;
+
 /// The local address a datagram was sent to, and the interface it came in
 /// on (needed to answer from an IPv6 link-local address).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +97,10 @@ pub async fn serve_udp(socket: UdpSocket, handler: DnsDispatcher, shutdown: Canc
         };
         if !answerable(src) {
             debug!(%src, "UDP query from an address that cannot be answered");
+            continue;
+        }
+        if queries.len() >= MAX_IN_FLIGHT {
+            debug!(%src, "UDP query dropped: too many in flight");
             continue;
         }
         let responder = UdpResponder {

@@ -28,9 +28,16 @@ pub fn registered_label(qname: &str) -> Option<&str> {
 /// a single-label name.
 pub fn registered_domain(qname: &str) -> Option<&str> {
     let label = registered_label(qname)?;
-    // The label is a slice of `qname`: the domain starts where it does.
-    let start = label.as_ptr() as usize - qname.as_ptr() as usize;
-    Some(&qname[start..])
+    // The label comes from `qname`: walk the labels to the one that starts
+    // the domain (an earlier lookalike label must not match).
+    let mut rest = qname;
+    loop {
+        let end = rest.find('.')?;
+        if rest.starts_with(label) && rest.as_bytes().get(label.len()) == Some(&b'.') {
+            return Some(rest);
+        }
+        rest = &rest[end + 1..];
+    }
 }
 
 #[cfg(test)]

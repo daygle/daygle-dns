@@ -399,15 +399,27 @@ pub struct SocketPeer(pub std::net::SocketAddr);
 #[derive(Debug, Clone, Copy)]
 pub struct SecureTransport;
 
+/// The token of an `Authorization: Bearer` header. The scheme is
+/// case-insensitive (RFC 9110 §11.1); the token itself is not touched.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
 /// The credential a request presents: an `Authorization: Bearer` token,
 /// else the console's session cookie. The flag says it came from the
 /// cookie. Empty when there is neither.
 pub fn presented_token(headers: &axum::http::HeaderMap) -> (String, bool) {
-    if let Some(bearer) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
+    if let Some(bearer) = bearer_token(headers) {
         return (bearer.to_string(), false);
     }
     let cookie = headers

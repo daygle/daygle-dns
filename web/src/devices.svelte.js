@@ -10,15 +10,19 @@ let pending = null;
 /** Fetch the names, unless they are fresh (`force` fetches anyway). */
 export function loadDeviceNames(force = false) {
   if (!force && pending && Date.now() - loadedAt < 60_000) return pending;
-  loadedAt = Date.now();
   pending = api
     .devices(24 * 30)
     .then((data) => {
       const map = {};
       for (const d of data.devices || []) if (d.name) map[d.address] = d.name;
       deviceNames.map = map;
+      // Only a good answer counts as fresh: a failed load is retried.
+      loadedAt = Date.now();
     })
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      pending = null;
+    });
   return pending;
 }
 

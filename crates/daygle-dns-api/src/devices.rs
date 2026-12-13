@@ -193,23 +193,40 @@ impl DeviceNames {
                 }
             }
         }
-        let resolver = state.resolver.load_full();
+        let candidates: Vec<IpAddr> = wanted.into_iter().take(PTR_PER_CALL).collect();
+        // The hosted reverse zones are read in one pass on the blocking pool:
+        // up to `PTR_PER_CALL` SQLite queries must not stall an async worker.
+        let catalog = state.catalog.clone();
+        let asked = candidates.clone();
+        let local = crate::handlers::run_blocking(move || {
+            let mut found = HashMap::new();
+            for ip in asked {
+                let reverse = daygle_dns_dhcp::ddns::reverse_name(ip);
+                let name = catalog
+                    .local_records(&reverse, RecordType::PTR)
+                    .ok()
+                    .and_then(|records| records.into_iter().find_map(|r| ptr_name(&r.data)));
+                if let Some(name) = name {
+                    found.insert(ip, name);
+                }
+            }
+            found
+        })
+        .await;
+        for (ip, name) in local {
+            self.remember(ip, Some(name.clone()));
+            out.insert(ip, name);
+        }
+        let Some(resolver) = state.resolver.load_full() else {
+            return out;
+        };
         let mut lookups = tokio::task::JoinSet::new();
-        for ip in wanted.into_iter().take(PTR_PER_CALL) {
-            let reverse = daygle_dns_dhcp::ddns::reverse_name(ip);
-            let local = state
-                .catalog
-                .local_records(&reverse, RecordType::PTR)
-                .ok()
-                .and_then(|records| records.into_iter().find_map(|r| ptr_name(&r.data)));
-            if let Some(name) = local {
-                self.remember(ip, Some(name.clone()));
-                out.insert(ip, name);
+        for ip in candidates {
+            if out.contains_key(&ip) {
                 continue;
             }
-            let Some(resolver) = resolver.clone() else {
-                continue;
-            };
+            let reverse = daygle_dns_dhcp::ddns::reverse_name(ip);
+            let resolver = resolver.clone();
             lookups.spawn(async move {
                 let name = tokio::time::timeout(
                     PTR_TIMEOUT,

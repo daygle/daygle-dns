@@ -225,8 +225,6 @@ impl PolicyEngine {
         self.remote_blocklist.as_ref().map(|l| l.len()).unwrap_or(0)
     }
 
-    /// Enable or disable the AAAA filter. When enabled, AAAA queries return an
-    /// empty NODATA answer unless the name matches `bypass`.
     /// Set `policy.cname_inspection`.
     pub fn set_cname_inspection(&mut self, enabled: bool) {
         self.cname_inspection = enabled;
@@ -257,6 +255,8 @@ impl PolicyEngine {
         self.youtube_restricted
     }
 
+    /// Enable or disable the AAAA filter. When enabled, AAAA queries return
+    /// an empty NODATA answer unless the name matches `bypass`.
     pub fn set_filter_aaaa(&mut self, enabled: bool, bypass: Option<Blocklist>) {
         self.filter_aaaa = enabled;
         self.filter_aaaa_bypass = bypass.map(std::sync::Arc::new);

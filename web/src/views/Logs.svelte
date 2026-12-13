@@ -11,6 +11,7 @@
   import { isHidden } from '../columns.svelte.js';
   import BlockDetails from '../BlockDetails.svelte';
   import { BLOCK_SOURCES, blockSourceLabel, blockGroup, matchedValue } from '../blockSources.js';
+  import { saveBlob } from '../download.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
   let { initialClient = null } = $props();
@@ -301,15 +302,7 @@
         }
         return res.blob();
       })
-      .then((blob) => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'query-logs.csv';
-        a.click();
-        // Revoking synchronously can cancel the download in some browsers.
-        setTimeout(() => URL.revokeObjectURL(url), 0);
-      })
+      .then((blob) => saveBlob(blob, 'query-logs.csv'))
       .catch((e) => { qError = formatApiError(e); });
   }
 

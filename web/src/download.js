@@ -1,9 +1,9 @@
-// Hand `text` to the browser as a download. The link is attached for the
+// Hand a Blob to the browser as a download. The link is attached for the
 // click (Firefox ignores clicks on detached links) and the object URL is
 // revoked afterwards: revoking it in the same tick can cancel the download
 // before it starts.
-export function saveText(text, type, filename) {
-  const url = URL.createObjectURL(new Blob([text], { type }));
+export function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
@@ -11,6 +11,11 @@ export function saveText(text, type, filename) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// Hand `text` to the browser as a download (see saveBlob).
+export function saveText(text, type, filename) {
+  saveBlob(new Blob([text], { type }), filename);
 }
 
 // The name of an export file: `daygle-ai-<what>-<YYYY-MM-DD>.<ext>`, so it
