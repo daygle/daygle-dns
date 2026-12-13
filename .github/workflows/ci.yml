@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -11,7 +12,7 @@ permissions:
 # A new push to a pull request cancels the run it supersedes. Pushes to main
 # are grouped by commit instead, so every merged commit keeps its own verdict.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -157,6 +158,8 @@ jobs:
           crates/daygle-dns-api/src/ollama-setup.sh
           crates/daygle-dns-api/src/ha-apply.sh
           crates/daygle-dns-api/src/ha-notify.sh
+          scripts/publish-release.sh
+          scripts/test-release-readiness.sh
           scripts/prepare-signed-release.sh
           scripts/test-signed-release.sh
 
@@ -167,6 +170,9 @@ jobs:
             sh -n "$script"
             echo "sh -n $script: ok"
           done
+
+      - name: Test release selection and publication
+        run: bash scripts/test-release-readiness.sh
 
       - name: Verify signed release apply and rejection paths
         run: sh scripts/test-signed-release.sh

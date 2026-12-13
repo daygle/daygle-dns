@@ -176,20 +176,20 @@ install_system_toolchain() {
     # C compiler, git, and curl via the platform package manager.
     if have_cmd apt-get; then
         run_as_root apt-get update || return 1
-        run_as_root apt-get install -y --no-install-recommends build-essential git curl sudo || return 1
+        run_as_root apt-get install -y --no-install-recommends build-essential git curl sudo jq || return 1
     elif have_cmd dnf; then
         run_as_root dnf -y group install "Development Tools" || return 1
-        run_as_root dnf -y install git curl sudo || return 1
+        run_as_root dnf -y install git curl sudo jq || return 1
     elif have_cmd yum; then
         run_as_root yum -y groupinstall "Development Tools" || return 1
-        run_as_root yum -y install git curl sudo || return 1
+        run_as_root yum -y install git curl sudo jq || return 1
     elif have_cmd apk; then
-        run_as_root apk add --no-cache build-base git curl sudo || return 1
+        run_as_root apk add --no-cache build-base git curl sudo jq || return 1
     elif have_cmd pacman; then
-        run_as_root pacman -S --needed --noconfirm base-devel git curl sudo || return 1
+        run_as_root pacman -S --needed --noconfirm base-devel git curl sudo jq || return 1
     elif have_cmd zypper; then
         run_as_root zypper -n install -t pattern devel_basis || return 1
-        run_as_root zypper -n install git curl sudo || return 1
+        run_as_root zypper -n install git curl sudo jq || return 1
     elif [ "$(uname -s)" = "Darwin" ]; then
         # Xcode Command Line Tools provide a C compiler (and git); curl ships with macOS.
         xcode-select --install >/dev/null 2>&1 || true
@@ -624,7 +624,7 @@ EOF
 
 # ---- prerequisites -----------------------------------------------------
 # System packages first so curl is available for the rustup fetch below.
-if need_cc || need_git || need_downloader; then
+if need_cc || need_git || need_downloader || ! have_cmd jq; then
     if [ "${DAYGLE_DNS_NO_DEPS:-0}" != "1" ]; then
         install_system_toolchain || true
     fi
@@ -697,6 +697,25 @@ if need_git; then
         'Then re-run this installer.' >&2
     exit 1
 fi
+# Keep in sync with update.rs. Only legacy releases predate release-ready.sha256.
+ready_release() {
+    jq -er '
+        if type != "array" then error("invalid GitHub release list") else . end
+        | [ .[]
+            | select(.draft == false and .prerelease == false)
+            | select(.tag_name | strings | test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)\\z"))
+            | (.tag_name[1:] | split(".") | map(tonumber)) as $version
+            | (["daygle-dns-linux-x86_64","daygle-dns-linux-x86_64.sha256",
+                "daygle-dns-models.tar.gz","daygle-dns-models.tar.gz.sha256","manifest.json",
+                "daygle-starter.bin","starter-training.txt","all-MiniLM-L6-v2-int8.onnx",
+                "minilm-tokenizer.json","minilm-centroids.json"]
+               + if $version > [1,0,132] then ["release-ready.sha256"] else [] end) as $required
+            | [.assets[]? | select(.state == "uploaded" and (.size | type == "number" and . > 0)) | .name] as $uploaded
+            | select(($required - $uploaded) == [])
+            | {version: $version, tag: .tag_name}
+          ] | max_by(.version).tag // empty'
+}
+
 # Build the latest stable release, not the tip of main: "update to the
 # latest release" must install exactly that release's code, and the version
 # the binary reports must name the code it runs.
@@ -709,21 +728,38 @@ if [ -n "$SIGNED_TAG$SIGNED_COMMIT" ]; then
         log "ERROR: Invalid signed update source handoff."
         exit 1
     fi
-    RELEASE_TAG="$SIGNED_TAG"
-else
-    RELEASE_TAG="$(download_url "https://api.github.com/repos/daygle/daygle-dns/releases/latest" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1 || true)"
-    if [ -z "$RELEASE_TAG" ]; then
-        RELEASE_TAG="$(download_url "https://github.com/daygle/daygle-dns/releases/latest" 2>/dev/null \
-            | sed -n 's#.*releases/tag/\([^"/?#]*\).*#\1#p' \
-            | head -n 1 || true)"
-    fi
+fi
+if ! have_cmd jq; then
+    log "ERROR: Install jq to verify GitHub release readiness."
+    exit 1
+fi
+if ! RELEASE_TAG="$(download_url 'https://api.github.com/repos/daygle/daygle-dns/releases?per_page=20' | ready_release)"; then
+    log "ERROR: Cannot verify a complete stable GitHub release. Try again later."
+    exit 1
+fi
+if [ -n "$SIGNED_TAG" ] && [ "$RELEASE_TAG" != "$SIGNED_TAG" ]; then
+    log "ERROR: The signed tag is not the latest ready release."
+    exit 1
+fi
+if [ -n "${DAYGLE_DNS_EXPECTED_TAG:-}" ] && [ "$RELEASE_TAG" != "$DAYGLE_DNS_EXPECTED_TAG" ]; then
+    log "ERROR: The ready release changed since staging. Check for updates again."
+    exit 1
 fi
 RELEASE_VERSION="${RELEASE_TAG#v}"
 if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
     log "ERROR: Could not resolve a valid latest GitHub release version; refusing to build with a stale version."
     exit 1
+fi
+# Fallback must never turn an upgrade into a downgrade.
+installed="${INSTALLED_VERSION:-}"
+installed=${installed##* }
+if [ -n "$installed" ] && printf '%s\n' "$installed" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    if ! jq -ne --arg old "$installed" --arg new "$RELEASE_VERSION" '
+        def parts: split(".") | map(tonumber);
+        ($new | parts) >= ($old | parts)' >/dev/null; then
+        log "ERROR: Refusing to downgrade $installed to $RELEASE_VERSION."
+        exit 1
+    fi
 fi
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$RELEASE_TAG" \
     https://github.com/daygle/daygle-dns.git "$SRC_DIR"

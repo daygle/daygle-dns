@@ -435,7 +435,25 @@ targets in `fuzz/` (zone-file import, blocklists, PROXY protocol headers and
 the whole query path); see [`fuzz/README.md`](fuzz/README.md). CI runs each
 for a minute on every pull request.
 
+## Publishing a release
+
+Push a version tag such as `git push origin v1.0.133` from a tested commit.
+Let the Release workflow publish it. Publishing through the GitHub UI first
+makes the version visible immediately to older clients. The workflow runs CI,
+builds the binary and models, uploads them to a draft, checks GitHub's asset
+digests and uploads `release-ready.sha256` last. A failed draft can be retried.
+The checksum list is a readiness signal. [Release signing](docs/RELEASE-SIGNING.md)
+remains separate.
+
 ## Upgrading
+
+The console and installer select the highest complete stable version among
+the 20 most recent GitHub releases. Releases after v1.0.132 must include
+`release-ready.sha256` as well as the binary, models and checksums. If
+GitHub cannot confirm a complete release, updates stop and the console
+retains its cached result. The installer uses `jq` to check release metadata
+and installs it with the other prerequisites on supported Linux distributions.
+Install `jq` first if you disable automatic dependency installation.
 
 ### Installer-based installs (systemd)
 
