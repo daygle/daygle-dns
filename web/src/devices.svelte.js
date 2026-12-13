@@ -5,25 +5,30 @@ import { api } from './api.js';
 export const deviceNames = $state({ map: {} });
 
 let loadedAt = 0;
-let pending = null;
+let inFlight = null;
 
-/** Fetch the names, unless they are fresh (`force` fetches anyway). */
+/** Fetch the names, unless a good answer is fresh (`force` fetches anyway). */
 export function loadDeviceNames(force = false) {
-  if (!force && pending && Date.now() - loadedAt < 60_000) return pending;
-  pending = api
+  // One request at a time: every caller waits for the load already running.
+  if (inFlight) return inFlight;
+  // A success stands for a minute; a failure leaves the map as it was and
+  // the next call tries again.
+  if (!force && loadedAt && Date.now() - loadedAt < 60_000) {
+    return Promise.resolve();
+  }
+  inFlight = api
     .devices(24 * 30)
     .then((data) => {
       const map = {};
       for (const d of data.devices || []) if (d.name) map[d.address] = d.name;
       deviceNames.map = map;
-      // Only a good answer counts as fresh: a failed load is retried.
       loadedAt = Date.now();
     })
     .catch(() => {})
     .finally(() => {
-      pending = null;
+      inFlight = null;
     });
-  return pending;
+  return inFlight;
 }
 
 /** The name of the device at `address`, or ''. */
