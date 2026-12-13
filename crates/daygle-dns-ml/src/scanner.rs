@@ -3248,7 +3248,7 @@ pub fn exempt(domain: &str, overrides: &HashSet<String>) -> bool {
 /// Public Suffix List, so hosting under a private suffix such as
 /// `*.github.io` keeps each user's own name). Preview, tracking and
 /// fingerprinting hosts mint such names per session
-/// (`uwiw5ew7q9-3000.agent37.app`, `<64 random chars>.d.aa.online-metrix.net`):
+/// (`uwiw5ew7q9-3000.example.com`, `<64 random chars>.d.aa.online-metrix.net`):
 /// a random label says nothing the name model can read, and each was a
 /// verdict of its own, seen once. The name under it is judged instead, and
 /// a block on it covers every such subdomain.
@@ -3740,8 +3740,8 @@ mod tests {
     #[test]
     fn random_one_off_labels_collapse_to_the_name_under_them() {
         for (name, want) in [
-            ("uwiw5ew7q9-3000.agent37.app", "agent37.app"),
-            ("if48onbn46-3000.agent37.app", "agent37.app"),
+            ("uwiw5ew7q9-3000.example.com", "example.com"),
+            ("if48onbn46-3000.example.com", "example.com"),
             ("vwyn3lxe5fv5.cdn-centaurus.com", "cdn-centaurus.com"),
             (
                 "zn1y2ema5tlxxjvbo-nineresearch.siteintercept.qualtrics.com",
@@ -3762,6 +3762,7 @@ mod tests {
             // (a generated domain) is judged as itself.
             ("x7k2p9q1z3.com", "x7k2p9q1z3.com"),
             ("x7k2p9q1z3.github.io", "x7k2p9q1z3.github.io"),
+            ("uwiw5ew7q9-3000.agent37.app", "uwiw5ew7q9-3000.agent37.app"),
         ] {
             assert_eq!(collapse_random_labels(name), want, "{name}");
         }
@@ -3916,8 +3917,8 @@ mod tests {
             Arc::new(LogStore::new(16)),
         );
         for domain in [
-            "uwiw5ew7q9-3000.agent37.app",
-            "agent37.app",
+            "uwiw5ew7q9-3000.example.com",
+            "example.com",
             "track2.securedvisit.com",
         ] {
             store.observe(domain).unwrap();
@@ -3937,10 +3938,10 @@ mod tests {
         }
         scanner.collapse_random_label_verdicts_once();
         assert!(store
-            .verdict("uwiw5ew7q9-3000.agent37.app", "threat")
+            .verdict("uwiw5ew7q9-3000.example.com", "threat")
             .unwrap()
             .is_none());
-        assert!(store.verdict("agent37.app", "threat").unwrap().is_some());
+        assert!(store.verdict("example.com", "threat").unwrap().is_some());
         assert!(store
             .verdict("track2.securedvisit.com", "threat")
             .unwrap()
