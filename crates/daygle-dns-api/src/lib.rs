@@ -1231,6 +1231,9 @@ fn is_privileged_read(path: &str) -> bool {
             | "/backup"
             | "/backup/restore"
             | "/audit"
+            | "/ai/llm"
+            | "/ha"
+            | "/ha/status"
     )
 }
 

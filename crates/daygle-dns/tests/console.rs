@@ -1691,6 +1691,10 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     for path in [
         "/api/policy/blocklist/sources/validate?url=http://127.0.0.1:1/x",
         "/api/update/preflight",
+        // These ask the configured Ollama endpoint or the HA peer.
+        "/api/ai/llm",
+        "/api/ha",
+        "/api/ha/status",
     ] {
         let resp = client
             .get(format!("{base}{path}"))
@@ -1704,6 +1708,17 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     // Admin keeps full access.
     let (admin_token, role) = login(server.api_addr, "admin", "secret").await;
     assert_eq!(role, "admin");
+    // The admin is not blocked from the reach-out reads (the AI engine and HA
+    // are off here, so the handler answers with its own refusal, not a 403).
+    for path in ["/api/ai/llm", "/api/ha", "/api/ha/status"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), 403, "admin blocked from {path}");
+    }
     let resp = client
         .post(format!("{base}/api/zones"))
         .bearer_auth(&admin_token)
@@ -2759,5 +2774,90 @@ async fn newly_exposed_settings_apply_and_persist() {
     let server = spawn_with_users(&dir, Some(cfg_path.clone())).await;
     let (token, _) = login(server.api_addr, "admin", "secret").await;
     check(&get(server.api_addr, token).await);
+    shutdown(server).await;
+}
+
+/// A zone id is an id, not a filter: an unknown one must answer `404` on the
+/// record list and the DNSSEC routes, not an empty list, a silent `204`, or a
+/// server error from the foreign key on the key insert.
+#[tokio::test]
+async fn an_unknown_zone_id_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_with_users(&dir, None).await;
+    let (token, _) = login(server.api_addr, "admin", "secret").await;
+    let client = reqwest::Client::new();
+    let base = api_url(server.api_addr, "");
+
+    let resp = client
+        .get(format!("{base}/api/zones/no-such-zone/records"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "an unknown zone listed as empty");
+    for path in [
+        "/api/zones/no-such-zone/sign",
+        "/api/zones/no-such-zone/unsign",
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{path} on an unknown zone");
+    }
+
+    // A real zone still answers on all three routes, so the check is not
+    // wider than it should be.
+    let created = client
+        .post(format!("{base}/api/zones"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "known.test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let zones: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/zones"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = zones
+        .iter()
+        .find(|zone| zone["name"] == "known.test")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .get(format!("{base}/api/zones/{id}/records"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "a real zone listed as missing");
+    for path in ["sign", "unsign"] {
+        let resp = client
+            .post(format!("{base}/api/zones/{id}/{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        // DNSSEC is off in this configuration, so the handler refuses the
+        // work; what matters is that a real zone is not reported missing.
+        let status = resp.status();
+        assert_ne!(
+            status,
+            404,
+            "{path} on a real zone: {}",
+            resp.text().await.unwrap_or_default()
+        );
+    }
+
     shutdown(server).await;
 }
