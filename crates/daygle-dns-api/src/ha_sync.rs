@@ -175,6 +175,11 @@ pub struct Snapshot {
     /// The catalog zone the primary publishes (the backup follows it).
     pub catalog_zone: String,
     pub dhcp_enabled: bool,
+    /// What the primary keeps beside its zones' records (weights, failover
+    /// priorities, health checks, aliases): a zone transfer does not carry
+    /// them. Absent from an older primary's snapshot.
+    #[serde(default)]
+    pub zone_extras: Vec<daygle_dns_authoritative::ha_store::ZoneExtra>,
 }
 
 /// What the backup copies of `config`: [`RuntimeSettings::capture`] minus
@@ -359,6 +364,7 @@ fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<Sy
             ai,
             catalog_zone: config.authoritative.catalog_zone.clone(),
             dhcp_enabled: config.dhcp.enabled,
+            zone_extras: store.export_zone_extras()?,
         },
         labels,
     ))
@@ -963,6 +969,7 @@ pub async fn apply_snapshot(
             }
         }
     }
+    apply_zone_extras(state, snapshot).await?;
     apply_ai(state, snapshot, labels).await?;
     let mut sync = sync_state(state);
     sync.revision = Some(snapshot.revision);
@@ -997,6 +1004,41 @@ pub async fn apply_snapshot(
             status: 200,
         },
     );
+    Ok(())
+}
+
+/// Store the primary's zone extras and rebuild the zones when they changed
+/// (they are matched to the copied zones as the zones are built).
+async fn apply_zone_extras(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
+    let extras = snapshot.zone_extras.clone();
+    let st = state.clone();
+    let changed = run_blocking(move || -> Result<bool, String> {
+        let store = st.catalog.store();
+        let mut stored = store.synced_zone_extras().map_err(|e| e.to_string())?;
+        stored.sort_by(|a, b| {
+            (&a.zone, &a.kind, &a.name, &a.rtype, &a.content)
+                .cmp(&(&b.zone, &b.kind, &b.name, &b.rtype, &b.content))
+        });
+        if stored == extras {
+            return Ok(false);
+        }
+        store
+            .replace_synced_zone_extras(&extras)
+            .map_err(|e| e.to_string())?;
+        st.catalog.reload().map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .await?;
+    if changed {
+        state.logs.info(
+            "ha",
+            format!(
+                "applied {} zone weight, failover, health check and alias settings from {}",
+                snapshot.zone_extras.len(),
+                snapshot.node_name
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -1504,6 +1546,7 @@ mod tests {
             ai: AiResults::default(),
             catalog_zone: String::new(),
             dhcp_enabled: false,
+            zone_extras: Vec::new(),
         };
         let value = serde_json::to_value(&snapshot).unwrap();
         let back = parse_snapshot(value.clone()).unwrap();

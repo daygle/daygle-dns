@@ -944,3 +944,138 @@ impl NewerPrimary {
         NewerPrimary
     }
 }
+
+/// The A addresses in an answer, sorted.
+fn a_addresses(msg: &hickory_proto::op::Message) -> Vec<String> {
+    let mut out: Vec<String> = msg
+        .answers
+        .iter()
+        .filter_map(|r| match &r.data {
+            hickory_proto::rr::RData::A(a) => Some(a.0.to_string()),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Poll `name` on `server` until it answers exactly `want`.
+async fn wait_for_addresses(server: &daygle_dns::BoundServer, name: &str, want: &[&str]) {
+    let udp = server.addrs().udp.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..100 {
+        got = a_addresses(&udp_query(udp, name, hickory_proto::rr::RecordType::A).await);
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    panic!("{name}: still {got:?}, want {want:?}");
+}
+
+/// A zone transfer carries records only. The primary's weights, failover
+/// priorities, health checks and aliases come with the sync and apply to
+/// the backup's copy of the zone: it answers as the primary does, and runs
+/// the health checks itself.
+#[tokio::test]
+async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliases() {
+    use daygle_dns_authoritative::model::{HealthCheck, RecordInput, ZoneInput};
+    let pair = pair_with(|cfg| cfg.authoritative.axfr_enabled = true).await;
+    let store = pair.primary.catalog.store();
+    let zone = store
+        .create_zone(&ZoneInput {
+            name: "lb.test".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let add = |name: &str, content: &str, priority: u16| {
+        store
+            .upsert_record(
+                &zone.id,
+                &RecordInput {
+                    name: name.to_string(),
+                    rtype: "A".to_string(),
+                    content: content.to_string(),
+                    ttl: 30,
+                    priority,
+                    disabled: false,
+                },
+            )
+            .unwrap()
+    };
+    // Failover: 127.0.0.1 first, 127.0.0.2 when its service is down.
+    let first = add("www", "127.0.0.1", 0);
+    let second = add("www", "127.0.0.2", 10);
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let _second_service = tokio::net::TcpListener::bind(("127.0.0.2", port))
+        .await
+        .unwrap();
+    for record in [&first, &second] {
+        store
+            .set_health_check(&HealthCheck {
+                record_id: record.id.clone(),
+                kind: "tcp".to_string(),
+                port,
+                path: String::new(),
+                host: String::new(),
+                interval_secs: 1,
+            })
+            .unwrap();
+    }
+    // Load balancing: only the weighted address takes a share.
+    let weighted = add("web", "192.0.2.1", 0);
+    add("web", "192.0.2.2", 0);
+    store.set_record_weight(&weighted.id, 5).unwrap();
+    store
+        .set_zone_aliases(&zone.id, &["lb-alias.test".to_string()])
+        .unwrap();
+    pair.primary.catalog.reload().unwrap();
+    wait_for_addresses(&pair.primary, "web.lb.test.", &["192.0.2.1"]).await;
+
+    // The backup copies the zone by zone transfer.
+    let master = pair.primary.tcp_addr.unwrap().to_string();
+    let (status, body) = send(
+        client()
+            .post(format!("{}/zones", pair.backup_http))
+            .json(&json!({
+                "name": "lb.test", "zone_type": "secondary", "masters": [master], "refresh_secs": 1,
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Records alone: every address, and no alias.
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1", "192.0.2.2"]).await;
+    let udp = pair.backup.addrs().udp.unwrap();
+    let alias = udp_query(udp, "www.lb-alias.test.", hickory_proto::rr::RecordType::A).await;
+    assert!(a_addresses(&alias).is_empty(), "{alias:?}");
+
+    // With the sync, the backup answers as the primary does.
+    pair.sync().await;
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(&pair.backup, "www.lb.test.", &["127.0.0.1"]).await;
+    wait_for_addresses(&pair.backup, "www.lb-alias.test.", &["127.0.0.1"]).await;
+
+    // It runs the health checks itself: the first service stops, the
+    // backup fails over on its own.
+    drop(service);
+    wait_for_addresses(&pair.backup, "www.lb.test.", &["127.0.0.2"]).await;
+    let (_, checks) = send(client().get(format!("{}/health-checks", pair.backup_http))).await;
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["address"] == json!("127.0.0.1") && c["healthy"] == json!(false)),
+        "{checks}"
+    );
+
+    // A weight removed on the primary is removed on the backup.
+    store.set_record_weight(&weighted.id, 0).unwrap();
+    pair.primary.catalog.reload().unwrap();
+    pair.sync().await;
+    wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1", "192.0.2.2"]).await;
+
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}

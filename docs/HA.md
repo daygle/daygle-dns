@@ -156,7 +156,7 @@ was and shows the error on the HA page.
 | Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]`, `[dhcp]` |
 | AI results (see below) | Ports, certificate file paths and anything else only in the TOML file |
 | Certificates marked **Shared with backup** | Query logs, statistics, DHCP leases |
-| | Zone data (replicated by catalog zone and zone transfer instead) |
+| Record weights, failover priorities, health checks, zone aliases (see Zones) | Zone records (replicated by catalog zone and zone transfer instead) |
 
 On the backup, synced sections are read-only: the console shows a banner
 ("This is the backup (dns2). Settings are managed on dns1 and copied
@@ -174,6 +174,22 @@ backup as a secondary and stays current. A zone the backup already has
 (for example from before pairing) is left alone: delete it there to let the
 catalog zone take it over. Turning NOTIFY on for the first time
 needs a restart of the primary, and the page says so.
+
+A zone transfer carries DNS records only. What the primary keeps beside a
+zone's records comes with the sync instead, and the backup applies it to
+its copy of the zone, so it answers as the primary does:
+
+- **Load-balancing weights** on A/AAAA records;
+- **Failover priorities and health checks**: the backup runs the checks
+  itself, so it leaves a failing address out of its answers even while the
+  primary is down;
+- **Zone aliases**.
+
+They are matched to the backup's copy by owner name, type and content, so
+the backup's own zones, and any zone it hosts itself under the same name,
+are never touched. As on the primary, weights and failover apply only to
+unsigned zones: a signed zone is served exactly as the primary signed it.
+A promoted backup keeps applying them to the zones it copied.
 
 ### AI results
 

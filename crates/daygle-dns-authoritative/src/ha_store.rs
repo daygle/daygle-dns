@@ -471,11 +471,442 @@ impl ZoneStore {
     }
 }
 
+// ---- Zone extras ---------------------------------------------------------
+//
+// A zone transfer carries DNS records only. Three things the primary keeps
+// beside its records are not DNS data, so the backup's copy of a zone would
+// lose them: a record's health check, its load-balancing weight and its
+// failover priority (A/AAAA), and the zone's aliases. The snapshot carries
+// them keyed by what the backup can match (zone, owner name, type, content),
+// since the backup's transferred records have ids of their own. They are
+// matched to the backup's secondary zones each time they are read, so a
+// transfer that rewrites a zone's records loses nothing.
+
+/// One extra the primary keeps beside a zone's records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneExtra {
+    /// The zone (lowercase, no trailing dot).
+    pub zone: String,
+    /// `record` (a record's priority, weight or health check) or `alias`.
+    pub kind: String,
+    /// The record's owner name; for an alias, the alias itself.
+    pub name: String,
+    #[serde(default)]
+    pub rtype: String,
+    #[serde(default)]
+    pub content: String,
+    /// A/AAAA failover priority (lower is preferred).
+    #[serde(default)]
+    pub priority: u16,
+    /// Load-balancing weight (0: none).
+    #[serde(default)]
+    pub weight: u32,
+    #[serde(default)]
+    pub check: Option<ZoneExtraCheck>,
+}
+
+/// A record's health check, without the primary's record id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneExtraCheck {
+    pub kind: String,
+    pub port: u16,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub host: String,
+    pub interval_secs: u32,
+}
+
+/// The synced extras matched to this node's own records and zones.
+#[derive(Debug, Default)]
+pub struct ServedZoneExtras {
+    /// Weight by record id.
+    pub weights: std::collections::HashMap<String, u32>,
+    /// Failover priority by record id.
+    pub priorities: std::collections::HashMap<String, u16>,
+    /// Health checks, with the record they check.
+    pub checks: Vec<(crate::model::HealthCheck, crate::model::Record)>,
+    pub aliases: Vec<crate::model::ZoneAlias>,
+}
+
+impl ServedZoneExtras {
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+            && self.priorities.is_empty()
+            && self.checks.is_empty()
+            && self.aliases.is_empty()
+    }
+}
+
+const ZONE_EXTRAS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ha_zone_extras (
+    extra TEXT NOT NULL
+)";
+
+/// A record's content in one canonical form, so the primary's typed-in
+/// content and the backup's transferred content compare equal (`192.0.2.1`
+/// either way, `www.example.com` and `www.example.com.` alike).
+fn canonical_content(rtype: &str, content: &str) -> String {
+    let parsed = rtype
+        .parse::<hickory_proto::rr::RecordType>()
+        .ok()
+        .and_then(|t| hickory_proto::rr::RData::try_from_str(t, content.trim()).ok());
+    let text = match parsed {
+        Some(rdata) => rdata.to_string(),
+        None => content.trim().to_string(),
+    };
+    // Names inside the data compare the same with or without their final dot.
+    text.split_whitespace()
+        .map(|part| part.trim_end_matches('.').to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn record_key(name: &str, rtype: &str, content: &str) -> (String, String, String) {
+    (
+        crate::store::normalize_fqdn(name),
+        rtype.to_ascii_uppercase(),
+        canonical_content(rtype, content),
+    )
+}
+
+impl ZoneStore {
+    /// The primary's extras for its own (not secondary) zones, sorted, for
+    /// the snapshot.
+    pub fn export_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
+        let conn = self.read_conn()?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT z.name, r.name, r.rtype, r.content, r.priority,
+                        COALESCE(w.weight, 0),
+                        h.kind, h.port, h.path, h.host, h.interval_secs
+                 FROM records r
+                 JOIN zones z ON z.id = r.zone_id
+                 LEFT JOIN record_weights w ON w.record_id = r.id
+                 LEFT JOIN health_checks h ON h.record_id = r.id
+                 WHERE r.disabled = 0
+                   AND z.id NOT IN (SELECT zone_id FROM secondary_zones)
+                   AND (w.record_id IS NOT NULL OR h.record_id IS NOT NULL
+                        OR (r.rtype IN ('A', 'AAAA') AND r.priority != 0))",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let check = match row.get::<_, Option<String>>(6)? {
+                    Some(kind) => Some(ZoneExtraCheck {
+                        kind,
+                        port: row.get(7)?,
+                        path: row.get(8)?,
+                        host: row.get(9)?,
+                        interval_secs: row.get(10)?,
+                    }),
+                    None => None,
+                };
+                Ok(ZoneExtra {
+                    zone: crate::store::normalize_fqdn(&row.get::<_, String>(0)?),
+                    kind: "record".to_string(),
+                    name: crate::store::normalize_fqdn(&row.get::<_, String>(1)?),
+                    rtype: row.get(2)?,
+                    content: row.get(3)?,
+                    priority: row.get(4)?,
+                    weight: row.get(5)?,
+                    check,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT z.name, a.name FROM zone_aliases a JOIN zones z ON z.id = a.zone_id
+                 WHERE z.id NOT IN (SELECT zone_id FROM secondary_zones)",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(ZoneExtra {
+                    zone: crate::store::normalize_fqdn(&row.get::<_, String>(0)?),
+                    kind: "alias".to_string(),
+                    name: crate::store::normalize_fqdn(&row.get::<_, String>(1)?),
+                    rtype: String::new(),
+                    content: String::new(),
+                    priority: 0,
+                    weight: 0,
+                    check: None,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        out.sort_by(|a, b| {
+            (&a.zone, &a.kind, &a.name, &a.rtype, &a.content)
+                .cmp(&(&b.zone, &b.kind, &b.name, &b.rtype, &b.content))
+        });
+        Ok(out)
+    }
+
+    /// Replace the extras synced from the primary.
+    pub fn replace_synced_zone_extras(&self, extras: &[ZoneExtra]) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(ZONE_EXTRAS_TABLE, [])?;
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM ha_zone_extras", [])?;
+            {
+                let mut stmt = tx.prepare("INSERT INTO ha_zone_extras (extra) VALUES (?1)")?;
+                for extra in extras {
+                    let json = serde_json::to_string(extra)
+                        .map_err(|e| DaygleError::Config(format!("zone extra: {e}")))?;
+                    stmt.execute([json])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The extras synced from the primary, as stored.
+    pub fn synced_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
+        self.with_conn(|conn| {
+            conn.execute(ZONE_EXTRAS_TABLE, [])?;
+            let mut stmt = conn.prepare("SELECT extra FROM ha_zone_extras")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(extra) = serde_json::from_str::<ZoneExtra>(&row?) {
+                    out.push(extra);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The synced extras matched to this node's secondary zones: a record
+    /// extra applies to every record of that zone with the same owner name,
+    /// type and content; an alias to the zone of that name. A zone this
+    /// node hosts itself (not as a secondary) is never touched.
+    pub fn served_zone_extras(&self) -> Result<ServedZoneExtras> {
+        let extras = self.synced_zone_extras()?;
+        let mut served = ServedZoneExtras::default();
+        if extras.is_empty() {
+            return Ok(served);
+        }
+        let conn = self.read_conn()?;
+        let mut zones: std::collections::HashMap<String, String> = Default::default();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT z.id, z.name FROM zones z JOIN secondary_zones s ON s.zone_id = z.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, name) = row?;
+                zones.insert(crate::store::normalize_fqdn(&name), id);
+            }
+        }
+        let mut wanted: std::collections::HashMap<(String, (String, String, String)), &ZoneExtra> =
+            Default::default();
+        for extra in &extras {
+            let Some(zone_id) = zones.get(&extra.zone) else {
+                continue;
+            };
+            match extra.kind.as_str() {
+                "alias" => served.aliases.push(crate::model::ZoneAlias {
+                    name: extra.name.clone(),
+                    zone_id: zone_id.clone(),
+                    created_at: String::new(),
+                }),
+                "record" => {
+                    wanted.insert(
+                        (
+                            zone_id.clone(),
+                            record_key(&extra.name, &extra.rtype, &extra.content),
+                        ),
+                        extra,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(served);
+        }
+        let zone_ids: BTreeSet<&String> = wanted.keys().map(|(z, _)| z).collect();
+        let mut stmt = conn.prepare(
+            "SELECT id, zone_id, name, rtype, content, ttl, priority, disabled,
+                    last_modified_at, last_used_at
+             FROM records WHERE zone_id = ?1 AND disabled = 0",
+        )?;
+        for zone_id in zone_ids {
+            let rows = stmt.query_map([zone_id], |row| {
+                Ok(crate::model::Record {
+                    id: row.get(0)?,
+                    zone_id: row.get(1)?,
+                    name: row.get(2)?,
+                    rtype: row.get(3)?,
+                    content: row.get(4)?,
+                    ttl: row.get(5)?,
+                    priority: row.get(6)?,
+                    disabled: row.get::<_, i64>(7)? != 0,
+                    last_modified_at: row.get(8)?,
+                    last_used_at: row.get(9)?,
+                })
+            })?;
+            for row in rows {
+                let mut record = row?;
+                let key = (
+                    zone_id.clone(),
+                    record_key(&record.name, &record.rtype, &record.content),
+                );
+                let Some(extra) = wanted.get(&key) else {
+                    continue;
+                };
+                let address = matches!(record.rtype.as_str(), "A" | "AAAA");
+                if address && extra.priority != 0 {
+                    served.priorities.insert(record.id.clone(), extra.priority);
+                    record.priority = extra.priority;
+                }
+                if address && extra.weight != 0 {
+                    served.weights.insert(record.id.clone(), extra.weight);
+                }
+                if let (true, Some(check)) = (address, &extra.check) {
+                    served.checks.push((
+                        crate::model::HealthCheck {
+                            record_id: record.id.clone(),
+                            kind: check.kind.clone(),
+                            port: check.port,
+                            path: check.path.clone(),
+                            host: check.host.clone(),
+                            interval_secs: check.interval_secs,
+                        },
+                        record,
+                    ));
+                }
+            }
+        }
+        Ok(served)
+    }
+
+    /// Health checks this node runs: its own, then those synced from the
+    /// primary for its secondary zones.
+    pub fn served_health_checks(
+        &self,
+    ) -> Result<Vec<(crate::model::HealthCheck, crate::model::Record)>> {
+        let mut checks = self.list_health_checks()?;
+        checks.extend(self.served_zone_extras()?.checks);
+        Ok(checks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ConsoleUserInput;
     use daygle_dns_core::config::Role;
+
+    #[test]
+    fn zone_extras_match_copied_records_only() {
+        use crate::model::{HealthCheck, RecordInput, ZoneInput};
+        let dir = tempfile::tempdir().unwrap();
+        let primary = ZoneStore::open(&dir.path().join("p.db").to_string_lossy()).unwrap();
+        let zone = primary
+            .create_zone(&ZoneInput {
+                name: "Ex.Test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let add = |store: &ZoneStore,
+                   zone_id: &str,
+                   name: &str,
+                   rtype: &str,
+                   content: &str,
+                   priority: u16| {
+            store
+                .upsert_record(
+                    zone_id,
+                    &RecordInput {
+                        name: name.to_string(),
+                        rtype: rtype.to_string(),
+                        content: content.to_string(),
+                        ttl: 60,
+                        priority,
+                        disabled: false,
+                    },
+                )
+                .unwrap()
+        };
+        let a = add(&primary, &zone.id, "www", "A", "192.0.2.1", 5);
+        add(&primary, &zone.id, "plain", "A", "192.0.2.9", 0);
+        primary.set_record_weight(&a.id, 7).unwrap();
+        primary
+            .set_health_check(&HealthCheck {
+                record_id: a.id.clone(),
+                kind: "tcp".into(),
+                port: 80,
+                path: String::new(),
+                host: String::new(),
+                interval_secs: 10,
+            })
+            .unwrap();
+        primary
+            .set_zone_aliases(&zone.id, &["alias.test".to_string()])
+            .unwrap();
+        let extras = primary.export_zone_extras().unwrap();
+        // The plain record has nothing beside it: not sent.
+        assert_eq!(extras.len(), 2, "{extras:?}");
+        assert_eq!(extras[0].kind, "alias");
+        assert_eq!(extras[1].zone, "ex.test");
+        assert_eq!((extras[1].priority, extras[1].weight), (5, 7));
+
+        // The backup: a copied (secondary) zone with the same record, and
+        // a zone of its own with the same name inside another.
+        let backup = ZoneStore::open(&dir.path().join("b.db").to_string_lossy()).unwrap();
+        let copied = backup
+            .create_zone(&ZoneInput {
+                name: "ex.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        backup
+            .set_secondary(&copied.id, &["192.0.2.53".to_string()], 60)
+            .unwrap();
+        let copy = add(&backup, &copied.id, "WWW.ex.test", "A", "192.0.2.1", 0);
+        backup.replace_synced_zone_extras(&extras).unwrap();
+        let served = backup.served_zone_extras().unwrap();
+        assert_eq!(served.weights.get(&copy.id), Some(&7));
+        assert_eq!(served.priorities.get(&copy.id), Some(&5));
+        assert_eq!(served.checks.len(), 1);
+        assert_eq!(served.checks[0].0.record_id, copy.id);
+        assert_eq!(served.checks[0].1.priority, 5);
+        assert_eq!(served.aliases.len(), 1);
+        assert_eq!(served.aliases[0].zone_id, copied.id);
+        assert_eq!(backup.served_health_checks().unwrap().len(), 1);
+        // The backup's own lists are its own.
+        assert!(backup.list_record_weights().unwrap().is_empty());
+        assert!(backup.list_zone_aliases().unwrap().is_empty());
+
+        // A zone the node hosts itself is never touched.
+        let own = ZoneStore::open(&dir.path().join("o.db").to_string_lossy()).unwrap();
+        let hosted = own
+            .create_zone(&ZoneInput {
+                name: "ex.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        add(&own, &hosted.id, "www", "A", "192.0.2.1", 0);
+        own.replace_synced_zone_extras(&extras).unwrap();
+        assert!(own.served_zone_extras().unwrap().is_empty());
+    }
+
+    #[test]
+    fn content_compares_in_canonical_form() {
+        assert_eq!(
+            canonical_content("CNAME", "Target.Example.com"),
+            canonical_content("CNAME", "target.example.com.")
+        );
+        assert_eq!(
+            canonical_content("AAAA", "2001:db8::1"),
+            canonical_content("AAAA", "2001:0db8:0:0::1")
+        );
+    }
 
     fn user(store: &ZoneStore, name: &str, hash: &str) {
         store
