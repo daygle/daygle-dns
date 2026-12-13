@@ -101,10 +101,12 @@ fn log_safe(value: &str) -> String {
 
 /// Serialize a configuration for the browser with secrets removed: password
 /// hashes, the static API token, TSIG shared secrets, the SMTP password, the
-/// log export authorization, the Safe Browsing API key and the HA VRRP
-/// password are write-only and never echoed back, not even to admins (viewers
-/// can read this endpoint, and a TSIG secret authorizes zone transfers and
-/// dynamic updates while a VRRP password authorizes floating-address takeover).
+/// alert webhook URL, the log export authorization, the Safe Browsing API key
+/// and the HA VRRP password are write-only and never echoed back, not even to
+/// admins (viewers can read this endpoint, a TSIG secret authorizes zone
+/// transfers and dynamic updates, a VRRP password authorizes floating-address
+/// takeover, and a Slack-style webhook URL lets anyone holding it post into the
+/// operator's alert channel).
 fn redacted_config_json(
     config: &daygle_dns_core::config::DaygleConfig,
 ) -> std::result::Result<serde_json::Value, serde_json::Error> {
@@ -126,6 +128,14 @@ fn redacted_config_json(
         alerts.insert(
             "smtp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
+        );
+        let webhook = alerts
+            .get("webhook_url")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        alerts.insert(
+            "webhook_url".to_string(),
+            serde_json::json!(if webhook { REDACTED } else { "" }),
         );
     }
     if let Some(export) = value.get_mut("log_export").and_then(|a| a.as_object_mut()) {
@@ -184,7 +194,8 @@ fn redacted_config_json(
 }
 
 /// Alert settings as submitted, trimmed, with the redaction placeholder
-/// standing for the stored SMTP password.
+/// standing for the stored SMTP password or webhook URL (a console that saves
+/// the redacted configuration back unchanged must not erase either).
 fn normalize_alerts(
     input: &daygle_dns_core::config::AlertSettings,
     stored: &daygle_dns_core::config::AlertSettings,
@@ -194,8 +205,13 @@ fn normalize_alerts(
     } else {
         input.smtp_password.clone()
     };
+    let webhook_url = if input.webhook_url == REDACTED {
+        stored.webhook_url.clone()
+    } else {
+        input.webhook_url.trim().to_string()
+    };
     daygle_dns_core::config::AlertSettings {
-        webhook_url: input.webhook_url.trim().to_string(),
+        webhook_url,
         smtp_server: input.smtp_server.trim().to_string(),
         smtp_security: input.smtp_security.trim().to_ascii_lowercase(),
         smtp_username: input.smtp_username.trim().to_string(),

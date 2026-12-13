@@ -1217,10 +1217,12 @@ async fn security_headers(mut response: Response) -> Response {
 }
 
 /// `GET` endpoints that still need the admin role: they make the server
-/// reach out (fetch an arbitrary URL, probe GitHub, write a probe file), or
-/// expose host resource usage a read-only account has no business seeing,
-/// so readers - and the legacy open-GET token mode - must not get them.
-/// Matched on both the full and nested path forms.
+/// reach out (fetch an arbitrary URL, probe GitHub, write a probe file),
+/// expose host resource usage a read-only account has no business seeing, or
+/// hand back a credential or every account's profile (a DNS account's client
+/// ID *is* the device's identity, and the console user list names every
+/// administrator), so readers - and the legacy open-GET token mode - must not
+/// get them. Matched on both the full and nested path forms.
 fn is_privileged_read(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
     matches!(
@@ -1231,6 +1233,8 @@ fn is_privileged_read(path: &str) -> bool {
             | "/backup"
             | "/backup/restore"
             | "/audit"
+            | "/accounts"
+            | "/users"
     )
 }
 

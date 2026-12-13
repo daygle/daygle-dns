@@ -1700,10 +1700,31 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
             .unwrap();
         assert_eq!(resp.status(), 403, "viewer reached {path}");
     }
+    // ...and reads that hand back a credential or every account's profile. A
+    // DNS account's client ID is the device's identity, and the user list
+    // names every administrator and their address.
+    for path in ["/api/accounts", "/api/users"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "viewer reached {path}");
+    }
 
     // Admin keeps full access.
     let (admin_token, role) = login(server.api_addr, "admin", "secret").await;
     assert_eq!(role, "admin");
+    for path in ["/api/accounts", "/api/users"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "admin blocked from {path}");
+    }
     let resp = client
         .post(format!("{base}/api/zones"))
         .bearer_auth(&admin_token)
@@ -1713,7 +1734,8 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
         .unwrap();
     assert_eq!(resp.status(), 201);
 
-    // Secrets are redacted in GET /api/config for every authenticated user.
+    // Secrets are redacted in GET /api/config for every authenticated user,
+    // the alert webhook URL included.
     let cfg_json: serde_json::Value = client
         .get(format!("{base}/api/config"))
         .bearer_auth(&admin_token)
