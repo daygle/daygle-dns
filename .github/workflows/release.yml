@@ -40,9 +40,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/manual-release.sh check
 
+  # Only the checks on the files a release ships: the console bundle, the tests
+  # and the release scripts. The rest ran on main, and main-ci proves it.
   checks:
     needs: validate
     uses: ./.github/workflows/ci.yml
+    with:
+      release_checks: true
+
+  # The checks a release no longer repeats (fmt, clippy, msrv, openapi, fuzz)
+  # count only if main's CI passed for this commit, so stop when that run is
+  # red, missing or still running. GITHUB_SHA is the commit main built, and on a
+  # manual dispatch the commit the publish job tags, so it covers both paths.
+  main-ci:
+    name: Check main CI for this commit
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Require a green CI run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push")
+          if jq -e 'any(.workflow_runs[]; .head_branch == "main" and .conclusion == "success")' <<<"$runs" >/dev/null; then
+              echo "CI on main passed for $SHA."
+              exit 0
+          fi
+          jq -r '.workflow_runs[] | select(.head_branch == "main")
+                  | "\(.status)/\(.conclusion // "-") \(.html_url)"' <<<"$runs" >&2 || true
+          echo "::error::No green CI run on main for $SHA. Merge it to main, then wait for or re-run its CI."
+          exit 1
 
   # The one binary published: a glibc build for distro-managed x86_64 hosts
   # (Debian, Ubuntu, Fedora, Arch). Nothing downloads it automatically -
@@ -50,7 +82,7 @@ jobs:
   # it is a ready-made download and the check that the tagged source builds
   # and reports the tagged version. Other platforms build from source.
   build-glibc-x86_64:
-    needs: validate
+    needs: [validate, main-ci]
     name: Build linux-x86_64
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -104,7 +136,7 @@ jobs:
   # starter + MiniLM verifier files) from the console without a binary
   # update. Flat contents: manifest.json + whitelisted model files.
   build-models-bundle:
-    needs: validate
+    needs: [validate, main-ci]
     name: Build AI models bundle
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -156,7 +188,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [checks, build-glibc-x86_64, build-models-bundle]
+    needs: [main-ci, checks, build-glibc-x86_64, build-models-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
