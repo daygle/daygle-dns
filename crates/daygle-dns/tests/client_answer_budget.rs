@@ -5,8 +5,10 @@
 mod common;
 
 use common::*;
-use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::RecordType;
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::rr::{RData, Record, RecordType};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A TCP listener that accepts connections and never answers: a stalled
@@ -22,6 +24,54 @@ async fn spawn_stalled_http() -> std::net::SocketAddr {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
             held.push(stream);
+        }
+    });
+    addr
+}
+
+/// A UDP DNS responder that answers `host.slow.test.` A with 198.51.100.40
+/// after `delay`, and never answers any other name: an upstream that is
+/// fast enough for the first lookup and dead for the next one.
+async fn spawn_half_dead_upstream(delay: Duration) -> std::net::SocketAddr {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind the half-dead upstream"),
+    );
+    let addr = socket.local_addr().expect("a bound address");
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let Some(query) = request.queries.first().cloned() else {
+                continue;
+            };
+            if query.name().to_ascii() != "host.slow.test." {
+                continue;
+            }
+            let mut reply = Message::new(
+                request.metadata.id,
+                MessageType::Response,
+                request.metadata.op_code,
+            );
+            reply.metadata.recursion_desired = request.metadata.recursion_desired;
+            reply.metadata.recursion_available = false;
+            reply.metadata.authoritative = true;
+            reply.queries.push(query.clone());
+            reply.answers.push(Record::from_rdata(
+                query.name().clone(),
+                300,
+                RData::A(Ipv4Addr::new(198, 51, 100, 40).into()),
+            ));
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Ok(bytes) = reply.to_vec() {
+                    let _ = socket.send_to(&bytes, peer).await;
+                }
+            });
         }
     });
     addr
@@ -78,6 +128,85 @@ async fn a_stalled_post_lookup_check_still_answers_inside_the_client_timeout() {
     assert!(
         prometheus.contains("daygle_dns_checks_skipped_total{check=\"response_filter\"} 1"),
         "the skipped check is not counted:\n{prometheus}"
+    );
+
+    shutdown(server).await;
+}
+
+/// A response policy zone Local rule on an answer trigger runs after the
+/// lookup. Its ALIAS lookup must use what is left of the client's answer
+/// budget, not a fresh Client Timeout: a client must never wait out two
+/// budgets in one query. Here the first lookup takes 300 ms of a 600 ms
+/// budget, so the alias lookup has about 300 ms left, not another 600.
+#[tokio::test]
+async fn an_rpz_local_alias_after_the_lookup_stays_inside_the_client_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = spawn_half_dead_upstream(Duration::from_millis(300)).await;
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.recursive.enabled = true;
+    config.recursive.use_system_config = false;
+    config.recursive.upstreams = vec![upstream.to_string()];
+    config.recursive.dnssec_validate = false;
+    config.server.client_timeout_ms = 600;
+    let server = spawn(config).await;
+    let udp = server.udp_addr.unwrap();
+    let base = format!("http://{}/api", server.api_addr);
+
+    // The answer 198.51.100.40 is replaced with a CNAME to a name the
+    // upstream never answers, so the alias lookup has to wait.
+    let resp = reqwest::Client::new()
+        .put(format!("{base}/config"))
+        .json(&serde_json::json!({
+            "rpz": [{
+                "name": "rpz.local",
+                "rules": "32.40.100.51.198.rpz-ip CNAME garden.example.\n",
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+
+    let started = Instant::now();
+    let reply = udp_query(udp, "host.slow.test.", RecordType::A).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(reply.response_code, ResponseCode::NoError, "{reply:?}");
+    assert_eq!(first_answer(&reply).as_deref(), Some("garden.example."));
+    assert!(
+        elapsed < Duration::from_millis(780),
+        "the answer took {elapsed:?}: with a fresh Client Timeout the alias \
+         lookup waits 300 ms and then 600 ms more"
+    );
+
+    shutdown(server).await;
+}
+
+/// A Safe Search rewrite answers a search engine's name with a CNAME and
+/// the safe address's records, looked up during the query. With an upstream
+/// that never answers, that lookup must end at the client's answer budget.
+#[tokio::test]
+async fn a_safe_search_alias_stays_inside_the_client_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = spawn_half_dead_upstream(Duration::from_millis(0)).await;
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.recursive.enabled = true;
+    config.recursive.use_system_config = false;
+    config.recursive.upstreams = vec![upstream.to_string()];
+    config.recursive.dnssec_validate = false;
+    config.server.client_timeout_ms = 400;
+    config.policy.safe_search = true;
+    let server = spawn(config).await;
+    let udp = server.udp_addr.unwrap();
+
+    let started = Instant::now();
+    let reply = udp_query(udp, "www.google.com.", RecordType::A).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(reply.response_code, ResponseCode::ServFail, "{reply:?}");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "the answer took {elapsed:?}, past the 400 ms Client Timeout"
     );
 
     shutdown(server).await;
