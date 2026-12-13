@@ -557,7 +557,6 @@
     text-align: left;
   }
   .details-btn { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
-  .help { margin-bottom: 0; }
 
   /* Five tiles: one row, or rows of three and two, or (on phones) Total
      Queries across the top over two rows of two - never a lone tile. */

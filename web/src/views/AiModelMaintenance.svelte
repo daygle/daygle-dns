@@ -1,5 +1,4 @@
 <script>
-  import { onDestroy } from 'svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { detectorCheck, duration, retrainDeclined, sentence, titleCase } from '../aiLabels.js';
