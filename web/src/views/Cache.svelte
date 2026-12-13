@@ -5,8 +5,10 @@
   import { icons } from '../icons.svelte.js';
   import CacheSettings from './CacheSettings.svelte';
 
-  // The Overview tab shows how the cache is doing and flushes it (whole or
-  // one name); the Settings tab (administrators only) configures it.
+  // The Overview tab shows how the cache is doing and, for administrators,
+  // flushes it (whole or one name); the Settings tab (administrators only)
+  // configures it. A read-only account gets the figures and no controls: the
+  // server refuses its flushes anyway.
   let { canEdit = false } = $props();
   const TABS = [
     {
@@ -135,9 +137,11 @@
   <div class="card" style="margin-top: 14px">
     <div class="spread" style="margin-bottom: 10px">
       <h3 style="margin: 0">Cache Controls</h3>
-      <div class="row" style="gap: 8px">
-        <button class="danger" onclick={flush} disabled={busy || !cache.enabled}>Flush Cache</button>
-      </div>
+      {#if canEdit}
+        <div class="row" style="gap: 8px">
+          <button class="danger" onclick={flush} disabled={busy || !cache.enabled}>Flush Cache</button>
+        </div>
+      {/if}
     </div>
     {#if !cache.enabled}
       <p class="muted">Recursive resolution is disabled, so there is no active cache.</p>
@@ -163,7 +167,7 @@
     {/if}
   </div>
 
-  {#if cache.enabled}
+  {#if cache.enabled && canEdit}
     <div class="card" style="margin-top: 14px">
       <h3 style="margin: 0 0 10px">Flush a Name</h3>
       <form class="flush" onsubmit={(e) => { e.preventDefault(); flushOne(); }}>
