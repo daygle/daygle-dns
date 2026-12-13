@@ -24,6 +24,7 @@
   import { ha, refreshHa, backupBanner } from './ha.svelte.js';
   import { icons } from './icons.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
+  import { canSeeTab } from './navigation.js';
 
   let view = $state('status');
   let checkingSetup = $state(getStoredUser() === null);
@@ -169,8 +170,10 @@
 
   // High Availability: a backup shows a banner on every page, since its
   // synced settings are edited on the primary. Rechecked every minute.
+  // `/ha/status` is an admin-only read, so a viewer is not asked: the banner
+  // is for a backup's administrator, who is the one who can act on it.
   $effect(() => {
-    if (!authed) return;
+    if (!authed || isViewer) return;
     refreshHa();
     const interval = setInterval(refreshHa, 60_000);
     return () => clearInterval(interval);
@@ -266,11 +269,11 @@
       { id: 'settings', label: 'Settings', icon: icons.settings, adminOnly: true, section: 'server' },
       { id: 'certificates', label: 'Certificates', icon: icons.certificates, section: 'server' },
       { id: 'users', label: 'Users', icon: icons.users, adminOnly: true, section: 'server' },
-      { id: 'ha', label: 'High Availability', icon: icons.ha, section: 'server' },
+      { id: 'ha', label: 'High Availability', icon: icons.ha, adminOnly: true, section: 'server' },
       { id: 'update', label: 'Update', icon: icons.update, section: 'server' },
       { id: 'about', label: 'About', icon: icons.about, section: 'info' },
       { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
-    ].filter((t) => !isViewer || !t.adminOnly),
+    ].filter((t) => canSeeTab(t, user?.role)),
   );
   const navSections = $derived(
     SECTIONS.map((s) => ({ ...s, items: tabs.filter((t) => t.section === s.id) })).filter(
