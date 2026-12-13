@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sed -n '/^ready_release() {/,/^}/p' install.sh >"$tmp/select"
 echo ready_release >>"$tmp/select"
-export GITHUB_REF_NAME=v1.0.133 GITHUB_REPOSITORY=example/test
+export RELEASE_TAG=v1.0.133 GITHUB_REPOSITORY=example/test
 export FAKE="$tmp"
 mkdir "$tmp/stage"
 (

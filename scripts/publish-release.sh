@@ -2,7 +2,7 @@
 # Run only after CI and both artifact jobs have succeeded on the tagged commit.
 set -euo pipefail
 cd "$1"
-tag=${GITHUB_REF_NAME:?}
+tag=${RELEASE_TAG:?}
 repo=${GITHUB_REPOSITORY:?}
 [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] || exit 1
 files=(daygle-dns-linux-x86_64 daygle-dns-linux-x86_64.sha256
