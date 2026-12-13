@@ -7965,8 +7965,10 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
             "another zone is not an overlap"
         );
         // Same zone, written differently: still an overlap.
-        config.authoritative.gss_tsig_update_zones =
-            vec!["Example.COM.=admin@EXAMPLE.COM".into(), "example.com=bob@EXAMPLE.COM".into()];
+        config.authoritative.gss_tsig_update_zones = vec![
+            "Example.COM.=admin@EXAMPLE.COM".into(),
+            "example.com=bob@EXAMPLE.COM".into(),
+        ];
         let warnings = config.warnings();
         assert_eq!(warnings.len(), 1, "one warning per zone: {warnings:?}");
         assert!(warnings[0].contains("example.com"), "{warnings:?}");
