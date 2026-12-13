@@ -588,6 +588,7 @@ if [ "$KIND" = "install" ]; then
   # write console accounts - explicitly not wanted here ("update the app,
   # keep the operator's settings").
   export DAYGLE_DNS_GUI_UPDATE=1
+  export DAYGLE_DNS_EXPECTED_TAG="v${VERSION}"
   unset DAYGLE_DNS_ADMIN_USER DAYGLE_DNS_ADMIN_PASSWORD DAYGLE_DNS_LAN_GUI DAYGLE_DNS_NO_DEPS || true
 
   # The checkout and release build take gigabytes: keep them off /tmp,

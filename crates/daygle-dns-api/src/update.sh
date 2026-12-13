@@ -58,8 +58,6 @@ LOG="$DIR/update.log"
 REPO_OWNER="${DAYGLE_DNS_UPDATE_REPO_OWNER:-daygle}"
 REPO_NAME="${DAYGLE_DNS_UPDATE_REPO_NAME:-daygle-dns}"
 REPO_URL="${DAYGLE_DNS_UPDATE_REPO:-https://github.com/${REPO_OWNER}/${REPO_NAME}.git}"
-LATEST_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest"
-LATEST_API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest"
 BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download"
 
 # Escape a message for embedding in a JSON string (backslashes, quotes, and
@@ -159,25 +157,19 @@ if [ -z "$DOWNLOADER" ] && ! command -v git >/dev/null 2>&1; then
 fi
 
 STAGE_SRC=""
-TARGET_VERSION=""
+# The server already verified the release and its assets. Never reselect
+# from GitHub's latest redirect, which may point at a partial upload.
+REL_TAG="${DAYGLE_DNS_READY_TAG:-}"
+if ! printf '%s\n' "$REL_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  fail "missing verified release tag"
+  exit 1
+fi
+TARGET_VERSION="${REL_TAG#v}"
 
 # ---- models-only branch --------------------------------------------------
 if [ "$MODE" = "models" ]; then
   if [ -z "$DOWNLOADER" ]; then
     fail "no downloader (curl or wget) is installed; it is needed to fetch the AI models bundle."
-    exit 1
-  fi
-  # Resolve the latest release tag with the same API-first logic as the
-  # installer path.
-  REL_TAG=""
-  if fetch "$LATEST_API_URL" "$SRC/release.json" 2>>"$LOG"; then
-    REL_TAG="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$SRC/release.json" 2>/dev/null | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"//; s/"$//')"
-  fi
-  if [ -z "$REL_TAG" ] && fetch "$LATEST_URL" "$SRC/release.html" 2>>"$LOG"; then
-    REL_TAG="$(sed -n 's/.*releases\/tag\/\([^"/?]*\).*/\1/p' "$SRC/release.html" | head -n 1)"
-  fi
-  if [ -z "$REL_TAG" ]; then
-    fail "could not resolve the latest release (GitHub unreachable or rate-limited) - see update.log."
     exit 1
   fi
   state downloading "Downloading the AI models bundle (${REL_TAG})..."
@@ -201,7 +193,7 @@ if [ "$MODE" = "models" ]; then
     exit 1
   fi
   STAGE_SRC="$BUNDLE_TMP"
-  TARGET_VERSION="$(printf '%s' "$REL_TAG" | sed 's/^v//')"
+
 
 # ---- default: stage the canonical installer -------------------------------
 else
@@ -232,31 +224,8 @@ else
     exit 1
   fi
 
-  # Resolve the latest release tag: the GitHub API is authoritative (and
-  # cheap); the /releases/latest HTML redirect is the fallback if the API is
-  # unreachable or rate-limited. The installer stamps the built binary with
-  # this version and refuses to build without one, so resolve it here too -
-  # naming the tag lets errors say exactly which release this run targets.
-  state downloading "Resolving the latest release..."
-  REL_TAG=""
-  if fetch "$LATEST_API_URL" "$SRC/release.json" 2>>"$LOG"; then
-    REL_TAG="$(grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "$SRC/release.json" 2>/dev/null | head -n 1 | sed 's/.*"tag_name"[[:space:]]*:[[:space:]]*"//; s/"$//')"
-  fi
-  if [ -z "$REL_TAG" ] && fetch "$LATEST_URL" "$SRC/release.html" 2>>"$LOG"; then
-    REL_TAG="$(sed -n 's/.*releases\/tag\/\([^"/?#]*\).*/\1/p' "$SRC/release.html" | head -n 1)"
-  fi
-  if [ -z "$REL_TAG" ]; then
-    fail "could not resolve the latest release (GitHub unreachable or rate-limited); the installer would refuse to build a stale version - see update.log."
-    exit 1
-  fi
-  TARGET_VERSION="$(printf '%s' "$REL_TAG" | sed 's/^v//')"
   STAGE_SRC="$INSTALLER"
 fi
-
-# The manifest's version is free text but must be dotted numerics for the
-# apply step to accept it.
-TARGET_VERSION="$(printf '%s' "$TARGET_VERSION" | sed 's/^v//' | grep -o '[0-9][0-9.]*' | head -n 1 || true)"
-[ -n "$TARGET_VERSION" ] || TARGET_VERSION="0.0.0"
 
 # ---- stage and hand off to the root apply service ------------------------
 
