@@ -136,18 +136,23 @@ async fn a_stalled_post_lookup_check_still_answers_inside_the_client_timeout() {
 /// A response policy zone Local rule on an answer trigger runs after the
 /// lookup. Its ALIAS lookup must use what is left of the client's answer
 /// budget, not a fresh Client Timeout: a client must never wait out two
-/// budgets in one query. Here the first lookup takes 300 ms of a 600 ms
-/// budget, so the alias lookup has about 300 ms left, not another 600.
+/// budgets in one query. Here the first lookup takes 800 ms of a 1000 ms
+/// budget, so the alias lookup has about 200 ms left, not another 1000.
+///
+/// The first answer is late in the budget on purpose: the gap between the two
+/// outcomes is the time the first lookup used (about 800 ms here). The fix
+/// ends near the 1000 ms budget, the old code near 1800 ms, and the check at
+/// 1400 ms sits 400 ms from each, so a slow machine does not flip the result.
 #[tokio::test]
 async fn an_rpz_local_alias_after_the_lookup_stays_inside_the_client_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let upstream = spawn_half_dead_upstream(Duration::from_millis(300)).await;
+    let upstream = spawn_half_dead_upstream(Duration::from_millis(800)).await;
     let mut config = base_config(&dir.path().join("daygle-dns.db"));
     config.recursive.enabled = true;
     config.recursive.use_system_config = false;
     config.recursive.upstreams = vec![upstream.to_string()];
     config.recursive.dnssec_validate = false;
-    config.server.client_timeout_ms = 600;
+    config.server.client_timeout_ms = 1_000;
     let server = spawn(config).await;
     let udp = server.udp_addr.unwrap();
     let base = format!("http://{}/api", server.api_addr);
@@ -174,9 +179,9 @@ async fn an_rpz_local_alias_after_the_lookup_stays_inside_the_client_timeout() {
     assert_eq!(reply.response_code, ResponseCode::NoError, "{reply:?}");
     assert_eq!(first_answer(&reply).as_deref(), Some("garden.example."));
     assert!(
-        elapsed < Duration::from_millis(780),
+        elapsed < Duration::from_millis(1_400),
         "the answer took {elapsed:?}: with a fresh Client Timeout the alias \
-         lookup waits 300 ms and then 600 ms more"
+         lookup waits 800 ms and then 1000 ms more, about 1800 ms in all"
     );
 
     shutdown(server).await;
