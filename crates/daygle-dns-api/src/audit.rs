@@ -102,8 +102,13 @@ fn skipped(method: &Method, path: &str) -> bool {
 }
 
 /// Who a request is from, and how they signed in: `session`, `api_token`,
-/// `static_token`, or `open` (authentication turned off).
+/// `static_token`, `ha_peer` (the HA peer, marked by `peer_gate`), or `open`
+/// (authentication turned off).
 fn identify(state: &AppState, req: &Request) -> (String, &'static str) {
+    // The HA peer authenticates at the sync gate, without a console session.
+    if req.extensions().get::<crate::HaPeer>().is_some() {
+        return ("ha-peer".to_string(), "ha_peer");
+    }
     let bearer = crate::bearer_token(req.headers()).unwrap_or("");
     // The session `require_auth` authenticated (it runs first).
     if let Some(session) = req.extensions().get::<crate::Session>() {

@@ -250,6 +250,31 @@ async fn sync_endpoints_need_the_peer_token() {
     shutdown(pair.backup).await;
 }
 
+/// A request from the HA peer is recorded as the peer, not as an open request
+/// with no user: the backup's audit log names it after `notify`.
+#[tokio::test]
+async fn a_peer_request_is_recorded_in_the_audit_log() {
+    let pair = pair().await;
+    let client = client();
+    let (status, body) = send(client.post(format!("{}/ha/sync/notify", pair.backup_http))).await;
+    assert_eq!(status, 202, "{body}");
+
+    let (status, entries) = send(client.get(format!("{}/audit", pair.backup_http))).await;
+    assert_eq!(status, 200, "{entries}");
+    let entry = entries
+        .as_array()
+        .expect("the audit log is a list")
+        .iter()
+        .find(|entry| entry["path"] == json!("/api/ha/sync/notify"))
+        .expect("the peer's notify is recorded");
+    assert_eq!(entry["username"], json!("ha-peer"), "{entry}");
+    assert_eq!(entry["via"], json!("ha_peer"), "{entry}");
+    assert_eq!(entry["status"], json!(202), "{entry}");
+
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
 #[tokio::test]
 async fn only_shared_certificates_reach_the_backup_and_promote_keeps_them() {
     let pair = pair().await;

@@ -95,6 +95,7 @@
     password: 'Password',
     api_token: 'API Token',
     static_token: 'Config Token',
+    ha_peer: 'HA Peer',
     open: 'No Sign-In',
   };
 
