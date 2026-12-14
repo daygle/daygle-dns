@@ -540,11 +540,16 @@ impl AiStore {
         }
         // A database from before the channel column gets it further down,
         // with its pages never read; the reset is only for one that has it.
+        // Only labels that now need confirmation are read again: one the
+        // language model or the page gave needs none, and a page that
+        // already contradicted its label keeps holding it (the dispute is
+        // only current while `page_fetched_at` is).
         if !page_agrees_existed && has_column("channel")? {
             conn.execute(
                 &format!(
                     "UPDATE ai_verdicts SET page_fetched_at = 0
-                     WHERE channel = 'content' AND lower(category) IN ({})",
+                     WHERE channel = 'content' AND lower(category) IN ({})
+                       AND backend NOT IN ('llm', 'page') AND page_category = ''",
                     crate::page::confirm_before_block_sql()
                 ),
                 [],

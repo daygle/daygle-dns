@@ -4835,7 +4835,15 @@ fn the_upgrade_rereads_pages_behind_catch_all_labels() {
     let path = dir.path().join("ai.db");
     {
         let store = AiStore::open(&path).unwrap();
-        for (domain, label) in [("singles.example", "dating"), ("shop.example", "shopping")] {
+        for (domain, label, backend, contradicts) in [
+            ("singles.example", "dating", "fasttext", None),
+            ("shop.example", "shopping", "fasttext", None),
+            // Labels that need no confirmation, or a page already disputes,
+            // keep their read.
+            ("lotto.example", "gambling", "llm", Some("news")),
+            ("bets.example", "gambling", "llm", None),
+            ("news-site.example", "dating", "fasttext", Some("news")),
+        ] {
             store.observe(domain).unwrap();
             store
                 .save_verdict(
@@ -4845,13 +4853,13 @@ fn the_upgrade_rereads_pages_behind_catch_all_labels() {
                     "info",
                     "classified",
                     0.95,
-                    "fasttext",
+                    backend,
                     "ev",
                     3600,
                 )
                 .unwrap();
             store
-                .record_category_check(domain, "page read", None, false)
+                .record_category_check(domain, "page read", contradicts, false)
                 .unwrap();
         }
     }
@@ -4869,6 +4877,21 @@ fn the_upgrade_rereads_pages_behind_catch_all_labels() {
         .map(|(domain, _)| domain)
         .collect();
     assert_eq!(due, vec!["singles.example".to_string()]);
+    let (disputed, _) = store
+        .list_verdicts_filtered(
+            &daygle_dns_ml::store::VerdictFilter {
+                label: Some("page_disputed"),
+                ..Default::default()
+            },
+            daygle_dns_ml::store::VerdictPage {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut disputed: Vec<&str> = disputed.iter().map(|r| r.domain.as_str()).collect();
+    disputed.sort_unstable();
+    assert_eq!(disputed, ["lotto.example", "news-site.example"]);
 }
 
 /// A category a filtering group blocks needs more than the reference
