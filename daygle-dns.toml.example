@@ -18,9 +18,18 @@ listen = "0.0.0.0"
 # back, and ones whose server cookie checks out (so cannot be spoofing their
 # address) get ten times the per-client rate limit.
 # dns_cookies = true
-# dns_cookies, tcp_timeout_ms, tcp_max_connections, client_timeout_ms and
-# proxy_protocol are also on the console's Settings page: once saved there,
-# the database copy wins over this file.
+# Minimal ANY answers (RFC 8482): a UDP query of type ANY gets one record
+# set of the name instead of all of them, so ANY cannot be used to amplify a
+# reflection attack. TCP, DoT, DoH and DoQ still get the whole answer.
+# minimal_any = true
+# UDP sockets per listen address (Linux; always 1 elsewhere). Several
+# sockets share the port (SO_REUSEPORT) and the kernel spreads clients across
+# them, so queries are received on several CPU cores at once. 0 (default) is
+# one per core, up to 16; 1 is a single socket; at most 64.
+# udp_sockets = 0
+# dns_cookies, minimal_any, udp_sockets, tcp_timeout_ms, tcp_max_connections,
+# client_timeout_ms and proxy_protocol are also on the console's Settings
+# page: once saved there, the database copy wins over this file.
 #
 # PROXY protocol (HAProxy v1/v2) for load balancers in front of the TCP, DoT
 # and DoH listeners: connections from these networks must start with a PROXY
@@ -116,6 +125,26 @@ dnssec_validate = true
 # (RFC 4035), instead of handing it to the client unvalidated. Off by
 # default: a name the validator wrongly fails stops resolving.
 # dnssec_reject_bogus = false
+# Negative trust anchors (RFC 7646): DNSSEC failures of these domains, and
+# of every name below them, are ignored, so a zone whose operator broke its
+# signatures keeps resolving while everything else is still validated. Their
+# answers are never marked authenticated (AD). Give each an end time (RFC
+# 3339): an anchor stops applying by itself once it passes.
+# negative_trust_anchors = [
+#   { domain = "broken.example", expires = "2026-12-31T00:00:00Z", reason = "expired RRSIGs" },
+# ]
+# Automated updates of the root trust anchors (RFC 5011): the root DNSKEY
+# RRset is checked about once a day; a new root key-signing key is trusted
+# once it has been published for 30 days, and a key the root revokes stops
+# being trusted. The state is kept in root-trust-anchors.json next to the
+# database. Off, the root keys built into this release are used. Requires
+# dnssec_validate. Settable in Settings -> Recursive.
+# trust_anchor_updates = true
+# DNS error reporting (RFC 9567): when a lookup fails and the domain's
+# servers named a monitoring agent, tell it with a TXT query (once an hour
+# per name, type and error). Off by default: the domain's operator then
+# learns which names this server's clients looked up. Recursive mode only.
+# error_reporting = false
 # Aggressive use of the validated cache (RFC 8198): a validated NSEC
 # record proves a whole range of names absent, so NXDOMAIN and NODATA
 # answers for names inside it are synthesized locally, with the SOA and
@@ -256,6 +285,28 @@ allow_dynamic_updates = false
 # Entries may name a [[networks]] network as well as an address.
 update_networks = []
 
+# GSS-TSIG (RFC 3645): updates signed with Kerberos, as Windows and Samba
+# domain members and `nsupdate -g` send. Point gss_tsig_keytab at a keytab
+# holding this server's DNS/<host>@REALM key (the host the zone's SOA names
+# as primary), and list who may update which zone as "zone=principal" ("*"
+# matches any run of characters). A principal listed that way may change any
+# record in the zone; with "self:" before it, only the records at its own
+# name (NAME$@REALM, a Windows machine account, owns name.<zone>;
+# host/<fqdn>@REALM owns <fqdn>; in a reverse zone, only PTR records pointing
+# at that name), e.g. ["example.com=self:*$@EXAMPLE.COM",
+# "2.0.192.in-addr.arpa=self:*$@EXAMPLE.COM", "example.com=admin@EXAMPLE.COM"]. Such
+# a zone then takes only signed updates. A zone takes TSIG or GSS-TSIG, not
+# both: if the same zone is also in tsig_update_zones (above), its TSIG key
+# wins, GSS-signed updates there are refused, and the server warns at startup
+# that the GSS-TSIG entries for that zone have no effect. Needs the system
+# GSS-API library (MIT Kerberos or Heimdal, e.g. the libgssapi-krb5-2
+# package); Linux and the BSDs only.
+gss_tsig_keytab = ""
+# Accept with this principal's key only, e.g. "DNS/ns1.example.com@EXAMPLE.COM".
+# Empty accepts any key in the keytab.
+gss_tsig_principal = ""
+gss_tsig_update_zones = []
+
 # Secondary zones: replicated from a master via AXFR/IXFR. The zone's
 # records and SOA are re-pulled from the first reachable master on
 # refresh_secs. Master entries accept IP, IP:port, or [IPv6]:port for plain
@@ -270,6 +321,12 @@ update_networks = []
 # masters = ["192.0.2.1", "192.0.2.2:5353"]
 # refresh_secs = 600
 # enabled = true
+
+# DNS error reporting (RFC 9567): name a monitoring domain in this server's
+# authoritative answers. Resolvers that support it report failures they see
+# in your zones as TXT queries for _er.<type>.<name>.<code>._er.<agent>,
+# which that domain's servers can log. Empty names none.
+# error_reporting_agent = "reports.example.com"
 
 # Catalog zones (RFC 9432). Publish one listing every primary zone here, so
 # secondaries that follow it add and remove zones on their own (they fetch it
@@ -575,6 +632,26 @@ query_db_retention_days = 0
 # identity = "daygle-dns"           # empty: this host's name
 # version = ""                      # empty: this build's version
 
+# ── OpenTelemetry: query traces and metrics to an OTLP collector ─────────
+#
+# Sends OTLP over HTTP with JSON encoding (the OpenTelemetry Collector's
+# otlphttp receiver, port 4318; Grafana Alloy, Jaeger, Honeycomb...):
+# traces to <endpoint>/v1/traces, metrics to <endpoint>/v1/metrics. A traced
+# query is a span with its name, type, client, protocol, outcome and
+# response code, and each query recursion sends upstream for it is a span
+# below it. Metrics are those of /api/metrics/prometheus. Applied within 5
+# seconds. Settable in Settings -> Logging.
+#
+# [telemetry]
+# enabled = true
+# endpoint = "http://127.0.0.1:4318"
+# headers = "Authorization: Bearer abc123"   # one "Name: value" per line
+# service_name = ""                # empty: daygle-dns
+# traces = true
+# trace_sample_ratio = 0.01        # 0 to 1: the share of queries traced
+# metrics = true
+# metrics_interval_secs = 60       # 10 to 3600
+
 # ── AI scanner: CPU-only background classification of observed domains ─────
 #
 # The scanner harvests domains from the query log, classifies them with a
@@ -839,3 +916,44 @@ auto_install_hour = 3
 # name = "LAN"
 # cidrs = ["192.168.20.0/24", "fd00:20::/64"]
 # description = "Home devices"
+
+# ---------------------------------------------------------------------------
+# High availability (Settings -> High Availability; see docs/HA.md)
+#
+# Two servers share one floating address (keepalived/VRRP) and the backup
+# copies the primary's settings. Normally set up from the console, which
+# stores it in the database (it then wins over this file). The [ha] section
+# itself is never synced: each node keeps its own.
+# ---------------------------------------------------------------------------
+[ha]
+enabled = false
+# "primary" (VRRP priority 150) or "backup" (100).
+role = "primary"
+# Shown in the console, the audit log and block reasons. Empty: host name.
+node_name = ""
+# The interface the floating address lives on. Empty: detected.
+interface = ""
+# The floating address clients use, with its prefix length.
+# virtual_address = "192.168.20.5/24"
+# Must match on both nodes and be unique on the LAN (1-255).
+virtual_router_id = 53
+# The other node's own address: VRRP adverts go to it, and only it may call
+# the /api/ha/sync/* endpoints.
+# peer_address = "192.168.20.7"
+# Optional VRRP authentication; keepalived uses the first 8 characters.
+vrrp_password = ""
+# How long a recovered primary waits before taking the address back.
+preempt_delay_secs = 60
+# The other node's console URL (https:// only). Required on a backup: the
+# primary it pulls from. Optional on a primary: the backup it notifies
+# after each change (otherwise the backup notices within sync_interval_secs).
+# peer_url = "https://192.168.20.6:8443"
+# How often a backup asks the primary for its revision (10-86400).
+sync_interval_secs = 60
+# Also copy console users, two-factor and API tokens to the backup.
+sync_users = true
+# Let the root helper install keepalived (apt-get/dnf) when it is missing.
+install_keepalived = true
+# Primary: DHCP failover. The backup copies [dhcp] and the leases, and only
+# the node holding the floating address serves DHCP.
+dhcp_failover = false

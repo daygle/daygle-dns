@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use daygle_dns_core::config::{IpVersions, RecursiveSettings, RECURSOR_MAX_TIMEOUT_SECS};
 use daygle_dns_core::error::{DaygleError, Result};
+use daygle_dns_core::telemetry::{self, TraceContext};
 use daygle_dns_core::Metrics;
 use futures_util::stream::{BoxStream, StreamExt};
 use hickory_proto::dnssec::Proof;
@@ -196,6 +197,70 @@ tokio::task_local! {
     /// answer itself) then ran past the pool's budget for the walk and
     /// failed even though the zone's other server was answering.
     static SILENT_SERVERS: std::cell::RefCell<std::collections::HashSet<IpAddr>>;
+    /// The trace of the client query this lookup is for, when it is
+    /// sampled for OpenTelemetry: each query sent upstream becomes a span
+    /// in it.
+    static TRACE: Option<TraceContext>;
+}
+
+/// Run a lookup as part of the trace `context` (see [`TRACE`]).
+pub async fn with_trace<F: Future>(context: Option<TraceContext>, lookup: F) -> F::Output {
+    TRACE.scope(context, lookup).await
+}
+
+/// The trace the task is part of, if any.
+pub fn current_trace() -> Option<TraceContext> {
+    TRACE.try_with(|t| *t).ok().flatten()
+}
+
+/// The OpenTelemetry span of one query sent upstream: recorded when the
+/// first reply (or error) arrives, or as unanswered when the reply stream
+/// is dropped first (a server that never answered).
+struct UpstreamSpan {
+    parent: TraceContext,
+    start: std::time::SystemTime,
+    server: IpAddr,
+    query: Option<Query>,
+    done: bool,
+}
+
+impl UpstreamSpan {
+    fn finish(&mut self, outcome: std::result::Result<ResponseCode, String>) {
+        self.done = true;
+        let mut attributes: Vec<(&'static str, telemetry::Value)> = vec![
+            ("server.address", self.server.to_string().into()),
+            ("server.port", 53i64.into()),
+        ];
+        if let Some(query) = &self.query {
+            attributes.push(("dns.question.name", query.name().to_ascii().into()));
+            attributes.push(("dns.question.type", query.query_type().to_string().into()));
+        }
+        let error = match outcome {
+            Ok(code) => {
+                attributes.push(("dns.response_code", crate::rcode_label(code).into()));
+                None
+            }
+            Err(e) => Some(e),
+        };
+        telemetry::record(telemetry::Span {
+            context: self.parent.child(),
+            parent: Some(self.parent.span_id),
+            name: "DNS upstream".to_string(),
+            kind: telemetry::SpanKind::Client,
+            start: self.start,
+            end: std::time::SystemTime::now(),
+            attributes,
+            error,
+        });
+    }
+}
+
+impl Drop for UpstreamSpan {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish(Err("no reply".to_string()));
+        }
+    }
 }
 
 /// The most queries [`trace_queries`] records for one lookup.
@@ -542,7 +607,15 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
             }
         }
         let traced = QUERY_TRACE.try_with(|_| ()).is_ok();
-        if !traced && !self.glue_answers && !self.skip_lame_servers && self.broken_ns.is_none() {
+        let trace = current_trace();
+        let reporting = crate::error_reporting::enabled();
+        if !traced
+            && trace.is_none()
+            && !reporting
+            && !self.glue_answers
+            && !self.skip_lame_servers
+            && self.broken_ns.is_none()
+        {
             return self.conn.send(request).boxed();
         }
         let query = request.queries.first().cloned();
@@ -552,16 +625,37 @@ impl<C: DnsHandle> DnsHandle for TrackedConn<C> {
         let timeout = self.timeout;
         let sent = Instant::now();
         let traced_query = query.clone();
+        if let (true, Some(query)) = (reporting, query.as_ref()) {
+            crate::error_reporting::note_asked(query);
+        }
         let slot = begin_trace(server, traced_query.as_ref(), timeout);
+        let mut span = trace.map(|parent| UpstreamSpan {
+            parent,
+            start: std::time::SystemTime::now(),
+            server,
+            query: traced_query.clone(),
+            done: false,
+        });
         let replies = self
             .conn
             .send(request)
             .map(move |response| {
                 finish_trace(slot, &response, sent.elapsed());
+                if let Some(mut span) = span.take() {
+                    span.finish(match &response {
+                        Ok(reply) => Ok(reply.metadata.response_code),
+                        Err(e) => Err(e.to_string()),
+                    });
+                }
                 if let (Some(broken), Some(query), Err(error)) =
                     (&broken_ns, traced_query.as_ref(), &response)
                 {
                     broken.note(server, query, error);
+                }
+                if let (true, Some(query), Ok(reply)) =
+                    (reporting, traced_query.as_ref(), &response)
+                {
+                    crate::error_reporting::note_response(query, reply);
                 }
                 response
             })
@@ -877,9 +971,11 @@ pub fn build(
     }
 
     let dnssec = if settings.dnssec_validate {
-        // The default config carries no trust anchor, which selects the
-        // built-in root key.
-        DnssecPolicy::ValidateWithStaticKey(DnssecConfig::default())
+        // No trust anchor selects Hickory's built-in root keys; RFC 5011
+        // updates (see [`crate::trust_anchors`]) replace them.
+        let mut config = DnssecConfig::default();
+        config.trust_anchor = crate::trust_anchors::root_trust_anchors();
+        DnssecPolicy::ValidateWithStaticKey(config)
     } else {
         DnssecPolicy::SecurityUnaware
     };
@@ -968,14 +1064,46 @@ enum Resolved {
 /// `NoError`), matching the forwarding path; transport failures carry no
 /// code so serve-stale can cover them.
 pub async fn lookup(slot: &RecursorSlot, name: Name, record_type: RecordType) -> Result<Lookup> {
+    lookup_anchored(slot, name, record_type, false).await
+}
+
+/// [`lookup`] for a name that may be under a negative trust anchor (RFC
+/// 7646): with `anchored`, a negative answer whose DNSSEC denial did not
+/// validate is served as the plain NXDOMAIN or NODATA it is, instead of
+/// failing.
+pub async fn lookup_anchored(
+    slot: &RecursorSlot,
+    name: Name,
+    record_type: RecordType,
+    anchored: bool,
+) -> Result<Lookup> {
     // A silent name server is asked once per lookup, not once per question
     // it is asked (see [`SILENT_SERVERS`]).
+    // The queries it sends are remembered for an error report (RFC 9567)
+    // on the name where a CNAME chain failed.
+    let reported = crate::error_reporting::enabled().then(|| name.clone());
     SILENT_SERVERS
         .scope(
             Default::default(),
-            lookup_asking_once(slot, name, record_type),
+            crate::error_reporting::scope_lookup(async move {
+                let result = lookup_asking_once(slot, name, record_type, anchored).await;
+                if let (Err(_), Some(name)) = (&result, &reported) {
+                    crate::error_reporting::note_failure(name, record_type);
+                }
+                result
+            }),
         )
         .await
+}
+
+/// The plain negative answer behind an unproven denial, for a name under a
+/// negative trust anchor: its proofs are not checked, so it stands. `None`
+/// when there is none to serve (the denial was about the end of a CNAME
+/// chain into another zone), which leaves the failure as it was.
+fn anchored_denial(denial: Option<Denial>) -> Option<DaygleError> {
+    let Denial { error, soa } = denial?;
+    crate::note_negative_soa(soa);
+    Some(error)
 }
 
 /// The body of [`lookup`], inside the scope of its per-lookup memories.
@@ -983,6 +1111,7 @@ async fn lookup_asking_once(
     slot: &RecursorSlot,
     name: Name,
     record_type: RecordType,
+    anchored: bool,
 ) -> Result<Lookup> {
     let mut name = name;
     name.set_fqdn(true);
@@ -1016,6 +1145,10 @@ async fn lookup_asking_once(
             crate::note_negative_soa(soa);
             Err(e)
         }
+        Resolved::Unproven(e, denial) if anchored => match anchored_denial(denial) {
+            Some(error) => Err(error),
+            None => Err(e),
+        },
         Resolved::Unproven(e, denial) => {
             settle_unproven(&resolve, name, record_type, e, denial).await
         }
@@ -1506,8 +1639,25 @@ mod validator_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use hickory_proto::rr::rdata::{A, CNAME};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn an_anchored_unproven_denial_is_served_as_the_plain_negative_answer() {
+        let denial = Denial {
+            error: negative(ResponseCode::NXDomain, "negative response"),
+            soa: None,
+        };
+        let error = anchored_denial(Some(denial)).expect("the denial stands");
+        assert!(matches!(
+            error,
+            DaygleError::Resolution { response_code: Some(code), .. }
+                if code == u16::from(ResponseCode::NXDomain)
+        ));
+        // Nothing to serve (a CNAME led into another zone): the failure stays.
+        assert!(anchored_denial(None).is_none());
+    }
 
     fn name(n: &str) -> Name {
         Name::from_ascii(n).unwrap()

@@ -60,6 +60,8 @@ SERVICE_FILE="/etc/systemd/system/daygle-dns.service"
 PRIV_LIB_DIR="${PRIV_LIB_DIR:-$PREFIX/lib/daygle-dns}"
 APPLY_HELPER="$PRIV_LIB_DIR/update-apply.sh"
 OLLAMA_HELPER="$PRIV_LIB_DIR/ollama-setup.sh"
+HA_HELPER="$PRIV_LIB_DIR/ha-apply.sh"
+HA_NOTIFY="$PRIV_LIB_DIR/ha-notify.sh"
 # DAYGLE_DNS_AI=0 keeps the AI scanner off (the bundled starter model is
 # still copied to the config dir; the [ai] section is simply not enabled).
 # DAYGLE_DNS_OLLAMA=1 also installs (or updates) a local Ollama server for
@@ -174,20 +176,20 @@ install_system_toolchain() {
     # C compiler, git, and curl via the platform package manager.
     if have_cmd apt-get; then
         run_as_root apt-get update || return 1
-        run_as_root apt-get install -y --no-install-recommends build-essential git curl sudo || return 1
+        run_as_root apt-get install -y --no-install-recommends build-essential git curl sudo jq || return 1
     elif have_cmd dnf; then
         run_as_root dnf -y group install "Development Tools" || return 1
-        run_as_root dnf -y install git curl sudo || return 1
+        run_as_root dnf -y install git curl sudo jq || return 1
     elif have_cmd yum; then
         run_as_root yum -y groupinstall "Development Tools" || return 1
-        run_as_root yum -y install git curl sudo || return 1
+        run_as_root yum -y install git curl sudo jq || return 1
     elif have_cmd apk; then
-        run_as_root apk add --no-cache build-base git curl sudo || return 1
+        run_as_root apk add --no-cache build-base git curl sudo jq || return 1
     elif have_cmd pacman; then
-        run_as_root pacman -S --needed --noconfirm base-devel git curl sudo || return 1
+        run_as_root pacman -S --needed --noconfirm base-devel git curl sudo jq || return 1
     elif have_cmd zypper; then
         run_as_root zypper -n install -t pattern devel_basis || return 1
-        run_as_root zypper -n install git curl sudo || return 1
+        run_as_root zypper -n install git curl sudo jq || return 1
     elif [ "$(uname -s)" = "Darwin" ]; then
         # Xcode Command Line Tools provide a C compiler (and git); curl ships with macOS.
         xcode-select --install >/dev/null 2>&1 || true
@@ -290,6 +292,56 @@ EOF
     # Remove the sudo-based privilege plumbing provisioned by older installer
     # runs (it is obsolete and can no longer be exercised by the updater).
     run_as_root rm -f /etc/sudoers.d/"$SERVICE_USER" "$PRIV_LIB_DIR/update-priv.sh"
+}
+
+# Provision the root half of High Availability: the console (running as the
+# service account) writes keepalived settings as a `request` into
+# $DATA_DIR/ha, daygle-dns-ha.path notices it and daygle-dns-ha.service runs
+# ha-apply.sh as root. That helper validates every field, renders
+# /etc/keepalived/keepalived.conf itself, installs keepalived when asked and
+# reloads it. ha-notify.sh records VRRP state changes for the console. As
+# with updates, the service account gets no sudo, setuid or capabilities.
+install_ha_service() {
+    run_as_root install -d "$PRIV_LIB_DIR" || return 1
+    if [ "${DAYGLE_DNS_GUI_UPDATE:-}" = "1" ]; then
+        run_as_service mkdir -p "$DATA_DIR/ha" || return 1
+        run_as_service chmod 0750 "$DATA_DIR/ha" || return 1
+    else
+        run_as_root install -d "$DATA_DIR/ha" || return 1
+        run_as_root chown "$SERVICE_USER":"$SERVICE_USER" "$DATA_DIR/ha" || return 1
+        run_as_root chmod 0750 "$DATA_DIR/ha" || return 1
+    fi
+    run_as_root install -m 0700 "$SRC_DIR/crates/daygle-dns-api/src/ha-apply.sh" "$HA_HELPER" || return 1
+    run_as_root chown root:root "$HA_HELPER" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$PREFIX/bin/daygle-dns|; s|__DAYGLE_DNS_CONFIG__|$CONFIG_FILE|; s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|; s|__DAYGLE_DNS_NOTIFY__|$HA_NOTIFY|; s|__DAYGLE_DNS_USER__|$SERVICE_USER|" "$HA_HELPER" || return 1
+    # keepalived runs the notify script as the service account and refuses
+    # it unless root owns it and nobody else can write it.
+    run_as_root install -m 0755 "$SRC_DIR/crates/daygle-dns-api/src/ha-notify.sh" "$HA_NOTIFY" || return 1
+    run_as_root chown root:root "$HA_NOTIFY" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|" "$HA_NOTIFY" || return 1
+    run_as_root tee /etc/systemd/system/daygle-dns-ha.service > /dev/null <<EOF
+[Unit]
+Description=Daygle DNS high availability apply step (root oneshot)
+
+[Service]
+Type=oneshot
+# Installing keepalived from the package manager can take a while.
+TimeoutStartSec=600
+ExecStart=$HA_HELPER
+EOF
+    run_as_root tee /etc/systemd/system/daygle-dns-ha.path > /dev/null <<EOF
+[Unit]
+Description=Daygle DNS high availability request watcher
+
+[Path]
+PathChanged=$DATA_DIR/ha
+Unit=daygle-dns-ha.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    run_as_root systemctl daemon-reload || return 1
+    run_as_root systemctl enable --quiet --now daygle-dns-ha.path || return 1
 }
 
 # Networks the installer opens the firewall to: the same private ranges the
@@ -572,7 +624,7 @@ EOF
 
 # ---- prerequisites -----------------------------------------------------
 # System packages first so curl is available for the rustup fetch below.
-if need_cc || need_git || need_downloader; then
+if need_cc || need_git || need_downloader || ! have_cmd jq; then
     if [ "${DAYGLE_DNS_NO_DEPS:-0}" != "1" ]; then
         install_system_toolchain || true
     fi
@@ -645,6 +697,25 @@ if need_git; then
         'Then re-run this installer.' >&2
     exit 1
 fi
+# Keep in sync with update.rs. Only legacy releases predate release-ready.sha256.
+ready_release() {
+    jq -er '
+        if type != "array" then error("invalid GitHub release list") else . end
+        | [ .[]
+            | select(.draft == false and .prerelease == false)
+            | select(.tag_name | strings | test("^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)\\z"))
+            | (.tag_name[1:] | split(".") | map(tonumber)) as $version
+            | (["daygle-dns-linux-x86_64","daygle-dns-linux-x86_64.sha256",
+                "daygle-dns-models.tar.gz","daygle-dns-models.tar.gz.sha256","manifest.json",
+                "daygle-starter.bin","starter-training.txt","all-MiniLM-L6-v2-int8.onnx",
+                "minilm-tokenizer.json","minilm-centroids.json"]
+               + if $version > [1,0,132] then ["release-ready.sha256"] else [] end) as $required
+            | [.assets[]? | select(.state == "uploaded" and (.size | type == "number" and . > 0)) | .name] as $uploaded
+            | select(($required - $uploaded) == [])
+            | {version: $version, tag: .tag_name}
+          ] | max_by(.version).tag // empty'
+}
+
 # Build the latest stable release, not the tip of main: "update to the
 # latest release" must install exactly that release's code, and the version
 # the binary reports must name the code it runs.
@@ -657,21 +728,38 @@ if [ -n "$SIGNED_TAG$SIGNED_COMMIT" ]; then
         log "ERROR: Invalid signed update source handoff."
         exit 1
     fi
-    RELEASE_TAG="$SIGNED_TAG"
-else
-    RELEASE_TAG="$(download_url "https://api.github.com/repos/daygle/daygle-dns/releases/latest" 2>/dev/null \
-        | sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1 || true)"
-    if [ -z "$RELEASE_TAG" ]; then
-        RELEASE_TAG="$(download_url "https://github.com/daygle/daygle-dns/releases/latest" 2>/dev/null \
-            | sed -n 's#.*releases/tag/\([^"/?#]*\).*#\1#p' \
-            | head -n 1 || true)"
-    fi
+fi
+if ! have_cmd jq; then
+    log "ERROR: Install jq to verify GitHub release readiness."
+    exit 1
+fi
+if ! RELEASE_TAG="$(download_url 'https://api.github.com/repos/daygle/daygle-dns/releases?per_page=20' | ready_release)"; then
+    log "ERROR: Cannot verify a complete stable GitHub release. Try again later."
+    exit 1
+fi
+if [ -n "$SIGNED_TAG" ] && [ "$RELEASE_TAG" != "$SIGNED_TAG" ]; then
+    log "ERROR: The signed tag is not the latest ready release."
+    exit 1
+fi
+if [ -n "${DAYGLE_DNS_EXPECTED_TAG:-}" ] && [ "$RELEASE_TAG" != "$DAYGLE_DNS_EXPECTED_TAG" ]; then
+    log "ERROR: The ready release changed since staging. Check for updates again."
+    exit 1
 fi
 RELEASE_VERSION="${RELEASE_TAG#v}"
 if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
     log "ERROR: Could not resolve a valid latest GitHub release version; refusing to build with a stale version."
     exit 1
+fi
+# Fallback must never turn an upgrade into a downgrade.
+installed="${INSTALLED_VERSION:-}"
+installed=${installed##* }
+if [ -n "$installed" ] && printf '%s\n' "$installed" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    if ! jq -ne --arg old "$installed" --arg new "$RELEASE_VERSION" '
+        def parts: split(".") | map(tonumber);
+        ($new | parts) >= ($old | parts)' >/dev/null; then
+        log "ERROR: Refusing to downgrade $installed to $RELEASE_VERSION."
+        exit 1
+    fi
 fi
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$RELEASE_TAG" \
     https://github.com/daygle/daygle-dns.git "$SRC_DIR"
@@ -899,6 +987,9 @@ EOF
     # restart and health-check to a root systemd oneshot triggered by a path
     # unit (no sudo, no setuid on the service account).
     install_update_service || log "WARNING: could not provision the systemd update service; in-place updates from the web console will be unavailable until a re-run succeeds."
+    # High Availability (keepalived floating address) uses the same pattern:
+    # a root oneshot applies what the console requests.
+    install_ha_service || log "WARNING: could not provision the systemd HA service; the floating address cannot be managed from the web console until a re-run succeeds."
     # Older installer runs (and some debugging drop-ins) pinned the service's
     # CapabilityBoundingSet with setuid/sudo machinery that is no longer used.
     # Reconcile a stale drop-in so a reinstall heals the host without manual

@@ -94,7 +94,7 @@ async fn send_webhook(url: &str, alert: &Alert) -> Result<(), String> {
         .json(&body)
         .send()
         .await
-        .map_err(|e| describe(&e))?;
+        .map_err(delivery_error)?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -102,8 +102,21 @@ async fn send_webhook(url: &str, alert: &Alert) -> Result<(), String> {
     }
 }
 
+/// Shared by HTTP exporters. Error chains can contain full destination URLs
+/// and reach both viewer-readable status responses and logs.
+pub(crate) fn delivery_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "cannot connect to server"
+    } else {
+        "request failed"
+    }
+    .to_owned()
+}
+
 /// An error with its causes ("error sending request: connection refused").
-pub(crate) fn describe(error: &dyn std::error::Error) -> String {
+fn describe(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

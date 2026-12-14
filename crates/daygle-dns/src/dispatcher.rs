@@ -137,6 +137,9 @@ pub struct DnsDispatcher {
     recursive_admission: Arc<RecursiveAdmission>,
     /// DNS cookies (RFC 7873, `server.dns_cookies`).
     cookies: Arc<crate::cookies::Cookies>,
+    /// Minimal answers to `ANY` queries over UDP (RFC 8482,
+    /// `server.minimal_any`).
+    minimal_any: bool,
     /// Response rate limiting (`[rrl]`).
     rrl: Arc<daygle_dns_core::rrl::ResponseRateLimiter>,
     /// Response policy zones, published by their manager.
@@ -234,6 +237,7 @@ impl DnsDispatcher {
             tcp_idle_timeout: Duration::from_secs(30),
             recursive_admission: Arc::new(RecursiveAdmission::new(256)),
             cookies: Arc::new(crate::cookies::Cookies::new(true)),
+            minimal_any: false,
             rrl: Arc::default(),
             rpz: Arc::default(),
             block_log: Arc::default(),
@@ -330,12 +334,31 @@ impl DnsDispatcher {
             })
     }
 
+    /// The Report-Channel option data (RFC 9567) for authoritative
+    /// answers: the live config's `authoritative.error_reporting_agent`.
+    fn report_channel(&self) -> Option<Vec<u8>> {
+        let config = self.config.as_ref()?.load();
+        let agent = config.authoritative.error_reporting_agent.as_str();
+        if agent.is_empty() {
+            return None;
+        }
+        daygle_dns_recursive::error_reporting::agent_option_data(agent)
+    }
+
     /// The Client Timeout in effect: the live config's, so a console change
     /// applies at once, else the one this dispatcher was built with.
     fn client_timeout(&self) -> Duration {
         self.config.as_ref().map_or(self.client_timeout, |config| {
             Duration::from_millis(config.load().server.client_timeout_ms)
         })
+    }
+
+    /// The time left before `deadline`, zero once the client's answer
+    /// budget is spent. Every stage that can wait uses this, never a fresh
+    /// Client Timeout, so the stages add up to one budget rather than one
+    /// each.
+    fn budget_left(deadline: Instant) -> Duration {
+        deadline.saturating_duration_since(Instant::now())
     }
 
     /// Use the shared recursive admission gate for this server.
@@ -456,9 +479,21 @@ impl DnsDispatcher {
         &self.accounts
     }
 
+    /// The process-wide counters, for listeners that must count work they
+    /// drop before a query reaches the dispatcher.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
+    }
+
     /// Turn DNS cookies (RFC 7873) on or off.
     pub fn with_cookies(mut self, enabled: bool) -> Self {
         self.cookies = Arc::new(crate::cookies::Cookies::new(enabled));
+        self
+    }
+
+    /// Answer `ANY` queries over UDP with one RRset (RFC 8482).
+    pub fn with_minimal_any(mut self, enabled: bool) -> Self {
+        self.minimal_any = enabled;
         self
     }
 
@@ -589,6 +624,19 @@ impl DnsDispatcher {
         block: Option<BlockReason>,
     ) {
         self.record_stats(client, qname, outcome);
+        if let Some(context) = daygle_dns_recursive::current_trace() {
+            record_query_span(
+                context,
+                client,
+                qname,
+                qtype,
+                protocol,
+                outcome,
+                rcode,
+                started,
+                block.as_ref(),
+            );
+        }
         if let Some(syslog) = &self.syslog {
             syslog.query(crate::syslog::QueryLine {
                 client,
@@ -1102,6 +1150,23 @@ impl RequestHandler for DnsDispatcher {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
+        // OpenTelemetry: a sampled query is traced; its span is recorded
+        // with the query log entry (`observe_with`), and the upstream
+        // queries recursion sends for it are spans below it.
+        daygle_dns_recursive::with_trace(
+            daygle_dns_core::telemetry::TraceContext::sample(),
+            self.handle_traced(request, response_handle),
+        )
+        .await
+    }
+}
+
+impl DnsDispatcher {
+    async fn handle_traced<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
         // dnstap sits closest to the transport, so its CLIENT_RESPONSE event
         // carries the bytes the client actually receives: cookies, rate
         // limiting, truncation and all. A TSIG-signed answer cannot be
@@ -1153,6 +1218,12 @@ impl DnsDispatcher {
         mut response_handle: R,
     ) -> ResponseInfo {
         let started = Instant::now();
+        // One answer budget for the whole query. The lookup and every
+        // optional check that runs after it (CNAME inspection, RPZ,
+        // response filters, DNS64) share it, so no stage can wait out a
+        // second Client Timeout and hold the response past
+        // `server.client_timeout_ms`.
+        let deadline = started + self.client_timeout();
         self.metrics.inc(&self.metrics.total_queries);
         self.metrics
             .add(&self.metrics.bytes_in, request.as_slice().len() as u64);
@@ -1306,8 +1377,38 @@ impl DnsDispatcher {
             )
             .await;
         }
+        // GSS-TSIG key negotiation (RFC 3645 TKEY). Like an update, the
+        // reply may be signed, so nothing may change it after it is made.
+        if request.metadata.op_code == OpCode::Query
+            && request.queries.queries().first().map(|q| q.query_type())
+                == Some(daygle_dns_authoritative::gss_tsig::TKEY)
+        {
+            let edns = crate::cookies::response_edns(
+                request.edns.as_ref(),
+                cookie_reply.as_deref(),
+                keepalive,
+            );
+            let settings = self.catalog.settings();
+            return self
+                .catalog
+                .gss_tsig()
+                .handle_tkey(&settings, request, edns.as_ref(), response_handle)
+                .await;
+        }
+        // RFC 8482: a UDP `ANY` answer is cut down to one RRset before RRL
+        // counts it, and before the cookie layer adds its option.
+        let response_handle = crate::minimal_any::MinimalAnyResponder::new(
+            response_handle,
+            request,
+            self.minimal_any,
+        );
         let mut response_handle =
-            crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive);
+            crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive)
+                .with_report_channel(
+                    (request.signature.is_none())
+                        .then(|| self.report_channel())
+                        .flatten(),
+                );
         if request.metadata.op_code == OpCode::Notify {
             return match &self.notify.inbound {
                 Some(inbound) => inbound.handle_from(request, client, response_handle).await,
@@ -1677,7 +1778,8 @@ impl DnsDispatcher {
                             target: format!("{target}."),
                             ttl,
                         };
-                        let (code, records, why) = self.resolve_alias(alias, client, qtype).await;
+                        let (code, records, why) =
+                            self.resolve_alias(alias, client, qtype, deadline).await;
                         rcode = code;
                         ede = why;
                         answers.extend(records.into_iter().map(|(ttl, rdata)| {
@@ -1754,7 +1856,7 @@ impl DnsDispatcher {
         if matches!(info.query.query_type(), RecordType::A | RecordType::AAAA) {
             if let Some(alias) = self.catalog.alias(&qname) {
                 let (rcode, records, ede) = self
-                    .resolve_alias(alias, client, info.query.query_type())
+                    .resolve_alias(alias, client, info.query.query_type(), deadline)
                     .await;
                 self.metrics.inc(&self.metrics.authoritative);
                 self.observe(
@@ -1980,13 +2082,19 @@ impl DnsDispatcher {
             let name = qname.clone();
             let rtype = info.query.query_type();
             let subnet = self.client_subnet(client);
+            let trace = daygle_dns_recursive::current_trace();
             tokio::spawn(async move {
                 let _permit = permit;
-                daygle_dns_recursive::with_client_subnet(
-                    subnet,
-                    daygle_dns_recursive::track_negative_soa(daygle_dns_recursive::track_stale(
-                        async move { resolver.lookup_for_client(client, &name, rtype).await },
-                    )),
+                daygle_dns_recursive::with_trace(
+                    trace,
+                    daygle_dns_recursive::with_client_subnet(
+                        subnet,
+                        daygle_dns_recursive::track_negative_soa(
+                            daygle_dns_recursive::track_stale(async move {
+                                resolver.lookup_for_client(client, &name, rtype).await
+                            }),
+                        ),
+                    ),
                 )
                 .await
             })
@@ -1995,7 +2103,7 @@ impl DnsDispatcher {
         // proofs of an RFC 8198 synthesis), for its response.
         let mut negative_answer = None;
         let client_timeout = self.client_timeout();
-        let lookup = match tokio::time::timeout(client_timeout, lookup_task).await {
+        let lookup = match tokio::time::timeout(Self::budget_left(deadline), lookup_task).await {
             Ok(Ok(((result, stale), answer))) => {
                 negative_answer = answer;
                 result.map(|lookup| (lookup, stale))
@@ -2041,10 +2149,20 @@ impl DnsDispatcher {
                 // put on a first-party subdomain, `metrics.shop.example ->
                 // tracker.example`). An allowlisted query name is trusted.
                 if policy.cname_inspection() && !trusted {
-                    if let Some((target, decision)) = self
-                        .blocked_cname_target(&policy, client, listener, lookup.answers())
-                        .await
-                    {
+                    // Inside the answer budget: every CNAME target is a
+                    // policy evaluation, and a long chain must not add time
+                    // past the Client Timeout the client waits under.
+                    let inspected = tokio::time::timeout(
+                        Self::budget_left(deadline),
+                        self.blocked_cname_target(&policy, client, listener, lookup.answers()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        self.metrics.inc(&self.metrics.checks_skipped_cname);
+                        warn!(query = %qname, "CNAME inspection outlasted the client answer budget; the answer is served uninspected");
+                        None
+                    });
+                    if let Some((target, decision)) = inspected {
                         debug!(query = %qname, %target, reason = %decision.reason, "blocked by CNAME inspection");
                         self.metrics.inc(&self.metrics.blocked);
                         if decision.action == Action::Block {
@@ -2148,10 +2266,11 @@ impl DnsDispatcher {
                     }
                     // NSDNAME/NSIP triggers need the domain's name servers:
                     // looked up (from the cache, mostly) only when a zone
-                    // has such triggers, within the client timeout.
+                    // has such triggers, within what is left of the client
+                    // answer budget (not a fresh Client Timeout).
                     let ns = if rpz.checks_name_servers() {
                         tokio::time::timeout(
-                            self.client_timeout(),
+                            Self::budget_left(deadline),
                             self.name_servers_of(
                                 Arc::clone(&resolver),
                                 client,
@@ -2186,11 +2305,31 @@ impl DnsDispatcher {
                 // and conditional forwarders and stub zones (the operator's
                 // own infrastructure), are trusted.
                 if !trusted && !resolver.is_zone_routed(&qname) {
-                    let mut blocked = self
-                        .filter_response(client, &qname, listener, lookup.answers())
-                        .await;
+                    // These can go to the network (RDAP for newly registered
+                    // domains, Google Safe Browsing), so they share what is
+                    // left of the answer budget instead of waiting out their
+                    // own timeouts after the lookup already used it.
+                    let mut blocked = tokio::time::timeout(
+                        Self::budget_left(deadline),
+                        self.filter_response(client, &qname, listener, lookup.answers()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        self.metrics.inc(&self.metrics.checks_skipped_filter);
+                        warn!(query = %qname, "response filter check outlasted the client answer budget; the answer is served unfiltered");
+                        None
+                    });
                     if blocked.is_none() {
-                        blocked = self.safe_browsing_block(client, &qname, listener).await;
+                        blocked = tokio::time::timeout(
+                            Self::budget_left(deadline),
+                            self.safe_browsing_block(client, &qname, listener),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            self.metrics.inc(&self.metrics.checks_skipped_safe_browsing);
+                            warn!(query = %qname, "Safe Browsing check outlasted the client answer budget; the answer is served unfiltered");
+                            None
+                        });
                     }
                     if let Some(block) = blocked {
                         debug!(query = %qname, reason = %block.reason, "answer blocked by a response filter");
@@ -2223,7 +2362,14 @@ impl DnsDispatcher {
                 {
                     if let Some(dns64) = self.dns64_for(client, request) {
                         if let Some(records) = self
-                            .synthesize_aaaa(&dns64, resolver.clone(), client, &qname, &authorities)
+                            .synthesize_aaaa(
+                                &dns64,
+                                resolver.clone(),
+                                client,
+                                &qname,
+                                &authorities,
+                                Self::budget_left(deadline),
+                            )
                             .await
                         {
                             answers = records;
@@ -2240,8 +2386,10 @@ impl DnsDispatcher {
                 let answers = order_cname_chain(&Name::from(info.query.name().clone()), answers);
                 // Forwarding: the upstream's AD bit. Recursive mode validates
                 // locally and records the outcome on each record instead.
-                // Synthesized answers are never validated (RFC 6147 §5.5).
+                // Synthesized answers are never validated (RFC 6147 §5.5),
+                // nor are names under a negative trust anchor (RFC 7646).
                 let validated = !synthesized
+                    && !resolver.negative_trust_anchor(&qname)
                     && (lookup.message().authentic_data
                         || (!answers.is_empty()
                             && answers.iter().all(|r| r.proof == Proof::Secure)));
@@ -2321,7 +2469,14 @@ impl DnsDispatcher {
                 if code == ResponseCode::NoError && info.query.query_type() == RecordType::AAAA {
                     if let Some(dns64) = self.dns64_for(client, request) {
                         if let Some(records) = self
-                            .synthesize_aaaa(&dns64, resolver.clone(), client, &qname, &[])
+                            .synthesize_aaaa(
+                                &dns64,
+                                resolver.clone(),
+                                client,
+                                &qname,
+                                &[],
+                                Self::budget_left(deadline),
+                            )
                             .await
                         {
                             self.observe(
@@ -2368,6 +2523,15 @@ impl DnsDispatcher {
                 } else {
                     None
                 };
+                if let Some(why) = &why {
+                    // RFC 9567: tell the zone's monitoring agent, if it
+                    // named one.
+                    resolver.report_error(
+                        &Name::from(info.query.name().clone()),
+                        info.query.query_type(),
+                        why.code,
+                    );
+                }
                 send_error(&mut response_handle, request, code, why).await
             }
         }
@@ -2408,6 +2572,55 @@ impl Ede {
         }
         Self { code, text }
     }
+}
+
+/// Record the OpenTelemetry span of one traced query.
+#[allow(clippy::too_many_arguments)]
+fn record_query_span(
+    context: daygle_dns_core::telemetry::TraceContext,
+    client: IpAddr,
+    qname: &str,
+    qtype: &str,
+    protocol: &str,
+    outcome: Outcome,
+    rcode: Option<&str>,
+    started: Instant,
+    block: Option<&BlockReason>,
+) {
+    use daygle_dns_core::telemetry::{record, Span, SpanKind, Value};
+    let end = std::time::SystemTime::now();
+    let mut attributes: Vec<(&'static str, Value)> = vec![
+        (
+            "dns.question.name",
+            if qname.is_empty() { "." } else { qname }.into(),
+        ),
+        ("dns.question.type", qtype.into()),
+        ("client.address", client.to_string().into()),
+        ("network.protocol.name", protocol.into()),
+        ("daygle.outcome", outcome_label(outcome).into()),
+    ];
+    if let Some(rcode) = rcode {
+        attributes.push(("dns.response_code", rcode.into()));
+    }
+    if let Some(block) = block {
+        attributes.push(("daygle.block.source", block.source.as_str().into()));
+        attributes.push(("daygle.block.reason", block.reason.as_str().into()));
+    }
+    let failed = matches!(rcode, Some("SERVFAIL"));
+    record(Span {
+        context,
+        parent: None,
+        name: if qtype.is_empty() {
+            "DNS query".to_string()
+        } else {
+            format!("DNS {qtype}")
+        },
+        kind: SpanKind::Server,
+        start: end - started.elapsed(),
+        end,
+        attributes,
+        error: failed.then(|| "SERVFAIL".to_string()),
+    });
 }
 
 /// The EDE for a recursive lookup that failed without an answer.
@@ -2808,6 +3021,7 @@ impl DnsDispatcher {
         client: IpAddr,
         qname: &str,
         aaaa_authorities: &[Record],
+        budget: Duration,
     ) -> Option<Vec<Record>> {
         let negative_ttl = aaaa_authorities
             .iter()
@@ -2829,7 +3043,7 @@ impl DnsDispatcher {
                 .await
             })
         };
-        let lookup = tokio::time::timeout(self.client_timeout(), lookup_task)
+        let lookup = tokio::time::timeout(budget, lookup_task)
             .await
             .ok()?
             .ok()?
@@ -3366,6 +3580,10 @@ impl DnsDispatcher {
         started: Instant,
     ) -> ResponseInfo {
         use daygle_dns_authoritative::rpz::RpzAction;
+        // The client's answer budget: an answer-triggered Local rule runs
+        // after the lookup, so its ALIAS lookup must share that budget
+        // rather than start a fresh Client Timeout of its own.
+        let deadline = started + self.client_timeout();
         debug!(query = %qname, zone = %hit.zone, trigger = %hit.trigger, action = hit.action.label(), "response policy zone");
         self.metrics.inc(&self.metrics.rpz_hits);
         self.metrics.inc(&self.metrics.blocked);
@@ -3448,7 +3666,8 @@ impl DnsDispatcher {
                         target: target.to_ascii(),
                         ttl,
                     };
-                    let (rcode, records, _) = self.resolve_alias(alias, client, qtype).await;
+                    let (rcode, records, _) =
+                        self.resolve_alias(alias, client, qtype, deadline).await;
                     if rcode == ResponseCode::NoError {
                         answers.extend(
                             records
@@ -3489,11 +3708,16 @@ impl DnsDispatcher {
     /// the target is hosted (following ALIAS chains a few steps), otherwise
     /// through the resolver. Returns the response code, the answers' TTLs
     /// (capped by the ALIAS's) and data, and an EDE for a failure.
+    ///
+    /// The resolver lookup waits only until `deadline`, the client's answer
+    /// budget, never a fresh Client Timeout, so a rule that runs after the
+    /// lookup cannot hold the answer past `server.client_timeout_ms`.
     async fn resolve_alias(
         &self,
         alias: daygle_dns_authoritative::catalog::Alias,
         client: IpAddr,
         rtype: RecordType,
+        deadline: Instant,
     ) -> (ResponseCode, Vec<(u32, RData)>, Option<Ede>) {
         let mut target = alias.target;
         let mut ttl = alias.ttl;
@@ -3555,7 +3779,7 @@ impl DnsDispatcher {
                 .await
             })
         };
-        let lookup = tokio::time::timeout(self.client_timeout(), lookup_task).await;
+        let lookup = tokio::time::timeout(Self::budget_left(deadline), lookup_task).await;
         match lookup {
             Ok(Ok((Ok(found), _stale))) => (
                 ResponseCode::NoError,
@@ -3726,15 +3950,7 @@ async fn send_negative<R: ResponseHandler>(
 
 /// Upper-case DNS name for a response code, for the persistent query log.
 fn rcode_label(code: ResponseCode) -> String {
-    match code {
-        ResponseCode::NoError => "NOERROR".to_string(),
-        ResponseCode::NXDomain => "NXDOMAIN".to_string(),
-        ResponseCode::ServFail => "SERVFAIL".to_string(),
-        ResponseCode::Refused => "REFUSED".to_string(),
-        ResponseCode::FormErr => "FORMERR".to_string(),
-        ResponseCode::NotImp => "NOTIMP".to_string(),
-        other => format!("{other:?}").to_uppercase(),
-    }
+    daygle_dns_recursive::rcode_label(code)
 }
 
 /// Transport label for a query, recorded in the SQLite query log.

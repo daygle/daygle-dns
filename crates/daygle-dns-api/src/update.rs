@@ -267,15 +267,10 @@ fn file_tail(path: &Path, max: usize) -> String {
     }
 }
 
-/// Whether `sh` and something able to fetch the installer (a downloader -
-/// curl or wget - or a git client to clone it) exist on `PATH`.
-///
-/// The installer run needs only a fetcher for the script itself; toolchains
-/// (Rust, a C compiler) are installed by the installer itself when missing,
-/// so they are deliberately not gates.
-fn tools_present() -> bool {
-    let have = |tool: &str| on_path(tool, std::env::var_os("PATH").as_deref());
-    have("sh") && (have("curl") || have("wget") || have("git"))
+/// The detached helper runs under sh. Release readiness is checked
+/// with curl before the helper starts, even when git can fetch install.sh.
+fn tools_present(path: Option<&std::ffi::OsStr>) -> bool {
+    on_path("sh", path) && on_path("curl", path)
 }
 
 /// Whether an executable file named `tool` is in one of `path`'s
@@ -375,8 +370,8 @@ pub fn gates(config_dir: Option<&Path>) -> Vec<&'static str> {
     if std::env::consts::OS != "linux" {
         missing.push("host OS is not Linux");
     }
-    if !tools_present() {
-        missing.push("sh or a fetch tool (curl/wget/git) not found on this account's PATH");
+    if !tools_present(std::env::var_os("PATH").as_deref()) {
+        missing.push("sh or curl not found on this account's PATH");
     }
     if !has_install_evidence(config_dir) {
         missing.push(
@@ -694,7 +689,7 @@ fn check_github_connectivity() -> Option<PreflightCheck> {
             "2",
             "-o",
             "/dev/null",
-            "https://api.github.com/repos/daygle/daygle-dns/releases/latest",
+            "https://api.github.com/repos/daygle/daygle-dns/releases?per_page=20",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -1004,58 +999,74 @@ pub fn latest_release_age_secs() -> Option<u64> {
 }
 
 fn fetch_latest_release_uncached() -> Option<String> {
-    // Short timeouts: this runs inline in a status/info request.
-    let get = |url: &str| -> Option<String> {
-        let out = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "5", "--connect-timeout", "2", url])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        String::from_utf8_lossy(&out.stdout).into_owned().into()
-    };
-    let body = get("https://api.github.com/repos/daygle/daygle-dns/releases/latest")?;
-    if let Some(tag) = extract_tag_name(&body) {
-        return normalize_release_tag(&tag);
-    }
-    // Fallback: scrape the tag out of the HTML redirect page.
-    let body = get("https://github.com/daygle/daygle-dns/releases/latest")?;
-    extract_html_tag(&body).and_then(|tag| normalize_release_tag(&tag))
-}
-
-/// Pull the `tag_name` value (e.g. `"v1.2.3"`) from the API response.
-fn extract_tag_name(body: &str) -> Option<String> {
-    let marker = "\"tag_name\"";
-    let idx = body.find(marker)?;
-    let rest = &body[idx + marker.len()..];
-    // Skip the JSON key/value separator (`: `) before the value quote.
-    let colon = rest.find(':')?;
-    let after = &rest[colon + 1..];
-    let start = after.find('"')? + 1;
-    let end = after[start..].find('"')? + start;
-    Some(after[start..end].to_string())
-}
-
-/// Pull the tag out of a `/releases/latest` HTML redirect page.
-fn extract_html_tag(body: &str) -> Option<String> {
-    let marker = "releases/tag/";
-    let idx = body.find(marker)?;
-    let rest = &body[idx + marker.len()..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
-        .unwrap_or(rest.len());
-    if end == 0 {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "--connect-timeout",
+            "3",
+            "https://api.github.com/repos/daygle/daygle-dns/releases?per_page=20",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
         return None;
     }
-    Some(rest[..end].to_string())
+    ready_release(&serde_json::from_slice(&out.stdout).ok()?)
 }
 
-/// `"v1.2.3"` -> `"1.2.3"`; `None` when the tag does not look like a version.
-fn normalize_release_tag(tag: &str) -> Option<String> {
-    let t = tag.strip_prefix('v').unwrap_or(tag);
-    if t.is_empty() || !t.chars().next().unwrap().is_ascii_digit() {
-        return None;
-    }
-    Some(t.to_string())
+const REQUIRED_ASSETS: &[&str] = &[
+    "daygle-dns-linux-x86_64",
+    "daygle-dns-linux-x86_64.sha256",
+    "daygle-dns-models.tar.gz",
+    "daygle-dns-models.tar.gz.sha256",
+    "manifest.json",
+];
+
+/// GitHub can expose a release before its uploads finish. Keep this policy
+/// in sync with ready_release in install.sh. Never infer readiness from HTML.
+fn ready_release(releases: &serde_json::Value) -> Option<String> {
+    releases
+        .as_array()?
+        .iter()
+        .filter_map(|release| {
+            if release["draft"] != false || release["prerelease"] != false {
+                return None;
+            }
+            let version = release["tag_name"].as_str()?.strip_prefix('v')?;
+            let mut parts = version.split('.');
+            let mut key = [0_u64; 3];
+            for number in &mut key {
+                let part = parts.next()?;
+                *number = part.parse().ok()?;
+                if part != number.to_string() {
+                    return None;
+                }
+            }
+            if parts.next().is_some() {
+                return None;
+            }
+            let assets = release["assets"].as_array()?;
+            let uploaded = |name: &str| {
+                assets.iter().any(|asset| {
+                    asset["name"] == name
+                        && asset["state"] == "uploaded"
+                        && asset["size"].as_u64().is_some_and(|size| size > 0)
+                })
+            };
+            if !REQUIRED_ASSETS
+                .iter()
+                .chain(MODEL_FILES)
+                .all(|n| uploaded(n))
+                || (key > [1, 0, 132] && !uploaded("release-ready.sha256"))
+            {
+                return None;
+            }
+            Some((key, version))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, version)| version.to_owned())
 }
 
 /// The version of the updater logic this binary embeds. The release-download
@@ -1170,7 +1181,7 @@ pub async fn refresh_release_forever(
             )
         };
         if enabled {
-            // curl with up-to-5 s timeouts: keep it off the async workers.
+            // curl with a 10 s timeout: keep it off the async workers.
             // A failure leaves the last-known value and schedules a retry.
             let fetched = tokio::task::spawn_blocking(refresh_latest_release_cache)
                 .await
@@ -1417,8 +1428,7 @@ fn auto_install_due(
     hour <= 23 && now.minute / 60 == u32::from(hour) && last_date != Some(today)
 }
 
-/// GitHub normally omits prereleases from `/releases/latest`; keep an explicit
-/// guard as a second line of defence for fallback/changed release responses.
+/// Additional guard for automatic installation.
 fn is_stable_release(version: &str) -> bool {
     !version.split('+').next().unwrap_or(version).contains('-')
 }
@@ -1854,7 +1864,7 @@ fn launch_run(
     let _ = std::fs::remove_file(dir.join(APPLY_LOG));
     // Prime the state so the console shows activity the moment the request
     // returns; the helper overwrites it with its own pid/message immediately.
-    let kind = if mode == Some("models") {
+    let kind = if mode == Some("--models") {
         UpdateKind::Models
     } else {
         UpdateKind::Install
@@ -2096,6 +2106,13 @@ fn spawn(
 ) -> std::io::Result<u32> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new("sh");
+    // Recheck before staging even for manual requests and model-only runs.
+    let version = fetch_latest_release_uncached()
+        .ok_or_else(|| std::io::Error::other("no complete GitHub release available"))?;
+    if mode.is_none() && version_lt(&version, daygle_dns_core::VERSION) {
+        return Err(std::io::Error::other("refusing to downgrade the server"));
+    }
+    cmd.env("DAYGLE_DNS_READY_TAG", format!("v{version}"));
     cmd.arg(&script);
     if let Some(m) = mode {
         cmd.arg(m);
@@ -2619,27 +2636,33 @@ mod tests {
     }
 
     #[test]
-    fn tag_parsing_handles_api_and_html_shapes() {
-        let api = "{ \"tag_name\": \"v1.0.2\", \"name\": \"v1.0.2\" }";
-        assert_eq!(extract_tag_name(api).as_deref(), Some("v1.0.2"));
-        assert_eq!(extract_tag_name("{}"), None);
-
-        let html = "<html><head><title>Release v1.0.3</title>\n<meta content=\"https://github.com/daygle/daygle-dns/releases/tag/v1.0.3\">";
-        assert_eq!(extract_html_tag(html).as_deref(), Some("v1.0.3"));
-        assert_eq!(
-            extract_html_tag("https://github.com/daygle/daygle-dns/releases/tag/v1.0.4-rc1"),
-            Some("v1.0.4-rc1".to_string()),
-        );
-        assert_eq!(extract_html_tag("no marker here"), None);
-        assert_eq!(extract_html_tag("releases/tag/"), None);
-    }
-
-    #[test]
-    fn release_tags_normalize_to_versions() {
-        assert_eq!(normalize_release_tag("v1.0.2").as_deref(), Some("1.0.2"));
-        assert_eq!(normalize_release_tag("1.0.2").as_deref(), Some("1.0.2"));
-        assert_eq!(normalize_release_tag("latest"), None);
-        assert_eq!(normalize_release_tag("v"), None);
+    fn release_readiness_requires_complete_stable_assets() {
+        use serde_json::json;
+        let assets: Vec<_> = REQUIRED_ASSETS
+            .iter()
+            .chain(MODEL_FILES)
+            .map(|name| json!({"name": name, "state": "uploaded", "size": 1}))
+            .collect();
+        let old = json!({"tag_name":"v1.0.132","draft":false,"prerelease":false,"assets":assets});
+        let mut new = old.clone();
+        new["tag_name"] = json!("v1.0.133");
+        let selected = |r: &serde_json::Value| ready_release(&json!([r, old])).unwrap();
+        assert_eq!(selected(&new), "1.0.132");
+        new["assets"].as_array_mut().unwrap().push(json!({
+            "name": "release-ready.sha256", "state": "uploaded", "size": 128
+        }));
+        assert_eq!(selected(&new), "1.0.133");
+        for field in ["draft", "prerelease"] {
+            let mut hidden = new.clone();
+            hidden[field] = json!(true);
+            assert_eq!(selected(&hidden), "1.0.132");
+        }
+        new["assets"][0]["state"] = json!("starter");
+        assert_eq!(selected(&new), "1.0.132");
+        new["assets"][0]["state"] = json!("uploaded");
+        new["assets"][0]["size"] = json!(0);
+        assert_eq!(ready_release(&json!([new])), None);
+        assert_eq!(ready_release(&json!({"message":"rate limited"})), None);
     }
 
     #[test]
@@ -2846,6 +2869,12 @@ mod tests {
         assert!(on_path("fetcher", Some(&path)));
         assert!(!on_path("missing", Some(&path)));
         assert!(!on_path("fetcher", None));
+        for name in ["sh", "git", "wget"] {
+            std::fs::copy(&tool, dir.join(name)).unwrap();
+        }
+        assert!(!tools_present(Some(&path)));
+        std::fs::copy(&tool, dir.join("curl")).unwrap();
+        assert!(tools_present(Some(&path)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

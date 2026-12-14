@@ -553,7 +553,13 @@ fn apply_update(list: &mut List, update: &Value) -> Result<(), String> {
         let expected = BASE64
             .decode(expected)
             .map_err(|e| format!("bad checksum: {e}"))?;
-        let actual = Sha256::digest(prefixes.concat());
+        // Hash incrementally: `concat` copied every prefix (tens of MB on
+        // Google's lists) just to checksum them.
+        let mut hasher = Sha256::new();
+        for prefix in &prefixes {
+            hasher.update(prefix);
+        }
+        let actual = hasher.finalize();
         if actual.as_slice() != expected.as_slice() {
             return Err("checksum mismatch".to_string());
         }

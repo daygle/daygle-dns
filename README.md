@@ -16,7 +16,9 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
   per-network ACLs, secondary zones pulled from masters, optionally over TLS
   (XoT, RFC 9103), **NOTIFY** (RFC 1996) and **catalog zones** (RFC 9432).
 - **Dynamic updates** (RFC 2136), written through to SQLite, and **TSIG**
-  (RFC 8945, HMAC-SHA256/384/512) for transfers and updates.
+  (RFC 8945, HMAC-SHA256/384/512) for transfers and updates, plus
+  Kerberos-signed updates (GSS-TSIG, RFC 3645) from Windows and Samba
+  domain members and `nsupdate -g`.
 - **Health-checked failover** (TCP, HTTP or HTTPS checks) and **weighted
   load balancing** for A/AAAA records.
 - **ALIAS (ANAME)** records at a zone apex, **AUTOPTR** records that answer
@@ -28,7 +30,12 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 
 - **Recursive resolution** from the root servers, or **forwarding** to
   upstreams, with **DNSSEC validation**, aggressive NSEC caching (RFC 8198)
-  and an optional local root zone (RFC 8806).
+  and an optional local root zone (RFC 8806). **Negative trust anchors**
+  (RFC 7646) keep a zone with broken signatures resolving, with an end date,
+  while every other name is still validated. The root trust anchors follow
+  the root zone's key rollovers by themselves (**RFC 5011**). **DNS error
+  reporting** (RFC 9567) both ways: hosted zones can name a monitoring
+  agent, and the resolver can report failures to the agents other zones name.
 - **Conditional forwarding** and **stub zones** for chosen domains.
 - **Prefetch** of popular names, **serve-stale** during upstream outages,
   and an optional cache snapshot that survives restarts.
@@ -74,6 +81,10 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 
 - **Rate limiting** per client and per domain, **response rate limiting**
   (RRL) with slip, and **DNS cookies** (RFC 7873, RFC 9018).
+- **Minimal ANY answers** over UDP (RFC 8482), so `ANY` queries cannot be
+  used for amplification.
+- **Multi-socket UDP listeners** (SO_REUSEPORT, one socket per CPU core by
+  default on Linux), so queries are received on every core.
 - **Extended DNS Errors** (RFC 8914) that say why an answer was blocked,
   refused or stale.
 - **PROXY protocol** (v1/v2) on TCP, DoT and DoH.
@@ -95,11 +106,16 @@ resolver, encrypted DNS, filtering, DHCP and a web console.
 - A **dashboard**, a searchable **query log** in SQLite, and **reports** by
   period or device, with a daily or weekly summary by email or webhook.
 - **Prometheus metrics**, **syslog** (RFC 5424), **query export** over
-  HTTP(S) (NDJSON or JSON) and **dnstap**.
+  HTTP(S) (NDJSON or JSON), **dnstap** and **OpenTelemetry** (sampled query
+  traces with their upstream queries, and the metrics, over OTLP/HTTP).
 - An **audit log** of every change and sign-in.
 - **Backup and restore** of everything as one file, from the console or the
   command line.
 - **Updates from the console** on systemd installs, with automatic rollback.
+- **High availability**: a primary and a backup share a floating address
+  (keepalived, managed from the console) and the backup copies the
+  primary's settings, users, AI results and shared certificates. See
+  [`docs/HA.md`](docs/HA.md).
 
 ## Quick start
 
@@ -171,6 +187,7 @@ daygle-dns backup <file> [--query-logs]   # back up zones, keys, settings, users
 daygle-dns restore <file>                 # stage a backup for the next start
 daygle-dns hash-password 'password'       # hash for an [[api.users]] entry
 daygle-dns reset-web-access               # put the console back on plain HTTP on api.port
+daygle-dns ha-check [--verbose]           # health check keepalived runs (exit 0 = healthy)
 daygle-dns --version
 ```
 
@@ -203,6 +220,7 @@ Hickory crates.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | How the crates fit together, query flow, concurrency, DNSSEC |
 | [`docs/API.md`](docs/API.md) | REST API reference (also served as OpenAPI 3 at `GET /api/openapi.json`) |
 | [`docs/AI.md`](docs/AI.md) | The AI scanner: channels, models, retraining, page fetching |
+| [`docs/HA.md`](docs/HA.md) | High availability: floating address, pairing, what syncs |
 | [`docs/UPDATE_ROLLBACK.md`](docs/UPDATE_ROLLBACK.md) | Rehearsing a console update and its rollback on a test VM |
 | [`daygle-dns.toml.example`](daygle-dns.toml.example) | Every configuration option, commented |
 | [`SECURITY.md`](SECURITY.md) | Reporting a vulnerability |
@@ -330,6 +348,35 @@ When a TSIG key is bound to a zone, unsigned transfer/update requests are
 refused and all responses are signed. TSIG also covers secondaries pulling
 from masters - see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for details.
 
+Dynamic updates can also be signed with **Kerberos** (GSS-TSIG, RFC 3645),
+as Windows and Samba domain members and `nsupdate -g` do. Give the server a
+keytab with its `DNS/<host>` key and say which principals may update which
+zone:
+
+```toml
+[authoritative]
+allow_dynamic_updates = true
+gss_tsig_keytab = "/etc/daygle-dns/dns.keytab"
+gss_tsig_update_zones = [
+  # Each domain member may update its own name (ws01.corp.example.com)...
+  "corp.example.com=self:*$@CORP.EXAMPLE.COM",
+  # ...and the PTR records pointing at it...
+  "10.in-addr.arpa=self:*$@CORP.EXAMPLE.COM",
+  # ...and an administrator any record.
+  "corp.example.com=admin@CORP.EXAMPLE.COM",
+]
+```
+
+The zone's SOA should name the host the key is for: clients ask for a
+ticket to `DNS/<SOA primary>`, and the server warns at startup when
+`gss_tsig_principal` names another host. GSS-TSIG uses the system's GSS-API
+library (MIT Kerberos or Heimdal), loaded only when configured.
+
+A zone uses TSIG or GSS-TSIG, not both. If a zone is named in both
+`tsig_update_zones` and `gss_tsig_update_zones`, its TSIG key wins: only
+TSIG-signed updates are accepted there, and the server says at startup that
+the zone's GSS-TSIG entries have no effect.
+
 ### Live reload
 
 With `server.reload_enabled = true` (the default), Daygle DNS polls the config
@@ -369,7 +416,56 @@ live reload, console login and roles, DoT, DoH and DoQ, TSIG, DDR and more
 Encrypt's test CA, when `PEBBLE` and `PEBBLE_DIR` are set, and are skipped
 otherwise.
 
+### Benchmarks
+
+```bash
+cargo bench -p daygle-dns
+```
+
+`crates/daygle-dns/benches/query_path.rs` times one query through the
+dispatcher in process (authoritative A, CNAME, NXDOMAIN and ANY answers)
+and queries over loopback UDP to a real listener with one socket and with
+four. Save a baseline before a change with `-- --save-baseline before`, then
+compare with `-- --baseline before`.
+
+### Fuzzing
+
+The parsers that read untrusted input have [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+targets in `fuzz/` (zone-file import, blocklists, PROXY protocol headers and
+the whole query path); see [`fuzz/README.md`](fuzz/README.md). CI runs each
+for a minute on every pull request.
+
+## Publishing a release
+
+1. Open [Actions → Create Release](https://github.com/daygle/daygle-dns/actions/workflows/release.yml).
+2. Click **Run workflow** and leave **main** selected.
+3. Enter the next version including the `v` (for example, `v1.0.133`) and click **Run workflow**.
+
+GitHub runs the release checks and both builds before it tags the selected
+commit. You can also push a version tag directly. Let the workflow publish the
+release. Publishing through the GitHub UI first makes the version visible
+immediately to older clients.
+
+At release time the workflow runs the console bundle check, the tests and the
+shell script check. It then builds the binary and models, uploads them to a
+draft, checks GitHub's asset digests and uploads `release-ready.sha256` last. A
+failed draft can be retried. The formatting, clippy, minimum Rust version,
+OpenAPI and fuzz checks run on every push to `main` instead. Before it builds,
+the workflow reads that commit's CI run on `main` and stops when the run is
+missing, red or still running.
+
+The checksum list is a readiness signal. [Release signing](docs/RELEASE-SIGNING.md)
+remains separate.
+
 ## Upgrading
+
+The console and installer select the highest complete stable version among
+the 20 most recent GitHub releases. Releases after v1.0.132 must include
+`release-ready.sha256` as well as the binary, models and checksums. If
+GitHub cannot confirm a complete release, updates stop and the console
+retains its cached result. The installer uses `jq` to check release metadata
+and installs it with the other prerequisites on supported Linux distributions.
+Install `jq` first if you disable automatic dependency installation.
 
 ### Installer-based installs (systemd)
 
@@ -388,12 +484,18 @@ only edits it to rebind the API listener to `0.0.0.0` while it is still on
 add an admin account when you pass `DAYGLE_DNS_ADMIN_USER` and
 `DAYGLE_DNS_ADMIN_PASSWORD`. Your zones, certificates, and SQLite database
 under `/var/lib/daygle-dns` are left untouched. Before upgrading, back up the
-database just in case (or use `daygle-dns backup <file>`, which also
-covers settings, users and certificates):
+database just in case; `daygle-dns backup` takes a consistent copy while the
+server runs, and covers settings, users and certificates too:
 
 ```bash
-sudo cp /var/lib/daygle-dns/daygle.db /var/lib/daygle-dns/daygle.db.bak
+sudo -u daygle-dns daygle-dns backup /var/lib/daygle-dns/before-upgrade.db
 ```
+
+Don't copy `daygle.db` with `cp` while the server is running: the database is
+in WAL mode, so recent changes may still be in `daygle.db-wal` beside it, and
+a plain copy can miss them. The query log is kept in a file of its own,
+`daygle-querylog.db`, so heavy logging does not slow zone and settings
+changes; `daygle-dns backup --query-logs` includes it in the backup.
 
 Installations on systemd can also be upgraded **from the web console**: the
 console's updater downloads and verifies a release into
@@ -417,6 +519,27 @@ cargo build --release -p daygle-dns
 sudo install -m 0755 target/release/daygle-dns /usr/local/bin/daygle-dns
 sudo systemctl restart daygle-dns   # systemd installs
 ```
+
+### Moving two separate servers to high availability
+
+If you already run two Daygle DNS servers configured by hand, pick the one
+whose settings you want to keep as the **primary**. Then:
+
+1. Re-run the installer on both (it adds the HA helper units).
+2. On the primary: back it up (`daygle-dns backup <file>`), turn on HTTPS
+   for the console, turn HA on as the primary, click **Set up zone
+   replication**, and create a pairing token.
+3. On the other server: back it up too, then turn HA on as the backup and
+   pair. Pairing **replaces** its synced settings, accounts, groups, split
+   horizon, device names and (with `sync_users`) console users with the
+   primary's. Its own zones are never deleted, and a zone it already has is
+   left alone by the catalog zone. So first move any zone only the backup
+   serves to the primary, then delete the backup's copies of the primary's
+   zones; the catalog zone adds them back as secondaries.
+4. Point clients (DHCP option 6, router settings) at the floating address.
+   Turn DHCP off on one of the two.
+
+[`docs/HA.md`](docs/HA.md) covers what syncs and what stays local.
 
 ### After upgrading
 

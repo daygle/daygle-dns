@@ -188,7 +188,7 @@ pub async fn post(
     let response = request
         .send()
         .await
-        .map_err(|e| crate::alerts::describe(&e))?;
+        .map_err(crate::alerts::delivery_error)?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -301,10 +301,7 @@ async fn run(
                 if failing || lost > 0 {
                     logs.info(
                         "log_export",
-                        format!(
-                            "queries reach {} again; {lost} were dropped meanwhile",
-                            settings.url.trim()
-                        ),
+                        format!("query export resumed after dropping {lost} events"),
                     );
                 }
                 failing = false;
@@ -312,10 +309,7 @@ async fn run(
             Err(e) => {
                 exporter.drop_events(count);
                 if !failing {
-                    logs.warn(
-                        "log_export",
-                        format!("cannot export queries to {}: {e}", settings.url.trim()),
-                    );
+                    logs.warn("log_export", format!("cannot export queries: {e}"));
                 }
                 failing = true;
                 *exporter

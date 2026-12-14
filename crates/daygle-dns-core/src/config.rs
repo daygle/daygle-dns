@@ -50,6 +50,8 @@ pub struct DaygleConfig {
     pub log_export: LogExportSettings,
     /// Sending query/response events to a dnstap collector (Frame Streams).
     pub dnstap: DnstapSettings,
+    /// OpenTelemetry: traces and metrics sent to an OTLP collector.
+    pub telemetry: TelemetrySettings,
     /// DNS64 (RFC 6147): AAAA answers made from A records for IPv6-only
     /// clients behind NAT64.
     pub dns64: Dns64Settings,
@@ -76,6 +78,9 @@ pub struct DaygleConfig {
     pub reports: ReportSettings,
     /// The DHCP service (DHCPv4 and DHCPv6).
     pub dhcp: crate::dhcp::DhcpSettings,
+    /// High availability: this node's part in a primary/backup pair. Per
+    /// node, never synced.
+    pub ha: crate::ha::HaSettings,
 }
 
 /// A scheduled report: a summary of the query log (queries, blocks, top
@@ -544,7 +549,8 @@ pub struct AlertSettings {
     /// automatic renewal failed.
     pub certificate_expiry: bool,
     /// DNSSEC: a key rollover started (the parent DS needs updating) or
-    /// signing failed.
+    /// signing failed; or the root keys (RFC 5011) changed (a new key, a
+    /// revocation) or have not been checked for a week.
     pub dnssec: bool,
     /// A newer Daygle DNS release is available.
     pub update_available: bool,
@@ -931,6 +937,119 @@ impl Default for LogExportSettings {
             batch_size: 500,
             flush_secs: 5,
         }
+    }
+}
+
+/// OpenTelemetry export: traces of a sample of queries (with the upstream
+/// queries recursion sent for them) and the server's metrics, sent to an
+/// OTLP/HTTP collector (the OpenTelemetry Collector, Grafana Alloy, Jaeger,
+/// Honeycomb...) as JSON. Edited in Settings -> Logging and stored in the
+/// database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetrySettings {
+    pub enabled: bool,
+    /// The collector's OTLP/HTTP base URL, e.g. `http://collector:4318`;
+    /// traces go to `/v1/traces` and metrics to `/v1/metrics` under it.
+    pub endpoint: String,
+    /// Extra request headers, one `Name: value` per line, for collectors
+    /// that need a key (`Authorization: Bearer ...`,
+    /// `x-honeycomb-team: ...`). Write-only: the API never shows it.
+    pub headers: String,
+    /// `service.name` of the exported data (empty: `daygle-dns`).
+    pub service_name: String,
+    /// Whether query traces are sent.
+    pub traces: bool,
+    /// The share of queries traced, 0 to 1 (0.01: one in a hundred).
+    pub trace_sample_ratio: f64,
+    /// Whether metrics are sent.
+    pub metrics: bool,
+    /// Seconds between metric exports.
+    pub metrics_interval_secs: u32,
+}
+
+impl Default for TelemetrySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            headers: String::new(),
+            service_name: String::new(),
+            traces: true,
+            trace_sample_ratio: 0.01,
+            metrics: true,
+            metrics_interval_secs: 60,
+        }
+    }
+}
+
+impl TelemetrySettings {
+    /// The `service.name` reported.
+    pub fn service(&self) -> &str {
+        match self.service_name.trim() {
+            "" => "daygle-dns",
+            name => name,
+        }
+    }
+
+    /// The extra headers as (name, value) pairs.
+    pub fn header_pairs(&self) -> std::result::Result<Vec<(String, String)>, String> {
+        let mut pairs = Vec::new();
+        for line in self
+            .headers
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("header '{line}' is not 'Name: value'"))?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return Err(format!("'{name}' is not a header name"));
+            }
+            pairs.push((name.to_string(), value.trim().to_string()));
+        }
+        Ok(pairs)
+    }
+
+    /// The URL `path` (`v1/traces`, `v1/metrics`) is sent to.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.endpoint.trim().trim_end_matches('/'))
+    }
+
+    /// Whether query traces are being collected.
+    pub fn tracing(&self) -> bool {
+        self.enabled && self.traces && self.trace_sample_ratio > 0.0
+    }
+
+    /// Problems that stop the settings being used.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let endpoint = self.endpoint.trim();
+        if self.enabled && endpoint.is_empty() {
+            return Err("endpoint must name a collector when telemetry is enabled".to_string());
+        }
+        if !endpoint.is_empty() {
+            let parsed =
+                url::Url::parse(endpoint).map_err(|_| format!("'{endpoint}' is not a URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!("'{endpoint}' is not an http:// or https:// URL"));
+            }
+        }
+        if !(0.0..=1.0).contains(&self.trace_sample_ratio) {
+            return Err("trace_sample_ratio must be 0 to 1".to_string());
+        }
+        if !(10..=3600).contains(&self.metrics_interval_secs) {
+            return Err("metrics_interval_secs must be 10 to 3600".to_string());
+        }
+        if self.service_name.contains(['\r', '\n']) || self.service_name.len() > 255 {
+            return Err("service_name must be one line of at most 255 bytes".to_string());
+        }
+        self.header_pairs().map(|_| ())
     }
 }
 
@@ -1957,6 +2076,8 @@ pub struct RuntimeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnstap: Option<DnstapSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetrySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<UpdateCheckSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns64: Option<Dns64Settings>,
@@ -2003,6 +2124,10 @@ pub struct RuntimeSettings {
     pub api: Option<ApiRuntimeUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimitSettings>,
+    /// The `[ha]` section (High Availability page). Per node: never part of
+    /// the snapshot the backup copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<crate::ha::HaSettings>,
 }
 
 /// The `[server]` settings the console edits. The rest of `[server]` (listen
@@ -2017,6 +2142,10 @@ pub struct ServerRuntimeUpdate {
     pub tcp_max_connections: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_cookies: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_any: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_sockets: Option<usize>,
     /// Trusted PROXY-protocol load balancers (`server.proxy_protocol`).
     /// `None`: never saved from the console, so the file's value stands
     /// (overlays stored before this field existed). `Some(vec![])`: turned
@@ -2051,6 +2180,10 @@ pub struct RecursiveUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggressive_nsec: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_anchor_updates: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_reporting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefetch_ttl_fraction_pct: Option<u32>,
@@ -2080,6 +2213,9 @@ pub struct RecursiveUpdate {
     pub recursion_networks: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_hints: Option<Vec<String>>,
+    /// Negative trust anchors (the whole list; see [`NegativeTrustAnchor`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative_trust_anchors: Option<Vec<NegativeTrustAnchor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case_randomization: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2117,6 +2253,9 @@ impl RecursiveUpdate {
         }
         if let Some(v) = &self.root_hints {
             settings.root_hints = trim_list(v);
+        }
+        if let Some(v) = &self.negative_trust_anchors {
+            settings.negative_trust_anchors = NegativeTrustAnchor::normalize_list(v);
         }
         if let Some(v) = self.case_randomization {
             settings.case_randomization = v;
@@ -2266,6 +2405,7 @@ impl DaygleConfig {
                 &policy.peeringdb_url,
                 &self.alerts.webhook_url,
                 &self.log_export.url,
+                &self.telemetry.endpoint,
             ])
             .map(|url| url.trim().to_string())
             .filter(|url| !url.is_empty())
@@ -2736,6 +2876,9 @@ pub struct AuthoritativeUpdate {
     pub stub_zones: Option<Vec<StubZoneConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_zone: Option<String>,
+    /// The RFC 9567 monitoring agent (blank: none advertised).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_reporting_agent: Option<String>,
     /// Consumed catalog zones (the whole list).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_consumers: Option<Vec<CatalogConsumerConfig>>,
@@ -3284,6 +3427,7 @@ impl RuntimeSettings {
             && self.syslog.is_none()
             && self.log_export.is_none()
             && self.dnstap.is_none()
+            && self.telemetry.is_none()
             && self.updates.is_none()
             && self.dns64.is_none()
             && self.ecs.is_none()
@@ -3299,6 +3443,7 @@ impl RuntimeSettings {
             && self.server.is_none()
             && self.api.is_none()
             && self.rate_limit.is_none()
+            && self.ha.is_none()
     }
 
     /// Apply the overlay to `config` in place. `None` fields are untouched.
@@ -3321,6 +3466,12 @@ impl RuntimeSettings {
             }
             if let Some(v) = r.aggressive_nsec {
                 config.recursive.aggressive_nsec = v;
+            }
+            if let Some(v) = r.trust_anchor_updates {
+                config.recursive.trust_anchor_updates = v;
+            }
+            if let Some(v) = r.error_reporting {
+                config.recursive.error_reporting = v;
             }
             if let Some(v) = r.prefetch_enabled {
                 config.recursive.prefetch_enabled = v;
@@ -3532,6 +3683,9 @@ impl RuntimeSettings {
         if let Some(e) = &self.log_export {
             config.log_export = e.clone();
         }
+        if let Some(t) = &self.telemetry {
+            config.telemetry = t.clone();
+        }
         if let Some(d) = &self.dnstap {
             config.dnstap = d.clone();
         }
@@ -3572,12 +3726,21 @@ impl RuntimeSettings {
             if let Some(v) = sv.dns_cookies {
                 config.server.dns_cookies = v;
             }
+            if let Some(v) = sv.minimal_any {
+                config.server.minimal_any = v;
+            }
+            if let Some(v) = sv.udp_sockets {
+                config.server.udp_sockets = v;
+            }
             if let Some(v) = &sv.proxy_protocol {
                 config.server.proxy_protocol = v.clone();
             }
         }
         if let Some(r) = &self.rate_limit {
             config.rate_limit = r.clone();
+        }
+        if let Some(h) = &self.ha {
+            config.ha = h.clone();
         }
         if let Some(w) = &self.web {
             config.web = w.clone();
@@ -3632,6 +3795,9 @@ impl RuntimeSettings {
             if let Some(v) = &a.catalog_zone {
                 config.authoritative.catalog_zone = normalize_zone_name(v);
             }
+            if let Some(v) = &a.error_reporting_agent {
+                config.authoritative.error_reporting_agent = normalize_zone_name(v);
+            }
             if let Some(v) = &a.catalog_consumers {
                 config.authoritative.catalog_consumers =
                     AuthoritativeUpdate::normalize_catalog_consumers(v);
@@ -3674,6 +3840,8 @@ impl RuntimeSettings {
                 dnssec_validate: Some(config.recursive.dnssec_validate),
                 dnssec_reject_bogus: Some(config.recursive.dnssec_reject_bogus),
                 aggressive_nsec: Some(config.recursive.aggressive_nsec),
+                trust_anchor_updates: Some(config.recursive.trust_anchor_updates),
+                error_reporting: Some(config.recursive.error_reporting),
                 prefetch_enabled: Some(config.recursive.prefetch_enabled),
                 prefetch_ttl_fraction_pct: Some(config.recursive.prefetch_ttl_fraction_pct),
                 prefetch_min_queries: Some(config.recursive.prefetch_min_queries),
@@ -3693,6 +3861,7 @@ impl RuntimeSettings {
                 recursion_access: Some(config.recursive.recursion_access),
                 recursion_networks: Some(config.recursive.recursion_networks.clone()),
                 root_hints: Some(config.recursive.root_hints.clone()),
+                negative_trust_anchors: Some(config.recursive.negative_trust_anchors.clone()),
                 case_randomization: Some(config.recursive.case_randomization),
                 rebinding_protection: Some(config.recursive.rebinding_protection),
                 local_root: Some(config.recursive.local_root.clone()),
@@ -3774,6 +3943,7 @@ impl RuntimeSettings {
                 notify_listen_enabled: Some(config.authoritative.notify_listen_enabled),
                 stub_zones: Some(config.authoritative.stub_zones.clone()),
                 catalog_zone: Some(config.authoritative.catalog_zone.clone()),
+                error_reporting_agent: Some(config.authoritative.error_reporting_agent.clone()),
                 catalog_consumers: Some(config.authoritative.catalog_consumers.clone()),
                 empty_zones: Some(config.authoritative.empty_zones.clone()),
                 dnssec_enabled: Some(config.authoritative.dnssec_enabled),
@@ -3794,6 +3964,7 @@ impl RuntimeSettings {
             syslog: Some(config.syslog.clone()),
             log_export: Some(config.log_export.clone()),
             dnstap: Some(config.dnstap.clone()),
+            telemetry: Some(config.telemetry.clone()),
             dns64: Some(config.dns64.clone()),
             ecs: Some(config.ecs.clone()),
             networks: Some(config.networks.clone()),
@@ -3810,9 +3981,12 @@ impl RuntimeSettings {
                 tcp_timeout_ms: Some(config.server.tcp_timeout_ms),
                 tcp_max_connections: Some(config.server.tcp_max_connections),
                 dns_cookies: Some(config.server.dns_cookies),
+                minimal_any: Some(config.server.minimal_any),
+                udp_sockets: Some(config.server.udp_sockets),
                 proxy_protocol: Some(config.server.proxy_protocol.clone()),
             }),
             rate_limit: Some(config.rate_limit.clone()),
+            ha: Some(config.ha.clone()),
             api: Some(ApiRuntimeUpdate {
                 gui_enabled: Some(config.api.gui_enabled),
                 cors_origins: Some(config.api.cors_origins.clone()),
@@ -4089,8 +4263,46 @@ impl DaygleConfig {
             .map_err(|e| DaygleError::Config(format!("cannot serialize config: {e}")))
     }
 
+    /// Advisory problems: settings that are valid on their own but cannot
+    /// all take effect together. Unlike [`Self::validate`] these never stop
+    /// the server; the startup log and the Server Log after a console save
+    /// report each one.
+    pub fn warnings(&self) -> Vec<String> {
+        let settings = &self.authoritative;
+        let zone_name = |binding: &str| {
+            binding
+                .split_once('=')
+                .map(|(zone, _)| zone.trim().trim_end_matches('.').to_ascii_lowercase())
+        };
+        let mut tsig_zones: Vec<String> = settings
+            .tsig_update_zones
+            .iter()
+            .filter_map(|binding| zone_name(binding))
+            .collect();
+        tsig_zones.sort();
+        tsig_zones.dedup();
+        let mut both: Vec<String> = settings
+            .gss_tsig_update_zones
+            .iter()
+            .filter_map(|binding| zone_name(binding))
+            .filter(|zone| tsig_zones.binary_search(zone).is_ok())
+            .collect();
+        both.sort();
+        both.dedup();
+        both.into_iter()
+            .map(|zone| {
+                format!(
+                    "authoritative: {zone} has a TSIG key (tsig_update_zones) and GSS-TSIG \
+                     principals (gss_tsig_update_zones). A zone with a TSIG key takes \
+                     TSIG-signed updates only, so its GSS-TSIG entries have no effect."
+                )
+            })
+            .collect()
+    }
+
     /// Enforce cross-field invariants (ports, upstreams, etc.).
     pub fn validate(&self) -> Result<()> {
+        self.ha.check().map_err(DaygleError::Config)?;
         let mut names = std::collections::HashSet::new();
         for network in &self.networks {
             validate_named_network(network).map_err(DaygleError::Config)?;
@@ -4127,6 +4339,11 @@ impl DaygleConfig {
             if enabled && port == 0 {
                 return Err(DaygleError::Config(format!("{name} must not be 0")));
             }
+        }
+        if self.server.udp_sockets > MAX_UDP_SOCKETS {
+            return Err(DaygleError::Config(format!(
+                "server.udp_sockets must be between 0 (one per CPU core) and {MAX_UDP_SOCKETS}"
+            )));
         }
         for (name, value, enabled) in [
             (
@@ -4453,6 +4670,14 @@ impl DaygleConfig {
                 )));
             }
         }
+        for anchor in &self.recursive.negative_trust_anchors {
+            anchor.validate().map_err(|e| {
+                DaygleError::Config(format!(
+                    "recursive.negative_trust_anchors entry '{}': {e}",
+                    anchor.domain
+                ))
+            })?;
+        }
         let versions = self.recursive.outbound_ip_versions;
         if !self.recursive.root_hints.is_empty()
             && !self
@@ -4600,6 +4825,30 @@ impl DaygleConfig {
                 )));
             }
         }
+        for binding in &self.authoritative.gss_tsig_update_zones {
+            match binding.split_once('=') {
+                Some((zone, principal))
+                    if !zone.trim().is_empty()
+                        && !principal
+                            .trim()
+                            .trim_start_matches("self:")
+                            .trim()
+                            .is_empty() => {}
+                _ => {
+                    return Err(DaygleError::Config(format!(
+                        "gss_tsig_update_zones entry '{binding}' must be 'zone=principal' or 'zone=self:principal'"
+                    )))
+                }
+            }
+        }
+        if !self.authoritative.gss_tsig_update_zones.is_empty()
+            && self.authoritative.gss_tsig_keytab.trim().is_empty()
+        {
+            return Err(DaygleError::Config(
+                "authoritative.gss_tsig_update_zones needs authoritative.gss_tsig_keytab"
+                    .to_string(),
+            ));
+        }
         if !(1..=4096).contains(&self.authoritative.ixfr_journal_depth) {
             return Err(DaygleError::Config(
                 "authoritative.ixfr_journal_depth must be between 1 and 4096".to_string(),
@@ -4684,6 +4933,12 @@ impl DaygleConfig {
         if !catalog.is_empty() && not_a_name(catalog) {
             return Err(DaygleError::Config(format!(
                 "authoritative.catalog_zone '{catalog}' is not a domain name"
+            )));
+        }
+        let agent = self.authoritative.error_reporting_agent.trim();
+        if !agent.is_empty() && (not_a_name(agent) || agent == ".") {
+            return Err(DaygleError::Config(format!(
+                "authoritative.error_reporting_agent '{agent}' is not a domain name"
             )));
         }
         for consumer in &self.authoritative.catalog_consumers {
@@ -4902,6 +5157,9 @@ impl DaygleConfig {
         self.dnstap
             .check()
             .map_err(|e| DaygleError::Config(format!("dnstap: {e}")))?;
+        self.telemetry
+            .check()
+            .map_err(|e| DaygleError::Config(format!("telemetry: {e}")))?;
         self.alerts
             .check()
             .map_err(|e| DaygleError::Config(format!("alerts: {e}")))?;
@@ -5038,6 +5296,18 @@ pub struct ServerSettings {
     /// server cookie, and give clients whose server cookie checks out ten
     /// times the per-client rate limit. On by default.
     pub dns_cookies: bool,
+    /// Minimal answers to `ANY` queries over UDP (RFC 8482): one RRset of
+    /// the name, with its signatures, instead of every record, so `ANY`
+    /// cannot be used to amplify a reflection attack. TCP and encrypted
+    /// transports still get the whole answer. On by default.
+    pub minimal_any: bool,
+    /// UDP sockets per listen address (Linux; elsewhere always 1). Several
+    /// sockets share the port with SO_REUSEPORT and the kernel spreads
+    /// clients across them, so queries are received on several cores at
+    /// once instead of all through one socket. 0 (the default) uses one per
+    /// CPU core, up to 16; 1 is a single socket, as before; at most
+    /// [`MAX_UDP_SOCKETS`].
+    pub udp_sockets: usize,
     /// PROXY protocol (v1/v2): networks of trusted load balancers. A TCP,
     /// DoT or DoH connection from one of them must start with a PROXY
     /// header, and the client it names is treated as the real client.
@@ -5093,6 +5363,8 @@ impl Default for ServerSettings {
             listen: "0.0.0.0".to_string(),
             ipv6_only: false,
             dns_cookies: true,
+            minimal_any: true,
+            udp_sockets: 0,
             proxy_protocol: vec![],
             proxy_protocol_max_connections: 1024,
             port: 53,
@@ -5106,6 +5378,25 @@ impl Default for ServerSettings {
             udp_recv_buffer_kb: 2048,
             reload_enabled: true,
             reload_interval_ms: 2000,
+        }
+    }
+}
+
+/// The most UDP sockets one listen address gets (`server.udp_sockets`):
+/// past this, more sockets add memory and no measurable throughput.
+pub const MAX_UDP_SOCKETS: usize = 64;
+
+impl ServerSettings {
+    /// The UDP sockets to open per listen address: `udp_sockets`, or one per
+    /// CPU core (up to 16) when it is 0. Always 1 off Linux, where the
+    /// listener is Hickory's and SO_REUSEPORT does not balance the same way.
+    pub fn udp_socket_count(&self) -> usize {
+        if !cfg!(target_os = "linux") {
+            return 1;
+        }
+        match self.udp_sockets {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
+            n => n.min(MAX_UDP_SOCKETS),
         }
     }
 }
@@ -5162,6 +5453,26 @@ pub struct RecursiveSettings {
     /// crate), and a wrong mark then takes the name out. Off keeps
     /// validation for the AD bit only.
     pub dnssec_reject_bogus: bool,
+    /// Negative trust anchors (RFC 7646): domains whose DNSSEC failures are
+    /// ignored, so a zone with a broken signature or a botched key rollover
+    /// keeps resolving while validation stays on for everything else.
+    /// Answers for these domains (and every name below them) are served as
+    /// insecure: never refused as bogus, never marked authenticated (AD).
+    pub negative_trust_anchors: Vec<NegativeTrustAnchor>,
+    /// Automated updates of the root trust anchors (RFC 5011): the root
+    /// DNSKEY RRset is checked about daily, a new root key-signing key is
+    /// trusted after it has been published for 30 days, and a key the root
+    /// revokes stops being trusted. Off, the root keys built into this
+    /// release are used. Requires `dnssec_validate`.
+    pub trust_anchor_updates: bool,
+    /// DNS error reporting (RFC 9567): when a lookup fails with an Extended
+    /// DNS Error and the zone's authoritative servers named a monitoring
+    /// agent (the Report-Channel EDNS option), the failure is reported to
+    /// that agent with a TXT query for
+    /// `_er.<type>.<name>.<code>._er.<agent>`, once an hour at most per
+    /// name, type and code. Off by default: a report tells the zone's
+    /// operator which names this server's clients looked up.
+    pub error_reporting: bool,
     /// Aggressive use of DNSSEC-validated cache (RFC 8198): answer a name
     /// that a cached, validated NSEC record already proves does not exist
     /// (NXDOMAIN) or has no records of the asked type (NODATA), instead of
@@ -5256,6 +5567,94 @@ pub struct RecursiveSettings {
     /// root -> TLD -> authoritative hierarchy without privileged ports.
     #[serde(skip)]
     pub test_outbound_port: Option<u16>,
+}
+
+/// A negative trust anchor (RFC 7646): DNSSEC validation failures for
+/// `domain` and every name below it are ignored until `expires`.
+///
+/// RFC 7646 section 2 asks that anchors be temporary, put in place while a
+/// zone's operator fixes it: give `expires` unless the zone is known to stay
+/// broken. An expired anchor stops applying by itself (no restart needed)
+/// and stays listed until removed, so the console can show it lapsed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NegativeTrustAnchor {
+    /// The domain, e.g. `example.com` (no wildcard: an anchor always covers
+    /// the names below it). The root zone is refused, as it would switch
+    /// validation off for every name.
+    pub domain: String,
+    /// When the anchor stops applying, as an RFC 3339 time
+    /// (`2026-12-31T00:00:00Z`). `None` keeps it until it is removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    /// Why it was added (shown in the console; not used by the resolver).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl NegativeTrustAnchor {
+    /// The domain in matching form: lowercase ASCII (punycode), no
+    /// trailing dot.
+    pub fn normalized_domain(&self) -> String {
+        normalize_query_name(&self.domain)
+    }
+
+    /// `expires` as a Unix time, `None` for no expiry. An unparseable time
+    /// is refused by [`Self::validate`]; here it counts as already expired,
+    /// so a bad value never keeps validation off.
+    pub fn expires_at(&self) -> Option<i64> {
+        let expires = self.expires.as_deref()?.trim();
+        Some(
+            chrono::DateTime::parse_from_rfc3339(expires)
+                .map(|t| t.timestamp())
+                .unwrap_or(i64::MIN),
+        )
+    }
+
+    /// Whether the anchor applies at Unix time `now`.
+    pub fn active_at(&self, now: i64) -> bool {
+        self.expires_at().is_none_or(|end| now < end)
+    }
+
+    /// Check the domain and the expiry time.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let domain = self.normalized_domain();
+        if domain.is_empty() {
+            return Err(
+                "the root zone cannot be a negative trust anchor: it would turn DNSSEC \
+                 validation off for every name (turn validation off instead)"
+                    .to_string(),
+            );
+        }
+        if domain.starts_with("*.") {
+            return Err("no wildcard needed: an anchor covers every name below it".to_string());
+        }
+        validate_domain_pattern(&domain)?;
+        if let Some(expires) = self.expires.as_deref() {
+            chrono::DateTime::parse_from_rfc3339(expires.trim()).map_err(|_| {
+                format!("expires '{expires}' is not an RFC 3339 time such as 2026-12-31T00:00:00Z")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Normalize a list from the console or API: trimmed domains in
+    /// matching form, blank entries dropped, an empty expiry as none.
+    pub fn normalize_list(list: &[Self]) -> Vec<Self> {
+        list.iter()
+            .filter(|a| !a.domain.trim().is_empty())
+            .map(|a| Self {
+                domain: a.normalized_domain(),
+                expires: a
+                    .expires
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string),
+                reason: a.reason.trim().to_string(),
+            })
+            .collect()
+    }
 }
 
 /// How non-authoritative queries are resolved.
@@ -5574,6 +5973,8 @@ impl Default for RecursiveSettings {
             attempts: 3,
             dnssec_validate: true,
             dnssec_reject_bogus: false,
+            trust_anchor_updates: true,
+            error_reporting: false,
             aggressive_nsec: false,
             min_cache_ttl: 0,
             negative_cache_ttl: 3600,
@@ -5590,6 +5991,7 @@ impl Default for RecursiveSettings {
             recursion_access: RecursionAccess::PrivateNetworks,
             recursion_networks: vec![],
             root_hints: vec![],
+            negative_trust_anchors: vec![],
             case_randomization: false,
             rebinding_protection: false,
             local_root: LocalRootSettings::default(),
@@ -5684,6 +6086,13 @@ pub struct AuthoritativeSettings {
     /// zone, so secondaries that consume it pick up new and deleted zones
     /// on their own. Empty turns it off.
     pub catalog_zone: String,
+    /// DNS error reporting (RFC 9567): the monitoring agent domain named in
+    /// the Report-Channel EDNS option of this server's authoritative
+    /// answers. Resolvers that support it then report failures they see
+    /// for these zones (DNSSEC failures, unreachable servers...) as TXT
+    /// queries for `_er.<type>.<name>.<code>._er.<agent>`, which the agent
+    /// zone's servers log. Empty advertises no agent.
+    pub error_reporting_agent: String,
     /// Catalog zones (RFC 9432) to consume: each is transferred from its
     /// masters, and every zone it lists is served here as a secondary zone
     /// from the same masters (zones it drops are removed).
@@ -5706,6 +6115,27 @@ pub struct AuthoritativeSettings {
     /// Zones whose RFC 2136 updates must be TSIG-signed with the named key;
     /// unsigned updates are refused. Each entry is `zone=key-name`.
     pub tsig_update_zones: Vec<String>,
+    /// GSS-TSIG (RFC 3645): the keytab holding this server's Kerberos keys
+    /// (its `DNS/<host>@REALM` principal), so clients can sign updates with
+    /// their Kerberos credentials instead of a shared key. Needs the system
+    /// GSS-API library (MIT Kerberos or Heimdal). Empty turns it off.
+    pub gss_tsig_keytab: String,
+    /// The keytab principal to accept with, e.g. `DNS/ns1.example.com@EXAMPLE.COM`.
+    /// Empty accepts any key in the keytab.
+    pub gss_tsig_principal: String,
+    /// Zones that take GSS-TSIG-signed updates, and from whom: each entry is
+    /// `zone=principal`, where `*` in the principal matches any run of
+    /// characters (`example.com=admin@EXAMPLE.COM`). Such a principal may
+    /// change any record in the zone. With `self:` before the principal
+    /// (`example.com=self:*$@EXAMPLE.COM`), it may change only the records
+    /// at its own name: `name.<zone>` for a Windows machine account
+    /// `NAME$@REALM`, `<fqdn>` for a host principal `host/<fqdn>@REALM`.
+    /// In a reverse zone (`in-addr.arpa`, `ip6.arpa`), a `self:` entry
+    /// allows only PTR records pointing at the principal's own forward
+    /// name: `<fqdn>`, or for a machine account `name.<realm>` and
+    /// `name.<zone>` for each forward zone a `self:` entry lets it update.
+    /// A zone may be listed more than once.
+    pub gss_tsig_update_zones: Vec<String>,
     /// Stub zones: queries for names inside these zones are resolved
     /// directly against the zone's own nameservers (see [`StubZoneConfig`]).
     pub stub_zones: Vec<StubZoneConfig>,
@@ -5744,6 +6174,7 @@ impl Default for AuthoritativeSettings {
             update_networks: vec![],
             secondary_zones: vec![],
             catalog_zone: String::new(),
+            error_reporting_agent: String::new(),
             catalog_consumers: vec![],
             notify_enabled: false,
             notify_targets: vec![],
@@ -5751,6 +6182,9 @@ impl Default for AuthoritativeSettings {
             tsig_keys: vec![],
             tsig_transfer_zones: vec![],
             tsig_update_zones: vec![],
+            gss_tsig_keytab: String::new(),
+            gss_tsig_principal: String::new(),
+            gss_tsig_update_zones: vec![],
             tsig_require_request_mac: true,
             stub_zones: vec![],
             empty_zones: RFC6303_ZONES.iter().map(|z| z.to_string()).collect(),
@@ -6683,6 +7117,11 @@ mod tests {
         r.recursion_access = RecursionAccess::Custom;
         r.recursion_networks = vec![s("192.0.2.0/24")];
         r.root_hints = vec![s("192.0.2.2")];
+        r.negative_trust_anchors = vec![NegativeTrustAnchor {
+            domain: s("broken.example"),
+            expires: Some(s("2030-01-01T00:00:00Z")),
+            reason: s("expired RRSIGs"),
+        }];
         r.case_randomization = !r.case_randomization;
         r.rebinding_protection = !r.rebinding_protection;
         r.local_root.enabled = !r.local_root.enabled;
@@ -6856,6 +7295,10 @@ mod tests {
         c.log_export.url = s("https://logs.example/ingest");
         c.log_export.format = s("json");
         c.log_export.authorization = s("Bearer abc");
+        c.telemetry.enabled = true;
+        c.telemetry.endpoint = s("http://collector.example:4318");
+        c.telemetry.headers = s("x-api-key: abc");
+        c.telemetry.trace_sample_ratio = 0.25;
         c.dns64.enabled = true;
         c.dns64.prefix = s("64:ff9b::/96");
         c.dns64.clients = vec![s("2001:db8::/64")];
@@ -6904,6 +7347,8 @@ mod tests {
         c.server.tcp_timeout_ms += 1;
         c.server.tcp_max_connections += 1;
         c.server.dns_cookies = !c.server.dns_cookies;
+        c.server.minimal_any = !c.server.minimal_any;
+        c.server.udp_sockets = 4;
         c.server.proxy_protocol.push(s("10.0.0.5/32"));
         c.api.gui_enabled = !c.api.gui_enabled;
         c.api.cors_origins.push(s("https://console.example.com"));
@@ -6951,6 +7396,7 @@ mod tests {
         assert_eq!(restored.updates, c.updates, "updates");
         assert_eq!(restored.syslog, c.syslog, "syslog");
         assert_eq!(restored.log_export, c.log_export, "log_export");
+        assert_eq!(restored.telemetry, c.telemetry, "telemetry");
         assert_eq!(restored.dns64, c.dns64, "dns64");
         assert_eq!(restored.ecs, c.ecs, "ecs");
         assert_eq!(restored.networks, c.networks, "networks");
@@ -7479,6 +7925,90 @@ fd0000000000000000000000000000aa 02 40 00 80     eth0
         s.level = "warn".into();
         s.enabled = true;
         assert!(s.check().is_err(), "enabled needs a server");
+    }
+
+    #[test]
+    fn gss_tsig_bindings_are_checked() {
+        let mut config = DaygleConfig::default();
+        config.authoritative.gss_tsig_update_zones = vec!["example.com=*@EXAMPLE.COM".into()];
+        assert!(config.validate().is_err(), "bindings need a keytab");
+        config.authoritative.gss_tsig_keytab = "/etc/daygle-dns/dns.keytab".into();
+        assert!(config.validate().is_ok());
+        config.authoritative.gss_tsig_update_zones = vec!["example.com=self:*$@EXAMPLE.COM".into()];
+        assert!(config.validate().is_ok());
+        for bad in [
+            "example.com",
+            "example.com=",
+            "=admin@EXAMPLE.COM",
+            "example.com=self:",
+        ] {
+            config.authoritative.gss_tsig_update_zones = vec![bad.into()];
+            assert!(config.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_zone_bound_to_both_tsig_and_gss_tsig_is_reported() {
+        let mut config = DaygleConfig::default();
+        config.authoritative.tsig_keys = vec![TsigKeyConfig {
+            name: "update-key".into(),
+            algorithm: "hmac-sha256".into(),
+            secret: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".into(),
+        }];
+        config.authoritative.tsig_update_zones = vec!["example.com=update-key".into()];
+        assert!(config.validate().is_ok());
+        assert!(config.warnings().is_empty(), "a TSIG key alone is fine");
+        config.authoritative.gss_tsig_keytab = "/etc/daygle-dns/dns.keytab".into();
+        config.authoritative.gss_tsig_update_zones = vec!["other.com=admin@EXAMPLE.COM".into()];
+        assert!(
+            config.warnings().is_empty(),
+            "another zone is not an overlap"
+        );
+        // Same zone, written differently: still an overlap.
+        config.authoritative.gss_tsig_update_zones = vec![
+            "Example.COM.=admin@EXAMPLE.COM".into(),
+            "example.com=bob@EXAMPLE.COM".into(),
+        ];
+        let warnings = config.warnings();
+        assert_eq!(warnings.len(), 1, "one warning per zone: {warnings:?}");
+        assert!(warnings[0].contains("example.com"), "{warnings:?}");
+        assert!(warnings[0].contains("GSS-TSIG"), "{warnings:?}");
+    }
+
+    #[test]
+    fn telemetry_checks() {
+        let mut t = TelemetrySettings::default();
+        assert!(t.check().is_ok(), "off and empty is fine");
+        assert!(!t.tracing());
+        t.enabled = true;
+        assert!(t.check().is_err(), "enabled needs an endpoint");
+        t.endpoint = "grpc://collector:4317".into();
+        assert!(t.check().is_err(), "only http(s)");
+        t.endpoint = "http://collector:4318/".into();
+        assert!(t.check().is_ok());
+        assert!(t.tracing());
+        assert_eq!(t.url("v1/traces"), "http://collector:4318/v1/traces");
+        assert_eq!(t.service(), "daygle-dns");
+        t.trace_sample_ratio = 1.5;
+        assert!(t.check().is_err());
+        t.trace_sample_ratio = 0.0;
+        assert!(t.check().is_ok());
+        assert!(!t.tracing(), "a zero ratio traces nothing");
+        t.metrics_interval_secs = 5;
+        assert!(t.check().is_err());
+        t.metrics_interval_secs = 30;
+        t.headers = "Authorization: Bearer abc\n\nx-honeycomb-team:key ".into();
+        assert_eq!(
+            t.header_pairs().unwrap(),
+            vec![
+                ("Authorization".to_string(), "Bearer abc".to_string()),
+                ("x-honeycomb-team".to_string(), "key".to_string()),
+            ]
+        );
+        t.headers = "no colon here".into();
+        assert!(t.check().is_err());
+        t.headers = "bad name: x".into();
+        assert!(t.check().is_err());
     }
 
     #[test]
@@ -8410,6 +8940,71 @@ upstreams = ["192.0.2.20:5353"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("root_hints"), "{err}");
+    }
+
+    #[test]
+    fn negative_trust_anchors_are_checked_and_expire() {
+        let cfg = DaygleConfig::parse(
+            "[recursive]\nnegative_trust_anchors = [\n  { domain = \"broken.example\", expires = \"2030-01-01T00:00:00Z\", reason = \"bad RRSIGs\" },\n  { domain = \"forever.example\" },\n]\n",
+        )
+        .unwrap();
+        let anchors = &cfg.recursive.negative_trust_anchors;
+        assert_eq!(anchors.len(), 2);
+        let ends = anchors[0].expires_at().unwrap();
+        assert!(anchors[0].active_at(ends - 1));
+        assert!(!anchors[0].active_at(ends));
+        assert!(anchors[1].active_at(i64::MAX), "no expiry");
+
+        for (bad, why) in [
+            ("{ domain = \".\" }", "root zone"),
+            ("{ domain = \"*.example.com\" }", "wildcard"),
+            ("{ domain = \"not a domain\" }", "negative_trust_anchors"),
+            (
+                "{ domain = \"x.example\", expires = \"tomorrow\" }",
+                "RFC 3339",
+            ),
+        ] {
+            let err =
+                DaygleConfig::parse(&format!("[recursive]\nnegative_trust_anchors = [{bad}]\n"))
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn negative_trust_anchors_are_normalized_from_the_console() {
+        let list = NegativeTrustAnchor::normalize_list(&[
+            NegativeTrustAnchor {
+                domain: " Broken.Example. ".to_string(),
+                expires: Some("  ".to_string()),
+                reason: " oops ".to_string(),
+            },
+            NegativeTrustAnchor::default(),
+        ]);
+        assert_eq!(
+            list,
+            [NegativeTrustAnchor {
+                domain: "broken.example".to_string(),
+                expires: None,
+                reason: "oops".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn udp_sockets_are_capped() {
+        let cfg = DaygleConfig::parse("[server]\nudp_sockets = 4\n").unwrap();
+        assert_eq!(
+            cfg.server.udp_socket_count(),
+            if cfg!(target_os = "linux") { 4 } else { 1 }
+        );
+        assert!(DaygleConfig::default().server.udp_socket_count() >= 1);
+        assert!(DaygleConfig::default().server.minimal_any);
+        let err = DaygleConfig::parse("[server]\nudp_sockets = 65\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("udp_sockets"), "{err}");
     }
 
     #[test]

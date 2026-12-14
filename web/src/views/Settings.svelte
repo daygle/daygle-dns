@@ -7,6 +7,8 @@
   import { icons } from '../icons.svelte.js';
   import { display, setDisplayDefaults, timeZoneOptions, DATE_FORMAT_OPTIONS, TIME_FORMAT_OPTIONS, previewDateTime, formatDateTime } from '../datetime.svelte.js';
   import { THEME_OPTIONS } from '../theme.svelte.js';
+  import { formatTrustAnchors, lapsedTrustAnchors, parseTrustAnchors } from '../trustAnchors.js';
+  import { ha, syncedReadOnly, mixedNotice } from '../ha.svelte.js';
 
   let config = $state(null);
   let notice = $state(null);
@@ -26,7 +28,24 @@
     ['alerts', 'Notifications'],
     ['backup', 'Backup'],
   ];
-  const pageTabs = TABS.map(([id, label]) => ({ id, label }));
+  // On an HA backup the resolver, rate limits and notifications come from
+  // the primary; General, DNS Listeners and Logging mix this node's own
+  // values (console access, ports, certificate files, the query log) with
+  // synced ones, and the server refuses only a change to a synced value.
+  const SYNCED_TABS = ['recursive', 'rate-limiting', 'alerts'];
+  const OWN_VALUES = {
+    general: 'how this console is reached',
+    listeners: 'ports and certificate files',
+    logging: 'the query log settings',
+  };
+  const pageTabs = $derived(
+    TABS.map(([id, label]) => ({
+      id,
+      label,
+      readOnly: SYNCED_TABS.includes(id) ? syncedReadOnly(ha.status) : '',
+      notice: OWN_VALUES[id] ? mixedNotice(ha.status, OWN_VALUES[id]) : '',
+    })),
+  );
 
   const TAGLINES = {
     general: 'How the web console is reached (HTTP, HTTPS or both), and how dates, times and colours are shown by default.',
@@ -45,6 +64,12 @@
   // Local editable copies (bound to the form inputs).
   let server = $state({});
   let recursive = $state({});
+  const ROOT_KEY_STATES = {
+    add_pend: 'new, waiting out the 30-day hold-down',
+    valid: 'trusted',
+    missing: 'trusted, no longer published',
+    revoked: 'revoked',
+  };
   let dot = $state({});
   let doh = $state({});
   let doq = $state({});
@@ -52,6 +77,9 @@
   let upstreamText = $state('');
   // Root server addresses, one per line (empty: the built-in IANA roots).
   let rootHintsText = $state('');
+  let trustAnchorsText = $state('');
+  // RFC 5011 state of the root keys (GET /trust-anchors), shown read-only.
+  let rootKeys = $state(null);
   // Per-client and per-domain query limits (`[rate_limit]`).
   let rateLimit_ = $state({});
   // Named networks (Clients -> Networks) for the pickers below.
@@ -85,6 +113,7 @@
 
   // The saved form, to tell whether anything has changed since.
   let savedBody = $state('');
+  const lapsedAnchors = $derived(lapsedTrustAnchors(parseTrustAnchors(trustAnchorsText)));
   const dirty = $derived(config != null && savedBody !== '' && JSON.stringify(buildBody()) !== savedBody);
 
   // Server-wide date, time and theme display defaults (saved with the page).
@@ -101,6 +130,11 @@
   const EXPORT_DEFAULTS = { enabled: false, url: '', format: 'ndjson', authorization: '', batch_size: 500, flush_secs: 5 };
   let export_ = $state({ ...EXPORT_DEFAULTS });
   let exportStatus = $state(null);
+  const TELEMETRY_DEFAULTS = { enabled: false, endpoint: '', headers: '', service_name: '', traces: true, trace_sample_ratio: 0.01, metrics: true, metrics_interval_secs: 60 };
+  let telemetry_ = $state({ ...TELEMETRY_DEFAULTS });
+  // The sampling ratio as a percentage on the form.
+  let tracePercent = $state(1);
+  let telemetryStatus = $state(null);
   let exportTest = $state(null);
   let exportTesting = $state(false);
   // dnstap: every query and its response, streamed to a collector.
@@ -125,6 +159,7 @@
   $effect(() => {
     if (tab !== 'logging') return;
     api.logExportStatus().then((s) => { exportStatus = s; }).catch(() => {});
+    api.telemetryStatus().then((s) => { telemetryStatus = s; }).catch(() => {});
     api.queryLogStats().then((s) => { queryLogStats = s; }).catch(() => {});
   });
   function fmtBytes(n) {
@@ -190,7 +225,7 @@
     ['blocklist_failures', 'A blocklist cannot be downloaded'],
     ['zone_transfer_failures', 'A secondary zone cannot be refreshed from its primary'],
     ['certificate_expiry', 'A certificate expires within 14 days, or cannot be renewed'],
-    ['dnssec', 'DNSSEC: a key rollover needs a new DS record, or signing fails'],
+    ['dnssec', 'DNSSEC: a key rollover needs a new DS record, signing fails, or the root keys change or cannot be checked'],
     ['update_available', 'A new Daygle DNS release is available'],
     ['update_failure', 'An automatic stable-release installation fails'],
     ['ai_blocks', 'The AI starts blocking new domains (Enforce mode)'],
@@ -323,6 +358,7 @@
         display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', theme: 'light' };
         upstreamText = '';
         rootHintsText = '';
+        trustAnchorsText = '';
         rateLimit_ = {};
         dotNetworks = [];
         dohNetworks = [];
@@ -351,6 +387,8 @@
       };
       syslog_ = { enabled: false, server: '', facility: 'daemon', level: 'info', queries: false, ...config.syslog };
       export_ = { ...EXPORT_DEFAULTS, ...config.log_export };
+      telemetry_ = { ...TELEMETRY_DEFAULTS, ...config.telemetry };
+      tracePercent = Math.round(Number(telemetry_.trace_sample_ratio) * 100000) / 1000;
       dnstap_ = { ...DNSTAP_DEFAULTS, ...config.dnstap };
       logging_ = Object.fromEntries(
         Object.entries(LOGGING_DEFAULTS).map(([k, v]) => [k, config.logging?.[k] ?? v]),
@@ -370,7 +408,9 @@
       doqCertMode = certModeOf(doq);
       upstreamText = (recursive.upstreams || []).join('\n');
       rootHintsText = (recursive.root_hints || []).join('\n');
+      trustAnchorsText = formatTrustAnchors(recursive.negative_trust_anchors);
       savedBody = JSON.stringify(buildBody());
+      api.trustAnchors().then((s) => (rootKeys = s)).catch(() => (rootKeys = null));
     } catch (e) {
       error = formatApiError(e);
     }
@@ -421,9 +461,10 @@
       display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', ...d.display };
     } else if (targetTab === 'recursive') {
       rootHintsText = (r.root_hints || []).join('\n');
+      trustAnchorsText = formatTrustAnchors(r.negative_trust_anchors);
       recursive = {
         ...recursive,
-        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'case_randomization', 'rebinding_protection',
+        ...pick(r, ['enabled', 'dnssec_validate', 'dnssec_reject_bogus', 'trust_anchor_updates', 'error_reporting', 'case_randomization', 'rebinding_protection',
           'opportunistic_encryption', 'use_system_config', 'timeout_secs', 'max_concurrent_lookups']),
         // An unset mode means: forwarding when upstreams exist, else recursive.
         mode: r.mode || (parseUpstreams(upstreamText).length ? 'forwarding' : 'recursive'),
@@ -433,7 +474,7 @@
       dns64 = { ...dns64, enabled: !!d.dns64?.enabled, prefix: d.dns64?.prefix || '64:ff9b::/96' };
       ecs = { ...ecs, ...pick(d.ecs, ['enabled', 'ipv4_prefix', 'ipv6_prefix']) };
     } else if (targetTab === 'listeners') {
-      server = { ...server, ...pick(d.server, ['tcp_timeout_ms', 'tcp_max_connections', 'dns_cookies']) };
+      server = { ...server, ...pick(d.server, ['tcp_timeout_ms', 'tcp_max_connections', 'dns_cookies', 'minimal_any', 'udp_sockets']) };
       ddr_ = { ...ddr_, enabled: d.ddr.enabled };
       dot = { ...dot, ...pick(d.dot, ['enabled', 'port', 'handshake_timeout_secs', 'idle_timeout_secs', 'max_connections']) };
       doh = { ...doh, ...pick(d.doh, ['enabled', 'port', 'handshake_timeout_secs', 'max_connections', 'endpoint', 'http3']) };
@@ -499,15 +540,20 @@
         use_system_config: !!recursive.use_system_config,
         dnssec_validate: !!recursive.dnssec_validate,
         dnssec_reject_bogus: !!recursive.dnssec_reject_bogus,
+        trust_anchor_updates: !!recursive.trust_anchor_updates,
+        error_reporting: !!recursive.error_reporting,
         max_concurrent_lookups: Number(recursive.max_concurrent_lookups),
         timeout_secs: Number(recursive.timeout_secs),
         root_hints: parseUpstreams(rootHintsText),
+        negative_trust_anchors: parseTrustAnchors(trustAnchorsText),
       },
       server: {
         client_timeout_ms: Number(server.client_timeout_ms),
         tcp_timeout_ms: Number(server.tcp_timeout_ms),
         tcp_max_connections: Number(server.tcp_max_connections),
         dns_cookies: !!server.dns_cookies,
+        minimal_any: !!server.minimal_any,
+        udp_sockets: Number(server.udp_sockets) || 0,
         proxy_protocol: [...proxyNetworks],
       },
       rate_limit: {
@@ -602,6 +648,16 @@
         queries: !!syslog_.queries,
       },
       log_export: exportBody(),
+      telemetry: {
+        enabled: !!telemetry_.enabled,
+        endpoint: (telemetry_.endpoint || '').trim(),
+        headers: telemetry_.headers || '',
+        service_name: (telemetry_.service_name || '').trim(),
+        traces: !!telemetry_.traces,
+        trace_sample_ratio: Math.min(1, Math.max(0, Number(tracePercent) / 100)),
+        metrics: !!telemetry_.metrics,
+        metrics_interval_secs: Number(telemetry_.metrics_interval_secs),
+      },
       dnstap: dnstapBody(),
       logging: {
         query_db_enabled: !!logging_.query_db_enabled,
@@ -797,7 +853,9 @@
       <label class="check"><input type="checkbox" bind:checked={recursive.enabled} /> <span>Recursion Enabled</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.dnssec_validate} disabled={!recursive.enabled} /> <span>DNSSEC Validation</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.dnssec_reject_bogus} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Reject Answers That Fail Validation</span></label>
+      <label class="check"><input type="checkbox" bind:checked={recursive.trust_anchor_updates} disabled={!recursive.enabled || !recursive.dnssec_validate} /> <span>Automatic Root Key Updates</span></label>
       <label class="check"><input type="checkbox" bind:checked={recursive.rebinding_protection} disabled={!recursive.enabled} /> <span>DNS Rebinding Protection</span></label>
+      <label class="check" title="RFC 9567: when a lookup fails and the domain's servers named a monitoring agent, tell that agent (once an hour per name). The domain's operator then learns which names this server's clients looked up."><input type="checkbox" bind:checked={recursive.error_reporting} disabled={!recursive.enabled} /> <span>Report Lookup Failures to Domain Owners</span></label>
     </div>
     {#if recursive.enabled}
       <p class="muted help">
@@ -814,6 +872,45 @@
         conditional forwarders, stub zones, your own zones and the allowlist
         are not affected.
       </p>
+    {/if}
+    {#if recursive.enabled && recursive.dnssec_validate}
+      <label class="stacked" style="margin-top: 12px">
+        <span>Negative Trust Anchors (one per line: domain, optional end date, optional reason)</span>
+        <textarea rows="3" bind:value={trustAnchorsText} placeholder={'broken.example 2026-12-31 expired signatures'}></textarea>
+      </label>
+      {#if lapsedAnchors.length}
+        <p class="warn" role="status">
+          {lapsedAnchors.map((a) => a.domain).join(', ')} {lapsedAnchors.length === 1 ? 'has' : 'have'} passed
+          {lapsedAnchors.length === 1 ? 'its' : 'their'} end date and {lapsedAnchors.length === 1 ? 'is' : 'are'}
+          validated again; remove {lapsedAnchors.length === 1 ? 'it' : 'them'} when you are sure.
+        </p>
+      {/if}
+      <p class="muted help">
+        A negative trust anchor (RFC 7646) turns DNSSEC validation off for one
+        domain and every name below it, so a zone whose operator broke its
+        signatures (an expired signature, a botched key rollover) keeps
+        resolving while every other name is still validated. Its answers are
+        never marked authenticated. Give each an end date (midnight UTC) so it
+        cannot outlive the fault; it stops applying by itself then.
+      </p>
+      <p class="muted help">
+        Automatic root key updates (RFC 5011) follow the root zone's key
+        rollovers: a new root key is trusted once it has been published for
+        30 days, and a key the root revokes stops being trusted. Off, the
+        root keys built into this release are used.
+      </p>
+      {#if rootKeys?.enabled && rootKeys.keys?.length}
+        <ul class="muted help root-keys">
+          {#each rootKeys.keys as key (key.key_tag)}
+            <li>
+              Root key {key.key_tag}: {ROOT_KEY_STATES[key.state] || key.state}{#if key.trusted_from}, trusted from {key.trusted_from.slice(0, 10)}{/if}{#if key.forgotten_at}, forgotten on {key.forgotten_at.slice(0, 10)}{/if}
+            </li>
+          {/each}
+        </ul>
+        {#if rootKeys.last_error}
+          <p class="warn" role="status">The last root key check failed: {rootKeys.last_error}</p>
+        {/if}
+      {/if}
     {/if}
     {#if !recursive.enabled}
       <p class="help restart">
@@ -967,6 +1064,8 @@
       <label><span>TCP Idle Timeout (Milliseconds)</span><input type="number" min="100" max="3600000" step="100" bind:value={server.tcp_timeout_ms} /></label>
       <label><span>TCP Maximum Connections</span><input type="number" min="1" max="65536" bind:value={server.tcp_max_connections} /></label>
       <label class="check"><input type="checkbox" bind:checked={server.dns_cookies} /> <span>DNS Cookies (RFC 7873)</span></label>
+      <label class="check"><input type="checkbox" bind:checked={server.minimal_any} /> <span>Minimal ANY Answers (RFC 8482)</span></label>
+      <label><span>UDP Sockets per Address (0 = One per CPU Core)</span><input type="number" min="0" max="64" bind:value={server.udp_sockets} /></label>
     </div>
     <p class="muted help">
       TCP Idle Timeout is how long a plain DNS-over-TCP connection may sit
@@ -976,8 +1075,14 @@
       the queries of one connection are answered concurrently. DNS cookies let clients prove they really
       own their address, which protects against spoofed queries; clients that
       send a valid cookie are never response-rate-limited and get ten times
-      the per-client query limit (Rate Limiting tab). Changing any of these
-      restarts the DNS listeners for a moment.
+      the per-client query limit (Rate Limiting tab). Minimal ANY answers
+      give a UDP query for every record type (ANY) one record set instead of
+      all of them, so the server cannot be used to amplify a reflection
+      attack; TCP and encrypted clients still get the whole answer. UDP
+      Sockets per Address spreads plain UDP queries over several sockets
+      sharing the port, so they are received on several CPU cores at once
+      (Linux; one socket elsewhere). Changing any of these restarts the DNS
+      listeners for a moment.
     </p>
     <div class="stacked" style="margin-top: 12px">
       <span>Trusted Load Balancers (PROXY Protocol)</span>
@@ -1276,6 +1381,45 @@
     </p>
   </div>
   <div class="card" style="margin-bottom: 14px">
+    <h3 style="margin: 0 0 10px">OpenTelemetry</h3>
+    <div class="form-grid">
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.enabled} /> <span>Send Traces and Metrics to a Collector</span></label>
+      <label>
+        <span>Collector URL (OTLP/HTTP)</span>
+        <input placeholder="http://collector.example.com:4318" bind:value={telemetry_.endpoint} disabled={!telemetry_.enabled} spellcheck="false" />
+      </label>
+      <label>
+        <span>Service Name</span>
+        <input placeholder="daygle-dns" bind:value={telemetry_.service_name} disabled={!telemetry_.enabled} spellcheck="false" />
+      </label>
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.traces} disabled={!telemetry_.enabled} /> <span>Send Query Traces</span></label>
+      <label><span>Queries Traced (%)</span><input type="number" min="0" max="100" step="any" bind:value={tracePercent} disabled={!telemetry_.enabled || !telemetry_.traces} /></label>
+      <label class="check"><input type="checkbox" bind:checked={telemetry_.metrics} disabled={!telemetry_.enabled} /> <span>Send Metrics</span></label>
+      <label><span>Send Metrics Every (Seconds)</span><input type="number" min="10" max="3600" bind:value={telemetry_.metrics_interval_secs} disabled={!telemetry_.enabled || !telemetry_.metrics} /></label>
+      <label style="grid-column: 1 / -1">
+        <span>Request Headers (One <code>Name: value</code> per Line)</span>
+        <textarea rows="2" placeholder="Authorization: Bearer abc123" bind:value={telemetry_.headers} disabled={!telemetry_.enabled} spellcheck="false"></textarea>
+      </label>
+    </div>
+    {#if telemetryStatus && (telemetryStatus.spans_sent || telemetryStatus.spans_dropped || telemetryStatus.metric_exports || telemetryStatus.last_error)}
+      <p class="muted help">
+        Since the server started: {telemetryStatus.spans_sent.toLocaleString()} spans sent, {telemetryStatus.spans_dropped.toLocaleString()} dropped; metrics sent {telemetryStatus.metric_exports.toLocaleString()} times.
+        {#if telemetryStatus.last_error}<span style="color: var(--danger)">Last error: {telemetryStatus.last_error}</span>{/if}
+      </p>
+    {/if}
+    <p class="muted help">
+      Sends OpenTelemetry data as OTLP over HTTP (JSON) to a collector such as
+      the OpenTelemetry Collector, Grafana Alloy, Jaeger or Honeycomb (the
+      URL is the base: traces go to <code>/v1/traces</code>, metrics to
+      <code>/v1/metrics</code>). A traced query is a span with its name, type,
+      client, protocol, outcome and response code, and each query recursion
+      sends upstream for it is a span below it. Metrics are those of
+      <code>/api/metrics/prometheus</code>. Tracing every query costs CPU on a
+      busy server; 1% or less is usual. The headers are never shown again
+      (leave them as they are to keep them). Changes apply within seconds.
+    </p>
+  </div>
+  <div class="card" style="margin-bottom: 14px">
     <h3 style="margin: 0 0 10px">dnstap</h3>
     <div class="form-grid">
       <label class="check"><input type="checkbox" bind:checked={dnstap_.enabled} /> <span>Stream Every Query and Response to a dnstap Collector</span></label>
@@ -1508,6 +1652,7 @@
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
   .events { display: flex; flex-direction: column; gap: 8px; }
   .warn { margin: 8px 0 0; font-size: 0.85rem; color: var(--warn, var(--danger)); }
+  .root-keys { margin: 8px 0 0; padding-left: 1.2rem; }
   .stacked {
     display: flex;
     flex-direction: column;

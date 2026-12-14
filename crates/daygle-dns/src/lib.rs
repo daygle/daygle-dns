@@ -11,6 +11,8 @@ mod doh;
 mod doq;
 mod dot;
 mod h3_padding;
+pub mod ha_check;
+mod minimal_any;
 mod net;
 pub mod proxy_protocol;
 pub mod query_db_log;
@@ -102,14 +104,23 @@ pub struct BoundServer {
     shared: Arc<Shared>,
     addrs: Arc<ArcSwap<ListenerAddrs>>,
     shutdown: CancellationToken,
+    query_writer: tokio::task::JoinHandle<()>,
     dns_task: Option<tokio::task::JoinHandle<Result<()>>>,
     web: Arc<web::WebServer>,
     reload_task: Option<tokio::task::JoinHandle<()>>,
     reload_tx: mpsc::Sender<ReloadCommand>,
     config_path: Option<PathBuf>,
+    ha: Arc<daygle_dns_api::ha::HaRuntime>,
 }
 
 impl BoundServer {
+    /// Tests: say whether this node holds the HA floating address (`None`:
+    /// look at the interfaces again).
+    #[doc(hidden)]
+    pub fn set_holds_virtual_address(&self, holds: Option<bool>) {
+        *self.ha.holds_override.lock() = holds;
+    }
+
     /// Clone the cancellation token used to shut every subsystem down.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
@@ -173,17 +184,7 @@ impl BoundServer {
         if let Some(task) = self.reload_task.take() {
             task.abort();
         }
-        let result = match self.dns_task.take() {
-            Some(task) => match task.await {
-                Ok(result) => result,
-                Err(e) => Err(DaygleError::Internal(format!(
-                    "DNS supervisor panicked: {e}"
-                ))),
-            },
-            None => Ok(()),
-        };
-        self.persist_cache_snapshot();
-        result
+        self.finish().await
     }
 
     /// Write the forward-cache snapshot for the next startup (when
@@ -211,6 +212,10 @@ impl BoundServer {
 
     /// Run until the server is shut down (or a listener fails fatally).
     pub async fn run(mut self) -> Result<()> {
+        self.finish().await
+    }
+
+    async fn finish(&mut self) -> Result<()> {
         let dns = match self.dns_task.take() {
             Some(task) => match task.await {
                 Ok(result) => result,
@@ -225,6 +230,9 @@ impl BoundServer {
         self.shutdown.cancel();
         if let Some(task) = self.reload_task.take() {
             task.abort();
+        }
+        if let Err(e) = (&mut self.query_writer).await {
+            warn!("query log writer stopped unexpectedly: {e}");
         }
         self.persist_cache_snapshot();
 
@@ -331,6 +339,38 @@ pub async fn bind_with(
     import_zone_files(&catalog, &config, &logs)?;
 
     catalog.set_networks(config.all_networks())?;
+    // Valid settings that cannot all take effect together: say so now, not
+    // only when a client's update is refused.
+    for warning in config.warnings() {
+        logs.warn("config", warning);
+    }
+    // GSS-TSIG needs the system GSS-API library and a readable keytab:
+    // say now if it cannot work, not at the first client's TKEY.
+    if !config.authoritative.gss_tsig_keytab.trim().is_empty() {
+        match catalog.gss_tsig().check(&config.authoritative) {
+            Ok(()) => logs.info("dns", "GSS-TSIG dynamic updates are ready".to_string()),
+            Err(e) => logs.warn("dns", format!("GSS-TSIG dynamic updates cannot work: {e}")),
+        }
+        let mismatches =
+            daygle_dns_authoritative::gss_tsig::primary_mismatches(&config.authoritative, |zone| {
+                store
+                    .find_zone_by_name(zone)
+                    .ok()
+                    .flatten()
+                    .map(|z| z.primary_ns)
+            });
+        for (zone, primary) in mismatches {
+            logs.warn(
+                "dns",
+                format!(
+                    "GSS-TSIG updates to {zone} will fail: clients ask for a ticket to DNS/{} \
+                     (the zone's SOA primary), but gss_tsig_principal is {}",
+                    primary.trim_end_matches('.'),
+                    config.authoritative.gss_tsig_principal.trim()
+                ),
+            );
+        }
+    }
     // Shared, atomically-swappable runtime config.
     let config_swap = Arc::new(ArcSwap::from(config.clone()));
 
@@ -544,7 +584,23 @@ pub async fn bind_with(
     // DHCP (DNS -> DHCP): leases come from the zone database.
     let dhcp = daygle_dns_dhcp::DhcpService::new(catalog.clone(), logs.clone());
     dhcp.start(shutdown.clone());
+    // High Availability with DHCP failover: only the node holding the
+    // floating address serves (the gate task keeps this current).
+    dhcp.set_standby(daygle_dns_api::ha_sync::initial_dhcp_standby(
+        &store, &config,
+    ));
     dhcp.apply(&config.dhcp);
+
+    // Root trust anchors kept current by RFC 5011 updates: loaded before the
+    // first resolver is built, which validates from them.
+    let trust_anchors = daygle_dns_recursive::trust_anchors::TrustAnchorManager::install(
+        trust_anchor_state_path(&config.authoritative.database),
+        &resolved.recursive,
+    );
+    // The local root zone is accepted only when signed by one of them.
+    local_root.set_anchor_source(Arc::new(
+        daygle_dns_recursive::trust_anchors::root_trust_anchors,
+    ));
 
     // Recursive.
     let resolver = if config.recursive.enabled {
@@ -572,6 +628,13 @@ pub async fn bind_with(
 
     // Policy.
     let mut policy = daygle_dns_policy::build_engine(&resolved.policy)?;
+    // High Availability: on a backup, what the primary's AI found blocks
+    // here too (without a model). Installed before this node's own AI
+    // plugin, so the primary's exemptions also hold against it. Empty (and
+    // free) anywhere else.
+    let ha = Arc::new(daygle_dns_api::ha::HaRuntime::default());
+    ha.load(&store, &config);
+    policy.add_plugin(ha.synced_ai.plugin());
 
     // Finish a restore: the backup's AI overrides go into the AI database
     // (whose path may come from the restored settings).
@@ -671,6 +734,7 @@ pub async fn bind_with(
     if let Some(ai) = &ai_engine {
         ai.set_client_groups(advanced_blocking.clone());
     }
+    ha.synced_ai.set_client_groups(advanced_blocking.clone());
 
     // The security and privacy categories' maintained lists, downloaded for
     // the categories some group uses and refreshed in the background.
@@ -698,11 +762,12 @@ pub async fn bind_with(
     // filter, paginate, export). The sink batches writes off the query path.
     // Always started: it reads `[logging]` live, so the console can turn it
     // on or off and change its retention without a restart.
-    let query_db_logger = Some(Arc::new(crate::query_db_log::QueryDbLogger::spawn(
+    let (query_db_logger, query_writer) = crate::query_db_log::QueryDbLogger::spawn_tracked(
         store.clone(),
         config_swap.clone(),
         shutdown.clone(),
-    )));
+    );
+    let query_db_logger = Some(Arc::new(query_db_logger));
 
     // Rate limiting (per client + per domain).
     let rate_limiter = Arc::new(RateLimiter::new(&config.rate_limit));
@@ -782,6 +847,12 @@ pub async fn bind_with(
         accounts: accounts.clone(),
         safe_browsing: Some(safe_browsing),
     });
+
+    tokio::spawn(reload::rebuild_on_trust_anchor_change(
+        shared.clone(),
+        trust_anchors.clone(),
+        shutdown.clone(),
+    ));
 
     // DNS listeners (bound immediately so the server serves right away).
     let dispatcher = build_dispatcher(&shared, &config);
@@ -863,6 +934,21 @@ pub async fn bind_with(
     };
     // Alerts (Settings -> Notifications): deliver what the rest of the server raises.
     daygle_dns_api::alerts::install(shared.config.clone(), logs.clone());
+    // Root key checks start only now: a key change the first check finds
+    // is saved, so an alert raised before delivery was installed would be
+    // lost for good.
+    tokio::spawn(trust_anchors.run_forever(shutdown.clone()));
+    // OpenTelemetry (Settings -> Logging): sampled query traces and the
+    // metrics, to an OTLP collector when `[telemetry]` is on.
+    let otel = daygle_dns_api::otel::OtelExporter::start(
+        shared.config.clone(),
+        {
+            let (catalog, metrics) = (catalog.clone(), metrics.clone());
+            Arc::new(move || daygle_dns_api::prometheus_text(&catalog, &metrics, started_at))
+        },
+        logs.clone(),
+        shutdown.clone(),
+    );
     let app_state = AppState {
         catalog: catalog.clone(),
         resolver: shared.resolver.clone(),
@@ -910,10 +996,23 @@ pub async fn bind_with(
         dhcp: Some(dhcp.clone()),
         devices: Arc::default(),
         log_export: shared.log_export.clone(),
+        otel: Some(otel),
         accounts: accounts.clone(),
+        ha: ha.clone(),
     };
     // Scheduled reports (Settings -> Notifications).
     tokio::spawn(daygle_dns_api::reports::run_reports(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
+    // High Availability: the backup pulls the primary's configuration; the
+    // primary tells the backup when it changed.
+    tokio::spawn(daygle_dns_api::ha_sync::run(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
+    // DHCP failover: serve DHCP only while holding the floating address.
+    tokio::spawn(daygle_dns_api::ha_sync::run_dhcp_gate(
         app_state.clone(),
         shutdown.clone(),
     ));
@@ -989,11 +1088,13 @@ pub async fn bind_with(
         shared,
         addrs,
         shutdown,
+        query_writer,
         dns_task: Some(dns_task),
         web,
         reload_task,
         reload_tx,
         config_path,
+        ha,
     })
 }
 
@@ -1150,6 +1251,7 @@ fn build_dispatcher(shared: &Shared, config: &DaygleConfig) -> DnsDispatcher {
     .with_client_timeout(Duration::from_millis(config.server.client_timeout_ms))
     .with_recursive_admission(shared.recursive_admission.clone())
     .with_cookies(config.server.dns_cookies)
+    .with_minimal_any(config.server.minimal_any)
     .with_config(shared.config.clone())
     .with_syslog(shared.syslog.clone())
     .with_log_export(shared.log_export.clone())
@@ -1425,41 +1527,55 @@ async fn bind_listeners_inner(
                 .checked_mul(1024)
                 .ok_or_else(|| DaygleError::Config("udp buffer size is too large".to_string()))
         };
+        let sockets = config.server.udp_socket_count();
         for &(addr, v6_only) in &listen {
-            // Bind through a std socket so the kernel send/receive buffers
-            // can be sized before the socket is wrapped for Tokio (the
-            // buffer sizes must be set before Windows picks them up on the
-            // first connect). These knobs use `socket2` because
-            // std::net::UdpSocket no longer exposes SO_SNDBUF/SO_RCVBUF
-            // setters.
-            let std_socket = net::bind_udp_std(addr, v6_only)?;
-            socket2::SockRef::from(&std_socket)
-                .set_send_buffer_size(buffer_bytes(config.server.udp_send_buffer_kb)?)?;
-            socket2::SockRef::from(&std_socket)
-                .set_recv_buffer_size(buffer_bytes(config.server.udp_recv_buffer_kb)?)?;
-            std_socket.set_nonblocking(true)?;
-            let socket = tokio::net::UdpSocket::from_std(std_socket)?;
-            let bound = socket.local_addr()?;
-            addrs.udp.get_or_insert(bound);
-            // Linux: answered by our own listener, from the address each
-            // query was sent to (see `udp`). Elsewhere, by Hickory's.
-            #[cfg(target_os = "linux")]
-            {
-                udp::enable_destination_info(&socket)?;
-                native_tasks.push(tokio::spawn(udp::serve_udp(
-                    socket,
-                    dispatcher.clone(),
-                    server.shutdown_token().clone(),
-                )));
+            // Several sockets share the address with SO_REUSEPORT (Linux),
+            // each with its own receive loop: the kernel spreads clients
+            // across them by address and port, so one client's queries stay
+            // on one socket and the work is received on several cores.
+            let mut bind_to = addr;
+            for index in 0..sockets {
+                // Bind through a std socket so the kernel send/receive
+                // buffers can be sized before the socket is wrapped for Tokio
+                // (the buffer sizes must be set before Windows picks them up
+                // on the first connect). These knobs use `socket2` because
+                // std::net::UdpSocket no longer exposes SO_SNDBUF/SO_RCVBUF
+                // setters.
+                let std_socket = net::bind_udp_std_shared(bind_to, v6_only, sockets > 1)?;
+                socket2::SockRef::from(&std_socket)
+                    .set_send_buffer_size(buffer_bytes(config.server.udp_send_buffer_kb)?)?;
+                socket2::SockRef::from(&std_socket)
+                    .set_recv_buffer_size(buffer_bytes(config.server.udp_recv_buffer_kb)?)?;
+                std_socket.set_nonblocking(true)?;
+                let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+                let bound = socket.local_addr()?;
+                // Port 0 (tests) picks a port with the first socket: the
+                // others join that one.
+                bind_to = bound;
+                addrs.udp.get_or_insert(bound);
+                // Linux: answered by our own listener, from the address each
+                // query was sent to (see `udp`). Elsewhere, by Hickory's.
+                #[cfg(target_os = "linux")]
+                {
+                    udp::enable_destination_info(&socket)?;
+                    native_tasks.push(tokio::spawn(udp::serve_udp(
+                        socket,
+                        dispatcher.clone(),
+                        server.shutdown_token().clone(),
+                    )));
+                }
+                #[cfg(not(target_os = "linux"))]
+                server.register_socket(socket);
+                if index == 0 {
+                    info!(
+                        addr = %bound,
+                        sockets,
+                        send_buffer_kb = config.server.udp_send_buffer_kb,
+                        recv_buffer_kb = config.server.udp_recv_buffer_kb,
+                        "plaintext UDP DNS listening"
+                    );
+                }
             }
-            #[cfg(not(target_os = "linux"))]
-            server.register_socket(socket);
-            info!(
-                addr = %bound,
-                send_buffer_kb = config.server.udp_send_buffer_kb,
-                recv_buffer_kb = config.server.udp_recv_buffer_kb,
-                "plaintext UDP DNS listening"
-            );
         }
     }
     if config.server.tcp_enabled {
@@ -1750,6 +1866,16 @@ fn import_zone_files(
         );
     }
     catalog.reload()
+}
+
+/// Where the RFC 5011 state of the root trust anchors is kept: next to the
+/// database (none for an in-memory database, which starts from the built-in
+/// keys every time).
+fn trust_anchor_state_path(database: &str) -> Option<std::path::PathBuf> {
+    if database.is_empty() || database == ":memory:" {
+        return None;
+    }
+    Some(std::path::Path::new(database).with_file_name("root-trust-anchors.json"))
 }
 
 /// Where the verified local root zone is cached: next to the database (none

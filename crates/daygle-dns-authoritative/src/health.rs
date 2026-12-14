@@ -101,7 +101,7 @@ impl HealthMonitor {
         let checks = self
             .catalog
             .store()
-            .list_health_checks()
+            .served_health_checks()
             .unwrap_or_default();
         let state = self.state.lock().expect("health state lock poisoned");
         checks
@@ -140,7 +140,7 @@ impl HealthMonitor {
 
     /// Probe every check that is due, and publish the failing records.
     pub async fn tick(&self) {
-        let checks = match self.catalog.store().list_health_checks() {
+        let checks = match self.catalog.store().served_health_checks() {
             Ok(checks) => checks,
             Err(e) => {
                 warn!(error = %e, "cannot read the health checks");

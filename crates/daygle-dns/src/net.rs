@@ -64,6 +64,28 @@ pub fn bind_udp_std(addr: SocketAddr, v6_only: bool) -> std::io::Result<std::net
     Ok(socket.into())
 }
 
+/// [`bind_udp_std`], with SO_REUSEPORT set first when `shared`, so several
+/// sockets (each with its own receive loop) can serve the same address.
+/// The kernel spreads clients across them by a hash of their address and
+/// port. Only on Linux: elsewhere SO_REUSEPORT does not balance, and
+/// `shared` is never asked for (see `ServerSettings::udp_socket_count`).
+pub fn bind_udp_std_shared(
+    addr: SocketAddr,
+    v6_only: bool,
+    shared: bool,
+) -> std::io::Result<std::net::UdpSocket> {
+    if !shared {
+        return bind_udp_std(addr, v6_only);
+    }
+    let socket = socket_for(addr, v6_only, Type::DGRAM, Protocol::UDP)?;
+    #[cfg(target_os = "linux")]
+    socket.set_reuse_port(true)?;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| bind_error(e, addr, "UDP"))?;
+    Ok(socket.into())
+}
+
 /// A Tokio UDP socket bound to `addr`.
 pub fn bind_udp(addr: SocketAddr, v6_only: bool) -> std::io::Result<tokio::net::UdpSocket> {
     let socket = bind_udp_std(addr, v6_only)?;

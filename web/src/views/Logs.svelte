@@ -11,6 +11,7 @@
   import { isHidden } from '../columns.svelte.js';
   import BlockDetails from '../BlockDetails.svelte';
   import { BLOCK_SOURCES, blockSourceLabel, blockGroup, matchedValue } from '../blockSources.js';
+  import { saveBlob } from '../download.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
   let { initialClient = null } = $props();
@@ -94,6 +95,7 @@
     password: 'Password',
     api_token: 'API Token',
     static_token: 'Config Token',
+    ha_peer: 'HA Peer',
     open: 'No Sign-In',
   };
 
@@ -301,15 +303,7 @@
         }
         return res.blob();
       })
-      .then((blob) => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'query-logs.csv';
-        a.click();
-        // Revoking synchronously can cancel the download in some browsers.
-        setTimeout(() => URL.revokeObjectURL(url), 0);
-      })
+      .then((blob) => saveBlob(blob, 'query-logs.csv'))
       .catch((e) => { qError = formatApiError(e); });
   }
 
@@ -545,7 +539,9 @@
       <div class="spread" style="margin-top: 12px; gap: 8px; flex-wrap: wrap">
         <div class="row" style="gap: 8px">
           <button type="button" class="secondary" onclick={exportCsv} title="Download every matching query as CSV">Export CSV</button>
-          <button type="button" class="danger" onclick={clearLog}>Clear Log</button>
+          {#if isAdmin}
+            <button type="button" class="danger" onclick={clearLog}>Clear Log</button>
+          {/if}
         </div>
         <div class="row" style="gap: 8px; margin-left: auto">
           <button type="submit">Search</button>

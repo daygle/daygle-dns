@@ -1,6 +1,14 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      # The release workflow tags a commit that main already tested, so it asks
+      # for the checks on the shipped files only.
+      release_checks:
+        description: 'Run only gui-bundle, test and shell; skip the jobs that ran on the push to main'
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -11,7 +19,7 @@ permissions:
 # A new push to a pull request cancels the run it supersedes. Pushes to main
 # are grouped by commit instead, so every merged commit keeps its own verdict.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -19,6 +27,7 @@ jobs:
   # gate (same script the release workflow enforces, caught at PR time).
   fmt:
     name: Format
+    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -80,6 +89,7 @@ jobs:
   # Every warning is an error so lints cannot silently accumulate.
   clippy:
     name: Clippy
+    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -105,6 +115,7 @@ jobs:
   # The version is read from Cargo.toml so the two cannot drift.
   msrv:
     name: Minimum Rust version
+    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -155,16 +166,30 @@ jobs:
           crates/daygle-dns-api/src/update.sh
           crates/daygle-dns-api/src/update-apply.sh
           crates/daygle-dns-api/src/ollama-setup.sh
+          crates/daygle-dns-api/src/ha-apply.sh
+          crates/daygle-dns-api/src/ha-notify.sh
+          scripts/manual-release.sh
+          scripts/test-manual-release.sh
+          scripts/publish-release.sh
+          scripts/test-release-readiness.sh
           scripts/prepare-signed-release.sh
           scripts/test-signed-release.sh
+          scripts/check-main-ci.sh
+          scripts/test-main-ci.sh
 
       - name: Parse the scripts as POSIX sh
         run: |
           set -eu
-          for script in install.sh crates/daygle-dns-api/src/update.sh crates/daygle-dns-api/src/update-apply.sh crates/daygle-dns-api/src/ollama-setup.sh; do
+          for script in install.sh crates/daygle-dns-api/src/update.sh crates/daygle-dns-api/src/update-apply.sh crates/daygle-dns-api/src/ollama-setup.sh crates/daygle-dns-api/src/ha-apply.sh crates/daygle-dns-api/src/ha-notify.sh; do
             sh -n "$script"
             echo "sh -n $script: ok"
           done
+
+      - name: Test release selection, gate and publication
+        run: |
+          bash scripts/test-manual-release.sh
+          bash scripts/test-release-readiness.sh
+          bash scripts/test-main-ci.sh
 
       - name: Verify signed release apply and rejection paths
         run: sh scripts/test-signed-release.sh
@@ -194,7 +219,19 @@ jobs:
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The HA root helper's tests validate the keepalived.conf it writes
+      # with the real keepalived (`keepalived -t`), and the GSS-TSIG test
+      # (tests/gss_tsig.rs) runs a real MIT Kerberos KDC. The variables make
+      # a missing keepalived or KDC fail those tests instead of skipping them.
+      - name: Install keepalived and the MIT Kerberos KDC
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends keepalived krb5-kdc krb5-admin-server krb5-user
+
       - name: Run tests
+        env:
+          DAYGLE_DNS_TEST_KEEPALIVED: "1"
+          DAYGLE_REQUIRE_KDC: "1"
         run: cargo test --locked --workspace
 
   # The Rust tests hold the OpenAPI path table against the router, but they
@@ -204,6 +241,7 @@ jobs:
   # generator.
   openapi:
     name: OpenAPI document
+    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -285,3 +323,46 @@ jobs:
           if [ -f "$RUNNER_TEMP/server.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           fi
+
+  # The fuzz targets in fuzz/ (zone-file import, blocklists, PROXY headers
+  # and the whole query path), a minute each, so a change that lets some
+  # input panic is caught on the pull request that made it. Longer runs are
+  # for a developer's machine (see fuzz/README.md).
+  fuzz:
+    name: Fuzz
+    if: inputs.release_checks != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Cache cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          # Pull requests restore main's cache but do not save their own,
+          # which would crowd main's out of the repository's cache quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run each target for 60 seconds
+        working-directory: fuzz
+        run: |
+          set -eu
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60
+            echo "::endgroup::"
+          done
+
+      - name: Keep the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts

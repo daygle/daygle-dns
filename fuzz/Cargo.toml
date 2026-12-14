@@ -1,0 +1,63 @@
+# Fuzz targets for cargo-fuzz (libFuzzer). Not part of the main workspace:
+# they need a nightly toolchain to run. See fuzz/README.md.
+[package]
+name = "daygle-dns-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+daygle-dns = { path = "../crates/daygle-dns" }
+daygle-dns-core = { path = "../crates/daygle-dns-core" }
+daygle-dns-authoritative = { path = "../crates/daygle-dns-authoritative" }
+daygle-dns-policy = { path = "../crates/daygle-dns-policy" }
+hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
+hickory-server = { version = "0.26", features = ["dnssec-ring", "testing"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+
+# Its own workspace, so the fuzz build's sanitizer flags stay out of the
+# main one.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+# The same patched hickory crates as the main workspace.
+[patch.crates-io]
+hickory-resolver = { path = "../vendor/hickory-resolver" }
+hickory-net = { path = "../vendor/hickory-net" }
+
+[[bin]]
+name = "zone_file"
+path = "fuzz_targets/zone_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blocklist"
+path = "fuzz_targets/blocklist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_protocol"
+path = "fuzz_targets/proxy_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_message"
+path = "fuzz_targets/dns_message.rs"
+test = false
+doc = false
+bench = false

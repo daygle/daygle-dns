@@ -67,7 +67,17 @@ pub struct DhcpService {
     status: Mutex<DhcpStatus>,
     /// Wakes the worker when leases changed.
     dirty: Notify,
+    /// High availability with DHCP failover: why this node does not serve
+    /// now (the other node holds the floating address), or `None`.
+    standby: Mutex<Option<String>>,
+    /// After taking over from the other node, until when an address is
+    /// pinged before it is offered: a device may hold one the other node
+    /// handed out after the last lease sync.
+    probe_until: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long after a takeover addresses are pinged before they are offered.
+pub const TAKEOVER_PROBE: Duration = Duration::from_secs(30 * 60);
 
 impl DhcpService {
     /// The service, with the leases saved in the store. Nothing listens
@@ -104,7 +114,112 @@ impl DhcpService {
             }),
             running: Mutex::new(None),
             dirty: Notify::new(),
+            standby: Mutex::new(None),
+            probe_until: Mutex::new(None),
         })
+    }
+
+    /// DHCP failover: `Some(why)` stops serving (the other node holds the
+    /// floating address), `None` serves. Taking over starts a time of
+    /// pinging addresses before offering them ([`TAKEOVER_PROBE`]).
+    pub fn set_standby(self: &Arc<Self>, standby: Option<String>) {
+        {
+            let mut current = self.standby.lock();
+            if *current == standby {
+                return;
+            }
+            let taking_over = current.is_some() && standby.is_none();
+            match (&standby, taking_over) {
+                (Some(why), _) => self.logs.info(LOG, format!("DHCP on standby: {why}")),
+                (None, true) => {
+                    *self.probe_until.lock() = Some(std::time::Instant::now() + TAKEOVER_PROBE);
+                    self.logs.info(
+                        LOG,
+                        "DHCP taking over: this node holds the floating address now; addresses are pinged before they are offered for a while",
+                    );
+                }
+                (None, false) => {}
+            }
+            *current = standby;
+        }
+        let settings = self.state.lock().settings.clone();
+        // Starts or stops the listeners for the new state.
+        self.apply(&settings);
+        self.show_standby(&settings);
+    }
+
+    /// The status says why a configured server is not listening.
+    fn show_standby(&self, settings: &DhcpSettings) {
+        let Some(why) = self.standby.lock().clone() else {
+            return;
+        };
+        let mut status = self.status.lock();
+        if settings.enabled && settings.scopes.iter().any(|s| s.enabled) {
+            status.v4 = format!("Standby: {why}");
+        }
+        if settings.enabled && settings.scopes_v6.iter().any(|s| s.enabled) {
+            status.v6 = format!("Standby: {why}");
+        }
+    }
+
+    /// Why this node does not serve DHCP now, if it does not.
+    pub fn standby(&self) -> Option<String> {
+        self.standby.lock().clone()
+    }
+
+    /// Whether addresses are pinged before they are offered (just after a
+    /// takeover).
+    pub fn probing(&self) -> bool {
+        self.probe_until
+            .lock()
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// DHCP failover: take in the leases the other node holds. A lease
+    /// replaces this node's record of the same address unless this node's
+    /// runs longer. Returns how many changed.
+    pub fn merge_leases(&self, incoming: Vec<DhcpLease>) -> usize {
+        let now = chrono::Utc::now().timestamp();
+        let mut state = self.state.lock();
+        let changed = state.leases.merge(incoming, now);
+        drop(state);
+        if changed > 0 {
+            self.dirty.notify_one();
+        }
+        changed
+    }
+
+    /// DHCP failover: the bound leases this node gave out itself that the
+    /// other node has not been seen to hold (never copies of its own).
+    pub fn unshared_leases(&self) -> Vec<DhcpLease> {
+        let now = chrono::Utc::now().timestamp();
+        self.state
+            .lock()
+            .leases
+            .unshared(now)
+            .into_iter()
+            .map(|l| DhcpLease {
+                dns_name: String::new(),
+                dns_records: Vec::new(),
+                ..l
+            })
+            .collect()
+    }
+
+    /// The leases bound to a device now, for the other node.
+    pub fn bound_leases(&self) -> Vec<DhcpLease> {
+        let now = chrono::Utc::now().timestamp();
+        self.state
+            .lock()
+            .leases
+            .all()
+            .filter(|l| l.state == leases::BOUND && l.expires > now)
+            .map(|l| DhcpLease {
+                dns_name: String::new(),
+                dns_records: Vec::new(),
+                ..l.clone()
+            })
+            .collect()
     }
 
     /// Start the background worker; it stops with `shutdown`, as do the
@@ -141,23 +256,35 @@ impl DhcpService {
             state.settings = settings.clone();
         }
         let port = |p: u16, standard: u16| if p == 0 { standard } else { p };
+        let serving = self.standby.lock().is_none();
         let wanted = Listening {
-            v4: (settings.enabled && settings.scopes.iter().any(|s| s.enabled))
+            v4: (serving && settings.enabled && settings.scopes.iter().any(|s| s.enabled))
                 .then(|| port(settings.port_v4, 67)),
-            v6: (settings.enabled && settings.scopes_v6.iter().any(|s| s.enabled))
+            v6: (serving && settings.enabled && settings.scopes_v6.iter().any(|s| s.enabled))
                 .then(|| port(settings.port_v6, 547)),
         };
         let mut running = self.running.lock();
         if running.as_ref().map(|r| &r.listening) == Some(&wanted) {
+            if !serving {
+                // Nothing listens either way, but the scopes may have changed.
+                let mut status = self.status.lock();
+                status.v4 = "Off".to_string();
+                status.v6 = "Off".to_string();
+                drop(status);
+                self.show_standby(settings);
+            }
             return;
         }
         if let Some(old) = running.take() {
             old.token.cancel();
         }
         let token = CancellationToken::new();
-        let mut status = self.status.lock();
-        status.v4 = self.listen_v4(wanted.v4, &token);
-        status.v6 = self.listen_v6(wanted.v6, &token);
+        {
+            let mut status = self.status.lock();
+            status.v4 = self.listen_v4(wanted.v4, &token);
+            status.v6 = self.listen_v6(wanted.v6, &token);
+        }
+        self.show_standby(settings);
         *running = Some(Running {
             listening: wanted,
             token,
@@ -221,6 +348,21 @@ impl DhcpService {
             }
         }
         let changes: HashSet<IpAddr> = state.leases.take_changes().into_iter().collect();
+        if self.standby.lock().is_some() {
+            // The serving node registers the names (and its zone copies
+            // here); only keep the leases.
+            for address in changes {
+                let result = match state.leases.get(&address) {
+                    Some(lease) => store.put_dhcp_lease(lease),
+                    None => store.delete_dhcp_lease(&address).map(|_| ()),
+                };
+                if let Err(e) = result {
+                    self.logs
+                        .warn(LOG, format!("lease {address} could not be saved: {e}"));
+                }
+            }
+            return;
+        }
         let zone = state.settings.dns_zone.trim().to_string();
         let mut ours: HashSet<String> = state
             .leases
@@ -310,6 +452,57 @@ impl DhcpService {
         }
     }
 
+    /// The address to ping before sending `reply`: an offer, while probing,
+    /// of an address that is not already this client's own lease.
+    fn probe_target(
+        &self,
+        request: &dhcproto::v4::Message,
+        reply: &dhcproto::v4::Message,
+    ) -> Option<Ipv4Addr> {
+        if !self.probing() || !reply.opts().has_msg_type(dhcproto::v4::MessageType::Offer) {
+            return None;
+        }
+        let ip = reply.yiaddr();
+        let id = v4::client_id(request);
+        let now = chrono::Utc::now().timestamp();
+        let own = self
+            .state
+            .lock()
+            .leases
+            .get(&IpAddr::V4(ip))
+            .is_some_and(|l| l.client_id == id && l.state == leases::BOUND && l.expires > now);
+        (!own).then_some(ip)
+    }
+
+    /// Something answered on `address`: skip it for a while, as for a
+    /// client's DHCPDECLINE.
+    fn mark_in_use(&self, address: IpAddr) {
+        let now = chrono::Utc::now().timestamp();
+        let mut state = self.state.lock();
+        let scope = state
+            .leases
+            .get(&address)
+            .map(|l| l.scope.clone())
+            .unwrap_or_default();
+        state.leases.put(leases::lease(
+            address,
+            &scope,
+            "in-use",
+            "",
+            "",
+            leases::DECLINED,
+            now + leases::DECLINE_SECS,
+        ));
+        drop(state);
+        self.logs.warn(
+            LOG,
+            format!(
+                "{address} answers pings though no lease here holds it: not offered for an hour"
+            ),
+        );
+        self.dirty.notify_one();
+    }
+
     fn listen_v4(self: &Arc<Self>, port: Option<u16>, token: &CancellationToken) -> String {
         let Some(port) = port else {
             return "Off".to_string();
@@ -339,7 +532,24 @@ impl DhcpService {
                 let Ok(request) = dhcproto::v4::Message::from_bytes(&buf[..r.len]) else {
                     continue;
                 };
-                let Some((reply, ifindex, source)) = service.answer_v4(&request, &r) else {
+                let mut answer = service.answer_v4(&request, &r);
+                // Just after a takeover: an offered address someone answers
+                // pings on is taken (the other node handed it out after the
+                // last lease sync). Mark it and offer another.
+                for _ in 0..3 {
+                    let Some(ip) = answer
+                        .as_ref()
+                        .and_then(|(m, _, _)| service.probe_target(&request, m))
+                    else {
+                        break;
+                    };
+                    if !crate::probe::in_use(ip, crate::probe::PROBE_TIMEOUT).await {
+                        break;
+                    }
+                    service.mark_in_use(IpAddr::V4(ip));
+                    answer = service.answer_v4(&request, &r);
+                }
+                let Some((reply, ifindex, source)) = answer else {
                     continue;
                 };
                 let Ok(bytes) = reply.to_vec() else { continue };

@@ -36,7 +36,17 @@ Also composed by the binary:
   callback; the first plugin returning `Some(Decision)` wins.
 - **`daygle-dns-authoritative`** persists zones/records/DNSSEC keys in SQLite and
   rebuilds an in-memory Hickory `Catalog` (`InMemoryZoneHandler` per zone). The
-  hot query path never touches SQLite. It also owns the split-horizon index
+  hot query path never touches SQLite. The database file is in WAL mode
+  (`synchronous = NORMAL`, a 5 s busy timeout): writes go through one writing
+  connection, and the read-only methods (query log pages, reports, stats,
+  the audit log, every `list_*`) use a pool of four `query_only` connections,
+  so console and API reads neither wait for a write such as a query-log batch
+  or retention trim nor hold one up. The query log has a database file of
+  its own beside it (`daygle.db` keeps it in `daygle-querylog.db`), with
+  its own writer and read connections, so heavy logging and its retention
+  trims never wait on, or hold up, zone and settings writes; a log kept
+  inside the main database by an older version (or brought back by a
+  restore) is moved there when the database is opened. It also owns the split-horizon index
   (`SplitHorizonIndex`): stored client networks + domain entries are
   pre-resolved into a per-query lookup structure that maps `(client IP,
   qname, query type)` to the synthetic records to serve.
@@ -82,6 +92,17 @@ Also composed by the binary:
   exact response bytes it produced are streamed as dnstap events over
   Frame Streams to a collector, through a bounded queue that drops rather
   than ever slowing a query.
+- **OpenTelemetry** (`[telemetry]`): `daygle-dns-core::telemetry` decides
+  sampling and buffers finished spans (8192 at most); the exporter
+  (`daygle-dns-api::otel`) re-reads the settings every 5 seconds, sets the
+  sampling ratio (0 while off, so an unsampled query costs one atomic load),
+  and POSTs the spans and, every `metrics_interval_secs`, the Prometheus
+  metrics converted to OTLP, as OTLP/HTTP JSON. The dispatcher samples each
+  query in `handle_request` and keeps the trace in a task-local
+  (`daygle_dns_recursive::with_trace`), carried into the spawned recursive
+  lookup; `TrackedConn::send` makes a client span of each upstream query,
+  and `observe_with` (where every query is logged) records the query's
+  server span.
 
 ## Query flow
 
@@ -197,6 +218,36 @@ SOA), and reloads the catalog so the change is served immediately. Gated by
 allow-list; secondary zones are always refused. A successful update sends
 NOTIFY to the configured secondaries like any other zone change.
 
+**GSS-TSIG.** Updates may also be signed with Kerberos (RFC 3645), as
+Windows and Samba domain members and `nsupdate -g` do. A client first sends
+a TKEY query (RFC 2930, mode 3) carrying a GSS-API token for the server's
+`DNS/<host>` principal; the dispatcher hands it to `gss_tsig`, which accepts
+it with the keys in `authoritative.gss_tsig_keytab` and answers with the
+server's token, signing the reply that completes the context with it. The
+client then signs its updates with TSIG algorithm `gss-tsig`, the MAC being
+a GSS-API MIC; the update handler checks it (refusing replays, and
+contexts negotiated without replay detection), then the client's principal
+against `authoritative.gss_tsig_update_zones`, and signs its reply with the
+same context. A plain entry lets the principal change any record in the
+zone; a `self:` entry only the records at its own name (`name.<zone>` for a
+Windows machine account `NAME$@REALM`, `<fqdn>` for `host/<fqdn>@REALM`),
+checked for every record of the update before any is applied. In a reverse
+zone a `self:` entry allows only PTR records pointing at the principal's own
+forward name (for a machine account, `name.<realm>` and `name.<zone>` for
+each forward zone it may update itself in); deleting a PTR RRset, or all
+records at an address, is allowed only when everything there is such a
+PTR. Contexts are kept in memory only (up to
+1024, each for at most its ticket's lifetime and never past a day); a
+client whose context is gone negotiates a new one. The system GSS-API
+library (MIT Kerberos or Heimdal) is loaded when first needed (`gss`), so
+the server neither links nor needs Kerberos unless GSS-TSIG is used.
+
+A zone takes TSIG or GSS-TSIG, not both. When a zone is named in
+`authoritative.tsig_update_zones`, its TSIG key is required and a GSS-signed
+update to it is refused, so entries for the same zone in
+`gss_tsig_update_zones` have no effect. `DaygleConfig::warnings` names every
+such zone, and the server logs each one at startup and after a console save.
+
 ## Concurrency model
 
 - The Hickory `Catalog` is shared through `arc_swap::ArcSwap`, so the
@@ -277,6 +328,43 @@ same path for per-source status.
   unvalidated). A bogus mark on a name under a zone the validator proves
   unsigned is taken off first: servers holding both a zone and a zone
   delegated from it answer the validator's DS question from the wrong side.
+- **Negative trust anchors** (RFC 7646, `recursive.negative_trust_anchors`)
+  are applied after validation, not by turning it off: a name at or below an
+  anchor in effect is never refused as bogus, its NSEC proofs are dropped
+  from a negative answer, and the dispatcher never sets AD on it (whatever
+  a forwarding upstream said). Each anchor may carry an `expires` time and
+  stops applying by itself once it passes; answers cached under it that the
+  validator marked bogus are refused again from then on.
+- **DNS error reporting** (RFC 9567, `daygle-dns-recursive::error_reporting`):
+  with `recursive.error_reporting` on, the recursor's upstream connections
+  (`TrackedConn`) note the Report-Channel option of authoritative answers,
+  keyed by the name asked (24 hours, at most 10,000 names; DS answers,
+  served by the parent, are skipped). A client lookup that fails with
+  SERVFAIL is reported only to the agent advertised for that exact name, so
+  a parent zone's agent never hears about its children. For an alias, the
+  CNAME links of authoritative answers and the queries the failed lookup
+  sent (a task-local scoped in `recursor::lookup_anchored`) give the last
+  target it asked for, and that name is the one reported. Then `RecursiveResolver::report_error` resolves the TXT
+  report query in the background, one per name, type and EDE code an hour.
+  On the authoritative side `authoritative.error_reporting_agent` is added
+  to the OPT record of authoritative answers by the `CookieResponder`.
+- **Root trust anchors** are kept current by RFC 5011 updates
+  (`daygle-dns-recursive::trust_anchors`, `recursive.trust_anchor_updates`,
+  on by default). The state starts from Hickory's built-in root KSKs and is
+  saved as `root-trust-anchors.json` next to the database. About once a day
+  (half the DNSKEY TTL, between an hour and 15 days; hourly after a failure)
+  the root DNSKEY RRset is asked of the root servers (`root_hints`, over UDP
+  and TCP when truncated). Only an RRset signed by a trusted key counts: a
+  new KSK in it is AddPend for 30 days and then trusted, a trusted key no
+  longer published is Missing and stays trusted, and a key published with
+  the REVOKE bit that signs the RRset itself is Revoked at once and
+  forgotten 30 days later. The trusted keys are published process-wide;
+  every resolver build (the recursor and the forwarders) validates from
+  them, and a change rebuilds the resolver. Should every key end up
+  revoked, the built-in keys are used and an error is logged. The local
+  root zone (RFC 8806) is accepted only when its DNSKEY RRset is signed by
+  one of the same trusted keys; a change checks the copy being served again
+  and drops it when no trusted key signs it any more.
 - **Signing** (authoritative path) is per-zone: `POST /api/zones/:id/sign`
   generates a key with `authoritative.dnssec_algorithm` (ECDSA P-256 by
   default; ECDSA P-384 or Ed25519 also work), stores it as PKCS#8 in SQLite,

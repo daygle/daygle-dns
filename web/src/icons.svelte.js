@@ -3,6 +3,8 @@
 
 export const icons = {
   status: 'M13 2 3 14h7l-1 8 10-12h-7l1-8z',
+  // Two servers sharing one address.
+  ha: 'M2 4h8v6H2zM14 4h8v6h-8zM6 10v4h12v-4M12 14v6M8 20h8',
   zones: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 0v20M2 12h20',
   filtering: 'M22 3H2l8 9.46V19l4 2v-8.54L22 3z',
   clients: 'M3 4h18v12H3zM8 20h8M12 16v4',

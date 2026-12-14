@@ -66,6 +66,7 @@ pub mod scanner;
 mod shadow;
 pub mod signals;
 pub mod store;
+pub mod synced;
 pub mod threshold;
 pub mod verify;
 

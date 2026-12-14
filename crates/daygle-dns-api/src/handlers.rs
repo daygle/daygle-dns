@@ -52,8 +52,8 @@ pub(crate) fn map_err(e: daygle_dns_core::error::DaygleError) -> Response {
 const MAX_PASSWORD_LEN: usize = 1024;
 
 /// Concurrent PBKDF2 computations. Each takes a CPU core for a noticeable
-/// time (210k iterations), so bound them: a login flood then queues here
-/// instead of starving the DNS listeners of CPU.
+/// time (600k iterations, OWASP's current recommendation), so bound them: a
+/// login flood then queues here instead of starving the DNS listeners of CPU.
 static PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// Run a PBKDF2 job on the blocking pool (never on an async worker thread,
@@ -101,9 +101,12 @@ fn log_safe(value: &str) -> String {
 
 /// Serialize a configuration for the browser with secrets removed: password
 /// hashes, the static API token, TSIG shared secrets, the SMTP password, the
-/// log export authorization and the Safe Browsing API key are write-only and
-/// never echoed back, not even to admins (viewers can read this endpoint, and
-/// a TSIG secret authorizes zone transfers and dynamic updates).
+/// alert webhook URL, the log export authorization, the Safe Browsing API key
+/// and the HA VRRP password are write-only and never echoed back, not even to
+/// admins (viewers can read this endpoint, a TSIG secret authorizes zone
+/// transfers and dynamic updates, a VRRP password authorizes floating-address
+/// takeover, and a Slack-style webhook URL lets anyone holding it post into the
+/// operator's alert channel).
 fn redacted_config_json(
     config: &daygle_dns_core::config::DaygleConfig,
 ) -> std::result::Result<serde_json::Value, serde_json::Error> {
@@ -126,6 +129,14 @@ fn redacted_config_json(
             "smtp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
         );
+        let webhook = alerts
+            .get("webhook_url")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        alerts.insert(
+            "webhook_url".to_string(),
+            serde_json::json!(if webhook { REDACTED } else { "" }),
+        );
     }
     if let Some(export) = value.get_mut("log_export").and_then(|a| a.as_object_mut()) {
         let set = export
@@ -134,6 +145,26 @@ fn redacted_config_json(
             .is_some_and(|p| !p.is_empty());
         export.insert(
             "authorization".to_string(),
+            serde_json::json!(if set { REDACTED } else { "" }),
+        );
+    }
+    if let Some(telemetry) = value.get_mut("telemetry").and_then(|a| a.as_object_mut()) {
+        let set = telemetry
+            .get("headers")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.trim().is_empty());
+        telemetry.insert(
+            "headers".to_string(),
+            serde_json::json!(if set { REDACTED } else { "" }),
+        );
+    }
+    if let Some(ha) = value.get_mut("ha").and_then(|a| a.as_object_mut()) {
+        let set = ha
+            .get("vrrp_password")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        ha.insert(
+            "vrrp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
         );
     }
@@ -163,7 +194,8 @@ fn redacted_config_json(
 }
 
 /// Alert settings as submitted, trimmed, with the redaction placeholder
-/// standing for the stored SMTP password.
+/// standing for the stored SMTP password or webhook URL (a console that saves
+/// the redacted configuration back unchanged must not erase either).
 fn normalize_alerts(
     input: &daygle_dns_core::config::AlertSettings,
     stored: &daygle_dns_core::config::AlertSettings,
@@ -173,8 +205,13 @@ fn normalize_alerts(
     } else {
         input.smtp_password.clone()
     };
+    let webhook_url = if input.webhook_url == REDACTED {
+        stored.webhook_url.clone()
+    } else {
+        input.webhook_url.trim().to_string()
+    };
     daygle_dns_core::config::AlertSettings {
-        webhook_url: input.webhook_url.trim().to_string(),
+        webhook_url,
         smtp_server: input.smtp_server.trim().to_string(),
         smtp_security: input.smtp_security.trim().to_ascii_lowercase(),
         smtp_username: input.smtp_username.trim().to_string(),
@@ -186,6 +223,25 @@ fn normalize_alerts(
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty())
             .collect(),
+        ..input.clone()
+    }
+}
+
+/// Telemetry settings as submitted, trimmed, with the redaction
+/// placeholder standing for the stored headers.
+fn normalize_telemetry(
+    input: &daygle_dns_core::config::TelemetrySettings,
+    stored: &daygle_dns_core::config::TelemetrySettings,
+) -> daygle_dns_core::config::TelemetrySettings {
+    let headers = if input.headers == REDACTED {
+        stored.headers.clone()
+    } else {
+        input.headers.trim().to_string()
+    };
+    daygle_dns_core::config::TelemetrySettings {
+        endpoint: input.endpoint.trim().to_string(),
+        service_name: input.service_name.trim().to_string(),
+        headers,
         ..input.clone()
     }
 }
@@ -216,6 +272,8 @@ fn normalize_log_export(
 
 /// Stands for a stored secret in what the browser sees and sends back.
 const REDACTED: &str = "[redacted]";
+/// What a redacted secret reads as in the API.
+pub(crate) const REDACTED_VALUE: &str = REDACTED;
 
 /// Query for `GET /api/reports`.
 #[derive(Deserialize)]
@@ -559,6 +617,13 @@ pub async fn log_export_status(State(state): State<AppState>) -> Response {
     Json(status).into_response()
 }
 
+/// `GET /api/telemetry` - spans and metric exports sent since start, and
+/// the last delivery error.
+pub async fn telemetry_status(State(state): State<AppState>) -> Response {
+    let status = state.otel.as_ref().map(|e| e.status()).unwrap_or_default();
+    Json(status).into_response()
+}
+
 /// Body of `POST /api/dnstap/test`: the settings to try (as on the form,
 /// saved or not); omitted, the saved ones.
 #[derive(Deserialize, Default)]
@@ -600,9 +665,28 @@ pub async fn test_dnstap(
     }
 }
 
-fn config_response(config: &daygle_dns_core::config::DaygleConfig) -> Response {
+#[derive(Clone, Copy)]
+pub struct ConfigEditor;
+
+enum ConfigView {
+    ReadOnly,
+    Editor,
+    Admin,
+}
+
+fn config_response(config: &daygle_dns_core::config::DaygleConfig, view: ConfigView) -> Response {
     match redacted_config_json(config) {
-        Ok(value) => Json(value).into_response(),
+        Ok(mut value) => {
+            // Collector URLs may include credentials in their path or query.
+            if matches!(view, ConfigView::ReadOnly) {
+                value["log_export"]["url"] = serde_json::json!("");
+                value["telemetry"]["endpoint"] = serde_json::json!("");
+            }
+            if !matches!(view, ConfigView::Admin) {
+                value["api"]["users"] = serde_json::json!([]);
+            }
+            Json(value).into_response()
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot serialize config: {e}"),
@@ -658,12 +742,18 @@ pub(crate) fn validate_config_update(
 // ---- Status / metrics / logs / config -----------------------------------
 
 pub async fn status(State(state): State<AppState>) -> Response {
-    let zones = match state.catalog.store().count_zones() {
-        Ok(n) => n,
-        Err(e) => return map_err(e),
-    };
-    let records = match state.catalog.store().count_records() {
-        Ok(n) => n,
+    // The dashboard polls this endpoint while queries are served: its SQLite
+    // work belongs on the blocking pool, not on an async worker.
+    let store = state.catalog.store().clone();
+    let counted = run_blocking(move || {
+        let zones = store.count_zones()?;
+        let records = store.count_records()?;
+        let users = store.count_console_users().is_ok_and(|n| n > 0);
+        Ok::<_, daygle_dns_core::error::DaygleError>((zones, records, users))
+    })
+    .await;
+    let (zones, records, users_configured) = match counted {
+        Ok(counted) => counted,
         Err(e) => return map_err(e),
     };
     let config = state.config.load_full();
@@ -690,11 +780,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "dot_enabled": config.dot.enabled,
         "doh_enabled": config.doh.enabled,
         "doq_enabled": config.doq.enabled,
-        "users_configured": state
-            .catalog
-            .store()
-            .count_console_users()
-            .is_ok_and(|n| n > 0),
+        "users_configured": users_configured,
         "setup_pending": setup_pending(&state),
         "api_enabled": config.api.enabled,
         // Update availability (both null on hosts that cannot self-update):
@@ -736,28 +822,33 @@ pub async fn host_stats() -> Response {
     Json(crate::host_stats::snapshot()).into_response()
 }
 
+/// Every metric in the Prometheus text format, with the uptime and zone
+/// gauges (also what the OpenTelemetry exporter sends).
+pub fn prometheus_text(
+    catalog: &daygle_dns_authoritative::AuthorityCatalog,
+    metrics: &daygle_dns_core::Metrics,
+    started_at: std::time::Instant,
+) -> String {
+    let zones = catalog.store().list_zones().map(|z| z.len()).unwrap_or(0);
+    metrics.render_prometheus(&[
+        daygle_dns_core::metrics::Gauge {
+            name: "uptime_seconds",
+            help: "Seconds since the server started.",
+            value: started_at.elapsed().as_secs_f64().floor(),
+        },
+        daygle_dns_core::metrics::Gauge {
+            name: "zones",
+            help: "Zones served by this server.",
+            value: zones as f64,
+        },
+    ])
+}
+
 /// `GET /api/metrics/prometheus` - every counter in the Prometheus text
 /// format, for scraping (authorize with a read-only API token).
 pub async fn metrics_prometheus(State(state): State<AppState>) -> Response {
     run_blocking(move || {
-        let zones = state
-            .catalog
-            .store()
-            .list_zones()
-            .map(|z| z.len())
-            .unwrap_or(0);
-        let text = state.metrics.render_prometheus(&[
-            daygle_dns_core::metrics::Gauge {
-                name: "uptime_seconds",
-                help: "Seconds since the server started.",
-                value: state.started_at.elapsed().as_secs_f64().floor(),
-            },
-            daygle_dns_core::metrics::Gauge {
-                name: "zones",
-                help: "Zones served by this server.",
-                value: zones as f64,
-            },
-        ]);
+        let text = prometheus_text(&state.catalog, &state.metrics, state.started_at);
         (
             [(
                 header::CONTENT_TYPE,
@@ -1561,7 +1652,8 @@ pub async fn query_logs(
 }
 
 /// `GET /api/querylogs/stats` - how big the query log is: `{"rows",
-/// "oldest", "database_bytes"}` (the whole database file's size).
+/// "oldest", "query_log_bytes", "database_bytes"}` (the query log's own
+/// file, and both database files together).
 pub async fn query_log_stats(State(state): State<AppState>) -> Response {
     run_blocking(move || match state.catalog.store().query_log_stats() {
         Ok(stats) => Json(stats).into_response(),
@@ -2348,6 +2440,51 @@ fn explain_pct(value: f32) -> String {
 }
 
 pub async fn ai_explain(
+    State(state): State<AppState>,
+    Query(query): Query<AiExplainQuery>,
+) -> Response {
+    // On a backup, results synced from the primary's AI explain a block
+    // too ("blocked by dns1's AI (synced)"), with or without an AI here.
+    let synced = query.domain.as_deref().and_then(|domain| {
+        state
+            .ha
+            .synced_ai
+            .explain(domain.trim(), chrono::Utc::now().timestamp())
+    });
+    let Some(synced) = synced else {
+        return ai_explain_local(State(state), Query(query)).await;
+    };
+    if ai_engine(&state).is_none() {
+        let domain = query.domain.unwrap_or_default();
+        return Json(serde_json::json!({
+            "domain": domain.trim().trim_matches('.').to_ascii_lowercase(),
+            "blocked": synced["blocked"],
+            "reasons": [synced["reason"]],
+            "synced": synced,
+        }))
+        .into_response();
+    }
+    let response = ai_explain_local(State(state), Query(query)).await;
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(mut value) if parts.status.is_success() && value.is_object() => {
+            if synced["blocked"].as_bool() == Some(true) {
+                value["blocked"] = serde_json::json!(true);
+            }
+            if let Some(reasons) = value.get_mut("reasons").and_then(|r| r.as_array_mut()) {
+                reasons.insert(0, synced["reason"].clone());
+            }
+            value["synced"] = synced;
+            (parts.status, Json(value)).into_response()
+        }
+        _ => Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
+async fn ai_explain_local(
     State(state): State<AppState>,
     Query(query): Query<AiExplainQuery>,
 ) -> Response {
@@ -3809,15 +3946,29 @@ pub async fn ai_update_threat_feeds(State(state): State<AppState>) -> Response {
     Json(serde_json::json!({"requested": true})).into_response()
 }
 
-pub async fn config(State(state): State<AppState>) -> Response {
-    config_response(&state.config.load_full())
+pub async fn config(
+    editor: Option<axum::Extension<ConfigEditor>>,
+    State(state): State<AppState>,
+    session: Option<axum::Extension<crate::Session>>,
+) -> Response {
+    let view = if session.is_some_and(|s| s.role == daygle_dns_core::config::Role::Admin) {
+        ConfigView::Admin
+    } else if editor.is_some() {
+        ConfigView::Editor
+    } else {
+        ConfigView::ReadOnly
+    };
+    config_response(&state.config.load_full(), view)
 }
 
 /// `GET /api/config/defaults` - the built-in default configuration, in the
 /// same shape as `GET /api/config`, so the console can reset a settings tab
 /// without duplicating the defaults.
 pub async fn config_defaults() -> Response {
-    config_response(&daygle_dns_core::config::DaygleConfig::default())
+    config_response(
+        &daygle_dns_core::config::DaygleConfig::default(),
+        ConfigView::Editor,
+    )
 }
 
 /// Re-read the configuration file and apply policy/upstream/listener changes
@@ -5196,11 +5347,27 @@ pub async fn update_zone_soa(
 }
 
 pub async fn list_records(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    run_blocking(move || match state.catalog.store().list_records(&id) {
-        Ok(records) => Json(records).into_response(),
-        Err(e) => map_err(e),
+    run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
+        match state.catalog.store().list_records(&id) {
+            Ok(records) => Json(records).into_response(),
+            Err(e) => map_err(e),
+        }
     })
     .await
+}
+
+/// `404` when the zone id in the path names no zone: a deleted or mistyped id
+/// must not look like an empty zone, and must not reach a write that fails on
+/// the database's foreign key instead.
+fn require_zone(store: &ZoneStore, zone_id: &str) -> Option<Response> {
+    match store.get_zone(zone_id) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(error_response(StatusCode::NOT_FOUND, "zone not found")),
+        Err(e) => Some(map_err(e)),
+    }
 }
 
 fn reject_secondary_mutation(store: &ZoneStore, zone_id: &str) -> Option<Response> {
@@ -6591,6 +6758,9 @@ pub async fn sign_zone(
     body: Option<Json<SignZoneBody>>,
 ) -> Response {
     run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
             return response;
         }
@@ -6605,6 +6775,9 @@ pub async fn sign_zone(
 
 pub async fn unsign_zone(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     run_blocking(move || {
+        if let Some(response) = require_zone(state.catalog.store(), &id) {
+            return response;
+        }
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
             return response;
         }
@@ -6847,6 +7020,38 @@ pub async fn local_root_refresh(State(state): State<AppState>) -> Response {
         return error_response(StatusCode::CONFLICT, "the local root zone is not enabled");
     }
     state.local_root.refresh_now();
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// `GET /api/trust-anchors` - the root trust anchors kept current by RFC
+/// 5011 updates: each root key-signing key, its state and hold-down, and
+/// the last refresh of the root DNSKEY RRset.
+pub async fn trust_anchors_status() -> Response {
+    match daygle_dns_recursive::trust_anchors::manager() {
+        Some(manager) => Json(manager.status()).into_response(),
+        None => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "root trust anchor updates are not running",
+        ),
+    }
+}
+
+/// `POST /api/trust-anchors/refresh` - check the root DNSKEY RRset now
+/// instead of at the next scheduled refresh.
+pub async fn trust_anchors_refresh() -> Response {
+    let Some(manager) = daygle_dns_recursive::trust_anchors::manager() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "root trust anchor updates are not running",
+        );
+    };
+    if !manager.status().enabled {
+        return error_response(
+            StatusCode::CONFLICT,
+            "root trust anchor updates are off (they need DNSSEC validation and recursive.trust_anchor_updates)",
+        );
+    }
+    manager.refresh_now();
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -8513,6 +8718,9 @@ pub struct SettingsUpdate {
     pub log_export: Option<daygle_dns_core::config::LogExportSettings>,
     /// Replaces the whole `[dnstap]` section.
     pub dnstap: Option<daygle_dns_core::config::DnstapSettings>,
+    /// Replaces the whole `[telemetry]` section; `headers` of
+    /// `[redacted]` keeps the stored ones.
+    pub telemetry: Option<daygle_dns_core::config::TelemetrySettings>,
     /// Replaces the whole `[rrl]` section (response rate limiting).
     pub rrl: Option<daygle_dns_core::config::RrlSettings>,
     /// Replaces the whole `[rate_limit]` section (per-client and per-domain
@@ -8609,6 +8817,9 @@ pub struct AuthoritativeUpdate {
     pub stub_zones: Option<Vec<daygle_dns_core::config::StubZoneConfig>>,
     /// The catalog zone to publish; blank stops publishing it.
     pub catalog_zone: Option<String>,
+    /// The RFC 9567 error-reporting agent advertised in authoritative
+    /// answers; blank advertises none.
+    pub error_reporting_agent: Option<String>,
     /// Replaces the whole list of consumed catalog zones.
     pub catalog_consumers: Option<Vec<daygle_dns_core::config::CatalogConsumerConfig>>,
     /// Empty (SOA/NS-only) reverse zones answered authoritatively
@@ -8741,6 +8952,12 @@ pub struct ServerUpdate {
     pub tcp_max_connections: Option<usize>,
     /// DNS cookies (RFC 7873). Rebinds the listeners.
     pub dns_cookies: Option<bool>,
+    /// Minimal answers to UDP `ANY` queries (RFC 8482). Rebinds the
+    /// listeners.
+    pub minimal_any: Option<bool>,
+    /// UDP sockets per listen address (0 = one per CPU core). Rebinds the
+    /// listeners.
+    pub udp_sockets: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -8752,6 +8969,8 @@ pub struct RecursiveUpdate {
     pub dnssec_validate: Option<bool>,
     pub dnssec_reject_bogus: Option<bool>,
     pub aggressive_nsec: Option<bool>,
+    pub trust_anchor_updates: Option<bool>,
+    pub error_reporting: Option<bool>,
     pub prefetch_enabled: Option<bool>,
     pub prefetch_ttl_fraction_pct: Option<u32>,
     pub prefetch_min_queries: Option<u32>,
@@ -8770,6 +8989,8 @@ pub struct RecursiveUpdate {
     pub recursion_access: Option<daygle_dns_core::config::RecursionAccess>,
     pub recursion_networks: Option<Vec<String>>,
     pub root_hints: Option<Vec<String>>,
+    /// Replaces the whole negative trust anchor list (RFC 7646).
+    pub negative_trust_anchors: Option<Vec<daygle_dns_core::config::NegativeTrustAnchor>>,
     pub case_randomization: Option<bool>,
     pub rebinding_protection: Option<bool>,
     /// Local root zone (RFC 8806): `enabled` and `sources`.
@@ -8957,6 +9178,14 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             config.server.dns_cookies = v;
             listeners_affected = true;
         }
+        if let Some(v) = s.minimal_any {
+            config.server.minimal_any = v;
+            listeners_affected = true;
+        }
+        if let Some(v) = s.udp_sockets {
+            config.server.udp_sockets = v;
+            listeners_affected = true;
+        }
     }
     if let Some(r) = &update.recursive {
         if let Some(v) = r.enabled {
@@ -8976,6 +9205,12 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         if let Some(v) = r.aggressive_nsec {
             config.recursive.aggressive_nsec = v;
+        }
+        if let Some(v) = r.trust_anchor_updates {
+            config.recursive.trust_anchor_updates = v;
+        }
+        if let Some(v) = r.error_reporting {
+            config.recursive.error_reporting = v;
         }
         if let Some(v) = r.prefetch_enabled {
             config.recursive.prefetch_enabled = v;
@@ -9014,6 +9249,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             recursion_access: r.recursion_access,
             recursion_networks: r.recursion_networks.clone(),
             root_hints: r.root_hints.clone(),
+            negative_trust_anchors: r.negative_trust_anchors.clone(),
             case_randomization: r.case_randomization,
             rebinding_protection: r.rebinding_protection,
             local_root: r.local_root.clone(),
@@ -9396,6 +9632,13 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         config.log_export = export;
     }
+    if let Some(telemetry) = &update.telemetry {
+        let telemetry = normalize_telemetry(telemetry, &config.telemetry);
+        if let Err(msg) = telemetry.check() {
+            return error_response(StatusCode::BAD_REQUEST, format!("telemetry: {msg}"));
+        }
+        config.telemetry = telemetry;
+    }
     if let Some(dnstap) = &update.dnstap {
         let dnstap = normalize_dnstap(dnstap);
         if let Err(msg) = dnstap.check() {
@@ -9549,6 +9792,10 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
         if let Some(v) = &a.catalog_zone {
             config.authoritative.catalog_zone = daygle_dns_core::config::normalize_zone_name(v);
+        }
+        if let Some(v) = &a.error_reporting_agent {
+            config.authoritative.error_reporting_agent =
+                daygle_dns_core::config::normalize_zone_name(v);
         }
         if let Some(v) = &a.catalog_consumers {
             config.authoritative.catalog_consumers =
@@ -9785,6 +10032,16 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
     }
 
+    // A backup takes its settings from the primary: only its own sections
+    // (AI, web console, DHCP, logging, update checks) and per-node values
+    // (ports, file paths) are edited here. The console sends every section
+    // with each save, so what is refused is a change to a synced value,
+    // not the presence of a synced section.
+    if let Some(refused) = crate::ha_sync::refuse_synced_change(&state, &old_config, &config).await
+    {
+        return refused;
+    }
+
     // Only a real change touches the running engine: the console sends the
     // whole AI form with every save, and reacting to an unchanged one forced
     // a snapshot rebuild and a full scan cycle on every unrelated edit.
@@ -9912,6 +10169,11 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
             || old_config.doh != config.doh
             || old_config.doq != config.doq);
     state.config.store(Arc::new(config.clone()));
+    // Advisory problems in the saved settings (settings that cannot all take
+    // effect together) go to the Server Log, as they do at startup.
+    for warning in config.warnings() {
+        state.logs.warn("api", warning);
+    }
     // A fusion mode names the score the gate compares, and every stored
     // assessment records the mode it was scored under. The configuration is
     // persisted and published first, so a row is only ever re-scored under a
@@ -10096,7 +10358,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         "api",
         "settings updated via the console".to_string(),
     );
-    config_response(&state.config.load_full())
+    config_response(&state.config.load_full(), ConfigView::Admin)
 }
 
 // ---- Managed TLS certificates --------------------------------------------
@@ -10120,7 +10382,7 @@ pub struct CertificateInput {
     pub addresses: Vec<String>,
 }
 
-fn validate_certificate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_certificate_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name
@@ -10187,6 +10449,8 @@ fn certificate_json(
 pub async fn list_certificates(State(state): State<AppState>) -> Response {
     run_blocking(move || {
         let refs = certificate_references(&state.config.load_full());
+        let shared = crate::ha::shared_certificates(&state);
+        let synced = crate::ha::synced_certificates(&state);
         let store = state.catalog.store();
         let list = match store.list_tls_certificates() {
             Ok(list) => list,
@@ -10214,6 +10478,8 @@ pub async fn list_certificates(State(state): State<AppState>) -> Response {
                     .map(|(_, label)| *label)
                     .collect();
                 let mut value = certificate_json(cert, in_use);
+                value["shared"] = serde_json::json!(shared.contains(&cert.name));
+                value["synced"] = serde_json::json!(synced.contains_key(&cert.name));
                 value["acme"] = acme
                     .remove(&cert.name)
                     .as_ref()
@@ -10252,6 +10518,11 @@ pub async fn create_certificate(
     let name = input.name.trim().to_string();
     if let Err(msg) = validate_certificate_name(&name) {
         return error_response(StatusCode::BAD_REQUEST, msg);
+    }
+    if state.config.load().ha.is_backup()
+        && crate::ha::synced_certificates(&state).contains_key(&name)
+    {
+        return crate::ha::backup_conflict(&state);
     }
     let server_name = input.server_name.unwrap_or_default().trim().to_string();
 
@@ -10650,6 +10921,7 @@ mod settings_persistence_tests {
         "syslog",
         "log_export",
         "dnstap",
+        "telemetry",
         "rrl",
         "rate_limit",
         "rpz",
@@ -10666,8 +10938,8 @@ mod settings_persistence_tests {
 
     /// Overlay fields the settings API does not accept: they are saved
     /// through their own endpoints, which capture the overlay there -
-    /// `networks` from the Settings → Networks page (networks.rs).
-    const OVERLAY_ONLY_SECTIONS: &[&str] = &["networks"];
+    /// `networks` from the Settings → Networks page (networks.rs), `ha` from the High Availability page (ha.rs).
+    const OVERLAY_ONLY_SECTIONS: &[&str] = &["networks", "ha"];
 
     #[test]
     fn runtime_overlay_captures_every_settings_section() {

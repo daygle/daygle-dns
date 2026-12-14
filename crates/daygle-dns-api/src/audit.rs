@@ -98,18 +98,20 @@ fn skipped(method: &Method, path: &str) -> bool {
                 | "/policy/blocking/test"
                 | "/update/dismiss"
                 | "/update/check"
+                // The HA backup hands over its DHCP leases on every poll.
+                | "/ha/sync/dhcp-leases"
         )
 }
 
 /// Who a request is from, and how they signed in: `session`, `api_token`,
-/// `static_token`, or `open` (authentication turned off).
+/// `static_token`, `ha_peer` (the HA peer, marked by `peer_gate`), or `open`
+/// (authentication turned off).
 fn identify(state: &AppState, req: &Request) -> (String, &'static str) {
-    let bearer = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+    // The HA peer authenticates at the sync gate, without a console session.
+    if req.extensions().get::<crate::HaPeer>().is_some() {
+        return ("ha-peer".to_string(), "ha_peer");
+    }
+    let bearer = crate::bearer_token(req.headers()).unwrap_or("");
     // The session `require_auth` authenticated (it runs first).
     if let Some(session) = req.extensions().get::<crate::Session>() {
         let via = if session.api_token.is_some() {

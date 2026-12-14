@@ -84,11 +84,34 @@ impl ZoneStore {
                 .map_err(|e| db_err("cannot copy the database", e))?;
             Ok(())
         })?;
-        let result = finish_backup(dest, include_query_logs, ai_database);
+        // The query log has a database of its own: a backup carries it as a
+        // `query_logs` table, which a restore moves back out.
+        let result = if include_query_logs {
+            self.copy_query_log_into(dest_text)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| finish_backup(dest, include_query_logs, ai_database));
         if result.is_err() {
             let _ = std::fs::remove_file(dest);
         }
         result
+    }
+}
+
+impl ZoneStore {
+    /// Copy the query log into a `query_logs` table of the backup at `dest`.
+    fn copy_query_log_into(&self, dest: &str) -> Result<()> {
+        self.with_log_conn(|conn| {
+            conn.execute("ATTACH DATABASE ?1 AS backup", params![dest])
+                .map_err(|e| db_err("cannot open the backup", e))?;
+            let copied = conn.execute_batch(
+                "CREATE TABLE backup.query_logs AS SELECT * FROM main.query_logs WHERE 0;
+                 INSERT INTO backup.query_logs SELECT * FROM main.query_logs ORDER BY id;",
+            );
+            let _ = conn.execute("DETACH DATABASE backup", []);
+            copied.map_err(|e| db_err("cannot copy query logs", e))
+        })
     }
 }
 
@@ -104,10 +127,6 @@ fn finish_backup(
     // login-session rows must not survive in the file.
     conn.pragma_update(None, "secure_delete", true)
         .map_err(|e| db_err("cannot open the backup", e))?;
-    if !include_query_logs {
-        conn.execute("DELETE FROM query_logs", [])
-            .map_err(|e| db_err("cannot leave out query logs", e))?;
-    }
     // Login sessions belong to the running server, not to the backup.
     conn.execute("DELETE FROM console_sessions", [])
         .map_err(|e| db_err("cannot leave out login sessions", e))?;
@@ -280,18 +299,33 @@ pub fn apply_pending_restore(database: &str) -> Result<Option<PathBuf>> {
             "the staged restore was not applied: {e}"
         )));
     }
-    let aside = PathBuf::from(format!("{database}.before-restore-{}", now()));
-    if Path::new(database).exists() {
-        std::fs::rename(database, &aside)?;
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let file = format!("{database}{suffix}");
-        if Path::new(&file).exists() {
-            std::fs::rename(&file, format!("{}{suffix}", aside.display()))?;
-        }
+    let time = now();
+    let aside = PathBuf::from(format!("{database}.before-restore-{time}"));
+    move_aside(Path::new(database), &aside)?;
+    // The query log goes with it: the restored database brings the backup's
+    // (moved into a fresh query log file when it is opened).
+    if let Some(log) = crate::store::query_log_path(database) {
+        move_aside(
+            &log,
+            &PathBuf::from(format!("{}.before-restore-{time}", log.display())),
+        )?;
     }
     std::fs::rename(&staged, database)?;
     Ok(Some(aside))
+}
+
+/// Rename a database file and its journal files, when they exist.
+fn move_aside(database: &Path, aside: &Path) -> Result<()> {
+    if database.exists() {
+        std::fs::rename(database, aside)?;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let file = PathBuf::from(format!("{}{suffix}", database.display()));
+        if file.exists() {
+            std::fs::rename(&file, format!("{}{suffix}", aside.display()))?;
+        }
+    }
+    Ok(())
 }
 
 impl ZoneStore {
@@ -470,6 +504,47 @@ mod tests {
         // Only once.
         assert_eq!(store.finish_restore(&ai).unwrap(), 0);
         assert!(apply_pending_restore(db_text).unwrap().is_none());
+    }
+
+    #[test]
+    fn query_logs_go_into_the_backup_and_come_back_on_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("daygle-dns.db");
+        let db_text = db.to_str().unwrap();
+        let row = |qname: &str| crate::store::QueryLogRow {
+            id: 0,
+            ts: "2026-10-20T00:00:00+00:00".to_string(),
+            client: "10.0.0.1".to_string(),
+            qname: qname.to_string(),
+            qtype: "A".to_string(),
+            protocol: "udp".to_string(),
+            outcome: "recursive".to_string(),
+            rcode: None,
+            elapsed_ms: 1,
+            block: None,
+            account: Some("home".to_string()),
+        };
+        let store = ZoneStore::open(db_text).unwrap();
+        store.insert_query_logs(&[row("kept.example")]).unwrap();
+        let backup = dir.path().join("backup.db");
+        assert_eq!(store.backup_to(&backup, true, None).unwrap().query_logs, 1);
+        let without = dir.path().join("without.db");
+        assert_eq!(
+            store.backup_to(&without, false, None).unwrap().query_logs,
+            0
+        );
+
+        store.insert_query_logs(&[row("later.example")]).unwrap();
+        stage_restore(db_text, &backup).unwrap();
+        drop(store);
+        apply_pending_restore(db_text).unwrap().unwrap();
+        let store = ZoneStore::open(db_text).unwrap();
+        let (rows, total) = store
+            .search_query_logs(&crate::store::QueryLogFilter::default())
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].qname, "kept.example");
+        assert_eq!(rows[0].account.as_deref(), Some("home"));
     }
 
     #[test]

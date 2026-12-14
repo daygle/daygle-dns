@@ -7,6 +7,7 @@
   import { formatTime, formatTimeShort, formatDateTime } from '../datetime.svelte.js';
   import BlockDetails from '../BlockDetails.svelte';
   import ClientLabel from '../ClientLabel.svelte';
+  import { ha } from '../ha.svelte.js';
 
   // Navigate to the Update page (passed by the app shell).
   let { onOpenUpdate = null } = $props();
@@ -271,6 +272,14 @@
 
 <PageHeader icon={icons.status} title="Server Status" tagline="Live traffic and health at a glance. Updates every 10 seconds." />
 
+{#if ha.status?.enabled && ha.status.badge}
+  <div class="card ha-badge">
+    <span class="pill" class:ok={ha.status.holds_virtual_address}>{ha.status.badge}</span>
+    <span class="muted small">{ha.status.node_name}</span>
+    {#if ha.status.vrrp_state === 'FAULT'}<span class="pill bad">keepalived fault</span>{/if}
+    {#if ha.status.sync_error}<span class="pill bad">Sync failing</span>{/if}
+  </div>
+{/if}
 {#if status?.update_available}
   <div class="card update-available">
     <div class="spread">
@@ -548,7 +557,6 @@
     text-align: left;
   }
   .details-btn { margin-left: 6px; padding: 0; line-height: 0; vertical-align: middle; }
-  .help { margin-bottom: 0; }
 
   /* Five tiles: one row, or rows of three and two, or (on phones) Total
      Queries across the top over two rows of two - never a lone tile. */
@@ -653,4 +661,5 @@
     gap: 12px;
     margin-top: 14px;
   }
+  .ha-badge { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; padding: 10px 14px; }
 </style>

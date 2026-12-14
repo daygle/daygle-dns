@@ -154,6 +154,22 @@ async fn queries_are_exported_to_an_http_endpoint() {
     let events: Vec<Value> = serde_json::from_str(&body).unwrap();
     assert!(events.iter().any(|e| e["qtype"] == "AAAA"));
 
+    // Delivery diagnostics also reach read-only status pages and logs.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let private = format!(
+        "http://{}/secret-path?token=secret-query",
+        closed.local_addr().unwrap()
+    );
+    drop(closed);
+    let failed = reqwest::Client::new()
+        .post(format!("{api}/log-export/test"))
+        .json(&json!({ "log_export": { "url": private, "format": "ndjson" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 502);
+    assert!(!failed.text().await.unwrap().contains("secret-"));
+
     // The console's test button sends one sample query.
     let response = reqwest::Client::new()
         .post(format!("{api}/log-export/test"))

@@ -121,7 +121,9 @@ export const api = {
   // `err.data.two_factor` set.
   login: async (username, password, code = '') => {
     const data = await request('POST', '/auth/login', { username, password, code }, { noLoginRedirect: true });
-    if (data?.token) {
+    // The stored user, not the token, is what the shell reads as signed in
+    // (the token is for clients that cannot hold the session cookie).
+    if (data?.username) {
       localStorage.setItem(
         USER_KEY,
         JSON.stringify({ username: data.username, role: data.role || 'admin' }),
@@ -180,7 +182,7 @@ export const api = {
       { noLoginRedirect: true },
     )
       .then((data) => {
-        if (data?.token) {
+        if (data?.username) {
           localStorage.setItem(
             USER_KEY,
             JSON.stringify({ username: data.username, name: data.name, email: data.email, role: data.role || 'admin' }),
@@ -247,6 +249,7 @@ export const api = {
   resolver: () => request('GET', '/resolver'),
   resolverLookup: (name, type, fresh) => request('POST', '/resolver/lookup', { name, type, fresh }),
   refreshLocalRoot: () => request('POST', '/local-root/refresh'),
+  trustAnchors: () => request('GET', '/trust-anchors'),
   blocklistSources: () => request('GET', '/policy/blocklist/sources'),
   refreshBlocklistSources: () => request('POST', '/policy/blocklist/sources'),
   replaceBlocklistSources: (sources, renames = {}) =>
@@ -272,6 +275,8 @@ export const api = {
   allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
   testAlert: (alerts) => request('POST', '/alerts/test', { alerts }),
   logExportStatus: () => request('GET', '/log-export'),
+  // OpenTelemetry export: { spans_sent, spans_dropped, metric_exports, last_error }.
+  telemetryStatus: () => request('GET', '/telemetry'),
   // Query log size: { rows, oldest, database_bytes }.
   queryLogStats: () => request('GET', '/querylogs/stats'),
   testLogExport: (log_export) => request('POST', '/log-export/test', { log_export }),
@@ -279,6 +284,22 @@ export const api = {
   testDnstap: (dnstap) => request('POST', '/dnstap/test', { dnstap }),
   rpzStatus: () => request('GET', '/rpz'),
   dhcp: () => request('GET', '/dhcp'),
+  // High availability (docs/HA.md): settings, status, pairing and sync.
+  ha: () => request('GET', '/ha'),
+  haStatus: () => request('GET', '/ha/status'),
+  // A backup's AI results copied from the primary (query: kind, q, limit).
+  haSyncedAi: (query) => request('GET', `/ha/synced-ai?${query}`),
+  saveHa: (settings) => request('PUT', '/ha', settings),
+  haPairingToken: () => request('POST', '/ha/pairing-token', {}),
+  haProbe: (url) => request('POST', '/ha/pair/probe', { url }),
+  haPair: (url, token, fingerprint) => request('POST', '/ha/pair', { url, token, fingerprint }),
+  haSyncNow: () => request('POST', '/ha/sync/now', {}),
+  haSetupZones: (catalog_zone) => request('POST', '/ha/zones', catalog_zone ? { catalog_zone } : {}),
+  haPromote: () => request('POST', '/ha/promote', {}),
+  haShareCertificate: (name, shared) =>
+    request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }),
+  haLocalizeCertificate: (name) =>
+    request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}),
   devices: (hours) => request('GET', `/devices?hours=${hours}`),
   setDeviceName: (address, mac, name) => request('PUT', '/devices/name', { address, mac, name }),
   // DNS accounts: devices recognised by the client ID in their DoT/DoQ host
@@ -341,16 +362,10 @@ export const api = {
   aiThresholdRollback: (id) => request('POST', '/ai/threshold/rollback', { id }),
   aiThresholdDeleteTrial: (id) => request('DELETE', `/ai/threshold/trials/${id}`),
   aiThresholdDeleteUnsuccessful: () => request('DELETE', '/ai/threshold/trials'),
-  aiSignals: (domain) => request('GET', `/ai/signals?domain=${encodeURIComponent(domain)}`),
   aiCalibration: () => request('GET', '/ai/calibration'),
   aiCalibrationFit: () => request('POST', '/ai/calibration/fit'),
   aiCalibrationApply: (version) => request('POST', '/ai/calibration/apply', { version }),
   aiCalibrationDisable: () => request('POST', '/ai/calibration/disable'),
-  aiCandidates: () => request('GET', '/ai/candidates'),
-  aiCandidateSnapshot: () => request('POST', '/ai/candidates/snapshot'),
-  aiCandidatePromote: (id) => request('POST', '/ai/candidates/promote', { id }),
-  aiCandidateRollback: () => request('POST', '/ai/candidates/rollback'),
-  aiAuthority: () => request('GET', '/ai/authority'),
   aiRollback: () => request('POST', '/ai/rollback'),
   aiDetectorRetrain: () => request('POST', '/ai/detector/retrain'),
   aiDetectorRollback: () => request('POST', '/ai/detector/rollback'),

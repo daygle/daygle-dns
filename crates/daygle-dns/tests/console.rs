@@ -34,6 +34,21 @@ async fn spawn_with_users(dir: &tempfile::TempDir, config_path: Option<PathBuf>)
     bind_with_config(cfg, config_path).await
 }
 
+/// Spawn a server with one admin account and DNSSEC signing on, so a zone can
+/// be signed and unsigned for real.
+async fn spawn_with_users_and_dnssec(dir: &tempfile::TempDir) -> BoundServer {
+    let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
+    cfg.server.port = free_port();
+    cfg.api.port = free_port();
+    cfg.authoritative.dnssec_enabled = true;
+    cfg.api.users = vec![daygle_dns_core::config::ApiUser {
+        username: "admin".to_string(),
+        password_hash: daygle_dns_core::auth::hash_password_with("secret", 100),
+        role: daygle_dns_core::config::Role::Admin,
+    }];
+    spawn(cfg).await
+}
+
 /// Spawn a server with an admin and a read-only viewer account.
 /// Low PBKDF2 iterations keep logins fast; verification uses the stored
 /// count, so this is safe.
@@ -41,6 +56,8 @@ async fn spawn_with_roles(dir: &tempfile::TempDir) -> BoundServer {
     let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
     cfg.server.port = free_port();
     cfg.api.port = free_port();
+    cfg.log_export.url = "https://example.org/private-export".into();
+    cfg.telemetry.endpoint = "https://example.org/private-telemetry".into();
     let low = |pw: &str| daygle_dns_core::auth::hash_password_with(pw, 100);
     cfg.api.users = vec![
         daygle_dns_core::config::ApiUser {
@@ -1653,6 +1670,19 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     let stats: serde_json::Value = resp.json().await.unwrap();
     assert!(stats.get("series").is_some());
 
+    let config: serde_json::Value = client
+        .get(format!("{base}/api/config"))
+        .bearer_auth(&viewer_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["api"]["users"], json!([]));
+    assert_eq!(config["log_export"]["url"], "");
+    assert_eq!(config["telemetry"]["endpoint"], "");
+
     // Backups hold password hashes and private keys: admins only.
     let resp = client
         .get(format!("{base}/api/backup"))
@@ -1691,7 +1721,23 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     for path in [
         "/api/policy/blocklist/sources/validate?url=http://127.0.0.1:1/x",
         "/api/update/preflight",
+        // These ask the configured Ollama endpoint or the HA peer.
+        "/api/ai/llm",
+        "/api/ha",
+        "/api/ha/status",
     ] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "viewer reached {path}");
+    }
+    // ...and reads that hand back a credential or every account's profile. A
+    // DNS account's client ID is the device's identity, and the user list
+    // names every administrator and their address.
+    for path in ["/api/accounts", "/api/users"] {
         let resp = client
             .get(format!("{base}{path}"))
             .bearer_auth(&viewer_token)
@@ -1704,6 +1750,17 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     // Admin keeps full access.
     let (admin_token, role) = login(server.api_addr, "admin", "secret").await;
     assert_eq!(role, "admin");
+    // The admin is not blocked from the reach-out reads (the AI engine and HA
+    // are off here, so the handler answers with its own refusal, not a 403).
+    for path in ["/api/ai/llm", "/api/ha", "/api/ha/status"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), 403, "admin blocked from {path}");
+    }
     let resp = client
         .post(format!("{base}/api/zones"))
         .bearer_auth(&admin_token)
@@ -1713,7 +1770,8 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
         .unwrap();
     assert_eq!(resp.status(), 201);
 
-    // Secrets are redacted in GET /api/config for every authenticated user.
+    // Secrets are redacted in GET /api/config for every authenticated user,
+    // the alert webhook URL included.
     let cfg_json: serde_json::Value = client
         .get(format!("{base}/api/config"))
         .bearer_auth(&admin_token)
@@ -1723,7 +1781,16 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
         .json()
         .await
         .unwrap();
+    assert_eq!(
+        cfg_json["log_export"]["url"],
+        "https://example.org/private-export"
+    );
+    assert_eq!(
+        cfg_json["telemetry"]["endpoint"],
+        "https://example.org/private-telemetry"
+    );
     let users = cfg_json["api"]["users"].as_array().unwrap();
+    assert!(users.iter().any(|user| user["username"] == "admin"));
     for u in users {
         assert_eq!(u["password_hash"], json!("[redacted]"), "hash leaked");
     }
@@ -1740,6 +1807,16 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
     let echoed: serde_json::Value = resp.json().await.unwrap();
     for u in echoed["api"]["users"].as_array().unwrap() {
         assert_eq!(u["password_hash"], json!("[redacted]"), "hash leaked");
+    }
+
+    for path in ["/api/accounts", "/api/users"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "admin blocked from {path}");
     }
 
     // Status reports the database accounts.
@@ -2759,5 +2836,88 @@ async fn newly_exposed_settings_apply_and_persist() {
     let server = spawn_with_users(&dir, Some(cfg_path.clone())).await;
     let (token, _) = login(server.api_addr, "admin", "secret").await;
     check(&get(server.api_addr, token).await);
+    shutdown(server).await;
+}
+
+/// A zone id is an id, not a filter: an unknown one must answer `404` on the
+/// record list and the DNSSEC routes, not an empty list, a silent `204`, or a
+/// server error from the foreign key on the key insert.
+#[tokio::test]
+async fn an_unknown_zone_id_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_with_users_and_dnssec(&dir).await;
+    let (token, _) = login(server.api_addr, "admin", "secret").await;
+    let client = reqwest::Client::new();
+    let base = api_url(server.api_addr, "");
+
+    let resp = client
+        .get(format!("{base}/api/zones/no-such-zone/records"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "an unknown zone listed as empty");
+    for path in [
+        "/api/zones/no-such-zone/sign",
+        "/api/zones/no-such-zone/unsign",
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{path} on an unknown zone");
+    }
+
+    // A real zone still answers on all three routes, so the check is not
+    // wider than it should be.
+    let created = client
+        .post(format!("{base}/api/zones"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "known.test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let zones: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/zones"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = zones
+        .iter()
+        .find(|zone| zone["name"] == "known.test")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .get(format!("{base}/api/zones/{id}/records"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "a real zone listed as missing");
+    for path in ["sign", "unsign"] {
+        let resp = client
+            .post(format!("{base}/api/zones/{id}/{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        assert_eq!(
+            status,
+            204,
+            "{path} on a real zone: {}",
+            resp.text().await.unwrap_or_default()
+        );
+    }
+
     shutdown(server).await;
 }

@@ -13,6 +13,7 @@ pub mod blocking;
 pub mod config;
 pub mod dhcp;
 pub mod error;
+pub mod ha;
 pub mod local_root;
 pub mod logs;
 pub mod metrics;
@@ -21,6 +22,7 @@ pub mod rate_limit;
 pub mod rrl;
 pub mod schedule;
 pub mod stats;
+pub mod telemetry;
 pub mod totp;
 
 pub use auth::{hash_password, verify_password};

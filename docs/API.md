@@ -78,7 +78,7 @@ below carry full JSON Schemas:
 - **Audit** - `GET /api/audit` with its paging and filter parameters and the
   `AuditEntry` shape.
 - **Diagnostics and sinks** - `/health`, `/status`, `/metrics/prometheus`,
-  `/log-export`, `/log-export/test`, `/dnstap/test`, `/backup` and this
+  `/log-export`, `/log-export/test`, `/telemetry`, `/dnstap/test`, `/backup` and this
   document itself.
 
 Every path and method is therefore in the document, and the groups above name
@@ -487,8 +487,10 @@ Retention: the oldest rows are deleted beyond `logging.query_db_max_rows`
 rows (0 = no limit) and, when `logging.query_db_retention_days` is set,
 once older than that many days (checked every minute); whichever limit is
 reached first applies. `GET /api/querylogs/stats` returns `{"rows",
-"oldest", "database_bytes"}`: the number of kept rows, the oldest one's
-time (`null` when empty), and the size of the whole database file.
+"oldest", "query_log_bytes", "database_bytes"}`: the number of kept rows,
+the oldest one's time (`null` when empty), the size of the query log's own
+database file (`daygle-querylog.db` beside `daygle.db`), and the size of
+both files together.
 
 ### Configuration
 
@@ -522,12 +524,14 @@ PUT /api/config
 
 Editable groups: `server` (listen/ipv6_only/port/udp_enabled/tcp_enabled,
 and the stored, console-edited `client_timeout_ms` (1000-10000, applied live),
-`tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies` and
+`tcp_timeout_ms`, `tcp_max_connections` (1-65536), `dns_cookies`,
+`minimal_any`, `udp_sockets` (0-64; 0 is one per CPU core) and
 `proxy_protocol`), `recursive`
-(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/aggressive_nsec/cache_size/
+(enabled/mode/upstreams/use_system_config/dnssec_validate/dnssec_reject_bogus/trust_anchor_updates/error_reporting/aggressive_nsec/cache_size/
 min_cache_ttl/max_cache_ttl/negative_cache_ttl/failure_cache_ttl/
 prefetch_* (including prefetch_window_secs)/serve_stale_secs/max_concurrent_lookups/
 timeout_secs (per nameserver, 1-300; recursive mode caps it at 5)/conditional_zones/recursion_access/recursion_networks/root_hints/
+negative_trust_anchors (the whole list of `{domain, expires?, reason?}`, `expires` an RFC 3339 time)/
 case_randomization/rebinding_protection/local_root/opportunistic_encryption/
 outbound_ip_versions/client_policies), `dot`,
 `doh`, `doq` (enabled/port/self_signed/server_name/cert_path/key_path/
@@ -553,7 +557,7 @@ reads back as `[redacted]` when set and keeps the stored key when
 `[redacted]` is sent), and `authoritative`
 (default_record_ttl/default_primary_ns/default_admin_mailbox/axfr_enabled/axfr_networks/
 xot_ca_certs/ixfr_journal_depth/ixfr_max_records/allow_dynamic_updates/update_networks/notify_enabled/notify_targets/
-notify_listen_enabled/stub_zones/catalog_zone/catalog_consumers/empty_zones
+notify_listen_enabled/stub_zones/catalog_zone/error_reporting_agent/catalog_consumers/empty_zones
 (below), and the
 DNSSEC timing dnssec_enabled/dnssec_sig_validity_days/dnssec_rollover_days/
 dnssec_rollover_overlap_days/dnssec_rollover_retire_days/dnssec_maintenance_secs,
@@ -563,7 +567,7 @@ client_window_secs/domain_max_queries/domain_window_secs/exempt_loopback/
 client_ipv6_prefix, applied live). Runtime groups (`recursive`, `dot`, `doh`, `doq`,
 `policy`, `authoritative`, `ai`, `display`, `alerts`, `rrl`, `rate_limit`, `rpz`)
 are stored in the database and survive restarts and config-file edits, as
-are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`/`proxy_protocol`; the rest of
+are `server.client_timeout_ms`/`tcp_timeout_ms`/`tcp_max_connections`/`dns_cookies`/`minimal_any`/`udp_sockets`/`proxy_protocol`; the rest of
 `server.*` and `api.*` stay config-file-owned so a broken listener can always
 be fixed by editing the file. Those are applied to the running server when
 sent in a `PUT` but not stored, so they revert at the next restart; the
@@ -650,8 +654,9 @@ copy of the root zone (RFC 8806; the console's **Secondary ROOT Zone**). It is
 transferred over AXFR from `sources` (IP, IP:port or [IPv6]:port, tried in
 order; empty uses ICANN's transfer servers and the root servers that allow
 transfers) and accepted only when its ZONEMD digest (RFC 8976) matches and
-the ZONEMD and DNSKEY records are signed by a key matching the built-in root
-trust anchor. The verified copy is cached next to the database, refreshed on
+the ZONEMD and DNSKEY records are signed by a key matching a trusted root
+key (the RFC 5011 managed keys; the built-in ones while
+`trust_anchor_updates` is off). The verified copy is cached next to the database, refreshed on
 the zone's SOA refresh interval, and dropped when it cannot be refreshed
 within the SOA expire time. In recursive mode the resolver's root queries are
 answered from it; in forwarding mode names under top-level domains the root
@@ -729,6 +734,47 @@ once one succeeds). `POST /api/log-export/test` sends one sample query
 settings, or with `{"log_export": {...}}` from the body (unsaved form
 values), whether or not export is enabled. It answers `{"sent": true}`,
 `400` for invalid settings, or `502` with why the endpoint refused it.
+
+`telemetry` (`{enabled, endpoint, headers, service_name, traces,
+trace_sample_ratio, metrics, metrics_interval_secs}`, replaced whole) sends
+OpenTelemetry data to a collector as OTLP/HTTP with JSON encoding:
+`endpoint` is the collector's base URL (e.g. `http://collector:4318`), and
+traces are POSTed to `<endpoint>/v1/traces`, metrics to
+`<endpoint>/v1/metrics`. `headers` (one `Name: value` per line, e.g.
+`Authorization: Bearer abc` or `x-honeycomb-team: <key>`) is sent with each
+request; it reads back as `[redacted]`, and sending `[redacted]` keeps the
+stored one. `service_name` (default `daygle-dns`) is the `service.name` of
+the resource, which also carries `service.version` and `host.name`.
+
+- **Traces** (`traces`, default on): `trace_sample_ratio` (0-1, default
+  0.01) of queries are traced. A traced query is a server span named
+  `DNS <type>` with `dns.question.name`, `dns.question.type`,
+  `client.address`, `network.protocol.name` (`udp`, `tcp`, `tls`,
+  `https`, `quic`, `h3`), `daygle.outcome`, `dns.response_code` and, when
+  blocked, `daygle.block.source` and `daygle.block.reason`; a SERVFAIL
+  sets its status to error. Each query recursion sends upstream for it is
+  a client span (`DNS upstream`) below it, with `server.address`,
+  `server.port`, the question and the response code, or an error status
+  (`no reply` for a server that never answered). Spans are buffered (8192
+  at most; more are dropped and counted) and sent every 5 seconds, 512 a
+  request.
+- **Metrics** (`metrics`, default on): every `metrics_interval_secs`
+  (10-3600, default 60), the metrics of `/api/metrics/prometheus`, converted:
+  counters as cumulative monotonic sums (from the server's start), gauges as
+  gauges, and the lookup-duration histogram as an explicit-bucket histogram.
+  Names keep their Prometheus form (`daygle_dns_queries_total`...).
+
+A request the collector does not accept is not retried: its spans are
+dropped (and counted) and the failure is noted in the server log once, until
+the collector answers again. Settings apply within 5 seconds.
+
+```
+GET /api/telemetry
+```
+
+answers `{"spans_sent", "spans_dropped", "metric_exports", "last_error"}`:
+spans delivered and dropped, metric exports delivered since start, and why
+the last export failed (`null` once one succeeds).
 
 `dnstap` (`{enabled, server, identity, version}`, replaced whole)
 streams every client query and response to a dnstap collector as
@@ -937,8 +983,10 @@ not HTTP): `UPDATE` messages for hosted primary zones are applied atomically
 with write-through to SQLite and served immediately after a catalog reload.
 They are gated by `authoritative.allow_dynamic_updates` (default off) and the
 `authoritative.update_networks` client allow-list (when it is empty, only
-zones bound to a TSIG key in `authoritative.tsig_update_zones` take updates,
-signed ones only), and are always refused for secondary zones. Prerequisites (value-dependent / value-independent /
+zones bound to a TSIG key in `authoritative.tsig_update_zones`, or to
+Kerberos principals in `authoritative.gss_tsig_update_zones` (GSS-TSIG,
+RFC 3645, with the TKEY negotiation it starts with), take updates, signed
+ones only), and are always refused for secondary zones. Prerequisites (value-dependent / value-independent /
 not-exists forms) are fully checked; failed updates return their RFC 2136
 RCODE (YXDOMAIN, YXRRSet, NXDOMAIN, NXRRSet, NOTAUTH, ...).
 
@@ -1579,6 +1627,66 @@ POST /api/local-root/refresh
 server the copy came from (`"cache"` after a restart). `POST .../refresh`
 checks the sources for a newer serial now (`409` when the local root zone is
 not enabled).
+
+### Root trust anchors
+
+```
+GET  /api/trust-anchors
+POST /api/trust-anchors/refresh
+```
+
+`GET` reports the root key-signing keys kept current by RFC 5011 updates
+(`recursive.trust_anchor_updates`):
+
+```json
+{
+  "enabled": true,
+  "keys": [
+    { "key_tag": 20326, "algorithm": 8, "state": "valid", "trusted": true, "since": "2026-12-09T15:00:00Z" },
+    { "key_tag": 38696, "algorithm": 8, "state": "valid", "trusted": true, "since": "2026-12-09T15:00:00Z" },
+    { "key_tag": 12345, "algorithm": 8, "state": "add_pend", "trusted": false,
+      "since": "2026-12-10T03:00:00Z", "trusted_from": "2027-01-09T03:00:00Z" }
+  ],
+  "last_refresh": "2026-12-10T03:00:00Z",
+  "last_error": null,
+  "failing_since": null,
+  "next_refresh": "2026-12-11T03:00:00Z"
+}
+```
+
+`state` is `add_pend` (new, waiting out the 30-day hold-down; `trusted_from`
+says when it is trusted if it stays published), `valid`, `missing` (trusted,
+no longer published) or `revoked` (no longer trusted; `forgotten_at` says
+when it is dropped). With `enabled` false the built-in root keys are used.
+`POST .../refresh` checks the root DNSKEY RRset now (`409` when updates are
+off). `failing_since` is the first failed check since the last good one; once
+checks have failed for 7 days a `dnssec` alert is sent (every 6 hours until a
+check succeeds), as it is when a new root key appears, a key is revoked, or a
+pending key's hold-down starts over.
+
+### DNS error reporting (RFC 9567)
+
+Two settings, one per role:
+
+- `authoritative.error_reporting_agent` (blank: off) names a monitoring
+  domain in the Report-Channel EDNS option (code 18) of every authoritative
+  answer to an EDNS query (not to TSIG-signed ones). Resolvers that support
+  RFC 9567 report failures they see in this server's zones to it as TXT
+  queries for `_er.<type>.<name>.<EDE code>._er.<agent>`; log the queries
+  the agent domain's servers receive.
+- `recursive.error_reporting` (default `false`) makes this server such a
+  resolver: when a client lookup fails with SERVFAIL, and the authoritative
+  servers of that very name named an agent in an answer for it seen in the
+  last 24 hours (never a parent zone's agent, and not from DS answers,
+  which the parent serves), the report query is sent in the background, once an
+  hour at most for each name, type and EDE code (`6` DNSSEC bogus, `22` no
+  reachable authority). A client name that is an alias is reported where
+  its CNAME chain failed: the last target the lookup asked for, to that
+  target's agent (the alias zone, which answered, is not told). Names
+  holding an `_er` label are never reported.
+  Off by default because a report tells the zone's operator which names
+  this server's clients looked up. Agents are learned in recursive mode
+  only (a forwarder's upstream does not pass the option on).
 
 ### Blocklist sources
 
@@ -2682,7 +2790,7 @@ needs attention:
 | `blocklist_failures` | `true` | A remote blocklist cannot be downloaded (`kind` `blocklist_failure`). |
 | `zone_transfer_failures` | `true` | A secondary zone cannot be refreshed (`zone_transfer_failure`). |
 | `certificate_expiry` | `true` | A console-managed certificate expires within 14 days, or an ACME request failed (`certificate_expiry`). |
-| `dnssec` | `true` | A key rollover started (the parent DS needs the new key), or re-signing failed (`dnssec`). |
+| `dnssec` | `true` | A key rollover started (the parent DS needs the new key), or re-signing failed; or a root key was published, revoked or had its hold-down restarted, or the root keys could not be checked for 7 days (RFC 5011) (`dnssec`). |
 | `update_available` | `true` | A newer release is available (`update_available`), once per release. |
 | `update_failure` | `true` | A scheduled stable-release update failed; includes rollback and service health-check results (`update_failure`). |
 | `ai_blocks` | `false` | The AI scanner in Enforce mode started blocking new domains (`ai_blocks`). |
@@ -2942,6 +3050,139 @@ it is throttled to once a minute, and a request inside that window is
 answered from the cache with `retry_after_secs`. It returns `409` when this
 host cannot update itself. `GET /api/update/preflight` (admin only - it probes
 GitHub and the staging directory) checks readiness beforehand.
+
+### High availability
+
+```
+GET    /api/ha
+PUT    /api/ha
+GET    /api/ha/status
+GET    /api/ha/synced-ai
+POST   /api/ha/pairing-token
+POST   /api/ha/pair/probe
+POST   /api/ha/pair
+POST   /api/ha/sync/now
+POST   /api/ha/zones
+PUT    /api/ha/certificates/{name}/shared
+POST   /api/ha/certificates/{name}/localize
+POST   /api/ha/promote
+```
+
+A primary and a backup sharing a floating address, with one-way
+configuration sync; see [HA.md](HA.md) for the whole design.
+
+`GET /api/ha` returns `settings` (the `[ha]` section, with `vrrp_password`
+redacted), the `detected_interface` and the host's `interfaces`, the
+`keepalived_preview` this node would run (or `keepalived_error`), the
+console's own certificate fingerprint (`console_fingerprint`), whether it is
+`paired`, the `pinned_fingerprint` on a backup, and `status`.
+
+`PUT /api/ha` saves the section (send the redacted password back unchanged
+to keep it), publishes it live and stages keepalived for the root helper:
+
+```json
+{ "enabled": true, "role": "primary", "node_name": "dns1",
+  "interface": "eth0", "virtual_address": "192.168.20.5/24",
+  "virtual_router_id": 53, "peer_address": "192.168.20.7",
+  "vrrp_password": "s3cret", "preempt_delay_secs": 60,
+  "peer_url": "", "sync_interval_secs": 60, "sync_users": true,
+  "install_keepalived": true, "dhcp_failover": false }
+```
+
+`dhcp_failover` (primary) copies the DHCP settings and leases to the backup
+and lets only the node holding the floating address serve DHCP; see
+[HA.md](HA.md#dhcp).
+
+`peer_url` is the other node's console URL (`https://` only): required on a
+backup (the primary it pulls from), optional on a primary (the backup it
+notifies after a change).
+
+`GET /api/ha/status` (also inside `GET /api/ha`) is what the dashboard
+badge reads:
+
+```json
+{ "enabled": true, "role": "primary", "node_name": "dns1",
+  "badge": "Primary · holding 192.168.20.5",
+  "virtual_address": "192.168.20.5/24", "holds_virtual_address": true,
+  "vrrp_state": "MASTER", "vrrp_since": 1792540000,
+  "helper_installed": true, "helper_error": null,
+  "revision": 42, "sync": { ... }, "sync_error": null,
+  "dhcp": { "failover": true, "standby": null },
+  "warnings": [] }
+```
+
+`dhcp.standby` is why this node does not serve DHCP now (the other node
+holds the floating address), or `null`.
+
+`GET /api/ha/synced-ai?kind=threat&q=&limit=100` (a backup) lists the AI
+results copied from the primary, read-only: `kind` is `threat` (blocked
+domains, the default), `label` (category labels) or `exempt` (domains the
+primary's AI marked "not a threat"); `q` filters by domain and `limit` is
+1 to 1000. Expired results are left out; the newest expiry comes first.
+
+```json
+{ "origin": "dns1", "total": 1,
+  "items": [ { "domain": "bad.example", "category": "malware",
+               "expires_at": 1792550000, "exact_host": false } ] }
+```
+
+`POST /api/ha/pairing-token` (primary) returns a new HA peer token once,
+`{ "token": "dgl_ha_...", "console_fingerprint": "AB:CD:...",
+"console_https": true }`, replacing any earlier one. `POST /api/ha/pair/probe`
+(backup) with `{ "url": "https://..." }` returns the `fingerprint` the
+primary presents, to compare before pairing. `POST /api/ha/pair` (backup)
+with `{ "url", "token", "fingerprint" }` pins the certificate, pulls
+everything once and follows the primary's catalog zone; a pairing whose first
+sync fails is not kept (`502` with the reason). `POST /api/ha/sync/now`
+(backup) pulls now.
+
+`POST /api/ha/zones` (primary), optionally with `{ "catalog_zone": "..." }`,
+sets up zone replication to the backup: a catalog zone, zone transfers to
+`peer_address` and NOTIFY to it. `restart_needed: true` means NOTIFY was off
+and starts after a restart.
+
+`PUT /api/ha/certificates/{name}/shared` with `{ "shared": true }` (primary)
+marks a certificate to copy to the backup. `POST
+/api/ha/certificates/{name}/localize` (backup) makes a synced certificate the
+backup's own. `POST /api/ha/promote` (backup) makes the backup the primary.
+
+On a backup, writes to synced data (`PUT /api/config` with a synced
+section, accounts, networks, split horizon, blocking groups, device names,
+blocklist sources, synced certificates, users and tokens when `sync_users`
+is on, and `[dhcp]` with DHCP failover) answer `409`:
+
+```json
+{ "error": "This is the backup (dns2). Settings are managed on dns1 and copied here; make this change on dns1.",
+  "ha_backup": true, "primary": "dns1" }
+```
+
+#### Sync endpoints (node to node)
+
+```
+GET    /api/ha/sync/revision
+GET    /api/ha/sync/snapshot
+GET    /api/ha/sync/ai-labels?offset=N
+GET    /api/ha/sync/dhcp-leases
+POST   /api/ha/sync/dhcp-leases
+POST   /api/ha/sync/notify
+```
+
+These are called by the other node, not by people. They take no console
+session or API token: only the HA peer token (`Authorization: Bearer
+dgl_ha_...`) from a connection whose socket address is `peer_address` (a
+PROXY protocol or forwarded address does not count), and only while HA is
+on. Anything else is `401` or `403`. The revision, snapshot, labels and DHCP
+leases (`{ "failover": true, "leases": [...] }`, the leases bound now, empty
+without DHCP failover) are served by the primary, which also takes the
+backup's leases by `POST /api/ha/sync/dhcp-leases` with `{ "leases": [...] }`
+(`{ "merged": N, "leases": [...] }`, `leases` being those of them it now
+holds; `409` while DHCP failover is off; not in the audit log). The backup
+sends only leases it gave out itself that the primary does not hold yet, never
+copies of the primary's own, so a lease released on the primary stays
+released; `notify` (`202`) is served by a backup and is
+accepted from the primary's address alone, since it only wakes the backup
+to pull. The snapshot carries a `schema` number; a backup refuses one newer
+than it understands.
 
 ## Errors
 

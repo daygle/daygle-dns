@@ -67,18 +67,31 @@ impl Zonemd {
 }
 
 /// The key a zone's DNSKEY RRset must be signed by.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum TrustAnchor {
     /// The root KSKs built into Hickory.
     BuiltinRoot,
+    /// A managed set of root keys (the RFC 5011 trusted keys).
+    Set(std::sync::Arc<TrustAnchors>),
     /// One explicit public key (DNSKEY public key bytes), for tests.
     Key(Vec<u8>),
+}
+
+impl std::fmt::Debug for TrustAnchor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrustAnchor::BuiltinRoot => f.write_str("BuiltinRoot"),
+            TrustAnchor::Set(anchors) => write!(f, "Set({} keys)", anchors.len()),
+            TrustAnchor::Key(bytes) => write!(f, "Key({} bytes)", bytes.len()),
+        }
+    }
 }
 
 impl TrustAnchor {
     fn trusts(&self, key: &DNSKEY) -> bool {
         match self {
             TrustAnchor::BuiltinRoot => TrustAnchors::default().contains(key.public_key()),
+            TrustAnchor::Set(anchors) => anchors.contains(key.public_key()),
             TrustAnchor::Key(bytes) => key.public_key().public_bytes() == bytes.as_slice(),
         }
     }
@@ -560,6 +573,22 @@ mod tests {
 
         // A different trust anchor rejects the zone.
         let err = verify_zone(&origin, &records, &TrustAnchor::BuiltinRoot, now).unwrap_err();
+        assert!(err.contains("trust anchor"), "{err}");
+
+        // A managed key set verifies the zone only while it holds the key.
+        let public = hickory_proto::dnssec::PublicKeyBuf::new(
+            match &anchor {
+                TrustAnchor::Key(bytes) => bytes.clone(),
+                _ => unreachable!(),
+            },
+            hickory_proto::dnssec::Algorithm::ECDSAP256SHA256,
+        );
+        let mut set = TrustAnchors::empty();
+        set.insert(&public);
+        let managed = TrustAnchor::Set(std::sync::Arc::new(set));
+        verify_zone(&origin, &records, &managed, now).unwrap();
+        let empty = TrustAnchor::Set(std::sync::Arc::new(TrustAnchors::empty()));
+        let err = verify_zone(&origin, &records, &empty, now).unwrap_err();
         assert!(err.contains("trust anchor"), "{err}");
 
         // Expired signatures are rejected.

@@ -30,10 +30,19 @@ pub struct Metrics {
     pub rrl_dropped: AtomicU64,
     /// UDP responses sent truncated by response rate limiting (slip).
     pub rrl_slipped: AtomicU64,
+    /// UDP datagrams dropped because the listener already had the maximum
+    /// number of queries in flight (see `udp::MAX_IN_FLIGHT`).
+    pub udp_dropped: AtomicU64,
     /// Responses RRL would have limited in log-only mode.
     pub rrl_would_limit: AtomicU64,
     /// Queries a response policy zone acted on.
     pub rpz_hits: AtomicU64,
+    /// CNAME inspections skipped when the client answer budget ran out.
+    pub checks_skipped_cname: AtomicU64,
+    /// Response filter checks skipped when the client answer budget ran out.
+    pub checks_skipped_filter: AtomicU64,
+    /// Safe Browsing checks skipped when the client answer budget ran out.
+    pub checks_skipped_safe_browsing: AtomicU64,
     /// DNSSEC-validated answers (recursive path).
     pub dnssec_validated: AtomicU64,
     /// Total bytes of DNS requests received.
@@ -273,6 +282,7 @@ impl Metrics {
             errors: self.get(&self.errors),
             rrl_dropped: self.get(&self.rrl_dropped),
             rrl_slipped: self.get(&self.rrl_slipped),
+            udp_dropped: self.get(&self.udp_dropped),
             rrl_would_limit: self.get(&self.rrl_would_limit),
             rpz_hits: self.get(&self.rpz_hits),
             dnssec_validated: self.get(&self.dnssec_validated),
@@ -350,11 +360,41 @@ impl Metrics {
         }
         family(
             &mut out,
+            "udp_dropped_total",
+            "counter",
+            "UDP datagrams dropped because too many queries were already in flight.",
+        );
+        let _ = writeln!(
+            out,
+            "daygle_dns_udp_dropped_total {}",
+            get(&self.udp_dropped)
+        );
+
+        family(
+            &mut out,
             "rpz_hits_total",
             "counter",
             "Queries a response policy zone acted on.",
         );
         let _ = writeln!(out, "daygle_dns_rpz_hits_total {}", get(&self.rpz_hits));
+
+        family(
+            &mut out,
+            "checks_skipped_total",
+            "counter",
+            "Post-lookup checks skipped because the client answer budget ran out.",
+        );
+        for (check, counter) in [
+            ("cname_inspection", &self.checks_skipped_cname),
+            ("response_filter", &self.checks_skipped_filter),
+            ("safe_browsing", &self.checks_skipped_safe_browsing),
+        ] {
+            let _ = writeln!(
+                out,
+                "daygle_dns_checks_skipped_total{{check=\"{check}\"}} {}",
+                get(counter)
+            );
+        }
 
         family(
             &mut out,
@@ -535,6 +575,7 @@ pub struct MetricSnapshot {
     pub errors: u64,
     pub rrl_dropped: u64,
     pub rrl_slipped: u64,
+    pub udp_dropped: u64,
     pub rrl_would_limit: u64,
     pub rpz_hits: u64,
     pub dnssec_validated: u64,
@@ -577,6 +618,9 @@ mod tests {
             text.contains("# TYPE daygle_dns_queries_total counter\ndaygle_dns_queries_total 1\n")
         );
         assert!(text.contains("daygle_dns_answers_total{source=\"blocked\"} 1\n"));
+        assert!(text.contains(
+            "# TYPE daygle_dns_udp_dropped_total counter\ndaygle_dns_udp_dropped_total 0\n"
+        ));
         // Cumulative buckets in seconds, ending at +Inf with the count.
         assert!(
             text.contains("daygle_dns_resolver_lookup_duration_seconds_bucket{le=\"0.001\"} 0\n")

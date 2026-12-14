@@ -53,6 +53,7 @@
       notify_targets: parseLines(notifyTargetsText),
       notify_listen_enabled: !!authoritative.notify_listen_enabled,
       catalog_zone: (authoritative.catalog_zone || '').trim(),
+      error_reporting_agent: (authoritative.error_reporting_agent || '').trim(),
       dnssec_enabled: !!authoritative.dnssec_enabled,
       dnssec_algorithm: authoritative.dnssec_algorithm || 'ECDSAP256SHA256',
       dnssec_sig_validity_days: Number(authoritative.dnssec_sig_validity_days),
@@ -220,6 +221,21 @@
       When a primary zone changes, the server notifies these targets so their
       secondary copies refresh immediately. Enabling or disabling NOTIFY takes
       effect after a restart; the target list is saved right away.
+    </p>
+  </div>
+
+  <div class="card" style="margin-bottom: 14px">
+    <h3 style="margin: 0 0 10px">Error Reporting (RFC 9567)</h3>
+    <div class="form-grid">
+      <label><span>Reporting Agent Domain</span><input placeholder="reports.example.com" bind:value={authoritative.error_reporting_agent} /></label>
+    </div>
+    <p class="muted help">
+      Names a monitoring domain in this server's answers. Resolvers that
+      support DNS error reporting then tell it when they fail to resolve a
+      name in your zones (a DNSSEC failure, servers not answering), by looking
+      up a name such as <code>_er.1.www.example.com.7._er.reports.example.com</code>.
+      Log the queries that domain's servers receive to see the failures your
+      users hit. Leave empty to name no agent.
     </p>
   </div>
 

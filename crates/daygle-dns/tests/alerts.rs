@@ -106,7 +106,20 @@ async fn alerts_reach_the_webhook() {
         .await
         .unwrap();
     assert_eq!(config["alerts"]["smtp_password"], "[redacted]");
-    assert_eq!(config["alerts"]["webhook_url"], url.as_str());
+    // A webhook URL is a credential: whoever holds it posts into the channel.
+    assert_eq!(config["alerts"]["webhook_url"], "[redacted]");
+
+    // Saving the redacted configuration back unchanged (as the console does)
+    // keeps the stored URL, so the test button below still reaches us.
+    let resp = client
+        .put(format!("{base}/config"))
+        .json(&serde_json::json!({
+            "alerts": { "enabled": true, "webhook_url": "[redacted]" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
 
     // The test button.
     let resp = client
@@ -124,6 +137,21 @@ async fn alerts_reach_the_webhook() {
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = format!("http://{}/list.txt", closed.local_addr().unwrap());
     drop(closed);
+    // A failed delivery uses the same error string as the server log.
+    let resp = client
+        .post(format!("{base}/alerts/test"))
+        .json(&serde_json::json!({
+            "alerts": { "webhook_url": format!("{dead}/secret-path?key=secret-query") },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let error = resp.text().await.unwrap();
+    assert!(error.contains("webhook"));
+    assert!(!error.contains("secret-path"));
+    assert!(!error.contains("secret-query"));
+
     let source = serde_json::json!({
         "name": "Dead List",
         "url": dead,

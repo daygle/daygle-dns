@@ -20,8 +20,11 @@
   import Update from './views/Update.svelte';
   import Account from './views/Account.svelte';
   import Dhcp from './views/Dhcp.svelte';
+  import Ha from './views/Ha.svelte';
+  import { ha, refreshHa, backupBanner } from './ha.svelte.js';
   import { icons } from './icons.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
+  import { visibleTabs, SECTIONS, TABS } from './navigation.js';
 
   let view = $state('status');
   let checkingSetup = $state(getStoredUser() === null);
@@ -165,6 +168,18 @@
     if (authed) loadDisplayPreferences();
   });
 
+  // High Availability: a backup shows a banner on every page, since its
+  // synced settings are edited on the primary. Rechecked every minute.
+  // `/ha/status` is an admin-only read, so a viewer is not asked: the banner
+  // is for a backup's administrator, who is the one who can act on it.
+  $effect(() => {
+    if (!authed || isViewer) return;
+    refreshHa();
+    const interval = setInterval(refreshHa, 60_000);
+    return () => clearInterval(interval);
+  });
+  const haBanner = $derived(backupBanner(ha.status));
+
   const mobileViewport = window.matchMedia('(width < 900px)');
   let narrow = $state(mobileViewport.matches);
   let desktopExpanded = $state(true);
@@ -228,37 +243,12 @@
     recordZoneId = zoneId;
   }
 
-  // The sidebar, in sections: what the server is doing, the DNS it serves,
-  // and running the server itself; About and Donate sit at the foot.
-  const SECTIONS = [
-    { id: 'monitor', label: 'Monitor' },
-    { id: 'dns', label: 'DNS' },
-    { id: 'server', label: 'Server' },
-    { id: 'info', label: null },
-  ];
+  // The sidebar entries and their sections live in navigation.js, next to the
+  // role rule and its test.
   // `$derived`: the filter has to re-run when the role changes (a sign-in
   // or sign-out on this page), or the sidebar keeps the tabs of the role the
   // console booted with.
-  const tabs = $derived(
-    [
-      { id: 'status', label: 'Status', icon: icons.status, section: 'monitor' },
-      { id: 'reports', label: 'Reports', icon: icons.reports, section: 'monitor' },
-      { id: 'logs', label: 'Logs', icon: icons.logs, section: 'monitor' },
-      { id: 'zones', label: 'Zones', icon: icons.zones, adminOnly: true, section: 'dns' },
-      { id: 'filtering', label: 'Filtering', icon: icons.filtering, adminOnly: true, section: 'dns' },
-      { id: 'clients', label: 'Clients', icon: icons.clients, adminOnly: true, section: 'dns' },
-      { id: 'dhcp', label: 'DHCP', icon: icons.dhcp, section: 'dns' },
-      { id: 'ai', label: 'AI', icon: icons.ai, adminOnly: true, section: 'dns' },
-      { id: 'cache', label: 'Cache', icon: icons.cache, section: 'dns' },
-      { id: 'lookup', label: 'Lookup', icon: icons.lookup, adminOnly: true, section: 'dns' },
-      { id: 'settings', label: 'Settings', icon: icons.settings, adminOnly: true, section: 'server' },
-      { id: 'certificates', label: 'Certificates', icon: icons.certificates, section: 'server' },
-      { id: 'users', label: 'Users', icon: icons.users, adminOnly: true, section: 'server' },
-      { id: 'update', label: 'Update', icon: icons.update, section: 'server' },
-      { id: 'about', label: 'About', icon: icons.about, section: 'info' },
-      { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
-    ].filter((t) => !isViewer || !t.adminOnly),
-  );
+  const tabs = $derived(visibleTabs(TABS, user?.role));
   const navSections = $derived(
     SECTIONS.map((s) => ({ ...s, items: tabs.filter((t) => t.section === s.id) })).filter(
       (s) => s.items.length,
@@ -284,6 +274,12 @@
         Daygle DNS has been updated with new features. Reload the console to load them.
       </span>
       <button onclick={() => location.reload()}>Reload Console</button>
+    </div>
+  {/if}
+  {#if haBanner}
+    <div class="ha-banner" inert={drawerOpen} role="status">
+      <span>{haBanner}</span>
+      <button onclick={() => navigate('ha')}>High Availability</button>
     </div>
   {/if}
   <a class="skip-link" href="#main-content" inert={drawerOpen}>Skip to content</a>
@@ -386,6 +382,8 @@
         <Clients />
       {:else if view === 'dhcp'}
         <Dhcp />
+      {:else if view === 'ha'}
+        <Ha />
       {:else if view === 'cache'}
         <Cache canEdit={!isViewer} />
       {:else if view === 'lookup'}
@@ -440,6 +438,20 @@
   .update-banner button:hover {
     background: rgba(255, 255, 255, 0.28);
   }
+
+  .ha-banner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 8px 16px;
+    flex-wrap: wrap;
+    background: var(--panel-2);
+    border-bottom: 2px solid var(--warn);
+    font-size: 0.88rem;
+    text-align: center;
+  }
+  .ha-banner button { flex: 0 0 auto; padding: 4px 12px; font-size: 0.82rem; }
 
   .shell { display: flex; min-height: 100dvh; }
 

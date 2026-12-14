@@ -228,6 +228,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/resolver", &[("get", "Resolver stats")]),
     ("/resolver/lookup", &[("post", "Diagnostic lookup")]),
     ("/local-root/refresh", &[("post", "Local root refresh")]),
+    ("/trust-anchors", &[("get", "Root trust anchors")]),
+    (
+        "/trust-anchors/refresh",
+        &[("post", "Refresh root trust anchors")],
+    ),
     (
         "/networks",
         &[("get", "List networks"), ("post", "Save network")],
@@ -274,6 +279,7 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/alerts/test", &[("post", "Test alert")]),
     ("/log-export", &[("get", "Log export status")]),
     ("/log-export/test", &[("post", "Test log export")]),
+    ("/telemetry", &[("get", "Telemetry status")]),
     ("/dnstap/test", &[("post", "Test dnstap")]),
     ("/reports", &[("get", "Report")]),
     ("/reports/send", &[("post", "Send report")]),
@@ -329,6 +335,46 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/update/dismiss", &[("post", "Update dismiss")]),
     ("/update/preflight", &[("get", "Update preflight")]),
     ("/audit", &[("get", "Audit log")]),
+    (
+        "/ha",
+        &[
+            ("get", "High availability settings"),
+            ("put", "Save high availability settings"),
+        ],
+    ),
+    ("/ha/status", &[("get", "High availability status")]),
+    (
+        "/ha/synced-ai",
+        &[("get", "AI results synced from the primary")],
+    ),
+    ("/ha/pairing-token", &[("post", "New HA pairing token")]),
+    (
+        "/ha/pair/probe",
+        &[("post", "Probe the primary's certificate")],
+    ),
+    ("/ha/pair", &[("post", "Pair with the primary")]),
+    ("/ha/promote", &[("post", "Promote backup to primary")]),
+    ("/ha/zones", &[("post", "Set up zone replication")]),
+    (
+        "/ha/certificates/{name}/shared",
+        &[("put", "Share certificate with backup")],
+    ),
+    (
+        "/ha/certificates/{name}/localize",
+        &[("post", "Make synced certificate local")],
+    ),
+    ("/ha/sync/now", &[("post", "Sync from primary now")]),
+    ("/ha/sync/revision", &[("get", "HA sync revision")]),
+    ("/ha/sync/snapshot", &[("get", "HA sync snapshot")]),
+    ("/ha/sync/ai-labels", &[("get", "HA synced AI labels")]),
+    (
+        "/ha/sync/dhcp-leases",
+        &[
+            ("get", "HA DHCP leases for the backup"),
+            ("post", "HA DHCP leases from the backup"),
+        ],
+    ),
+    ("/ha/sync/notify", &[("post", "Notify backup of a change")]),
 ];
 
 /// The section of the console a path belongs to, used as its OpenAPI tag so
@@ -340,11 +386,11 @@ fn tag_for(path: &str) -> &'static str {
         "auth" | "users" => "auth",
         "zones" | "zone-aliases" | "record-weights" | "health-checks" => "zones",
         "policy" | "rpz" | "alerts" => "policy",
-        "cache" | "resolver" | "local-root" => "resolver",
+        "cache" | "resolver" | "local-root" | "trust-anchors" => "resolver",
         "split-horizon" | "networks" => "split horizon",
         "ai" => "ai",
         "config" => "settings",
-        "log-export" | "dnstap" | "querylogs" | "logs" => "logging",
+        "log-export" | "dnstap" | "telemetry" | "querylogs" | "logs" => "logging",
         "status" | "health" | "host-stats" | "metrics" | "stats" | "openapi.json" => "diagnostics",
         "certificates" | "acme" => "certificates",
         "accounts" => "accounts",
@@ -352,6 +398,7 @@ fn tag_for(path: &str) -> &'static str {
         "dhcp" => "dhcp",
         "reports" => "reports",
         "backup" | "update" | "audit" => "maintenance",
+        "ha" => "high availability",
         _ => "other",
     }
 }
@@ -597,6 +644,22 @@ fn logging_schemas() -> Value {
             "type": "object",
             "properties": {
                 "log_export": { "$ref": "#/components/schemas/LogExportSettings" }
+            }
+        },
+        "TelemetryStatus": {
+            "type": "object",
+            "required": ["spans_sent", "spans_dropped", "metric_exports"],
+            "properties": {
+                "spans_sent": { "type": "integer", "description": "Spans delivered since start." },
+                "spans_dropped": {
+                    "type": "integer",
+                    "description": "Spans dropped since start (buffer full or collector unreachable)."
+                },
+                "metric_exports": { "type": "integer", "description": "Metric exports delivered since start." },
+                "last_error": {
+                    "type": ["string", "null"],
+                    "description": "Why the last export failed; null once one succeeds."
+                }
             }
         },
         "LogExportStatus": {
@@ -1078,6 +1141,7 @@ fn settings_schemas() -> Value {
             "web",
             "updates",
             "syslog",
+            "telemetry",
             "ecs",
             "alerts",
             "rrl",
@@ -1137,7 +1201,7 @@ fn settings_schemas() -> Value {
             "type": "object",
             "description": "The whole running configuration, in the shape of the TOML \
                 file. Secrets read back as `[redacted]`: TSIG key secrets, the alert \
-                SMTP password and the log-export authorization.",
+                SMTP password, the log-export authorization and the telemetry headers.",
             "properties": config
         },
         "SettingsUpdate": {
@@ -1145,10 +1209,10 @@ fn settings_schemas() -> Value {
             "description": "A runtime settings update: only the sections and fields \
                 present are changed. Most sections are partial (omitted fields keep \
                 their value), but a whole-section payload - `syslog`, `log_export`, \
-                `dnstap`, `rrl`, `block_page`, `ddr`, `accounts`, `reports`, `alerts`, \
+                `dnstap`, `telemetry`, `rrl`, `block_page`, `ddr`, `accounts`, `reports`, `alerts`, \
                 `dns64`, `ecs`, `updates`, `dhcp` - replaces that section. \
-                `authorization: [redacted]` and `smtp_password: [redacted]` keep the \
-                stored secrets. An unknown section name is refused with `400`.",
+                `authorization: [redacted]`, `headers: [redacted]` and \
+                `smtp_password: [redacted]` keep the stored secrets. An unknown section name is refused with `400`.",
             "additionalProperties": false,
             "properties": update
         },
@@ -3337,6 +3401,59 @@ fn resolver_schemas() -> Value {
                 "last_error_at": { "type": ["string", "null"], "description": "RFC 3339." }
             }
         },
+        "TrustAnchorStatus": {
+            "type": "object",
+            "description": "The root trust anchors kept current by RFC 5011 updates.",
+            "required": ["enabled", "keys"],
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Updates run (DNSSEC validation and \
+                        `recursive.trust_anchor_updates` on). Off, the built-in root keys \
+                        are used."
+                },
+                "keys": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["key_tag", "algorithm", "state", "trusted", "since"],
+                        "properties": {
+                            "key_tag": { "type": "integer" },
+                            "algorithm": { "type": "integer" },
+                            "state": {
+                                "type": "string",
+                                "enum": ["add_pend", "valid", "missing", "revoked"]
+                            },
+                            "trusted": { "type": "boolean" },
+                            "since": {
+                                "type": "string",
+                                "description": "When the key entered its state (RFC 3339)."
+                            },
+                            "trusted_from": {
+                                "type": "string",
+                                "description": "A pending key: when it becomes trusted if it \
+                                    stays published (RFC 3339)."
+                            },
+                            "forgotten_at": {
+                                "type": "string",
+                                "description": "A revoked key: when it is forgotten (RFC 3339)."
+                            }
+                        }
+                    }
+                },
+                "last_refresh": {
+                    "type": ["string", "null"],
+                    "description": "The last validated root DNSKEY RRset (RFC 3339)."
+                },
+                "last_error": { "type": ["string", "null"] },
+                "failing_since": {
+                    "type": ["string", "null"],
+                    "description": "The first failed refresh since the last successful one \
+                        (RFC 3339); a week of failures raises a `dnssec` alert."
+                },
+                "next_refresh": { "type": ["string", "null"], "description": "RFC 3339." }
+            }
+        },
         "FlushNameInput": {
             "type": "object",
             "additionalProperties": false,
@@ -4459,6 +4576,33 @@ fn resolver_operation(path: &str, method: &str) -> Option<Value> {
                 ),
                 "409": json!({
                     "description": "The local root zone is not enabled.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("get", "/trust-anchors") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "The root key-signing keys and their RFC 5011 state.",
+                    schema_ref("TrustAnchorStatus"),
+                ),
+                "503": json!({
+                    "description": "Trust anchor updates are not running in this process.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("post", "/trust-anchors/refresh") => Some(json!({
+            "responses": {
+                "202": empty_response(
+                    "The root DNSKEY RRset is being checked now instead of at the next refresh.",
+                ),
+                "409": json!({
+                    "description": "Trust anchor updates are off.",
+                    "content": { "application/json": { "schema": error } }
+                }),
+                "503": json!({
+                    "description": "Trust anchor updates are not running in this process.",
                     "content": { "application/json": { "schema": error } }
                 })
             }
@@ -6215,6 +6359,14 @@ fn diagnostics_operation(path: &str, method: &str) -> Option<Value> {
                     "description": "Prometheus text exposition format.",
                     "content": { "text/plain": { "schema": { "type": "string" } } }
                 }
+            }
+        })),
+        ("get", "/telemetry") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "Counters since the server started.",
+                    schema_ref("TelemetryStatus"),
+                )
             }
         })),
         ("get", "/log-export") => Some(json!({

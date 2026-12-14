@@ -101,11 +101,15 @@ mod audit;
 pub mod cloudflare;
 pub mod devices;
 pub mod dnstap;
+pub mod ha;
+pub mod ha_sync;
 mod handlers;
+pub use handlers::prometheus_text;
 pub mod host_stats;
 pub mod log_export;
 mod networks;
 pub mod openapi;
+pub mod otel;
 pub mod reports;
 pub mod reverse;
 mod update;
@@ -384,20 +388,43 @@ pub const SESSION_COOKIE: &str = "daygle_session";
 /// even in a browser that ignores `SameSite`.
 pub const CONSOLE_HEADER: &str = "x-daygle-console";
 
+/// The address a request's TCP connection came from, recorded before any
+/// trusted-proxy rewrite of `ConnectInfo`: the HA sync endpoints check
+/// their peer against this, never against a forwarded address.
+#[derive(Debug, Clone, Copy)]
+pub struct SocketPeer(pub std::net::SocketAddr);
+
 /// Marks a request that reached the console over HTTPS (directly, or via a
 /// trusted proxy that says so), so the session cookie is made `Secure`.
 #[derive(Debug, Clone, Copy)]
 pub struct SecureTransport;
 
+/// Marks a request the HA peer authenticated at [`ha_sync::peer_gate`], so
+/// the audit log names the peer rather than an anonymous open request.
+#[derive(Debug, Clone, Copy)]
+pub struct HaPeer;
+
+/// The token of an `Authorization: Bearer` header. The scheme is
+/// case-insensitive (RFC 9110 §11.1); the token itself is not touched.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
 /// The credential a request presents: an `Authorization: Bearer` token,
 /// else the console's session cookie. The flag says it came from the
 /// cookie. Empty when there is neither.
 pub fn presented_token(headers: &axum::http::HeaderMap) -> (String, bool) {
-    if let Some(bearer) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
+    if let Some(bearer) = bearer_token(headers) {
         return (bearer.to_string(), false);
     }
     let cookie = headers
@@ -605,8 +632,13 @@ pub struct AppState {
     /// Query export to an HTTP endpoint; `None` when the API runs without a
     /// server.
     pub log_export: Option<Arc<log_export::LogExporter>>,
+    /// OpenTelemetry export; `None` when the API runs without a server.
+    pub otel: Option<Arc<otel::OtelExporter>>,
     /// DNS accounts the encrypted listeners recognise (shared with them).
     pub accounts: Arc<daygle_dns_policy::identity::AccountDirectory>,
+    /// High Availability: sync state and the AI results synced from the
+    /// primary.
+    pub ha: Arc<ha::HaRuntime>,
 }
 
 #[cfg(test)]
@@ -655,9 +687,11 @@ impl AppState {
             dhcp: None,
             devices: Arc::default(),
             log_export: None,
+            otel: None,
             accounts: Arc::new(daygle_dns_policy::identity::AccountDirectory::with_config(
                 config,
             )),
+            ha: Arc::default(),
         }
     }
 }
@@ -883,6 +917,11 @@ pub fn router(state: AppState) -> Router {
         .route("/resolver", get(handlers::resolver_stats))
         .route("/resolver/lookup", post(handlers::resolver_lookup))
         .route("/local-root/refresh", post(handlers::local_root_refresh))
+        .route("/trust-anchors", get(handlers::trust_anchors_status))
+        .route(
+            "/trust-anchors/refresh",
+            post(handlers::trust_anchors_refresh),
+        )
         .route(
             "/networks",
             get(networks::list_networks).post(networks::save_network),
@@ -924,6 +963,7 @@ pub fn router(state: AppState) -> Router {
         .route("/alerts/test", post(handlers::test_alert))
         .route("/log-export", get(handlers::log_export_status))
         .route("/log-export/test", post(handlers::test_log_export))
+        .route("/telemetry", get(handlers::telemetry_status))
         .route("/dnstap/test", post(handlers::test_dnstap))
         .route("/reports", get(handlers::report))
         .route("/reports/send", post(handlers::send_report))
@@ -979,8 +1019,38 @@ pub fn router(state: AppState) -> Router {
         .route("/update/dismiss", post(handlers::update_dismiss))
         .route("/update/preflight", get(handlers::update_preflight))
         .route("/audit", get(handlers::audit_log))
+        .route("/ha", get(ha::get_settings).put(ha::put_settings))
+        .route("/ha/status", get(ha::get_status))
+        .route("/ha/synced-ai", get(ha::get_synced_ai))
+        .route("/ha/pairing-token", post(ha::new_pairing_token))
+        .route("/ha/pair/probe", post(ha::pair_probe))
+        .route("/ha/pair", post(ha::pair))
+        .route("/ha/promote", post(ha::promote))
+        .route("/ha/zones", post(ha::setup_zones))
+        .route(
+            "/ha/certificates/{name}/shared",
+            put(ha::set_certificate_shared),
+        )
+        .route(
+            "/ha/certificates/{name}/localize",
+            post(ha::localize_certificate),
+        )
+        .route("/ha/sync/now", post(ha::sync_now))
+        .route("/ha/sync/revision", get(ha_sync::get_revision))
+        .route("/ha/sync/snapshot", get(ha_sync::get_snapshot))
+        .route("/ha/sync/ai-labels", get(ha_sync::get_ai_labels))
+        .route(
+            "/ha/sync/dhcp-leases",
+            get(ha_sync::get_dhcp_leases).post(ha_sync::post_dhcp_leases),
+        )
+        .route("/ha/sync/notify", post(ha_sync::notify))
         // Inside the authorization layer: refused requests are not recorded.
         .layer(middleware::from_fn_with_state(state.clone(), audit::audit))
+        // A backup refuses writes to synced data; a primary notes changes.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ha_sync::guard,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .layer(middleware::map_response(api_no_store))
         .with_state(state.clone());
@@ -1025,6 +1095,7 @@ async fn forwarded_client(
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0);
     if let Some(peer) = peer {
+        req.extensions_mut().insert(SocketPeer(peer));
         let config = state.config.load();
         if !config.api.trusted_proxies.is_empty() {
             let trusted: Vec<_> = config
@@ -1155,20 +1226,27 @@ async fn security_headers(mut response: Response) -> Response {
 }
 
 /// `GET` endpoints that still need the admin role: they make the server
-/// reach out (fetch an arbitrary URL, probe GitHub, write a probe file), or
-/// expose host resource usage a read-only account has no business seeing,
-/// so readers - and the legacy open-GET token mode - must not get them.
-/// Matched on both the full and nested path forms.
+/// reach out (fetch an arbitrary URL, probe GitHub, write a probe file),
+/// expose host resource usage a read-only account has no business seeing, or
+/// hand back a credential or every account's profile (a DNS account's client
+/// ID *is* the device's identity, and the console user list names every
+/// administrator), so readers - and the legacy open-GET token mode - must not
+/// get them. Matched on both the full and nested path forms.
 fn is_privileged_read(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
     matches!(
         path,
         "/policy/blocklist/sources/validate"
             | "/update/preflight"
+            | "/accounts"
+            | "/users"
             | "/host-stats"
             | "/backup"
             | "/backup/restore"
             | "/audit"
+            | "/ai/llm"
+            | "/ha"
+            | "/ha/status"
     )
 }
 
@@ -1194,7 +1272,9 @@ async fn require_auth(
 ) -> Response {
     // Within the nested router axum strips the `/api` prefix, so match both
     // the full and stripped forms of the login paths.
-    let path = req.uri().path();
+    // Owned: the peer gate below marks the request (a mutable borrow of it),
+    // and the path is still needed afterwards.
+    let path = req.uri().path().to_string();
     // The root update step scores models before and after a bundle install
     // without a console login: it presents the per-start token the service
     // wrote to its updates staging directory, which only that account and
@@ -1219,6 +1299,13 @@ async fn require_auth(
         || path == "/health";
     if is_auth_path || local_model_probe || req.method() == axum::http::Method::OPTIONS {
         return next.run(req).await;
+    }
+    // The HA sync endpoints take the HA peer token from the HA peer only,
+    // never a console session.
+    match ha_sync::peer_gate(&state, &mut req) {
+        Some(Ok(())) => return next.run(req).await,
+        Some(Err(refused)) => return refused,
+        None => {}
     }
 
     let config = state.config.load();
@@ -1255,14 +1342,13 @@ async fn require_auth(
         .unwrap_or((true, None))
     };
 
-    if !users_configured && static_token.is_empty() && !auth_required {
-        // Auth explicitly disabled (`api.auth_required = false`): open access.
+    let open = !users_configured && static_token.is_empty() && !auth_required;
+    if open || static_token_ok {
+        // These callers may edit settings without a console session.
+        req.extensions_mut().insert(handlers::ConfigEditor);
         return next.run(req).await;
     }
-    if static_token_ok {
-        return next.run(req).await;
-    }
-    let privileged_read = is_privileged_read(path);
+    let privileged_read = is_privileged_read(&path);
 
     // When users are configured, a valid login session is required for every
     // method. In legacy token-only mode, GETs stay open.
@@ -1292,7 +1378,7 @@ async fn require_auth(
                 );
             // Read-only accounts can end their own session and manage
             // their own credentials, display preferences and table columns.
-            let own_path = path.strip_prefix("/api").unwrap_or(path);
+            let own_path = path.strip_prefix("/api").unwrap_or(&path);
             let is_own_account_change = matches!(
                 own_path,
                 "/auth/logout" | "/auth/password" | "/auth/preferences" | "/auth/columns"

@@ -128,14 +128,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
              last_seen_at TEXT
          );",
     )?;
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('query_logs') WHERE name = 'account')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_column {
-        conn.execute("ALTER TABLE query_logs ADD COLUMN account TEXT", [])?;
-    }
+    // The query log's `account` column is added with the query log's
+    // own schema (`store::migrate_query_log_columns`).
     Ok(())
 }
 

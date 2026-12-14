@@ -176,10 +176,14 @@ impl QueryStats {
         // wall-clock minute would hide those queries until the clock caught up.
         let now_min = epoch_minutes().max(buckets.last().map_or(0, |b| b.minute));
         let first = now_min.saturating_sub(window - 1);
-        let by_minute: HashMap<u64, &Bucket> = buckets.iter().map(|b| (b.minute, b)).collect();
+        // Buckets are strictly ordered. Skip older history and walk the
+        // requested window once, without hashing every minute on each poll.
+        let mut history = buckets[buckets.partition_point(|b| b.minute < first)..]
+            .iter()
+            .peekable();
         (first..=now_min)
             .map(|m| {
-                let b = by_minute.get(&m);
+                let b = history.next_if(|b| b.minute == m);
                 SeriesPoint {
                     t: m * 60,
                     queries: b.map(|b| b.queries).unwrap_or(0),
@@ -241,25 +245,35 @@ where
     m.insert(key.to_owned(), 1);
 }
 
-fn top<K: ToString>(map: &Mutex<HashMap<K, u64>>, n: usize) -> Vec<TopEntry> {
+fn top<K: ToString + Ord>(map: &Mutex<HashMap<K, u64>>, n: usize) -> Vec<TopEntry> {
+    if n == 0 {
+        return Vec::new();
+    }
     let m = map.lock();
-    let mut rows: Vec<TopEntry> = m
-        .iter()
-        .map(|(k, c)| TopEntry {
+    // Rank the keys before formatting them: the map can hold thousands of
+    // entries while the caller shows a handful.
+    let mut rows: Vec<(&K, u64)> = m.iter().map(|(k, c)| (k, *c)).collect();
+    let rank = |a: &(&K, u64), b: &(&K, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+    if n < rows.len() {
+        rows.select_nth_unstable_by(n, rank);
+        rows.truncate(n);
+    }
+    rows.sort_unstable_by(rank);
+    rows.into_iter()
+        .map(|(k, count)| TopEntry {
             key: k.to_string(),
-            count: *c,
+            count,
         })
-        .collect();
-    rows.sort_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
-    rows.truncate(n);
-    rows
+        .collect()
 }
 
 /// Keep only the [`TOP_KEEP`] highest-count keys (deterministic tiebreak by
 /// key) so the map stays bounded without losing the hot entries.
 fn prune<K: Hash + Eq + Ord>(map: &mut HashMap<K, u64>) {
     let mut rows: Vec<(K, u64)> = map.drain().collect();
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    if rows.len() > TOP_KEEP {
+        rows.select_nth_unstable_by(TOP_KEEP, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
     map.extend(rows.into_iter().take(TOP_KEEP));
 }
 
@@ -309,6 +323,27 @@ mod tests {
         let domains = s.top_domains(1);
         assert_eq!(domains.len(), 1);
         assert_eq!(domains[0].key, "hot.example");
+    }
+
+    #[test]
+    fn ties_and_sparse_minutes_keep_their_order() {
+        let s = QueryStats::new();
+        let now = epoch_minutes() + 10;
+        for minute in [now - 5, now - 2, now] {
+            let mut bucket = Bucket::new(minute);
+            bucket.queries = 1;
+            s.inner.buckets.lock().push(bucket);
+        }
+        assert_eq!(
+            s.series(3).iter().map(|p| p.queries).collect::<Vec<_>>(),
+            [1, 0, 1]
+        );
+        let mut counts = (0..MAX_TOP_ENTRIES).map(|n| (n, 1)).collect();
+        prune(&mut counts);
+        assert!((0..TOP_KEEP).all(|key| counts.contains_key(&key)));
+        let map = Mutex::new(counts);
+        assert!(top(&map, 0).is_empty());
+        assert_eq!(top(&map, 3)[2].key, "2");
     }
 
     #[test]
