@@ -231,7 +231,29 @@ async fn certificates_from_an_acme_ca() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 202);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The list fetched right after already shows it pending (the console
+    // follows a renewal only while it does), and a second press is refused.
+    let certs: Value = client
+        .get(format!("{api}/certificates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = certs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == json!("web"))
+        .unwrap();
+    assert_eq!(listed["acme"]["status"], json!("pending"), "{listed}");
+    let again = client
+        .post(format!("{api}/certificates/web/renew"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 409);
     let cert = wait_for(&client, &api, "web").await;
     assert_eq!(cert["acme"]["status"], json!("valid"));
     assert_ne!(cert["not_before"], before);
