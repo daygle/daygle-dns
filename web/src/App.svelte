@@ -24,7 +24,7 @@
   import { ha, refreshHa, backupBanner } from './ha.svelte.js';
   import { icons } from './icons.svelte.js';
   import { loadDisplayPreferences } from './datetime.svelte.js';
-  import { canSeeTab, SECTIONS, TABS } from './navigation.js';
+  import { visibleTabs, SECTIONS, TABS } from './navigation.js';
 
   let view = $state('status');
   let checkingSetup = $state(getStoredUser() === null);
@@ -248,7 +248,7 @@
   // `$derived`: the filter has to re-run when the role changes (a sign-in
   // or sign-out on this page), or the sidebar keeps the tabs of the role the
   // console booted with.
-  const tabs = $derived(TABS.filter((t) => canSeeTab(t, user?.role)));
+  const tabs = $derived(visibleTabs(TABS, user?.role));
   const navSections = $derived(
     SECTIONS.map((s) => ({ ...s, items: tabs.filter((t) => t.section === s.id) })).filter(
       (s) => s.items.length,

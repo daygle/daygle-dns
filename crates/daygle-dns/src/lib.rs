@@ -184,20 +184,7 @@ impl BoundServer {
         if let Some(task) = self.reload_task.take() {
             task.abort();
         }
-        let result = match self.dns_task.take() {
-            Some(task) => match task.await {
-                Ok(result) => result,
-                Err(e) => Err(DaygleError::Internal(format!(
-                    "DNS supervisor panicked: {e}"
-                ))),
-            },
-            None => Ok(()),
-        };
-        if let Err(e) = (&mut self.query_writer).await {
-            warn!("query log writer stopped unexpectedly: {e}");
-        }
-        self.persist_cache_snapshot();
-        result
+        self.finish().await
     }
 
     /// Write the forward-cache snapshot for the next startup (when
@@ -225,6 +212,10 @@ impl BoundServer {
 
     /// Run until the server is shut down (or a listener fails fatally).
     pub async fn run(mut self) -> Result<()> {
+        self.finish().await
+    }
+
+    async fn finish(&mut self) -> Result<()> {
         let dns = match self.dns_task.take() {
             Some(task) => match task.await {
                 Ok(result) => result,

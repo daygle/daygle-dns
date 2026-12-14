@@ -440,7 +440,7 @@ pub async fn post(
     let response = request
         .send()
         .await
-        .map_err(|e| crate::alerts::describe(&e))?;
+        .map_err(crate::alerts::delivery_error)?;
     if response.status().is_success() {
         Ok(())
     } else {
@@ -554,20 +554,14 @@ async fn run(exporter: Arc<OtelExporter>, logs: Arc<LogStore>, shutdown: Cancell
             None => {}
             Some(Ok(())) => {
                 if failing {
-                    logs.info(
-                        "telemetry",
-                        format!("telemetry reaches {} again", settings.endpoint.trim()),
-                    );
+                    logs.info("telemetry", "telemetry delivery resumed");
                 }
                 failing = false;
                 exporter.set_error(None);
             }
             Some(Err(e)) => {
                 if !failing {
-                    logs.warn(
-                        "telemetry",
-                        format!("cannot send telemetry to {}: {e}", settings.endpoint.trim()),
-                    );
+                    logs.warn("telemetry", format!("cannot send telemetry: {e}"));
                 }
                 failing = true;
                 exporter.set_error(Some(e));
