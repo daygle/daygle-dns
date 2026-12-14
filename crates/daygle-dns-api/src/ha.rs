@@ -954,7 +954,11 @@ pub async fn promote(State(state): State<AppState>) -> Response {
     }
     let mut ha = config.ha.clone();
     ha.role = HaRole::Primary;
-    let primary = crate::ha_sync::sync_state(&state).primary_node;
+    let sync = crate::ha_sync::sync_state(&state);
+    // DHCP failover stays as the old primary had it, so a new backup paired
+    // with this node takes the DHCP settings and leases over again.
+    ha.dhcp_failover = sync.dhcp_failover;
+    let primary = sync.primary_node;
     if let Err(response) = save_ha(&state, ha).await {
         return response;
     }

@@ -74,7 +74,12 @@ pub struct DhcpService {
     /// pinged before it is offered: a device may hold one the other node
     /// handed out after the last lease sync.
     probe_until: Mutex<Option<std::time::Instant>>,
+    /// Tests: answers "is this address in use?" in place of a ping.
+    probe_override: Mutex<Option<ProbeOverride>>,
 }
+
+/// A stand-in for the ping, for tests.
+pub type ProbeOverride = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 /// How long after a takeover addresses are pinged before they are offered.
 pub const TAKEOVER_PROBE: Duration = Duration::from_secs(30 * 60);
@@ -116,6 +121,7 @@ impl DhcpService {
             dirty: Notify::new(),
             standby: Mutex::new(None),
             probe_until: Mutex::new(None),
+            probe_override: Mutex::new(None),
         })
     }
 
@@ -167,6 +173,25 @@ impl DhcpService {
         self.standby.lock().clone()
     }
 
+    /// Tests: decide "in use" with `probe` instead of pinging.
+    #[doc(hidden)]
+    pub fn set_probe_override(&self, probe: Option<ProbeOverride>) {
+        *self.probe_override.lock() = probe;
+    }
+
+    /// Whether something answers on `address` (a ping, or the test
+    /// stand-in).
+    async fn in_use(&self, address: IpAddr) -> bool {
+        let probe = self.probe_override.lock().clone();
+        if let Some(probe) = probe {
+            return probe(address);
+        }
+        match address {
+            IpAddr::V4(ip) => crate::probe::in_use(ip, crate::probe::PROBE_TIMEOUT).await,
+            IpAddr::V6(ip) => crate::probe::in_use_v6(ip, crate::probe::PROBE_TIMEOUT).await,
+        }
+    }
+
     /// Whether addresses are pinged before they are offered (just after a
     /// takeover).
     pub fn probing(&self) -> bool {
@@ -187,6 +212,22 @@ impl DhcpService {
             self.dirty.notify_one();
         }
         changed
+    }
+
+    /// DHCP failover: the bound leases that ended here in the last day
+    /// (released, declined, expired or deleted), as (address, client).
+    pub fn ended_leases(&self) -> Vec<(IpAddr, String)> {
+        self.state.lock().leases.ended()
+    }
+
+    /// DHCP failover: end this node's copies of the other node's ended
+    /// leases. Returns how many ended.
+    pub fn apply_ended_leases(&self, ended: Vec<(IpAddr, String)>) -> usize {
+        let count = self.state.lock().leases.apply_ended(ended);
+        if count > 0 {
+            self.dirty.notify_one();
+        }
+        count
     }
 
     /// DHCP failover: the bound leases this node gave out itself that the
@@ -474,6 +515,29 @@ impl DhcpService {
         (!own).then_some(ip)
     }
 
+    /// The addresses to ping before sending a DHCPv6 `reply`: those an
+    /// Advertise offers, while probing, that are not already the client's.
+    fn probe_targets_v6(
+        &self,
+        request: &dhcproto::v6::Message,
+        reply: &dhcproto::v6::Message,
+    ) -> Vec<std::net::Ipv6Addr> {
+        if !self.probing() {
+            return Vec::new();
+        }
+        let ids = v6::client_ids(request);
+        let now = chrono::Utc::now().timestamp();
+        let state = self.state.lock();
+        v6::advertised(reply)
+            .into_iter()
+            .filter(|ip| {
+                !state.leases.get(&IpAddr::V6(*ip)).is_some_and(|l| {
+                    ids.contains(&l.client_id) && l.state == leases::BOUND && l.expires > now
+                })
+            })
+            .collect()
+    }
+
     /// Something answered on `address`: skip it for a while, as for a
     /// client's DHCPDECLINE.
     fn mark_in_use(&self, address: IpAddr) {
@@ -543,7 +607,7 @@ impl DhcpService {
                     else {
                         break;
                     };
-                    if !crate::probe::in_use(ip, crate::probe::PROBE_TIMEOUT).await {
+                    if !service.in_use(IpAddr::V4(ip)).await {
                         break;
                     }
                     service.mark_in_use(IpAddr::V4(ip));
@@ -640,7 +704,28 @@ impl DhcpService {
                 let Ok(request) = dhcproto::v6::Message::from_bytes(&buf[..r.len]) else {
                     continue;
                 };
-                let Some(reply) = service.answer_v6(&request, r.ifindex) else {
+                let mut answer = service.answer_v6(&request, r.ifindex);
+                // Just after a takeover, as for DHCPv4: an advertised
+                // address that answers pings is taken; mark it, advertise
+                // another.
+                for _ in 0..3 {
+                    let targets = answer
+                        .as_ref()
+                        .map(|m| service.probe_targets_v6(&request, m))
+                        .unwrap_or_default();
+                    let mut taken = false;
+                    for ip in targets {
+                        if service.in_use(IpAddr::V6(ip)).await {
+                            service.mark_in_use(IpAddr::V6(ip));
+                            taken = true;
+                        }
+                    }
+                    if !taken {
+                        break;
+                    }
+                    answer = service.answer_v6(&request, r.ifindex);
+                }
+                let Some(reply) = answer else {
                     continue;
                 };
                 let Ok(bytes) = reply.to_vec() else { continue };

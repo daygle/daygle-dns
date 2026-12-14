@@ -359,3 +359,79 @@ async fn standby_stops_serving_and_a_takeover_skips_addresses_in_use() {
     }
     shutdown.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dhcpv6_takeover_skips_addresses_in_use() {
+    // Skipped where loopback has no IPv6.
+    let Ok(client) = UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _catalog) = service(&dir);
+    let shutdown = CancellationToken::new();
+    service.start(shutdown.clone());
+    let port = free_port("[::1]:0");
+    // Loopback has no address in the range that answers pings (::1 is the
+    // server's own, never offered), so a stand-in says ::5 is in use.
+    let taken: std::net::Ipv6Addr = "::5".parse().unwrap();
+    service.set_probe_override(Some(Arc::new(move |ip| ip == IpAddr::V6(taken))));
+    service.set_standby(Some("the other node holds fd00::5".to_string()));
+    service.apply(&DhcpSettings {
+        enabled: true,
+        port_v6: port,
+        scopes_v6: vec![Dhcp6Scope {
+            name: "lo6".to_string(),
+            interface: "lo".to_string(),
+            prefix: "::/120".to_string(),
+            range_start: "::2".to_string(),
+            range_end: "::20".to_string(),
+            ..Dhcp6Scope::default()
+        }],
+        ..DhcpSettings::default()
+    });
+    assert!(
+        service.status().v6.starts_with("Standby"),
+        "{:?}",
+        service.status()
+    );
+    service.set_standby(None);
+    assert!(service.probing());
+    assert!(
+        service.status().v6.starts_with("Listening"),
+        "{:?}",
+        service.status()
+    );
+
+    let server = format!("[::1]:{port}").parse().unwrap();
+    let mut solicit = v6::Message::new(v6::MessageType::Solicit);
+    solicit
+        .opts_mut()
+        .insert(v6::DhcpOption::ClientId(vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 9]));
+    // It asks for ::5, so that is what is offered first.
+    let mut hint = v6::DhcpOptions::new();
+    hint.insert(v6::DhcpOption::IAAddr(v6::IAAddr {
+        addr: taken,
+        preferred_life: 0,
+        valid_life: 0,
+        opts: v6::DhcpOptions::new(),
+    }));
+    solicit.opts_mut().insert(v6::DhcpOption::IANA(v6::IANA {
+        id: 1,
+        t1: 0,
+        t2: 0,
+        opts: hint,
+    }));
+    let advertise =
+        v6::Message::from_bytes(&exchange(&client, server, &solicit.to_vec().unwrap()).await)
+            .unwrap();
+    assert_eq!(advertise.msg_type(), v6::MessageType::Advertise);
+    // ::5 answered: held back, and another address offered.
+    let offered = daygle_dns_dhcp::v6::advertised(&advertise);
+    assert_eq!(offered.len(), 1, "{advertise:?}");
+    assert_ne!(offered[0], taken);
+    assert!(service
+        .leases()
+        .iter()
+        .any(|l| l.address == IpAddr::V6(taken) && l.state == "declined"));
+    shutdown.cancel();
+}
