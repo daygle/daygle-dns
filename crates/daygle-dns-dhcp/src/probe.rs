@@ -3,7 +3,7 @@
 //! its HA peer, when a device may hold an address the peer handed out after
 //! the last lease sync.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -13,6 +13,46 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
+const ECHO_REQUEST_V6: u8 = 128;
+const ECHO_REPLY_V6: u8 = 129;
+
+/// Whether something answers an ICMPv6 echo on `address` within
+/// `timeout` (as [`in_use`]; the kernel fills in the ICMPv6 checksum).
+pub async fn in_use_v6(address: Ipv6Addr, timeout: Duration) -> bool {
+    let Some(socket) = open_v6() else {
+        return false;
+    };
+    let mut packet = vec![ECHO_REQUEST_V6, 0, 0, 0];
+    packet.extend_from_slice(&rand_id().to_be_bytes());
+    packet.extend_from_slice(&1u16.to_be_bytes());
+    packet.extend_from_slice(b"daygle-dhcp-probe");
+    let to = SocketAddr::V6(SocketAddrV6::new(address, 0, 0, 0));
+    if socket.send_to(&packet, to).await.is_err() {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 1500];
+    loop {
+        let received = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await;
+        let Ok(Ok((len, from))) = received else {
+            return false;
+        };
+        // Neither socket kind hands over the IPv6 header.
+        if from.ip() == std::net::IpAddr::V6(address) && buf[..len].first() == Some(&ECHO_REPLY_V6)
+        {
+            return true;
+        }
+    }
+}
+
+fn open_v6() -> Option<tokio::net::UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::ICMPV6))
+        .or_else(|_| Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6)))
+        .ok()?;
+    socket.set_nonblocking(true).ok()?;
+    let std: std::net::UdpSocket = socket.into();
+    tokio::net::UdpSocket::from_std(std).ok()
+}
 
 /// Whether something answers a ping on `address` within `timeout`. No
 /// answer, or no way to send one (no permission), counts as free.
@@ -112,5 +152,19 @@ mod tests {
         assert!(in_use(Ipv4Addr::LOCALHOST, PROBE_TIMEOUT).await);
         // TEST-NET-1 is never on a real network.
         assert!(!in_use(Ipv4Addr::new(192, 0, 2, 254), Duration::from_millis(200)).await);
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_answers_and_an_unused_address_does_not() {
+        if open_v6().is_none() {
+            return;
+        }
+        if !in_use_v6(Ipv6Addr::LOCALHOST, PROBE_TIMEOUT).await {
+            // No IPv6 on this host's loopback: nothing to check.
+            return;
+        }
+        // The documentation prefix is never on a real network.
+        let unused: Ipv6Addr = "2001:db8::dead".parse().unwrap();
+        assert!(!in_use_v6(unused, Duration::from_millis(200)).await);
     }
 }

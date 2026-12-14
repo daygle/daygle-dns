@@ -359,3 +359,84 @@ async fn standby_stops_serving_and_a_takeover_skips_addresses_in_use() {
     }
     shutdown.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dhcpv6_takeover_skips_addresses_in_use() {
+    // Skipped where loopback has no IPv6.
+    let Ok(client) = UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _catalog) = service(&dir);
+    let shutdown = CancellationToken::new();
+    service.start(shutdown.clone());
+    let port = free_port("[::1]:0");
+    // The range starts at ::1, which loopback answers pings on.
+    service.set_standby(Some("the other node holds fd00::5".to_string()));
+    service.apply(&DhcpSettings {
+        enabled: true,
+        port_v6: port,
+        scopes_v6: vec![Dhcp6Scope {
+            name: "lo6".to_string(),
+            interface: "lo".to_string(),
+            prefix: "::/120".to_string(),
+            range_start: "::1".to_string(),
+            range_end: "::20".to_string(),
+            ..Dhcp6Scope::default()
+        }],
+        ..DhcpSettings::default()
+    });
+    assert!(
+        service.status().v6.starts_with("Standby"),
+        "{:?}",
+        service.status()
+    );
+    service.set_standby(None);
+    assert!(
+        service.status().v6.starts_with("Listening"),
+        "{:?}",
+        service.status()
+    );
+
+    let server = format!("[::1]:{port}").parse().unwrap();
+    let mut solicit = v6::Message::new(v6::MessageType::Solicit);
+    solicit
+        .opts_mut()
+        .insert(v6::DhcpOption::ClientId(vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 9]));
+    // It asks for ::1, so that is what is offered first.
+    let mut hint = v6::DhcpOptions::new();
+    hint.insert(v6::DhcpOption::IAAddr(v6::IAAddr {
+        addr: std::net::Ipv6Addr::LOCALHOST,
+        preferred_life: 0,
+        valid_life: 0,
+        opts: v6::DhcpOptions::new(),
+    }));
+    solicit.opts_mut().insert(v6::DhcpOption::IANA(v6::IANA {
+        id: 1,
+        t1: 0,
+        t2: 0,
+        opts: hint,
+    }));
+    let advertise =
+        v6::Message::from_bytes(&exchange(&client, server, &solicit.to_vec().unwrap()).await)
+            .unwrap();
+    assert_eq!(advertise.msg_type(), v6::MessageType::Advertise);
+    let offered = daygle_dns_dhcp::v6::advertised(&advertise);
+    assert_eq!(offered.len(), 1, "{advertise:?}");
+    let loopback_answers = daygle_dns_dhcp::probe::in_use_v6(
+        std::net::Ipv6Addr::LOCALHOST,
+        daygle_dns_dhcp::probe::PROBE_TIMEOUT,
+    )
+    .await;
+    if loopback_answers {
+        // ::1 answered: skipped and held back, the next one offered.
+        assert_ne!(offered[0], std::net::Ipv6Addr::LOCALHOST);
+        assert!(service.leases().iter().any(|l| l.address
+            == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            && l.state == "declined"));
+    } else {
+        // No IPv6 ping socket here: offered unprobed.
+        assert_eq!(offered[0], std::net::Ipv6Addr::LOCALHOST);
+    }
+    shutdown.cancel();
+}

@@ -479,11 +479,16 @@ pub async fn get_ai_labels(
 /// now (the backup takes them in on every poll).
 pub async fn get_dhcp_leases(State(state): State<AppState>) -> Response {
     let failover = state.config.load().ha.dhcp_failover;
-    let leases = match (&state.dhcp, failover) {
-        (Some(dhcp), true) => dhcp.bound_leases(),
-        _ => Vec::new(),
+    let (leases, ended) = match (&state.dhcp, failover) {
+        (Some(dhcp), true) => (dhcp.bound_leases(), dhcp.ended_leases()),
+        _ => (Vec::new(), Vec::new()),
     };
-    Json(serde_json::json!({ "failover": failover, "leases": leases })).into_response()
+    let ended: Vec<serde_json::Value> = ended
+        .into_iter()
+        .map(|(address, client_id)| serde_json::json!({ "address": address, "client_id": client_id }))
+        .collect();
+    Json(serde_json::json!({ "failover": failover, "leases": leases, "ended": ended }))
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -995,12 +1000,30 @@ async fn exchange_dhcp_leases(
     let body = get_json(client, &format!("{base}/api/ha/sync/dhcp-leases"), token).await?;
     let leases: Vec<DhcpLease> = serde_json::from_value(body["leases"].clone())
         .map_err(|e| format!("bad DHCP leases from the primary: {e}"))?;
+    // Leases that ended there (released, deleted, ...): absent from an
+    // older primary's answer.
+    let ended: Vec<(std::net::IpAddr, String)> = body["ended"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|e| {
+                    let address = e["address"].as_str()?.parse().ok()?;
+                    Some((address, e["client_id"].as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let ours = {
         let dhcp = dhcp.clone();
         run_blocking(move || {
             let changed = dhcp.merge_leases(leases);
             if changed > 0 {
                 tracing::debug!("took in {changed} DHCP leases from the primary");
+            }
+            let ended = dhcp.apply_ended_leases(ended);
+            if ended > 0 {
+                tracing::debug!("{ended} DHCP leases ended on the primary");
             }
             dhcp.unshared_leases()
         })

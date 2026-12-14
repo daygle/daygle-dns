@@ -3170,8 +3170,10 @@ session or API token: only the HA peer token (`Authorization: Bearer
 dgl_ha_...`) from a connection whose socket address is `peer_address` (a
 PROXY protocol or forwarded address does not count), and only while HA is
 on. Anything else is `401` or `403`. The revision, snapshot, labels and DHCP
-leases (`{ "failover": true, "leases": [...] }`, the leases bound now, empty
-without DHCP failover) are served by the primary, which also takes the
+leases (`{ "failover": true, "leases": [...], "ended": [{ "address",
+"client_id" }] }`: the leases bound now, and those that ended in the last day,
+released, declined, expired or deleted, whose copies the backup ends too;
+empty without DHCP failover) are served by the primary, which also takes the
 backup's leases by `POST /api/ha/sync/dhcp-leases` with `{ "leases": [...] }`
 (`{ "merged": N, "leases": [...] }`, `leases` being those of them it now
 holds; `409` while DHCP failover is off; not in the audit log). The backup

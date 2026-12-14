@@ -236,8 +236,9 @@ With **DHCP failover** (a checkbox on the primary's HA page,
   **Standby** (DHCP page and HA page). keepalived moving the address moves
   DHCP with it within about two seconds.
 - For 30 minutes after taking over, a node pings an address before offering
-  it: a device may hold one the other node handed out after the last lease
-  sync. An address that answers is skipped for an hour.
+  it (an ICMP echo for DHCPv4, ICMPv6 for DHCPv6): a device may hold one the
+  other node handed out after the last lease sync. An address that answers
+  is skipped for an hour.
 - A scope with no DNS servers hands out each node's own address; the HA page
   warns. List the floating address instead.
 - Leave a scope's interface empty (matched by subnet) unless both nodes use
@@ -249,16 +250,22 @@ With **DHCP failover** (a checkbox on the primary's HA page,
   address back. Each side keeps whichever lease of an
   address runs longer. Leases given out between the last poll and a
   switchover are covered by the ping check.
+- A lease that ends on the primary (released or declined by the device,
+  expired, or deleted on the DHCP page) ends on the backup at the next poll,
+  unless the backup gave that device the address again itself since.
 - Turning DHCP failover off turns DHCP off on the backup (two servers with
   the same scopes and no shared leases would hand addresses out twice).
-- A promoted backup serves DHCP with the settings and leases it copied.
+- A promoted backup serves DHCP with the settings and leases it copied,
+  and keeps DHCP failover on, so a new backup paired with it takes them over
+  again.
 
 ### Promoting the backup
 
 If the primary is gone for good, **Promote to primary** on the backup: it
 stops pulling, the synced certificates become its own (with their ACME
 settings, so it renews them), the synced AI results are dropped, and the
-sync token is forgotten. Its settings stay as they were synced. Set up a new
+sync token is forgotten. Its settings stay as they were synced, DHCP
+failover included. Set up a new
 backup by pairing it with the promoted node.
 
 ## API

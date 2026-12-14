@@ -30,6 +30,10 @@ pub struct Leases {
     /// it: a copy of the other node's own lease never does, so a lease the
     /// other node has since released stays released.
     unshared: BTreeSet<IpAddr>,
+    /// DHCP failover: bound leases that ended here (released, declined,
+    /// expired or deleted), with the client that held them and when, so the
+    /// other node drops its copies. Kept a day.
+    ended: BTreeMap<IpAddr, (String, i64)>,
 }
 
 impl Leases {
@@ -39,6 +43,7 @@ impl Leases {
             changed: BTreeSet::new(),
             granted: Vec::new(),
             unshared: BTreeSet::new(),
+            ended: BTreeMap::new(),
         }
     }
 
@@ -80,8 +85,10 @@ impl Leases {
         }
         if lease.state == BOUND {
             self.unshared.insert(lease.address);
+            self.ended.remove(&lease.address);
         } else {
             self.unshared.remove(&lease.address);
+            self.note_ended(&lease.address);
         }
         self.changed.insert(lease.address);
         self.by_address.insert(lease.address, lease);
@@ -89,13 +96,19 @@ impl Leases {
 
     /// Update the lease on `address` in place.
     pub fn update(&mut self, address: &IpAddr, change: impl FnOnce(&mut DhcpLease)) {
-        if let Some(lease) = self.by_address.get_mut(address) {
-            change(lease);
-            if lease.state != BOUND {
-                self.unshared.remove(address);
+        let Some(lease) = self.by_address.get_mut(address) else {
+            return;
+        };
+        let was = (lease.state == BOUND).then(|| lease.client_id.clone());
+        change(lease);
+        if lease.state != BOUND {
+            self.unshared.remove(address);
+            if let Some(client) = was {
+                self.ended
+                    .insert(*address, (client, chrono::Utc::now().timestamp()));
             }
-            self.changed.insert(*address);
         }
+        self.changed.insert(*address);
     }
 
     /// DHCP failover: take in the other node's bound leases. Each replaces
@@ -136,6 +149,46 @@ impl Leases {
         changed
     }
 
+    /// Record that the bound lease on `address`, if there is one, ends.
+    fn note_ended(&mut self, address: &IpAddr) {
+        if let Some(lease) = self.by_address.get(address).filter(|l| l.state == BOUND) {
+            self.ended.insert(
+                *address,
+                (lease.client_id.clone(), chrono::Utc::now().timestamp()),
+            );
+        }
+    }
+
+    /// DHCP failover: the bound leases that ended here in the last day,
+    /// as (address, client).
+    pub fn ended(&self) -> Vec<(IpAddr, String)> {
+        self.ended
+            .iter()
+            .map(|(a, (client, _))| (*a, client.clone()))
+            .collect()
+    }
+
+    /// DHCP failover: the other node's ended leases. A copy held here of
+    /// the same client's lease ends too; one this node gave out or renewed
+    /// itself since (not yet held there) stays. Returns how many ended.
+    pub fn apply_ended(&mut self, ended: Vec<(IpAddr, String)>) -> usize {
+        let mut count = 0;
+        for (address, client) in ended {
+            let copy = !self.unshared.contains(&address)
+                && self
+                    .by_address
+                    .get(&address)
+                    .is_some_and(|l| l.state == BOUND && l.client_id == client);
+            if copy {
+                self.update(&address, |l| l.state = RELEASED.to_string());
+                // Ended there, not here: nothing to send back.
+                self.ended.remove(&address);
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// DHCP failover: the bound leases this node gave out (or renewed) that
     /// the other node has not been seen to hold.
     pub fn unshared(&self, now: i64) -> Vec<DhcpLease> {
@@ -149,6 +202,7 @@ impl Leases {
 
     /// Forget the lease on `address`.
     pub fn remove(&mut self, address: &IpAddr) -> Option<DhcpLease> {
+        self.note_ended(address);
         let removed = self.by_address.remove(address);
         self.unshared.remove(address);
         if removed.is_some() {
@@ -208,6 +262,7 @@ impl Leases {
                 self.remove(&address);
             }
         }
+        self.ended.retain(|_, (_, at)| *at + 86_400 > now);
         // Released leases are kept a day for the record, then dropped.
         let stale: Vec<IpAddr> = self
             .by_address
@@ -359,6 +414,62 @@ mod tests {
             100,
         );
         assert_eq!(addresses(leases.unshared(100)), vec![ip("10.0.0.7")]);
+    }
+
+    #[test]
+    fn leases_ended_there_end_their_copies_here() {
+        // The serving node: one release, one deletion, one decline.
+        let mut there = Leases::default();
+        for (addr, client) in [("10.0.0.5", "a"), ("10.0.0.6", "b"), ("10.0.0.7", "c")] {
+            there.put(lease(ip(addr), "lan", client, "", "", BOUND, 900));
+        }
+        there.update(&ip("10.0.0.5"), |l| l.state = RELEASED.to_string());
+        there.remove(&ip("10.0.0.6"));
+        there.put(lease(ip("10.0.0.7"), "lan", "c", "", "", DECLINED, 900));
+        let mut ended = there.ended();
+        ended.sort();
+        assert_eq!(
+            ended,
+            vec![
+                (ip("10.0.0.5"), "a".to_string()),
+                (ip("10.0.0.6"), "b".to_string()),
+                (ip("10.0.0.7"), "c".to_string()),
+            ]
+        );
+        // Bound again: no longer ended.
+        there.put(lease(ip("10.0.0.6"), "lan", "b", "", "", BOUND, 900));
+        assert_eq!(there.ended().len(), 2);
+
+        // The standby node holds copies of all three, and gave 10.0.0.7 out
+        // again itself meanwhile (to the same client, say after a
+        // switchover): that one stays.
+        let mut here = Leases::default();
+        here.merge(
+            ["10.0.0.5", "10.0.0.6"]
+                .iter()
+                .zip(["a", "b"])
+                .map(|(a, c)| lease(ip(a), "lan", c, "", "", BOUND, 900))
+                .collect(),
+            100,
+        );
+        here.put(lease(ip("10.0.0.7"), "lan", "c", "", "", BOUND, 1000));
+        // Another client's lease on an ended address is not touched.
+        here.merge(
+            vec![lease(ip("10.0.0.8"), "lan", "d", "", "", BOUND, 900)],
+            100,
+        );
+        let n = here.apply_ended(vec![
+            (ip("10.0.0.5"), "a".to_string()),
+            (ip("10.0.0.7"), "c".to_string()),
+            (ip("10.0.0.8"), "z".to_string()),
+        ]);
+        assert_eq!(n, 1);
+        assert_eq!(here.get(&ip("10.0.0.5")).unwrap().state, RELEASED);
+        assert_eq!(here.get(&ip("10.0.0.6")).unwrap().state, BOUND);
+        assert_eq!(here.get(&ip("10.0.0.7")).unwrap().state, BOUND);
+        assert_eq!(here.get(&ip("10.0.0.8")).unwrap().state, BOUND);
+        // Ended there, not here: nothing of it to report back.
+        assert!(here.ended().is_empty());
     }
 
     #[test]

@@ -1255,6 +1255,36 @@ async fn dhcp_failover_copies_settings_and_leases_and_only_the_vip_holder_serves
         "{ha}"
     );
 
+    // A lease that ends on the primary (here: deleted) ends on the backup
+    // too, rather than lingering until its expiry.
+    let mac3 = [2, 0, 0, 0, 0, 0x44];
+    let offer = dhcp_v4(primary_port, &mac3, MessageType::Discover, None)
+        .await
+        .expect("an offer from the primary");
+    let ip3 = offer.yiaddr();
+    dhcp_v4(primary_port, &mac3, MessageType::Request, Some(ip3))
+        .await
+        .expect("an ACK from the primary");
+    let lease_state = |status: &Value, ip: std::net::Ipv4Addr| {
+        status["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["address"] == json!(ip.to_string()))
+            .map(|l| l["state"].as_str().unwrap().to_string())
+    };
+    pair.sync().await;
+    assert_eq!(
+        lease_state(&dhcp_status(&pair.backup_http).await, ip3).as_deref(),
+        Some("bound")
+    );
+    let (status, body) =
+        send(client.delete(format!("{}/dhcp/leases/{ip3}", pair.primary_http))).await;
+    assert!(status < 300, "{status} {body}");
+    pair.sync().await;
+    let backup_state = lease_state(&dhcp_status(&pair.backup_http).await, ip3);
+    assert_eq!(backup_state.as_deref(), Some("released"));
+
     // The backup's DHCP settings are the primary's to change.
     let (status, _) = send(
         client
@@ -1353,6 +1383,23 @@ async fn dhcp_failover_copies_settings_and_leases_and_only_the_vip_holder_serves
         config(&pair.backup_http).await["dhcp"]["enabled"],
         json!(false)
     );
+
+    // Promoted, the backup keeps DHCP failover on as the primary had it.
+    settings["dhcp_failover"] = json!(true);
+    let (status, body) = send(
+        client
+            .put(format!("{}/ha", pair.primary_http))
+            .json(&settings),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    let (status, body) = send(client.post(format!("{}/ha/promote", pair.backup_http))).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, ha) = send(client.get(format!("{}/ha", pair.backup_http))).await;
+    assert_eq!(ha["settings"]["role"], json!("primary"));
+    assert_eq!(ha["settings"]["dhcp_failover"], json!(true));
+    assert_eq!(ha["status"]["dhcp"]["failover"], json!(true));
 }
 
 fn free_udp_port() -> u16 {

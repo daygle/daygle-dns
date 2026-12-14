@@ -86,6 +86,39 @@ fn ia_addresses(ia: &IANA) -> Vec<Ipv6Addr> {
         .collect()
 }
 
+/// The lease keys of a request's address associations.
+pub fn client_ids(msg: &Message) -> Vec<String> {
+    let Some(duid) = client_duid(msg) else {
+        return Vec::new();
+    };
+    ia_nas(msg)
+        .iter()
+        .map(|ia| lease_client(&duid, ia.id))
+        .collect()
+}
+
+/// The addresses an Advertise offers (dropped ones, with no lifetime, left
+/// out).
+pub fn advertised(msg: &Message) -> Vec<Ipv6Addr> {
+    if msg.msg_type() != MessageType::Advertise {
+        return Vec::new();
+    }
+    ia_nas(msg)
+        .iter()
+        .flat_map(|ia| {
+            ia.opts
+                .get_all(OptionCode::IAAddr)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|o| match o {
+                    DhcpOption::IAAddr(a) if a.valid_life > 0 => Some(a.addr),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The address reserved for this DUID, with its name.
 fn reservation(scope: &Dhcp6Scope, duid: &str) -> Option<(Ipv6Addr, String)> {
     scope
