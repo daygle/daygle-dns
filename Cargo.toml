@@ -25,11 +25,12 @@ authors = ["Daygle DNS contributors"]
 [workspace.dependencies]
 # Hickory DNS (the rebranded continuation of trust-dns)
 futures-util = { version = "0.3", default-features = false }
-hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
-# TLS (DoT, DoH, DoQ, XoT) runs on aws-lc-rs, which offers the hybrid
-# post-quantum key exchange X25519MLKEM768; DNSSEC signing stays on ring.
+hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
+# TLS (DoT, DoH, DoQ, XoT) and DNSSEC signing and validation run on
+# aws-lc-rs; for TLS it offers the hybrid post-quantum key exchange
+# X25519MLKEM768.
 hickory-server = { version = "0.26", features = [
-    "dnssec-ring",
+    "dnssec-aws-lc-rs",
     "tls-aws-lc-rs",
     "https-aws-lc-rs",
     "quic-aws-lc-rs",
@@ -38,7 +39,7 @@ hickory-server = { version = "0.26", features = [
     "testing",
 ] }
 hickory-resolver = { version = "0.26", features = [
-    "dnssec-ring",
+    "dnssec-aws-lc-rs",
     "tls-aws-lc-rs",
     "https-aws-lc-rs",
     "quic-aws-lc-rs",
