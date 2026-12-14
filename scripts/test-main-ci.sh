@@ -36,3 +36,11 @@ grep -qF 'in_progress/- https://example/3' "$ERR"
 # A green run on another ref for the same commit is not a run on main.
 fail '[{"head_branch":"v1.0.133","status":"completed","conclusion":"success","html_url":"https://example/4"}]'
 fail '[]'
+
+# Results need not arrive in run number order.
+green='{"head_branch":"main","run_number":1,"status":"completed","conclusion":"success"}'
+red='{"head_branch":"main","run_number":2,"status":"completed","conclusion":"failure"}'
+fail "[$green,$red]"
+fail "[$red,$green]"
+queued='{"head_branch":"main","run_number":2,"status":"queued"}'
+fail "[$green,$queued]"

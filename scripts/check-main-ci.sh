@@ -6,7 +6,9 @@ set -euo pipefail
 sha=${GITHUB_SHA:?}
 repo=${GITHUB_REPOSITORY:?}
 runs=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=push")
-if jq -e 'any(.workflow_runs[]; .head_branch == "main" and .conclusion == "success")' <<<"$runs" >/dev/null; then
+# A previous green run must not mask a newer failure or pending run.
+if jq -e '[.workflow_runs[] | select(.head_branch == "main")]
+        | max_by(.run_number) | .status == "completed" and .conclusion == "success"' <<<"$runs" >/dev/null; then
     echo "CI on main passed for $sha."
     exit 0
 fi

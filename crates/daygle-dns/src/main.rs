@@ -397,11 +397,22 @@ fn main() {
 #[tokio::main]
 async fn run(config: DaygleConfig, config_path: String) -> daygle_dns_core::error::Result<()> {
     let config = Arc::new(config);
+    // systemd normally stops services with SIGTERM. Register before binding
+    // so a stop during startup is delivered to the same shutdown path.
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let bound = bind_with(config, Some(config_path.into())).await?;
 
     let shutdown = bound.shutdown_token();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        #[cfg(unix)]
+        let received = tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal.is_ok(),
+            signal = terminate.recv() => signal.is_some(),
+        };
+        #[cfg(not(unix))]
+        let received = tokio::signal::ctrl_c().await.is_ok();
+        if received {
             info!("shutdown signal received");
             shutdown.cancel();
         }

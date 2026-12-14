@@ -267,15 +267,10 @@ fn file_tail(path: &Path, max: usize) -> String {
     }
 }
 
-/// Whether `sh` and something able to fetch the installer (a downloader -
-/// curl or wget - or a git client to clone it) exist on `PATH`.
-///
-/// The installer run needs only a fetcher for the script itself; toolchains
-/// (Rust, a C compiler) are installed by the installer itself when missing,
-/// so they are deliberately not gates.
-fn tools_present() -> bool {
-    let have = |tool: &str| on_path(tool, std::env::var_os("PATH").as_deref());
-    have("sh") && (have("curl") || have("wget") || have("git"))
+/// The detached helper runs under sh. Release readiness is checked
+/// with curl before the helper starts, even when git can fetch install.sh.
+fn tools_present(path: Option<&std::ffi::OsStr>) -> bool {
+    on_path("sh", path) && on_path("curl", path)
 }
 
 /// Whether an executable file named `tool` is in one of `path`'s
@@ -375,8 +370,8 @@ pub fn gates(config_dir: Option<&Path>) -> Vec<&'static str> {
     if std::env::consts::OS != "linux" {
         missing.push("host OS is not Linux");
     }
-    if !tools_present() {
-        missing.push("sh or a fetch tool (curl/wget/git) not found on this account's PATH");
+    if !tools_present(std::env::var_os("PATH").as_deref()) {
+        missing.push("sh or curl not found on this account's PATH");
     }
     if !has_install_evidence(config_dir) {
         missing.push(
@@ -1186,7 +1181,7 @@ pub async fn refresh_release_forever(
             )
         };
         if enabled {
-            // curl with up-to-5 s timeouts: keep it off the async workers.
+            // curl with a 10 s timeout: keep it off the async workers.
             // A failure leaves the last-known value and schedules a retry.
             let fetched = tokio::task::spawn_blocking(refresh_latest_release_cache)
                 .await
@@ -2874,6 +2869,12 @@ mod tests {
         assert!(on_path("fetcher", Some(&path)));
         assert!(!on_path("missing", Some(&path)));
         assert!(!on_path("fetcher", None));
+        for name in ["sh", "git", "wget"] {
+            std::fs::copy(&tool, dir.join(name)).unwrap();
+        }
+        assert!(!tools_present(Some(&path)));
+        std::fs::copy(&tool, dir.join("curl")).unwrap();
+        assert!(tools_present(Some(&path)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

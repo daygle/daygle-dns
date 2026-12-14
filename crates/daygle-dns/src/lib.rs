@@ -104,6 +104,7 @@ pub struct BoundServer {
     shared: Arc<Shared>,
     addrs: Arc<ArcSwap<ListenerAddrs>>,
     shutdown: CancellationToken,
+    query_writer: tokio::task::JoinHandle<()>,
     dns_task: Option<tokio::task::JoinHandle<Result<()>>>,
     web: Arc<web::WebServer>,
     reload_task: Option<tokio::task::JoinHandle<()>>,
@@ -183,17 +184,7 @@ impl BoundServer {
         if let Some(task) = self.reload_task.take() {
             task.abort();
         }
-        let result = match self.dns_task.take() {
-            Some(task) => match task.await {
-                Ok(result) => result,
-                Err(e) => Err(DaygleError::Internal(format!(
-                    "DNS supervisor panicked: {e}"
-                ))),
-            },
-            None => Ok(()),
-        };
-        self.persist_cache_snapshot();
-        result
+        self.finish().await
     }
 
     /// Write the forward-cache snapshot for the next startup (when
@@ -221,6 +212,10 @@ impl BoundServer {
 
     /// Run until the server is shut down (or a listener fails fatally).
     pub async fn run(mut self) -> Result<()> {
+        self.finish().await
+    }
+
+    async fn finish(&mut self) -> Result<()> {
         let dns = match self.dns_task.take() {
             Some(task) => match task.await {
                 Ok(result) => result,
@@ -235,6 +230,9 @@ impl BoundServer {
         self.shutdown.cancel();
         if let Some(task) = self.reload_task.take() {
             task.abort();
+        }
+        if let Err(e) = (&mut self.query_writer).await {
+            warn!("query log writer stopped unexpectedly: {e}");
         }
         self.persist_cache_snapshot();
 
@@ -764,11 +762,12 @@ pub async fn bind_with(
     // filter, paginate, export). The sink batches writes off the query path.
     // Always started: it reads `[logging]` live, so the console can turn it
     // on or off and change its retention without a restart.
-    let query_db_logger = Some(Arc::new(crate::query_db_log::QueryDbLogger::spawn(
+    let (query_db_logger, query_writer) = crate::query_db_log::QueryDbLogger::spawn_tracked(
         store.clone(),
         config_swap.clone(),
         shutdown.clone(),
-    )));
+    );
+    let query_db_logger = Some(Arc::new(query_db_logger));
 
     // Rate limiting (per client + per domain).
     let rate_limiter = Arc::new(RateLimiter::new(&config.rate_limit));
@@ -1089,6 +1088,7 @@ pub async fn bind_with(
         shared,
         addrs,
         shutdown,
+        query_writer,
         dns_task: Some(dns_task),
         web,
         reload_task,

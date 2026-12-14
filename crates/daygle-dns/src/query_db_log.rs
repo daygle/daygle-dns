@@ -25,7 +25,7 @@ use tracing::debug;
 /// [`Self::dropped`]).
 const CHANNEL_CAPACITY: usize = 8192;
 
-/// Rows buffered before an early flush (latency bound for quiet servers).
+/// Rows buffered before an early flush on a busy server.
 const BATCH_MAX_ROWS: usize = 512;
 
 /// Writer ticks (500 ms each) between age-based trims: once a minute.
@@ -63,6 +63,14 @@ impl QueryDbLogger {
         config: Arc<ArcSwap<DaygleConfig>>,
         shutdown: tokio_util::sync::CancellationToken,
     ) -> Self {
+        Self::spawn_tracked(store, config, shutdown).0
+    }
+
+    pub(crate) fn spawn_tracked(
+        store: daygle_dns_authoritative::ZoneStore,
+        config: Arc<ArcSwap<DaygleConfig>>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel::<QueryDbEntry>(CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = Arc::clone(&dropped);
@@ -71,10 +79,10 @@ impl QueryDbLogger {
             dropped,
             config: Arc::clone(&config),
         };
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             run_writer(store, config, rx, shutdown, writer_dropped).await;
         });
-        handle
+        (handle, task)
     }
 
     /// Queue one entry, when the database log is on. Never blocks; drops
@@ -110,25 +118,31 @@ async fn run_writer(
     let mut ticks_to_age_trim = 0u32;
     // Whether rows reached the table since the last row-count trim.
     let mut wrote_since_trim = false;
+    let mut last_cap = None;
+    let mut draining = false;
 
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => {
-                // Final flush, best-effort.
-                flush(&store, &mut pending).await;
-                break;
+            _ = shutdown.cancelled(), if !draining => {
+                // Stop producers and drain already accepted rows through the
+                // normal bounded batch path, even if senders are still alive.
+                rx.close();
+                draining = true;
             }
             _ = tick.tick() => {
                 wrote_since_trim |= flush(&store, &mut pending).await;
-                let logging = config.load().logging.clone();
-                // Only a write can push the table past the cap. A server with
-                // the database log off, or a quiet one, runs no trim at all.
-                if wrote_since_trim {
-                    trim(&store, logging.query_db_max_rows).await;
+                let (cap, days) = {
+                    let cfg = config.load();
+                    (cfg.logging.query_db_max_rows, cfg.logging.query_db_retention_days)
+                };
+                // Apply a reduced cap even on an idle or disabled logger.
+                if wrote_since_trim || last_cap != Some(cap) {
+                    trim(&store, cap).await;
+                    last_cap = Some(cap);
                     wrote_since_trim = false;
                 }
                 if ticks_to_age_trim == 0 {
-                    trim_by_age(&store, logging.query_db_retention_days).await;
+                    trim_by_age(&store, days).await;
                     ticks_to_age_trim = AGE_TRIM_TICKS;
                 }
                 ticks_to_age_trim -= 1;
@@ -153,9 +167,12 @@ async fn run_writer(
                             wrote_since_trim |= flush(&store, &mut pending).await;
                         }
                     }
-                    // All handles dropped: final flush and exit.
                     None => {
-                        flush(&store, &mut pending).await;
+                        wrote_since_trim |= flush(&store, &mut pending).await;
+                        let cap = config.load().logging.query_db_max_rows;
+                        if wrote_since_trim || last_cap != Some(cap) {
+                            trim(&store, cap).await;
+                        }
                         break;
                     }
                 }
@@ -306,6 +323,34 @@ mod tests {
         logger.log(entry("kept.example"));
         assert_eq!(count_settles_at(&store, 1).await, 1);
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn cancellation_drains_accepted_rows_and_applies_final_cap() {
+        let store = daygle_dns_authoritative::ZoneStore::open(":memory:").unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (logger, task) =
+            QueryDbLogger::spawn_tracked(store.clone(), config(0, 0, true), shutdown.clone());
+        for _ in 0..=BATCH_MAX_ROWS {
+            logger.log(entry("queued.example"));
+        }
+        shutdown.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            store.search_query_logs(&Default::default()).unwrap().1,
+            BATCH_MAX_ROWS as u64 + 1
+        );
+        assert_eq!(store.trim_query_logs(usize::MAX).unwrap(), 0);
+
+        let live = config(200, 0, false);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (_logger, task) =
+            QueryDbLogger::spawn_tracked(store.clone(), live.clone(), shutdown.clone());
+        assert_eq!(count_settles_at(&store, 200).await, 200);
+        live.store(config(100, 0, false).load_full());
+        assert_eq!(count_settles_at(&store, 100).await, 100);
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

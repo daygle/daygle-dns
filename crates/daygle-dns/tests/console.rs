@@ -56,6 +56,8 @@ async fn spawn_with_roles(dir: &tempfile::TempDir) -> BoundServer {
     let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
     cfg.server.port = free_port();
     cfg.api.port = free_port();
+    cfg.log_export.url = "https://example.org/private-export".into();
+    cfg.telemetry.endpoint = "https://example.org/private-telemetry".into();
     let low = |pw: &str| daygle_dns_core::auth::hash_password_with(pw, 100);
     cfg.api.users = vec![
         daygle_dns_core::config::ApiUser {
@@ -1678,6 +1680,8 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
         .await
         .unwrap();
     assert_eq!(config["api"]["users"], json!([]));
+    assert_eq!(config["log_export"]["url"], "");
+    assert_eq!(config["telemetry"]["endpoint"], "");
 
     // Backups hold password hashes and private keys: admins only.
     let resp = client
@@ -1777,6 +1781,14 @@ async fn viewer_role_is_read_only_and_secrets_are_redacted() {
         .json()
         .await
         .unwrap();
+    assert_eq!(
+        cfg_json["log_export"]["url"],
+        "https://example.org/private-export"
+    );
+    assert_eq!(
+        cfg_json["telemetry"]["endpoint"],
+        "https://example.org/private-telemetry"
+    );
     let users = cfg_json["api"]["users"].as_array().unwrap();
     assert!(users.iter().any(|user| user["username"] == "admin"));
     for u in users {

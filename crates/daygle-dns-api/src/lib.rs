@@ -1342,11 +1342,10 @@ async fn require_auth(
         .unwrap_or((true, None))
     };
 
-    if !users_configured && static_token.is_empty() && !auth_required {
-        // Auth explicitly disabled (`api.auth_required = false`): open access.
-        return next.run(req).await;
-    }
-    if static_token_ok {
+    let open = !users_configured && static_token.is_empty() && !auth_required;
+    if open || static_token_ok {
+        // These callers may edit settings without a console session.
+        req.extensions_mut().insert(handlers::ConfigEditor);
         return next.run(req).await;
     }
     let privileged_read = is_privileged_read(&path);

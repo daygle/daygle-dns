@@ -665,10 +665,24 @@ pub async fn test_dnstap(
     }
 }
 
-fn config_response(config: &daygle_dns_core::config::DaygleConfig, show_users: bool) -> Response {
+#[derive(Clone, Copy)]
+pub struct ConfigEditor;
+
+enum ConfigView {
+    ReadOnly,
+    Editor,
+    Admin,
+}
+
+fn config_response(config: &daygle_dns_core::config::DaygleConfig, view: ConfigView) -> Response {
     match redacted_config_json(config) {
         Ok(mut value) => {
-            if !show_users {
+            // Collector URLs may include credentials in their path or query.
+            if matches!(view, ConfigView::ReadOnly) {
+                value["log_export"]["url"] = serde_json::json!("");
+                value["telemetry"]["endpoint"] = serde_json::json!("");
+            }
+            if !matches!(view, ConfigView::Admin) {
                 value["api"]["users"] = serde_json::json!([]);
             }
             Json(value).into_response()
@@ -3933,19 +3947,28 @@ pub async fn ai_update_threat_feeds(State(state): State<AppState>) -> Response {
 }
 
 pub async fn config(
+    editor: Option<axum::Extension<ConfigEditor>>,
     State(state): State<AppState>,
     session: Option<axum::Extension<crate::Session>>,
 ) -> Response {
-    // Only the admin console needs to identify accounts seeded from the file.
-    let show_users = session.is_some_and(|s| s.role == daygle_dns_core::config::Role::Admin);
-    config_response(&state.config.load_full(), show_users)
+    let view = if session.is_some_and(|s| s.role == daygle_dns_core::config::Role::Admin) {
+        ConfigView::Admin
+    } else if editor.is_some() {
+        ConfigView::Editor
+    } else {
+        ConfigView::ReadOnly
+    };
+    config_response(&state.config.load_full(), view)
 }
 
 /// `GET /api/config/defaults` - the built-in default configuration, in the
 /// same shape as `GET /api/config`, so the console can reset a settings tab
 /// without duplicating the defaults.
 pub async fn config_defaults() -> Response {
-    config_response(&daygle_dns_core::config::DaygleConfig::default(), false)
+    config_response(
+        &daygle_dns_core::config::DaygleConfig::default(),
+        ConfigView::Editor,
+    )
 }
 
 /// Re-read the configuration file and apply policy/upstream/listener changes
@@ -10335,7 +10358,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         "api",
         "settings updated via the console".to_string(),
     );
-    config_response(&state.config.load_full(), true)
+    config_response(&state.config.load_full(), ConfigView::Admin)
 }
 
 // ---- Managed TLS certificates --------------------------------------------

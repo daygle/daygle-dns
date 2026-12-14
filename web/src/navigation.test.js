@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { canSeeTab, visibleTabs, TABS } from './navigation.js';
+import { visibleTabs, TABS } from './navigation.js';
 
 const ids = (list) => list.map((t) => t.id);
 
