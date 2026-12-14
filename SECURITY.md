@@ -103,7 +103,13 @@ While you're here - the settings that most affect Daygle's security posture:
 - Gate AXFR/IXFR and dynamic updates with `axfr_networks` /
   `update_networks` allow-lists and bind TSIG keys to sensitive zones.
 - Use real (non-self-signed) certificates for publicly reachable DoT/DoH/DoQ
-  listeners.
+  listeners. Avoid chains with an ECDSA P-256 certificate authority (or a
+  self-signed P-256 certificate): Windows stops trusting P-256 roots on
+  February 23, 2027, and Chrome, Edge and Firefox stop trusting P-256 CA keys
+  on March 15, 2027. The Certificates page and the listener start-up log flag
+  them. Certificates Daygle creates (self-signed and ACME) use ECDSA P-384
+  keys. TLS and DNSSEC signing run on aws-lc-rs; TLS prefers the hybrid
+  post-quantum key exchange X25519MLKEM768.
 - Keep `rate_limit` enabled and sized for your client population.
 - Back up `/var/lib/daygle-dns/daygle-dns.db` before upgrades; it holds your
   zones, records, and DNSSEC key state.

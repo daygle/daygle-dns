@@ -1990,9 +1990,7 @@ async fn doq_query_end_to_end() {
     {
         roots.add(cert.expect("parse cert")).expect("add root");
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2412,6 +2410,10 @@ async fn certificates_report_their_details() {
     let lan = &certs[0];
     assert_eq!(lan["name"], json!("lan"));
     assert_eq!(lan["self_signed"], json!(true));
+    // P-384: a self-signed certificate is its own CA, and P-256 CA keys
+    // stop being trusted in 2027.
+    assert_eq!(lan["key_type"], json!("ECDSA P-384"));
+    assert_eq!(lan["p256_ca"], json!(null));
     assert!(lan["names"]
         .as_array()
         .unwrap()
@@ -2474,6 +2476,39 @@ async fn certificates_report_their_details() {
         .as_array()
         .unwrap()
         .contains(&json!("dns2.lan.test")));
+
+    // An older self-signed P-256 certificate is flagged: it is its own
+    // P-256 certificate authority.
+    let old_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["old.lan.test".to_string()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "old.lan.test");
+    let old_pem = params.self_signed(&old_key).unwrap().pem();
+    let resp = client
+        .post(format!("{base}/api/certificates"))
+        .bearer_auth(&admin)
+        .json(&json!({ "name": "old", "cert_pem": old_pem, "key_pem": old_key.serialize_pem() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let certs = list().await;
+    let old = certs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == json!("old"))
+        .unwrap();
+    assert_eq!(old["key_type"], json!("ECDSA P-256"));
+    assert_eq!(old["p256_ca"], json!("old.lan.test"));
+    let resp = client
+        .delete(format!("{base}/api/certificates/old"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
 
     // A key that does not belong to the certificate is refused.
     let (_, other_key) = daygle_dns_dot::generate_self_signed_pem("other.test").unwrap();

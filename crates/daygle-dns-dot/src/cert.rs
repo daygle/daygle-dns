@@ -64,13 +64,42 @@ pub fn ensure_certificate_paths(
     generate_self_signed(cert_path, key_path, server_name)
 }
 
-/// Generate a self-signed ECDSA certificate for `server_name`, returning the
-/// PEM certificate and private key (no files are touched).
+/// The signature algorithm of every key daygle-dns creates for a TLS
+/// certificate (self-signed, or requested from an ACME CA): ECDSA P-384.
+///
+/// Pinned here rather than left to rcgen's and instant-acme's defaults,
+/// which were P-256 until patch releases changed them. A self-signed
+/// certificate is its own CA, and Windows (February 23, 2027) and Chrome,
+/// Edge and Firefox (March 15, 2027) stop trusting CA keys on P-256.
+pub static TLS_KEY_ALGORITHM: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P384_SHA384;
+
+/// A new private key for a TLS certificate ([`TLS_KEY_ALGORITHM`]).
+pub fn generate_tls_key() -> Result<rcgen::KeyPair> {
+    rcgen::KeyPair::generate_for(TLS_KEY_ALGORITHM)
+        .map_err(|e| DaygleError::Tls(format!("key generation failed: {e}")))
+}
+
+/// A certificate signing request for `names` (DNS names) with a new key
+/// ([`TLS_KEY_ALGORITHM`]), for an ACME order: the DER request and the PEM
+/// private key.
+pub fn certificate_request(names: Vec<String>) -> Result<(Vec<u8>, String)> {
+    let key = generate_tls_key()?;
+    let mut params = rcgen::CertificateParams::new(names)
+        .map_err(|e| DaygleError::Tls(format!("invalid certificate names: {e}")))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let request = params
+        .serialize_request(&key)
+        .map_err(|e| DaygleError::Tls(format!("certificate request failed: {e}")))?;
+    Ok((request.der().to_vec(), key.serialize_pem()))
+}
+
+/// Generate a self-signed ECDSA P-384 certificate for `server_name`,
+/// returning the PEM certificate and private key (no files are touched).
 pub fn generate_self_signed_pem(server_name: &str) -> Result<(String, String)> {
     generate_self_signed_pem_with_addresses(server_name, &[])
 }
 
-/// Generate a self-signed ECDSA certificate for `server_name` that also
+/// Generate a self-signed ECDSA P-384 certificate for `server_name` that also
 /// names each of `addresses` (as IP-address subject alternative names), so
 /// clients that verify the address they connect to - Windows and Apple
 /// devices upgrading through Automatic Discovery (DDR, RFC 9462) - accept
@@ -86,15 +115,15 @@ pub fn generate_self_signed_pem_with_addresses(
             subject_alt_names.push(address);
         }
     }
-    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
+    let key = generate_tls_key()?;
+    let cert = rcgen::CertificateParams::new(subject_alt_names)
+        .and_then(|params| params.self_signed(&key))
         .map_err(|e| DaygleError::Tls(format!("certificate generation failed: {e}")))?;
 
-    let cert_pem = certified.cert.pem();
-    let key_pem = certified.signing_key.serialize_pem();
-    Ok((cert_pem, key_pem))
+    Ok((cert.pem(), key.serialize_pem()))
 }
 
-/// Generate a self-signed ECDSA certificate and write PEM files to disk.
+/// Generate a self-signed ECDSA P-384 certificate and write PEM files to disk.
 pub fn generate_self_signed(cert_path: &str, key_path: &str, server_name: &str) -> Result<()> {
     if Path::new(cert_path) == Path::new(key_path) {
         return Err(DaygleError::Tls(
@@ -123,6 +152,52 @@ pub struct CertificateInfo {
     pub not_after: i64,
     /// Subject alternative names (DNS names and IP addresses).
     pub names: Vec<String>,
+    /// The leaf's key, e.g. `ECDSA P-384` or `RSA 2048`.
+    pub key_type: String,
+    /// The subject of the first certificate authority in the chain whose
+    /// key is ECDSA P-256 (a self-signed leaf is its own authority), which
+    /// Windows stops trusting on February 23, 2027 and Chrome, Edge and
+    /// Firefox on March 15, 2027. Only the certificates in the PEM are
+    /// checked: a root that is not included cannot be.
+    pub p256_ca: Option<String>,
+}
+
+/// Where Windows, Chrome, Edge and Firefox stop trusting certificate
+/// authority keys on ECDSA P-256 (see [`CertificateInfo::p256_ca`]).
+pub const P256_CA_DISTRUST: &str =
+    "Windows stops trusting P-256 roots on February 23, 2027, and Chrome, Edge and Firefox \
+     stop trusting any P-256 certificate authority key on March 15, 2027";
+
+const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_EC_P256: &str = "1.2.840.10045.3.1.7";
+
+/// A readable name for a certificate's public key.
+fn key_type(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> String {
+    let algorithm = spki.algorithm.algorithm.to_id_string();
+    let curve = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| p.as_oid().ok())
+        .map(|oid| oid.to_id_string());
+    match (algorithm.as_str(), curve.as_deref()) {
+        (OID_EC_PUBLIC_KEY, Some(OID_EC_P256)) => "ECDSA P-256".into(),
+        (OID_EC_PUBLIC_KEY, Some("1.3.132.0.34")) => "ECDSA P-384".into(),
+        (OID_EC_PUBLIC_KEY, Some("1.3.132.0.35")) => "ECDSA P-521".into(),
+        (OID_EC_PUBLIC_KEY, _) => "ECDSA".into(),
+        ("1.2.840.113549.1.1.1", _) => match spki.parsed().map(|k| k.key_size()) {
+            Ok(bits) if bits > 0 => format!("RSA {bits}"),
+            _ => "RSA".into(),
+        },
+        ("1.3.101.112", _) => "Ed25519".into(),
+        ("1.3.101.113", _) => "Ed448".into(),
+        _ => "Unknown".into(),
+    }
+}
+
+/// Whether a certificate's key is ECDSA P-256.
+fn is_p256(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> bool {
+    key_type(spki) == "ECDSA P-256"
 }
 
 /// When a certificate valid from `not_before` to `not_after` (UNIX seconds)
@@ -144,7 +219,8 @@ pub fn describe_certificate(cert_pem: &str) -> Result<CertificateInfo> {
     use x509_parser::extensions::GeneralName;
     use x509_parser::x509::X509Name;
 
-    let der = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+    let mut chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes());
+    let der = chain
         .next()
         .ok_or_else(|| DaygleError::Tls("no certificate found in the PEM".to_string()))?
         .map_err(|e| DaygleError::Tls(format!("cannot parse certificate PEM: {e}")))?;
@@ -178,14 +254,28 @@ pub fn describe_certificate(cert_pem: &str) -> Result<CertificateInfo> {
             }
         }
     }
+    let self_signed = cert.subject().as_raw() == cert.issuer().as_raw();
+    // Every certificate after the leaf is an authority that signed the
+    // one before it; the leaf is one only when it signed itself.
+    let p256_ca = if self_signed && is_p256(cert.public_key()) {
+        Some(common_name(cert.subject()))
+    } else {
+        chain.find_map(|der| {
+            let der = der.ok()?;
+            let (_, ca) = x509_parser::parse_x509_certificate(&der).ok()?;
+            is_p256(ca.public_key()).then(|| common_name(ca.subject()))
+        })
+    };
     let validity = cert.validity();
     Ok(CertificateInfo {
         subject: common_name(cert.subject()),
         issuer: common_name(cert.issuer()),
-        self_signed: cert.subject().as_raw() == cert.issuer().as_raw(),
+        self_signed,
         not_before: validity.not_before.timestamp(),
         not_after: validity.not_after.timestamp(),
         names,
+        key_type: key_type(cert.public_key()),
+        p256_ca,
     })
 }
 
@@ -205,7 +295,7 @@ pub fn tls_config_from_pem(
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| DaygleError::Tls(format!("cannot parse key PEM: {e}")))?;
     let provider = crypto_provider().ok_or_else(|| {
-        DaygleError::Tls("no rustls crypto provider available; enable `ring` or `aws_lc_rs`".into())
+        DaygleError::Tls("no rustls crypto provider available; enable `aws_lc_rs`".into())
     })?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -235,7 +325,7 @@ pub fn validate_pem_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
 
     let provider = crypto_provider().ok_or_else(|| {
         DaygleError::Tls(
-            "no rustls crypto provider available; enable the `ring` or `aws_lc_rs` feature".into(),
+            "no rustls crypto provider available; enable the `aws_lc_rs` feature".into(),
         )
     })?;
     rustls::ServerConfig::builder_with_provider(provider)
@@ -251,25 +341,20 @@ pub fn validate_pem_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return a crypto provider for rustls.
+/// Return a crypto provider for rustls: the process-wide default, else
+/// aws-lc-rs, installed as the default.
 ///
-/// Tries the process-wide default first (set by `rustls::crypto::aws_lc_rs::default_provider`
-/// or `ring::default_provider` depending on which feature the binary was built
-/// with), then falls back to `ring` explicitly. Previously we hardcoded
-/// `ring::default_provider()` which panics at runtime if the binary was built
-/// with only `aws-lc-rs` enabled.
+/// aws-lc-rs is the only provider the build enables for TLS. Unlike ring it
+/// offers the hybrid post-quantum key exchange X25519MLKEM768, which rustls
+/// prefers, so sessions recorded today cannot be decrypted later by a
+/// quantum computer.
 pub fn crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
     if let Some(p) = rustls::crypto::CryptoProvider::get_default() {
         return Some(p.clone());
     }
-    // Fall back: install ring explicitly. On a race with another thread that
-    // already installed a provider, `install_default` returns it in the Err.
-    // rustls 0.23.48 deprecates the ring provider for lacking post-quantum
-    // key exchange. Daygle builds with ring, so it stays until the build moves
-    // to aws-lc-rs; nothing about the handshake changes.
-    #[allow(deprecated)]
-    let ring = rustls::crypto::ring::default_provider();
-    match ring.install_default() {
+    // On a race with another thread that already installed a provider,
+    // `install_default` returns it in the Err.
+    match rustls::crypto::aws_lc_rs::default_provider().install_default() {
         Ok(()) => rustls::crypto::CryptoProvider::get_default().cloned(),
         Err(installed) => Some(installed),
     }
@@ -342,11 +427,9 @@ pub fn load_tls_config_alpns(
     let certs = read_certs(cert_path)?;
     let key = read_key(key_path)?;
 
-    // Use whatever crypto provider rustls has installed at runtime. We avoid
-    // hardcoding `ring::default_provider()` so binaries built without the
-    // `ring` feature (e.g. only `aws-lc-rs`) still start cleanly.
+    // The process-wide provider (aws-lc-rs unless another was installed).
     let provider = crypto_provider().ok_or_else(|| {
-        DaygleError::Tls("no rustls crypto provider available; enable `ring` or `aws_lc_rs`".into())
+        DaygleError::Tls("no rustls crypto provider available; enable `aws_lc_rs`".into())
     })?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
@@ -411,6 +494,110 @@ mod tests {
         assert!(describe_certificate("not a certificate").is_err());
     }
 
+    /// A self-signed certificate with a key on `algorithm` (a test CA).
+    fn self_signed_with(
+        name: &str,
+        algorithm: &'static rcgen::SignatureAlgorithm,
+    ) -> (rcgen::CertificateParams, rcgen::KeyPair, String) {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let pem = params.clone().self_signed(&key).unwrap().pem();
+        (params, key, pem)
+    }
+
+    /// A leaf for `name` with a key on `algorithm`, issued by the CA.
+    fn leaf_with(
+        name: &str,
+        algorithm: &'static rcgen::SignatureAlgorithm,
+        ca_params: rcgen::CertificateParams,
+        ca_key: &rcgen::KeyPair,
+    ) -> String {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        rcgen::CertificateParams::new(vec![name.to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap()
+            .pem()
+    }
+
+    /// Every key daygle-dns creates is P-384, whatever its dependencies
+    /// default to: a self-signed P-256 certificate is a P-256 CA key.
+    #[test]
+    fn generated_keys_are_p384() {
+        let (cert_pem, key_pem) = generate_self_signed_pem("dns.example.test").unwrap();
+        let info = describe_certificate(&cert_pem).unwrap();
+        assert_eq!(info.key_type, "ECDSA P-384");
+        assert_eq!(info.p256_ca, None);
+        let key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert!(key.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384));
+        validate_pem_pair(&cert_pem, &key_pem).unwrap();
+
+        let (request, key_pem) =
+            certificate_request(vec!["dns.example.test".into(), "*.example.test".into()]).unwrap();
+        let key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert!(key.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384));
+        use x509_parser::prelude::FromDer;
+        let (_, csr) =
+            x509_parser::certification_request::X509CertificationRequest::from_der(&request)
+                .unwrap();
+        assert_eq!(
+            key_type(&csr.certification_request_info.subject_pki),
+            "ECDSA P-384"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_signed_p256_certificate() {
+        let (_, _, pem) = self_signed_with("old.example.test", &rcgen::PKCS_ECDSA_P256_SHA256);
+        let info = describe_certificate(&pem).unwrap();
+        assert_eq!(info.key_type, "ECDSA P-256");
+        assert_eq!(info.p256_ca.as_deref(), Some("old.example.test"));
+    }
+
+    #[test]
+    fn flags_a_p256_authority_in_the_chain_not_a_p256_leaf() {
+        // P-384 leaf under a P-256 intermediate: the chain is distrusted.
+        let (ca_params, ca_key, ca_pem) =
+            self_signed_with("Weak Intermediate", &rcgen::PKCS_ECDSA_P256_SHA256);
+        let leaf = leaf_with(
+            "dns.example.test",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            ca_params,
+            &ca_key,
+        );
+        let info = describe_certificate(&format!("{leaf}{ca_pem}")).unwrap();
+        assert_eq!(info.key_type, "ECDSA P-384");
+        assert!(!info.self_signed);
+        assert_eq!(info.p256_ca.as_deref(), Some("Weak Intermediate"));
+
+        // P-256 leaf under a P-384 intermediate: still trusted.
+        let (ca_params, ca_key, ca_pem) =
+            self_signed_with("Strong Intermediate", &rcgen::PKCS_ECDSA_P384_SHA384);
+        let leaf = leaf_with(
+            "dns.example.test",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            ca_params,
+            &ca_key,
+        );
+        let info = describe_certificate(&format!("{leaf}{ca_pem}")).unwrap();
+        assert_eq!(info.key_type, "ECDSA P-256");
+        assert_eq!(info.p256_ca, None);
+    }
+
+    #[test]
+    fn names_other_key_types() {
+        let (_, _, pem) = self_signed_with("ed.example.test", &rcgen::PKCS_ED25519);
+        let info = describe_certificate(&pem).unwrap();
+        assert_eq!(info.key_type, "Ed25519");
+        assert_eq!(info.p256_ca, None);
+    }
+
     #[test]
     fn generated_certificate_names_given_addresses() {
         let addresses: Vec<std::net::IpAddr> =
@@ -446,6 +633,28 @@ mod tests {
             load_tls_config_versions(&cert, &key, crate::DOQ_ALPN, &[&rustls::version::TLS13])
                 .unwrap();
         assert_eq!(quic.alpn_protocols, vec![crate::DOQ_ALPN.to_vec()]);
+    }
+
+    /// Every listener config prefers the hybrid post-quantum key exchange,
+    /// which only the aws-lc-rs provider offers.
+    #[test]
+    fn listeners_prefer_post_quantum_key_exchange() {
+        let dir = tempdir().unwrap();
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+        generate_self_signed(cert, key, "daygle.test").unwrap();
+        let first_group =
+            |config: &rustls::ServerConfig| config.crypto_provider().kx_groups[0].name();
+
+        let dot = load_tls_config(cert, key, crate::DOT_ALPN).unwrap();
+        assert_eq!(first_group(&dot), rustls::NamedGroup::X25519MLKEM768);
+        let doq = load_tls_config_versions(cert, key, crate::DOQ_ALPN, &[&rustls::version::TLS13])
+            .unwrap();
+        assert_eq!(first_group(&doq), rustls::NamedGroup::X25519MLKEM768);
+        let (cert_pem, key_pem) = generate_self_signed_pem("daygle.test").unwrap();
+        let managed = tls_config_from_pem(&cert_pem, &key_pem, &[b"h2"]).unwrap();
+        assert_eq!(first_group(&managed), rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[cfg(unix)]

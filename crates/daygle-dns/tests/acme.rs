@@ -188,6 +188,8 @@ async fn certificates_from_an_acme_ca() {
     assert_eq!(cert["acme"]["status"], json!("valid"), "{cert}");
     assert_eq!(cert["names"], json!(["www.acme.test"]));
     assert_eq!(cert["self_signed"], json!(false));
+    // The key is daygle's own P-384 request, not the library's default.
+    assert_eq!(cert["key_type"], json!("ECDSA P-384"), "{cert}");
 
     // DNS-01 with a wildcard, via a TXT record in the hosted zone that is
     // removed afterwards.

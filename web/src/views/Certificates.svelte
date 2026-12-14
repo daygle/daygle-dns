@@ -347,6 +347,24 @@
     {/if}
   </div>
 {/each}
+{#each certs.filter((c) => c.p256_ca) as cert (cert.name)}
+  <div class="card warn-card" class:expired={cert.in_use?.length} style="margin-bottom: 14px">
+    {#if cert.self_signed}
+      <strong>{cert.name}</strong> is self-signed with an ECDSA P-256 key, which makes it a P-256
+      certificate authority.
+    {:else}
+      <strong>{cert.name}</strong> chains to <strong>{cert.p256_ca}</strong>, a certificate
+      authority with an ECDSA P-256 key.
+    {/if}
+    Windows stops trusting P-256 roots on February 23, 2027, and Chrome, Edge and Firefox stop
+    trusting any P-256 certificate authority on March 15, 2027.
+    {#if !isViewer}
+      {#if cert.acme}Use <strong>Renew Now</strong> to get a new certificate.{:else if cert.self_signed}Add a new
+      self-signed certificate (now P-384), switch to it in Settings, and have clients trust it.{:else}Replace
+      it with one from a certificate authority whose chain does not use P-256.{/if}
+    {/if}
+  </div>
+{/each}
 {#each certs.filter((c) => c.acme?.status === 'failed') as cert (cert.name)}
   <div class="card warn-card expired" style="margin-bottom: 14px">
     <strong>{cert.name}</strong> could not be {cert.not_after ? 'renewed' : 'issued'}: {cert.acme.last_error}
@@ -392,6 +410,12 @@
                   {cert.issuer}
                 {:else if !cert.acme}
                   <span class="muted">-</span>
+                {/if}
+                {#if cert.key_type}
+                  <div class="muted" title="The certificate's key">{cert.key_type}</div>
+                {/if}
+                {#if cert.p256_ca}
+                  <span class="pill err" title="Distrusted by Windows from February 23, 2027 and by Chrome, Edge and Firefox from March 15, 2027">P-256 Authority</span>
                 {/if}
                 {#if cert.acme}
                   <div class="acme">

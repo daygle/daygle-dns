@@ -768,6 +768,33 @@ pub fn report_certificate(
         ),
     };
     emit(level, message);
+    if let Some(message) = p256_ca_warning(label, name, &info) {
+        emit(LogLevel::Warn, message);
+    }
+}
+
+/// The warning for a certificate whose chain has a certificate authority
+/// key on ECDSA P-256 (see [`daygle_dns_dot::CertificateInfo::p256_ca`]).
+pub fn p256_ca_warning(
+    label: &str,
+    name: &str,
+    info: &daygle_dns_dot::CertificateInfo,
+) -> Option<String> {
+    let ca = info.p256_ca.as_deref()?;
+    let distrust = daygle_dns_dot::P256_CA_DISTRUST;
+    Some(if info.self_signed {
+        format!(
+            "{label} certificate '{name}' is self-signed with an ECDSA P-256 key, so it is a \
+             P-256 certificate authority: {distrust}. Replace it with a new self-signed \
+             certificate (daygle-dns now creates P-384 ones) and have clients trust the new one"
+        )
+    } else {
+        format!(
+            "{label} certificate '{name}' chains to '{ca}', a certificate authority with an \
+             ECDSA P-256 key: {distrust}. Get a certificate from a CA whose chain does not use \
+             P-256 (Let's Encrypt's ECDSA chain is P-384)"
+        )
+    })
 }
 
 // ---- Hickory bridge --------------------------------------------------------
@@ -1177,6 +1204,61 @@ mod tests {
         let entries = warns(&logs, TLS);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].contains("*.dns.example.com"), "{entries:?}");
+    }
+
+    #[test]
+    fn warns_when_a_certificate_authority_in_the_chain_is_p256() {
+        use rcgen::{CertificateParams, DnType, Issuer, KeyPair};
+        let dir = tempfile::tempdir().unwrap();
+        let report = |name: &str, pem: &str| {
+            let path = dir.path().join(format!("{name}.crt"));
+            std::fs::write(&path, pem).unwrap();
+            let logs = store();
+            let session = SessionLog::new(logs.clone());
+            report_certificate(TLS, "DoT", name, &path.to_string_lossy(), 30, &session);
+            warns(&logs, TLS)
+        };
+
+        // What daygle-dns generates now: nothing to say.
+        let (fresh, _) = daygle_dns_dot::generate_self_signed_pem("dns.example.com").unwrap();
+        assert!(report("fresh", &fresh).is_empty());
+
+        // An older self-signed P-256 certificate is its own P-256 CA.
+        let p256 = || KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let old_key = p256();
+        let old = CertificateParams::new(vec!["dns.example.com".to_string()])
+            .unwrap()
+            .self_signed(&old_key)
+            .unwrap()
+            .pem();
+        let entries = report("old", &old);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].contains("self-signed with an ECDSA P-256 key"),
+            "{entries:?}"
+        );
+        assert!(entries[0].contains("March 15, 2027"), "{entries:?}");
+
+        // A CA-issued leaf under a P-256 intermediate names the intermediate.
+        let ca_key = p256();
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Example P-256 CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_pem = ca_params.clone().self_signed(&ca_key).unwrap().pem();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = CertificateParams::new(vec!["dns.example.com".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &Issuer::new(ca_params, &ca_key))
+            .unwrap()
+            .pem();
+        let entries = report("chained", &format!("{leaf}{ca_pem}"));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].contains("chains to 'Example P-256 CA'"),
+            "{entries:?}"
+        );
     }
 
     #[test]

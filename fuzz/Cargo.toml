@@ -16,8 +16,8 @@ daygle-dns = { path = "../crates/daygle-dns" }
 daygle-dns-core = { path = "../crates/daygle-dns-core" }
 daygle-dns-authoritative = { path = "../crates/daygle-dns-authoritative" }
 daygle-dns-policy = { path = "../crates/daygle-dns-policy" }
-hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
-hickory-server = { version = "0.26", features = ["dnssec-ring", "testing"] }
+hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
+hickory-server = { version = "0.26", features = ["dnssec-aws-lc-rs", "testing"] }
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 

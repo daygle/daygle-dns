@@ -790,9 +790,8 @@ fn client_with(
     pin: &str,
     seen: Arc<parking_lot::Mutex<Option<String>>>,
 ) -> Result<reqwest::Client, String> {
-    // The rest of the server builds rustls with ring.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // The same provider as the rest of the server's TLS.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedVerifier {
         pin: pin.to_string(),
         seen,

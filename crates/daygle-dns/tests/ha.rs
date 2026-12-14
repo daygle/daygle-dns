@@ -823,9 +823,7 @@ async fn dot_answers(addr: std::net::SocketAddr, trusted: &std::path::Path) -> b
     for c in rustls::pki_types::CertificateDer::pem_file_iter(trusted).unwrap() {
         roots.add(c.unwrap()).unwrap();
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -906,8 +904,7 @@ impl NewerPrimary {
             .map(|c| c.unwrap())
             .collect();
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
-        #[allow(deprecated)]
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

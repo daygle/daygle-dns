@@ -25,21 +25,24 @@ authors = ["Daygle DNS contributors"]
 [workspace.dependencies]
 # Hickory DNS (the rebranded continuation of trust-dns)
 futures-util = { version = "0.3", default-features = false }
-hickory-proto = { version = "0.26", features = ["dnssec-ring"] }
+hickory-proto = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
+# TLS (DoT, DoH, DoQ, XoT) and DNSSEC signing and validation run on
+# aws-lc-rs; for TLS it offers the hybrid post-quantum key exchange
+# X25519MLKEM768.
 hickory-server = { version = "0.26", features = [
-    "dnssec-ring",
-    "tls-ring",
-    "https-ring",
-    "quic-ring",
-    "h3-ring",
+    "dnssec-aws-lc-rs",
+    "tls-aws-lc-rs",
+    "https-aws-lc-rs",
+    "quic-aws-lc-rs",
+    "h3-aws-lc-rs",
     "metrics",
     "testing",
 ] }
 hickory-resolver = { version = "0.26", features = [
-    "dnssec-ring",
-    "tls-ring",
-    "https-ring",
-    "quic-ring",
+    "dnssec-aws-lc-rs",
+    "tls-aws-lc-rs",
+    "https-aws-lc-rs",
+    "quic-aws-lc-rs",
     "webpki-roots",
     "serde",
     "recursor",
@@ -49,11 +52,11 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 tokio-rustls = "0.26"
 rustls = "0.23"
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 rustls-pki-types = "1"
 webpki-roots = "1"
-rcgen = "0.14"
-instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
 async-trait = "0.1"
 
 axum = "0.8"
@@ -98,7 +101,7 @@ tempfile = "3"
 # Benchmarks (`cargo bench -p daygle-dns`): no plots, no rayon.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 url = "2"
-lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "rustls-tls"] }
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "rustls", "aws-lc-rs", "webpki-roots"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "socks", "query", "form"] }
 # AI subsystem: pure-Rust fastText inference (supervised text classification)
 fasttext = "0.8"
