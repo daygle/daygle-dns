@@ -4734,6 +4734,11 @@ impl ZoneStore {
         if max == 0 {
             return Ok(0);
         }
+        // An offset larger than SQLite's signed row range cannot trim
+        // anything. Casting it to a negative OFFSET would delete every row.
+        let Ok(offset) = i64::try_from(max) else {
+            return Ok(0);
+        };
         let conn = self.lock_log_conn()?;
         // The id of the row just past the kept window: everything at or below
         // it is surplus. (A single DELETE with subqueries on the same table is
@@ -4741,7 +4746,7 @@ impl ZoneStore {
         let cutoff: Option<i64> = conn
             .query_row(
                 "SELECT id FROM query_logs ORDER BY id DESC LIMIT 1 OFFSET ?1",
-                [max as i64],
+                [offset],
                 |r| r.get(0),
             )
             .optional()?;
