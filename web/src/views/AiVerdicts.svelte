@@ -38,6 +38,7 @@
     { value: 'set', label: 'Set By You' },
     { value: 'scanner', label: "Scanner's Label" },
     { value: 'page_disputed', label: 'Page Disagrees' },
+    { value: 'unconfirmed', label: 'Awaiting Confirmation' },
   ];
 
   let rows = $state([]);

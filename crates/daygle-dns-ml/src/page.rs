@@ -262,6 +262,45 @@ pub fn classify_category(title: &str, text: &str) -> Option<TextVerdict> {
     classify_with(CATEGORY_CUES, title, text)
 }
 
+/// Content labels the classifier's word alone does not block by: it used
+/// them as a catch-all for names it did not know (Disney+'s API, YouTube's
+/// channel images, ad exchanges' "match" hosts all read as "dating"), and a
+/// group blocking one cut those off. One of these blocks only once the
+/// domain's own page carries a cue for it ([`confirms`]), the language model
+/// or the page itself gave the label, it is a known service's label, or the
+/// operator set it. Real sites in these categories say so on their home
+/// page; ad and API hosts serve none.
+pub const CONFIRM_BEFORE_BLOCK: &[&str] = &["adult", "dating", "gambling"];
+
+/// Whether `label` needs confirmation before it blocks.
+pub fn needs_confirmation(label: &str) -> bool {
+    CONFIRM_BEFORE_BLOCK
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(label))
+}
+
+/// [`CONFIRM_BEFORE_BLOCK`] as an SQL list: `'adult', 'dating', ...`.
+pub fn confirm_before_block_sql() -> String {
+    CONFIRM_BEFORE_BLOCK
+        .iter()
+        .map(|c| format!("'{c}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether the page confirms `label`: it is no placeholder and carries a
+/// cue for the label, however weak. Two independent readings agree, the
+/// name model's and the site's own words.
+pub fn confirms(label: &str, title: &str, text: &str) -> bool {
+    if is_placeholder(title, text) {
+        return false;
+    }
+    let haystack = normalise(&format!("{title} {text}"));
+    CUES.iter()
+        .chain(CATEGORY_CUES)
+        .any(|cue| cue.category.eq_ignore_ascii_case(label) && haystack.contains(cue.phrase))
+}
+
 /// What a domain's page says against the confident label `label`: the
 /// ordinary category the page reads as, at `floor` or above, when it is not
 /// `label` and no cue anywhere on the page points at `label` (on either cue
@@ -363,9 +402,18 @@ const CATEGORY_CUES: &[Cue] = &[
     cue("free spins", "gambling", 1.5),
     cue("deposit bonus", "gambling", 1.5),
     cue("betting odds", "gambling", 1.5),
+    cue("online casino", "gambling", 1.5),
+    cue("place your bets", "gambling", 1.5),
+    cue("poker", "gambling", 1.0),
+    cue("lottery", "gambling", 1.0),
+    cue("lotto", "gambling", 1.0),
     cue("explicit content", "adult", 2.0),
     cue("adults only", "adult", 1.5),
     cue("porn", "adult", 1.5),
+    cue("xxx", "adult", 1.5),
+    cue("nsfw", "adult", 1.0),
+    cue("sex videos", "adult", 1.5),
+    cue("adult videos", "adult", 1.5),
     cue("job openings", "jobs", 1.5),
     cue("job search", "jobs", 1.5),
     cue("post a job", "jobs", 1.5),
@@ -406,6 +454,10 @@ const CATEGORY_CUES: &[Cue] = &[
     cue("find your match", "dating", 1.5),
     cue("singles", "dating", 1.0),
     cue("online dating", "dating", 1.5),
+    cue("dating site", "dating", 1.5),
+    cue("dating app", "dating", 1.5),
+    cue("meet singles", "dating", 1.5),
+    cue("find love", "dating", 1.0),
     cue("homes for sale", "real-estate", 1.5),
     cue("property for sale", "real-estate", 1.5),
     cue("for rent", "real-estate", 1.0),
@@ -2093,6 +2145,31 @@ mod tests {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(public().allows(ip), "{ip} is public");
         }
+    }
+
+    #[test]
+    fn a_page_confirms_a_label_only_with_a_cue_for_it() {
+        assert!(confirms("dating", "Singles Club", "Meet singles near you."));
+        assert!(confirms(
+            "gambling",
+            "Lucky",
+            "Online casino with free spins"
+        ));
+        assert!(confirms("adult", "Tube", "Adults only. Explicit content."));
+        // "updating" holds "dating"; only whole cue phrases count.
+        assert!(!confirms(
+            "dating",
+            "Release notes",
+            "We are updating the app."
+        ));
+        assert!(!confirms("dating", "Welcome to nginx!", "online dating"));
+        assert!(!confirms(
+            "dating",
+            "Daily Paper",
+            "breaking news and top stories"
+        ));
+        assert!(needs_confirmation("Dating"));
+        assert!(!needs_confirmation("ads"));
     }
 
     #[test]

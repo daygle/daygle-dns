@@ -4826,6 +4826,51 @@ fn without_a_model_the_rules_anchor_self_training() {
     assert_eq!(dataset.stats.unconfirmed, 1);
 }
 
+/// Upgrading to the confirm-before-block rule reads the pages of dating,
+/// adult and gambling labels again: a read before it recorded no agreement,
+/// so without a fresh read those labels would wait until reclassified.
+#[test]
+fn the_upgrade_rereads_pages_behind_catch_all_labels() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ai.db");
+    {
+        let store = AiStore::open(&path).unwrap();
+        for (domain, label) in [("singles.example", "dating"), ("shop.example", "shopping")] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    label,
+                    "info",
+                    "classified",
+                    0.95,
+                    "fasttext",
+                    "ev",
+                    3600,
+                )
+                .unwrap();
+            store
+                .record_category_check(domain, "page read", None, false)
+                .unwrap();
+        }
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("ALTER TABLE ai_verdicts DROP COLUMN page_agrees", [])
+        .unwrap();
+    drop(conn);
+
+    let store = AiStore::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let due: Vec<String> = store
+        .category_check_candidates(now, 0.5, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(domain, _)| domain)
+        .collect();
+    assert_eq!(due, vec!["singles.example".to_string()]);
+}
+
 /// A category a filtering group blocks needs more than the reference
 /// model's agreement to train: the page (or another independent source) or
 /// a known label. Unblocked categories keep the reference's word.

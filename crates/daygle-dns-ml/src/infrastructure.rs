@@ -148,6 +148,17 @@ const KNOWN_LABELS: &[(&str, &str)] = &[
     ("astral.sh", "developer"),
     ("gradle.org", "developer"),
     ("tfhub.dev", "developer"),
+    // Read as "dating", the classifier's catch-all: Disney+'s API and
+    // image hosts, YouTube's channel images, and a few ordinary sites.
+    ("bamgrid.com", "streaming"),
+    ("ggpht.com", "cdn"),
+    ("imgur.com", "social"),
+    ("kaggle.com", "developer"),
+    ("wayfair.com", "shopping"),
+    ("zepp.com", "iot"),
+    ("posthog.com", "telemetry"),
+    ("pushwoosh.com", "telemetry"),
+    ("doofinder.com", "business"),
     // Company sites read as remote access (Microsoft's account, support
     // and Store pages) or dating (HP's driver downloads). The update and
     // device-management hosts under them stay infrastructure.
@@ -323,6 +334,10 @@ mod tests {
             ("eu-4-id5-sync.com", "ads"),
             ("c.clarity.ms", "telemetry"),
             ("geolocation.onetrust.com", "business"),
+            ("disney.api.edge.bamgrid.com", "streaming"),
+            ("yt3.ggpht.com", "cdn"),
+            ("i.imgur.com", "social"),
+            ("us.i.posthog.com", "telemetry"),
             ("cdn.cookielaw.org", "business"),
             ("choices.trustarc.com", "business"),
         ] {

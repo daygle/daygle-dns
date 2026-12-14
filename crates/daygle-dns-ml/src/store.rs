@@ -202,6 +202,9 @@ pub(crate) struct CategoryCandidate {
     /// The domain's own page, read after this label was given, reads as
     /// another category (see [`AiStore::record_category_check`]).
     pub page_disputed: bool,
+    /// The domain's own page, read after this label was given, carries a cue
+    /// for it (see [`crate::page::CONFIRM_BEFORE_BLOCK`]).
+    pub page_confirmed: bool,
 }
 
 /// One operator correction: an exemption, a "not a threat" mark or a
@@ -266,6 +269,7 @@ const VERDICTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ai_verdicts (
     llm_failed_at INTEGER NOT NULL DEFAULT 0,
     llm_reading   TEXT NOT NULL DEFAULT '',
     page_category TEXT NOT NULL DEFAULT '',
+    page_agrees INTEGER NOT NULL DEFAULT 0,
     finding_version TEXT NOT NULL DEFAULT '',
     threat_score  REAL NOT NULL DEFAULT 0,
     calibrated_score REAL NOT NULL DEFAULT 0,
@@ -519,6 +523,30 @@ impl AiStore {
         if !has_column("page_category")? {
             conn.execute(
                 "ALTER TABLE ai_verdicts ADD COLUMN page_category TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        // Whether the page carried a cue for the content label when it was
+        // read (see `record_category_check`). Added with the rule that a
+        // label in `page::CONFIRM_BEFORE_BLOCK` blocks only once confirmed,
+        // so those labels' pages are read again: one read before the rule
+        // recorded no agreement.
+        let page_agrees_existed = has_column("page_agrees")?;
+        if !page_agrees_existed {
+            conn.execute(
+                "ALTER TABLE ai_verdicts ADD COLUMN page_agrees INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // A database from before the channel column gets it further down,
+        // with its pages never read; the reset is only for one that has it.
+        if !page_agrees_existed && has_column("channel")? {
+            conn.execute(
+                &format!(
+                    "UPDATE ai_verdicts SET page_fetched_at = 0
+                     WHERE channel = 'content' AND lower(category) IN ({})",
+                    crate::page::confirm_before_block_sql()
+                ),
                 [],
             )?;
         }
@@ -1267,7 +1295,8 @@ impl AiStore {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT domain, category, expires_at, backend, finding_version,
-                    page_category != '' AND page_fetched_at >= classified_at
+                    page_category != '' AND page_fetched_at >= classified_at,
+                    page_agrees = 1 AND page_fetched_at >= classified_at
              FROM ai_verdicts
              WHERE channel = 'content' AND status = 'classified'
                AND category != '' AND expires_at > ?1 AND confidence >= ?2",
@@ -1281,6 +1310,7 @@ impl AiStore {
                     backend: r.get(3)?,
                     version: r.get(4)?,
                     page_disputed: r.get(5)?,
+                    page_confirmed: r.get(6)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1646,6 +1676,7 @@ impl AiStore {
         domain: &str,
         note: &str,
         contradicts: Option<&str>,
+        agrees: bool,
     ) -> Result<bool> {
         let conn = self.lock()?;
         let changed = conn.execute(
@@ -1656,9 +1687,10 @@ impl AiStore {
                      ELSE evidence || char(10) || ?2
                  END,
                  page_fetched_at = ?3,
-                 page_category = ?4
+                 page_category = ?4,
+                 page_agrees = ?5
              WHERE domain = ?1 AND channel = 'content'",
-            params![domain, note, now_epoch(), contradicts.unwrap_or("")],
+            params![domain, note, now_epoch(), contradicts.unwrap_or(""), agrees],
         )?;
         Ok(changed > 0)
     }
@@ -1680,7 +1712,7 @@ impl AiStore {
                 "UPDATE ai_verdicts
                  SET category = ?2, confidence = ?3, status = 'classified', severity = 'info',
                      backend = 'page', evidence = ?4, page_fetched_at = ?5,
-                     page_category = ''
+                     page_category = '', page_agrees = 0
                  WHERE domain = ?1 AND channel = 'content'",
                 params![domain, category, confidence, note, now_epoch()],
             )?,
@@ -2134,6 +2166,13 @@ impl AiStore {
                 SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)))
                 OR (?8 = 'page_disputed' AND v.channel = 'content'
                     AND v.page_category != '' AND v.page_fetched_at >= v.classified_at
+                    AND NOT EXISTS (
+                    SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain))
+                OR (?8 = 'unconfirmed' AND v.channel = 'content' AND v.status = 'classified'
+                    AND lower(v.category) IN ('adult', 'dating', 'gambling')
+                    AND known_category(v.domain) IS NULL
+                    AND v.backend NOT IN ('llm', 'page')
+                    AND NOT (v.page_agrees = 1 AND v.page_fetched_at >= v.classified_at)
                     AND NOT EXISTS (
                     SELECT 1 FROM ai_category_overrides c WHERE c.domain = v.domain)))";
         // Numbered parameters built as values so the label list can add as
