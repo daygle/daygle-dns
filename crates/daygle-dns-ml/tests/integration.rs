@@ -4826,6 +4826,74 @@ fn without_a_model_the_rules_anchor_self_training() {
     assert_eq!(dataset.stats.unconfirmed, 1);
 }
 
+/// Upgrading to the confirm-before-block rule reads the pages of dating,
+/// adult and gambling labels again: a read before it recorded no agreement,
+/// so without a fresh read those labels would wait until reclassified.
+#[test]
+fn the_upgrade_rereads_pages_behind_catch_all_labels() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ai.db");
+    {
+        let store = AiStore::open(&path).unwrap();
+        for (domain, label, backend, contradicts) in [
+            ("singles.example", "dating", "fasttext", None),
+            ("shop.example", "shopping", "fasttext", None),
+            // Labels that need no confirmation, or a page already disputes,
+            // keep their read.
+            ("lotto.example", "gambling", "llm", Some("news")),
+            ("bets.example", "gambling", "llm", None),
+            ("news-site.example", "dating", "fasttext", Some("news")),
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    label,
+                    "info",
+                    "classified",
+                    0.95,
+                    backend,
+                    "ev",
+                    3600,
+                )
+                .unwrap();
+            store
+                .record_category_check(domain, "page read", contradicts, false)
+                .unwrap();
+        }
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("ALTER TABLE ai_verdicts DROP COLUMN page_agrees", [])
+        .unwrap();
+    drop(conn);
+
+    let store = AiStore::open(&path).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let due: Vec<String> = store
+        .category_check_candidates(now, 0.5, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(domain, _)| domain)
+        .collect();
+    assert_eq!(due, vec!["singles.example".to_string()]);
+    let (disputed, _) = store
+        .list_verdicts_filtered(
+            &daygle_dns_ml::store::VerdictFilter {
+                label: Some("page_disputed"),
+                ..Default::default()
+            },
+            daygle_dns_ml::store::VerdictPage {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    let mut disputed: Vec<&str> = disputed.iter().map(|r| r.domain.as_str()).collect();
+    disputed.sort_unstable();
+    assert_eq!(disputed, ["lotto.example", "news-site.example"]);
+}
+
 /// A category a filtering group blocks needs more than the reference
 /// model's agreement to train: the page (or another independent source) or
 /// a known label. Unblocked categories keep the reference's word.

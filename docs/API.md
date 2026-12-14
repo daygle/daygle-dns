@@ -2332,7 +2332,9 @@ the hosts its blocklist sources, RPZ zones, threat feeds, registry lookups,
 Safe Browsing and language model are reached at. The verdict list's `label` filter takes `set`
 (relabelled by you), `scanner` (the scanner's own) or `page_disputed`
 (confident labels the domain's own page contradicts, which do not block
-until relabelled). Each maintained model reports `watch`
+until relabelled) or `unconfirmed` (dating, adult and gambling labels from
+the name model that nothing has confirmed yet, which do not block until
+their page or a relabel confirms them). Each maintained model reports `watch`
 (`promoted_at`, `until`) while a model that went live on its own is watched,
 or `null`. It also reports
 `established_days` and `established_clients`, the thresholds for an

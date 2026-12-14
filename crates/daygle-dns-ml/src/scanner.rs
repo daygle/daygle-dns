@@ -1922,6 +1922,7 @@ impl Scanner {
                     &domain,
                     "page not read: a known service, infrastructure or exempt",
                     None,
+                    false,
                 )?;
             } else {
                 to_read.push((domain, category));
@@ -1963,11 +1964,20 @@ impl Scanner {
                     .flat_map(|handle| handle.join().unwrap_or_default())
                     .collect()
             });
-        let mut held = 0usize;
+        let (mut held, mut confirmed) = (0usize, 0usize);
         for (domain, label, inspection) in &readings {
+            let confirm = crate::page::needs_confirmation(label);
             let Some((title, text)) = &inspection.page else {
+                let note = if confirm {
+                    format!(
+                        "{}: {label} does not block until its page or your label confirms it",
+                        inspection.note
+                    )
+                } else {
+                    inspection.note.clone()
+                };
                 self.store
-                    .record_category_check(domain, &inspection.note, None)?;
+                    .record_category_check(domain, &note, None, false)?;
                 continue;
             };
             let short: String = title.chars().take(80).collect();
@@ -1979,20 +1989,39 @@ impl Scanner {
                         page.confidence * 100.0,
                         page.cues.iter().take(3).copied().collect::<Vec<_>>().join(", "),
                     );
-                    if self
-                        .store
-                        .record_category_check(domain, &note, Some(page.category))?
-                    {
+                    if self.store.record_category_check(
+                        domain,
+                        &note,
+                        Some(page.category),
+                        false,
+                    )? {
                         held += 1;
                     }
                 }
+                None if confirm && crate::page::confirms(label, title, text) => {
+                    let note = format!("page \"{short}\" confirms {label}");
+                    if self
+                        .store
+                        .record_category_check(domain, &note, None, true)?
+                    {
+                        confirmed += 1;
+                    }
+                }
+                None if confirm => {
+                    let note = format!(
+                        "page \"{short}\" read, no sign of {label}: it does not block until you confirm it"
+                    );
+                    self.store
+                        .record_category_check(domain, &note, None, false)?;
+                }
                 None => {
                     let note = format!("page \"{short}\" read, nothing against {label}");
-                    self.store.record_category_check(domain, &note, None)?;
+                    self.store
+                        .record_category_check(domain, &note, None, false)?;
                 }
             }
         }
-        if held > 0 {
+        if held > 0 || confirmed > 0 {
             self.refresh_snapshot(Utc::now().timestamp());
         }
         Ok((readings.len(), held))
@@ -2691,6 +2720,7 @@ impl Scanner {
                 backend: row_backend,
                 version: row_version,
                 page_disputed,
+                page_confirmed,
             } = candidate;
             if exempt(&domain, overrides) {
                 continue;
@@ -2703,10 +2733,16 @@ impl Scanner {
             let known = crate::infrastructure::known_category(&domain);
             // A label the domain's own page contradicts shows but does not
             // block (see `category_check_stage`).
+            // A catch-all label blocks only once something independent of
+            // the name model agrees (see `page::CONFIRM_BEFORE_BLOCK`).
+            let unconfirmed = crate::page::needs_confirmation(&category)
+                && !page_confirmed
+                && !matches!(row_backend.as_str(), "llm" | "page");
             let can_block = relabels.contains_key(&domain)
                 || known.is_some()
                 || (!infrastructure
                     && !page_disputed
+                    && !unconfirmed
                     && (!strict
                         || validation.as_deref().is_some_and(|state| {
                             state.path == cfg.authority.category_validation_path
@@ -4590,6 +4626,137 @@ mod tests {
                 .map(|c| c.can_block),
             Some(true),
             "relabelling keeps the block"
+        );
+    }
+
+    /// A catch-all label (dating, adult, gambling) blocks only once the
+    /// domain's own page carries a cue for it, the language model gave it, or
+    /// the operator set it. Until then it shows but does not block, and the
+    /// Awaiting Confirmation filter lists it. Other labels are unaffected.
+    #[test]
+    fn a_catch_all_label_blocks_only_once_confirmed() {
+        struct Pages;
+        impl crate::page::PageReader for Pages {
+            fn inspect(&self, domain: &str) -> crate::page::Inspection {
+                let page = |title: &str, text: &str| crate::page::Inspection {
+                    note: "page read".to_string(),
+                    reading: None,
+                    page: Some((title.to_string(), text.to_string())),
+                };
+                match domain {
+                    "singles-club.example" => page(
+                        "Singles Club",
+                        "Meet singles near you. Online dating made simple.",
+                    ),
+                    "garden-blog.example" => page("Garden Diary", "Notes on roses and tomatoes."),
+                    _ => crate::page::Inspection {
+                        note: "page not read: no answer".to_string(),
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(AiStore::open(&dir.path().join("ai.db")).unwrap());
+        let cfg = AiSettings {
+            fetch_pages: true,
+            ..AiSettings::default()
+        };
+        let scanner = Scanner::new(
+            store.clone(),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            Arc::new(ArcSwap::from_pointee(cfg.clone())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(ArcSwap::from_pointee(Default::default())),
+            Arc::new(LogStore::new(16)),
+        );
+        assert!(scanner.set_page_reader(Box::new(Pages)));
+        for (domain, label, backend) in [
+            ("match.adx.example", "dating", "fasttext"),
+            ("singles-club.example", "dating", "fasttext"),
+            ("garden-blog.example", "gambling", "fasttext"),
+            ("lotto-site.example", "gambling", "llm"),
+            ("tracker.example", "ads", "fasttext"),
+        ] {
+            store.observe(domain).unwrap();
+            store
+                .save_verdict(
+                    Channel::Content,
+                    domain,
+                    label,
+                    "info",
+                    "classified",
+                    0.95,
+                    backend,
+                    "model",
+                    3_600,
+                )
+                .unwrap();
+        }
+        let now = Utc::now().timestamp();
+        let can_block = |domain: &str| scanner.categories.load().get(domain).map(|c| c.can_block);
+        // Before any page is read, the catch-all labels from the name model
+        // are held; the language model's label and an ordinary one block.
+        scanner.refresh_snapshot(now);
+        assert_eq!(can_block("match.adx.example"), Some(false));
+        assert_eq!(can_block("singles-club.example"), Some(false));
+        assert_eq!(can_block("lotto-site.example"), Some(true));
+        assert_eq!(can_block("tracker.example"), Some(true));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        scanner.category_check_stage(&cfg, now, deadline).unwrap();
+        scanner.refresh_snapshot(now);
+        assert_eq!(
+            can_block("singles-club.example"),
+            Some(true),
+            "its page says so"
+        );
+        assert_eq!(can_block("match.adx.example"), Some(false), "no page");
+        assert_eq!(
+            can_block("garden-blog.example"),
+            Some(false),
+            "no sign of it"
+        );
+        assert!(store
+            .verdicts_for("singles-club.example")
+            .unwrap()
+            .iter()
+            .any(|row| row.evidence.contains("confirms dating")));
+
+        let (waiting, _) = store
+            .list_verdicts_filtered(
+                &crate::store::VerdictFilter {
+                    label: Some("unconfirmed"),
+                    ..Default::default()
+                },
+                crate::store::VerdictPage {
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        let mut waiting: Vec<&str> = waiting.iter().map(|r| r.domain.as_str()).collect();
+        waiting.sort_unstable();
+        assert_eq!(waiting, ["garden-blog.example", "match.adx.example"]);
+
+        store
+            .set_category_override("match.adx.example", "dating")
+            .unwrap();
+        scanner.refresh_snapshot(now);
+        assert_eq!(
+            can_block("match.adx.example"),
+            Some(true),
+            "your label stands"
+        );
+    }
+
+    #[test]
+    fn the_confirmation_list_matches_its_sql_filter() {
+        // `list_filtered`'s 'unconfirmed' filter spells the list out.
+        assert_eq!(
+            crate::page::confirm_before_block_sql(),
+            "'adult', 'dating', 'gambling'"
         );
     }
 

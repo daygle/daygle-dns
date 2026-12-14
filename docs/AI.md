@@ -71,7 +71,7 @@ and verdict TTL.
   unaffected.
   Some services the model misreads carry a built-in label instead, which
   is shown and blocks like your own: Netflix's video servers are
-  "streaming", Minecraft and Xbox are "gaming", Microsoft's and HP's sites
+  "streaming", as is Disney+ (`bamgrid.com`), Minecraft and Xbox are "gaming", Microsoft's and HP's sites
   and the OneTrust and TrustArc cookie-consent services are "business",
   common advertising and audience-sync hosts are "ads",
   Microsoft Clarity and similar analytics are "telemetry", and a few CDN,
@@ -101,6 +101,17 @@ and verdict TTL.
   and exempt names are not fetched. The page is written by the site itself,
   so a site could word its home page to slip a block: a cue for the
   blocked category anywhere on the page keeps the block.
+  Dating, adult and gambling need more than the name model's word to
+  block at all. The model used them, "dating" above all, as a catch-all
+  for names it did not know: Disney+'s API, YouTube's channel images and
+  ad exchanges' "match" hosts all read as dating. A label in one of them
+  blocks only once the domain's own page carries a cue for it ("online
+  dating", "casino", "adults only" and the like), the language model or
+  the page gave the label, it is a built-in label, or you set it. Until
+  then it shows but does not block; filter **Classifications** by
+  **Awaiting Confirmation** to see these, and relabel one (to the same
+  category) to block it now. Real sites in these categories say what they
+  are on their home page; ad and API hosts serve none.
 - **Threat detection** is the only channel that can auto-block, and only
   fresh, high-confidence verdicts. The **AI → Threats** tab lists what it
   blocks.

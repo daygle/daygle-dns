@@ -3929,7 +3929,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "in": "query",
                     "required": false,
                     "schema": { "type": "string", "enum": ["set", "scanner"] },
-                    "description": "`set`: categories the operator set; `scanner`: the scanner's own; `page_disputed`: confident labels the domain's own page contradicts, which do not block until relabelled."
+                    "description": "`set`: categories the operator set; `scanner`: the scanner's own; `page_disputed`: confident labels the domain's own page contradicts, which do not block until relabelled; `unconfirmed`: dating, adult and gambling labels from the name model that nothing has confirmed yet, which do not block until their page or a relabel confirms them."
                 },
                 {
                     "name": "channel",
