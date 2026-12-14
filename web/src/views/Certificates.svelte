@@ -66,10 +66,36 @@
     }
   }
 
+  // A request or renewal this page started and is following: its notice
+  // gives way to the outcome once the certificate is no longer pending.
+  let following = null;
+
+  function follow(name, text, done) {
+    notice = text;
+    following = { name, text, done };
+  }
+
+  function settle() {
+    if (!following) return;
+    const cert = certs.find((c) => c.name === following.name);
+    if (cert?.acme?.status === 'pending') return;
+    const { text, done } = following;
+    following = null;
+    // Another action has put up its own notice since: leave it.
+    if (notice !== text) return;
+    if (cert?.acme?.status === 'valid') {
+      notice = `Certificate '${cert.name}' ${done}${cert.not_after ? `, valid until ${formatDate(cert.not_after)}` : ''}.`;
+    } else {
+      // A failure has its own card with the CA's reason.
+      notice = null;
+    }
+  }
+
   async function load() {
     error = null;
     try {
       certs = await api.certificates();
+      settle();
       if (!isViewer && !acme) acme = await api.acmeSettings();
     } catch (e) {
       error = formatApiError(e);
@@ -136,7 +162,7 @@
     notice = warning = error = null;
     try {
       await api.renewCertificate(cert.name);
-      notice = `Renewing '${cert.name}'...`;
+      follow(cert.name, `Renewing '${cert.name}'...`, 'renewed');
       await load();
     } catch (err) {
       error = formatApiError(err);
@@ -266,7 +292,7 @@
         });
       }
       await api.requestAcmeCertificate({ name, domains, challenge: form.challenge });
-      notice = `Requesting '${name}' from ${caName()}. This usually takes under a minute.`;
+      follow(name, `Requesting '${name}' from ${caName()}. This usually takes under a minute.`, 'issued');
       form = null;
       await load();
     } catch (err) {

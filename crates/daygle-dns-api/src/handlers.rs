@@ -10715,6 +10715,15 @@ fn spawn_acme_issue(state: &AppState, name: String) {
     });
 }
 
+/// Start the claimed ([`crate::acme::Acme::claim`]) request for `name` in
+/// the background.
+fn spawn_claimed_acme_issue(state: &AppState, name: String) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _ = crate::acme::issue_claimed(&state, &name).await;
+    });
+}
+
 /// `POST /api/certificates/acme` `{name, domains, challenge}` - request a
 /// certificate from the ACME CA. Issuing runs in the background (`202`);
 /// the certificate list shows how it went.
@@ -10801,13 +10810,15 @@ pub async fn renew_acme_certificate(
             }
             Err(e) => return map_err(e),
         }
-        if state.acme.is_issuing(&name) {
+        // Claimed before answering: the list the console reloads next
+        // must already show it pending, or the console never follows it.
+        if !state.acme.claim(&name) {
             return error_response(
                 StatusCode::CONFLICT,
                 format!("certificate '{name}' is already being requested"),
             );
         }
-        spawn_acme_issue(&state, name);
+        spawn_claimed_acme_issue(&state, name);
         StatusCode::ACCEPTED.into_response()
     })
     .await

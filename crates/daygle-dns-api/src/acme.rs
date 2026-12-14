@@ -165,6 +165,13 @@ impl Acme {
     pub fn is_issuing(&self, name: &str) -> bool {
         self.in_progress.lock().contains(name)
     }
+
+    /// Mark `name` as being requested, unless it already is (`false`).
+    /// The console's Renew claims it before answering, so the certificate
+    /// list it reloads straight away already shows the request pending.
+    pub fn claim(&self, name: &str) -> bool {
+        self.in_progress.lock().insert(name.to_string())
+    }
 }
 
 /// The challenge kinds a certificate can use: `http` (HTTP-01), `dns`
@@ -224,9 +231,15 @@ pub fn check_domains(domains: &[String], challenge: &str) -> Result<Vec<String>,
 /// Request (or renew) the ACME certificate `name` now. Errors are also
 /// recorded on the certificate, for the Certificates page.
 pub async fn issue(state: &AppState, name: &str) -> Result<(), String> {
-    if !state.acme.in_progress.lock().insert(name.to_string()) {
+    if !state.acme.claim(name) {
         return Err(format!("certificate '{name}' is already being requested"));
     }
+    issue_claimed(state, name).await
+}
+
+/// [`issue`] for a certificate already marked as being requested
+/// ([`Acme::claim`]); the mark is cleared when it finishes.
+pub async fn issue_claimed(state: &AppState, name: &str) -> Result<(), String> {
     let result = issue_locked(state, name).await;
     state.acme.in_progress.lock().remove(name);
     let store = state.catalog.store();
