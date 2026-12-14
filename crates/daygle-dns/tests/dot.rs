@@ -312,9 +312,7 @@ async fn dot_handshake(
     for c in rustls::pki_types::CertificateDer::pem_file_iter(cert).unwrap() {
         roots.add(c.unwrap()).unwrap();
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -423,6 +421,29 @@ async fn padded_queries_get_padded_answers() {
     assert_eq!(first_answer(&answer).as_deref(), Some("192.0.2.10"));
     assert!(len < 468, "unpadded query got a {len}-octet answer");
 
+    shutdown(server).await;
+}
+
+/// DoT runs on aws-lc-rs and settles on the hybrid post-quantum key
+/// exchange X25519MLKEM768 with a client that offers it, so a session
+/// recorded today cannot be decrypted by a future quantum computer.
+#[tokio::test]
+async fn sessions_use_post_quantum_key_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn(dot_config(dir.path())).await;
+    let cert = dir.path().join("server.crt");
+    let stream = dot_connect(server.dot_addr.unwrap(), &cert).await;
+    let (_, session) = stream.get_ref();
+    let group = session
+        .negotiated_key_exchange_group()
+        .expect("a key exchange group")
+        .name();
+    assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(
+        session.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    drop(stream);
     shutdown(server).await;
 }
 

@@ -295,7 +295,7 @@ pub fn tls_config_from_pem(
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| DaygleError::Tls(format!("cannot parse key PEM: {e}")))?;
     let provider = crypto_provider().ok_or_else(|| {
-        DaygleError::Tls("no rustls crypto provider available; enable `ring` or `aws_lc_rs`".into())
+        DaygleError::Tls("no rustls crypto provider available; enable `aws_lc_rs`".into())
     })?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -325,7 +325,7 @@ pub fn validate_pem_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
 
     let provider = crypto_provider().ok_or_else(|| {
         DaygleError::Tls(
-            "no rustls crypto provider available; enable the `ring` or `aws_lc_rs` feature".into(),
+            "no rustls crypto provider available; enable the `aws_lc_rs` feature".into(),
         )
     })?;
     rustls::ServerConfig::builder_with_provider(provider)
@@ -341,25 +341,20 @@ pub fn validate_pem_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return a crypto provider for rustls.
+/// Return a crypto provider for rustls: the process-wide default, else
+/// aws-lc-rs, installed as the default.
 ///
-/// Tries the process-wide default first (set by `rustls::crypto::aws_lc_rs::default_provider`
-/// or `ring::default_provider` depending on which feature the binary was built
-/// with), then falls back to `ring` explicitly. Previously we hardcoded
-/// `ring::default_provider()` which panics at runtime if the binary was built
-/// with only `aws-lc-rs` enabled.
+/// aws-lc-rs is the only provider the build enables for TLS. Unlike ring it
+/// offers the hybrid post-quantum key exchange X25519MLKEM768, which rustls
+/// prefers, so sessions recorded today cannot be decrypted later by a
+/// quantum computer.
 pub fn crypto_provider() -> Option<Arc<rustls::crypto::CryptoProvider>> {
     if let Some(p) = rustls::crypto::CryptoProvider::get_default() {
         return Some(p.clone());
     }
-    // Fall back: install ring explicitly. On a race with another thread that
-    // already installed a provider, `install_default` returns it in the Err.
-    // rustls 0.23.48 deprecates the ring provider for lacking post-quantum
-    // key exchange. Daygle builds with ring, so it stays until the build moves
-    // to aws-lc-rs; nothing about the handshake changes.
-    #[allow(deprecated)]
-    let ring = rustls::crypto::ring::default_provider();
-    match ring.install_default() {
+    // On a race with another thread that already installed a provider,
+    // `install_default` returns it in the Err.
+    match rustls::crypto::aws_lc_rs::default_provider().install_default() {
         Ok(()) => rustls::crypto::CryptoProvider::get_default().cloned(),
         Err(installed) => Some(installed),
     }
@@ -432,11 +427,9 @@ pub fn load_tls_config_alpns(
     let certs = read_certs(cert_path)?;
     let key = read_key(key_path)?;
 
-    // Use whatever crypto provider rustls has installed at runtime. We avoid
-    // hardcoding `ring::default_provider()` so binaries built without the
-    // `ring` feature (e.g. only `aws-lc-rs`) still start cleanly.
+    // The process-wide provider (aws-lc-rs unless another was installed).
     let provider = crypto_provider().ok_or_else(|| {
-        DaygleError::Tls("no rustls crypto provider available; enable `ring` or `aws_lc_rs`".into())
+        DaygleError::Tls("no rustls crypto provider available; enable `aws_lc_rs`".into())
     })?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
@@ -640,6 +633,28 @@ mod tests {
             load_tls_config_versions(&cert, &key, crate::DOQ_ALPN, &[&rustls::version::TLS13])
                 .unwrap();
         assert_eq!(quic.alpn_protocols, vec![crate::DOQ_ALPN.to_vec()]);
+    }
+
+    /// Every listener config prefers the hybrid post-quantum key exchange,
+    /// which only the aws-lc-rs provider offers.
+    #[test]
+    fn listeners_prefer_post_quantum_key_exchange() {
+        let dir = tempdir().unwrap();
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+        generate_self_signed(cert, key, "daygle.test").unwrap();
+        let first_group =
+            |config: &rustls::ServerConfig| config.crypto_provider().kx_groups[0].name();
+
+        let dot = load_tls_config(cert, key, crate::DOT_ALPN).unwrap();
+        assert_eq!(first_group(&dot), rustls::NamedGroup::X25519MLKEM768);
+        let doq = load_tls_config_versions(cert, key, crate::DOQ_ALPN, &[&rustls::version::TLS13])
+            .unwrap();
+        assert_eq!(first_group(&doq), rustls::NamedGroup::X25519MLKEM768);
+        let (cert_pem, key_pem) = generate_self_signed_pem("daygle.test").unwrap();
+        let managed = tls_config_from_pem(&cert_pem, &key_pem, &[b"h2"]).unwrap();
+        assert_eq!(first_group(&managed), rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[cfg(unix)]

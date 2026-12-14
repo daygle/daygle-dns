@@ -632,7 +632,7 @@ fi
 if need_cc; then
     printf '%s\n' \
         'error: no C compiler (cc/gcc/clang) was found. Daygle also needs a system' \
-        'C toolchain: bundled SQLite and ring are compiled from C source.' \
+        'C toolchain: bundled SQLite, ring and aws-lc are compiled from C source.' \
         '' \
         'Install a C toolchain for your system:' \
         '    Debian/Ubuntu:  apt-get update && apt-get install -y build-essential' \

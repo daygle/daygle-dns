@@ -46,9 +46,7 @@ fn doq_endpoint(cert_path: &Path) -> quinn::Endpoint {
     for cert in rustls::pki_types::pem::PemObject::pem_file_iter(cert_path).expect("cert file") {
         roots.add(cert.expect("parse cert")).expect("add root");
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("tls versions")

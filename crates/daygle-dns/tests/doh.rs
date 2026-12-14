@@ -19,10 +19,8 @@ async fn doh_tls(
     for cert in rustls::pki_types::CertificateDer::pem_file_iter(cert).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let ring = rustls::crypto::ring::default_provider();
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(ring))
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -429,10 +427,8 @@ async fn serves_queries_over_http3() {
     for c in rustls::pki_types::pem::PemObject::pem_file_iter(&cert).unwrap() {
         roots.add(c.unwrap()).unwrap();
     }
-    // The server under test builds with ring (deprecated in rustls 0.23.48).
-    #[allow(deprecated)]
-    let ring = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(ring))
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
