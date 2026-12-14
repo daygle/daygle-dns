@@ -132,6 +132,8 @@ impl Leases {
                 continue;
             }
             self.unshared.remove(&lease.address);
+            // Bound again (by the other node): no longer ended here.
+            self.ended.remove(&lease.address);
             match self.by_address.get(&lease.address) {
                 Some(ours) if ours.client_id == lease.client_id => {
                     lease.dns_name = ours.dns_name.clone();
@@ -164,6 +166,8 @@ impl Leases {
     pub fn ended(&self) -> Vec<(IpAddr, String)> {
         self.ended
             .iter()
+            // An address bound again since is not ended, whoever bound it.
+            .filter(|(a, _)| !self.by_address.get(a).is_some_and(|l| l.state == BOUND))
             .map(|(a, (client, _))| (*a, client.clone()))
             .collect()
     }
@@ -470,6 +474,31 @@ mod tests {
         assert_eq!(here.get(&ip("10.0.0.8")).unwrap().state, BOUND);
         // Ended there, not here: nothing of it to report back.
         assert!(here.ended().is_empty());
+    }
+
+    #[test]
+    fn a_lease_given_out_again_by_the_other_node_is_not_ended_again() {
+        // The primary ends a lease; the backup, after taking over, gives the
+        // same address to the same client and sends it back.
+        let mut primary = Leases::default();
+        primary.put(lease(ip("10.0.0.5"), "lan", "a", "", "", BOUND, 900));
+        primary.update(&ip("10.0.0.5"), |l| l.state = RELEASED.to_string());
+        let mut backup = Leases::default();
+        backup.put(lease(ip("10.0.0.5"), "lan", "a", "", "", BOUND, 2000));
+        assert_eq!(primary.merge(backup.unshared(100), 100), 1);
+        // The primary's answer confirms it holds the lease...
+        let held: Vec<DhcpLease> = primary
+            .all()
+            .filter(|l| l.state == BOUND)
+            .cloned()
+            .collect();
+        backup.merge(held, 100);
+        assert!(backup.unshared(100).is_empty());
+        // ...and its next poll no longer reports it ended, so the backup
+        // keeps the live lease.
+        assert!(primary.ended().is_empty());
+        assert_eq!(backup.apply_ended(primary.ended()), 0);
+        assert_eq!(backup.get(&ip("10.0.0.5")).unwrap().state, BOUND);
     }
 
     #[test]
