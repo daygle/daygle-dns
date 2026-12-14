@@ -75,7 +75,12 @@ async function request(method, path, body, opts = {}) {
     const match = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '');
     return { blob: await res.blob(), filename: match ? match[1] : 'download' };
   }
-  return opts.text ? res.text() : res.json();
+  if (opts.text) return res.text();
+  // Some calls answer with no body at all, such as 202 Accepted for work
+  // started in the background (an ACME certificate request or renewal):
+  // that is no data, not malformed JSON.
+  const text = await res.text();
+  return text.trim() === '' ? null : JSON.parse(text);
 }
 
 export function formatApiError(e) {
