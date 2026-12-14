@@ -74,7 +74,12 @@ pub struct DhcpService {
     /// pinged before it is offered: a device may hold one the other node
     /// handed out after the last lease sync.
     probe_until: Mutex<Option<std::time::Instant>>,
+    /// Tests: answers "is this address in use?" in place of a ping.
+    probe_override: Mutex<Option<ProbeOverride>>,
 }
+
+/// A stand-in for the ping, for tests.
+pub type ProbeOverride = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 /// How long after a takeover addresses are pinged before they are offered.
 pub const TAKEOVER_PROBE: Duration = Duration::from_secs(30 * 60);
@@ -116,6 +121,7 @@ impl DhcpService {
             dirty: Notify::new(),
             standby: Mutex::new(None),
             probe_until: Mutex::new(None),
+            probe_override: Mutex::new(None),
         })
     }
 
@@ -165,6 +171,25 @@ impl DhcpService {
     /// Why this node does not serve DHCP now, if it does not.
     pub fn standby(&self) -> Option<String> {
         self.standby.lock().clone()
+    }
+
+    /// Tests: decide "in use" with `probe` instead of pinging.
+    #[doc(hidden)]
+    pub fn set_probe_override(&self, probe: Option<ProbeOverride>) {
+        *self.probe_override.lock() = probe;
+    }
+
+    /// Whether something answers on `address` (a ping, or the test
+    /// stand-in).
+    async fn in_use(&self, address: IpAddr) -> bool {
+        let probe = self.probe_override.lock().clone();
+        if let Some(probe) = probe {
+            return probe(address);
+        }
+        match address {
+            IpAddr::V4(ip) => crate::probe::in_use(ip, crate::probe::PROBE_TIMEOUT).await,
+            IpAddr::V6(ip) => crate::probe::in_use_v6(ip, crate::probe::PROBE_TIMEOUT).await,
+        }
     }
 
     /// Whether addresses are pinged before they are offered (just after a
@@ -582,7 +607,7 @@ impl DhcpService {
                     else {
                         break;
                     };
-                    if !crate::probe::in_use(ip, crate::probe::PROBE_TIMEOUT).await {
+                    if !service.in_use(IpAddr::V4(ip)).await {
                         break;
                     }
                     service.mark_in_use(IpAddr::V4(ip));
@@ -690,7 +715,7 @@ impl DhcpService {
                         .unwrap_or_default();
                     let mut taken = false;
                     for ip in targets {
-                        if crate::probe::in_use_v6(ip, crate::probe::PROBE_TIMEOUT).await {
+                        if service.in_use(IpAddr::V6(ip)).await {
                             service.mark_in_use(IpAddr::V6(ip));
                             taken = true;
                         }

@@ -371,7 +371,10 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
     let shutdown = CancellationToken::new();
     service.start(shutdown.clone());
     let port = free_port("[::1]:0");
-    // The range starts at ::1, which loopback answers pings on.
+    // Loopback has no address in the range that answers pings (::1 is the
+    // server's own, never offered), so a stand-in says ::5 is in use.
+    let taken: std::net::Ipv6Addr = "::5".parse().unwrap();
+    service.set_probe_override(Some(Arc::new(move |ip| ip == IpAddr::V6(taken))));
     service.set_standby(Some("the other node holds fd00::5".to_string()));
     service.apply(&DhcpSettings {
         enabled: true,
@@ -380,7 +383,7 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
             name: "lo6".to_string(),
             interface: "lo".to_string(),
             prefix: "::/120".to_string(),
-            range_start: "::1".to_string(),
+            range_start: "::2".to_string(),
             range_end: "::20".to_string(),
             ..Dhcp6Scope::default()
         }],
@@ -392,6 +395,7 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
         service.status()
     );
     service.set_standby(None);
+    assert!(service.probing());
     assert!(
         service.status().v6.starts_with("Listening"),
         "{:?}",
@@ -403,10 +407,10 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
     solicit
         .opts_mut()
         .insert(v6::DhcpOption::ClientId(vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 9]));
-    // It asks for ::1, so that is what is offered first.
+    // It asks for ::5, so that is what is offered first.
     let mut hint = v6::DhcpOptions::new();
     hint.insert(v6::DhcpOption::IAAddr(v6::IAAddr {
-        addr: std::net::Ipv6Addr::LOCALHOST,
+        addr: taken,
         preferred_life: 0,
         valid_life: 0,
         opts: v6::DhcpOptions::new(),
@@ -421,22 +425,13 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
         v6::Message::from_bytes(&exchange(&client, server, &solicit.to_vec().unwrap()).await)
             .unwrap();
     assert_eq!(advertise.msg_type(), v6::MessageType::Advertise);
+    // ::5 answered: held back, and another address offered.
     let offered = daygle_dns_dhcp::v6::advertised(&advertise);
     assert_eq!(offered.len(), 1, "{advertise:?}");
-    let loopback_answers = daygle_dns_dhcp::probe::in_use_v6(
-        std::net::Ipv6Addr::LOCALHOST,
-        daygle_dns_dhcp::probe::PROBE_TIMEOUT,
-    )
-    .await;
-    if loopback_answers {
-        // ::1 answered: skipped and held back, the next one offered.
-        assert_ne!(offered[0], std::net::Ipv6Addr::LOCALHOST);
-        assert!(service.leases().iter().any(|l| l.address
-            == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
-            && l.state == "declined"));
-    } else {
-        // No IPv6 ping socket here: offered unprobed.
-        assert_eq!(offered[0], std::net::Ipv6Addr::LOCALHOST);
-    }
+    assert_ne!(offered[0], taken);
+    assert!(service
+        .leases()
+        .iter()
+        .any(|l| l.address == IpAddr::V6(taken) && l.state == "declined"));
     shutdown.cancel();
 }
