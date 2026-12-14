@@ -283,7 +283,7 @@ async fn issue_locked(state: &AppState, name: &str) -> Result<(), String> {
     let mut challenges = Challenges::default();
     let ready = prove_control(state, &settings, &cert, &mut order, &mut challenges).await;
     let finished = match ready {
-        Ok(()) => finish_order(&mut order).await,
+        Ok(()) => finish_order(&mut order, &cert.domains).await,
         Err(e) => Err(e),
     };
     challenges.clean_up(state).await;
@@ -442,7 +442,10 @@ async fn prove_control(
     Ok(())
 }
 
-async fn finish_order(order: &mut instant_acme::Order) -> Result<(String, String), String> {
+async fn finish_order(
+    order: &mut instant_acme::Order,
+    domains: &[String],
+) -> Result<(String, String), String> {
     let retry = RetryPolicy::default()
         .initial_delay(Duration::from_secs(1))
         .timeout(ORDER_TIMEOUT);
@@ -457,8 +460,13 @@ async fn finish_order(order: &mut instant_acme::Order) -> Result<(String, String
     if status != OrderStatus::Ready {
         return Err(order_problem(order, status).await);
     }
-    let key_pem = order
-        .finalize()
+    // Our own request and key (ECDSA P-384, see
+    // `daygle_dns_dot::TLS_KEY_ALGORITHM`) rather than `Order::finalize`'s,
+    // whose key type is the library's default and has changed before.
+    let (request, key_pem) = daygle_dns_dot::certificate_request(domains.to_vec())
+        .map_err(|e| format!("cannot create the certificate request: {e}"))?;
+    order
+        .finalize_csr(&request)
         .await
         .map_err(|e| format!("the CA refused the certificate request: {e}"))?;
     let cert_pem = order

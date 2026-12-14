@@ -10441,6 +10441,10 @@ fn certificate_json(
     value["names"] = serde_json::json!(details.as_ref().map(|d| &d.names));
     value["not_before"] = serde_json::json!(details.as_ref().and_then(|d| stamp(d.not_before)));
     value["not_after"] = serde_json::json!(details.as_ref().and_then(|d| stamp(d.not_after)));
+    value["key_type"] = serde_json::json!(details.as_ref().map(|d| &d.key_type));
+    // A certificate authority in the chain on P-256, which browsers and
+    // Windows stop trusting in 2027 (null when there is none).
+    value["p256_ca"] = serde_json::json!(details.as_ref().and_then(|d| d.p256_ca.as_ref()));
     value
 }
 
