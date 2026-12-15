@@ -230,14 +230,19 @@ impl NotifyInbound {
                 .await;
             }
         }
-        // Configured secondaries, then those added in the console or by a
-        // catalog zone.
+        // The refresher's live list first (it follows console edits and
+        // catalog zones: changed masters, a zone turned off), then the zones
+        // configured at start-up.
         let Some(config) = self
-            .zones
-            .iter()
-            .find(|c| c.enabled && normalize(c.name.clone()) == zone)
-            .cloned()
-            .or_else(|| self.refresher.zone_config(&zone).filter(|c| c.enabled))
+            .refresher
+            .zone_config(&zone)
+            .or_else(|| {
+                self.zones
+                    .iter()
+                    .find(|c| normalize(c.name.clone()) == zone)
+                    .cloned()
+            })
+            .filter(|c| c.enabled)
         else {
             debug!(zone = %zone, src = %request.src(), "NOTIFY for unconfigured secondary zone");
             return send_notify_reply(&mut response_handle, request, ResponseCode::NotImp, None)

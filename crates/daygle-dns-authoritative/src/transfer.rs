@@ -478,6 +478,19 @@ fn parse_ixfr(zone: &Name, current_serial: u32, answers: &[Record]) -> Result<Pa
         return Ok(ParsedIxfr::Full(answers.to_vec()));
     }
 
+    // Every record of the difference sequences, their SOAs included, must
+    // be class IN data of this zone: they are applied, stored and served on.
+    let in_zone = |record: &Record| {
+        record.dns_class == hickory_proto::rr::DNSClass::IN
+            && zone.zone_of(&record.name)
+            && (soa_serial(record).is_none() || record.name == *zone)
+    };
+    if !answers.iter().all(in_zone) {
+        return Err(DaygleError::Proto(format!(
+            "IXFR for zone {zone} carries a record outside the zone"
+        )));
+    }
+
     let mut deltas = Vec::new();
     let mut i = 1;
     let mut expected_from = current_serial;
@@ -663,6 +676,28 @@ mod tests {
             RData::SOA(soa) => assert_eq!(soa.serial, 42),
             _ => panic!("expected SOA"),
         }
+    }
+
+    #[test]
+    fn ixfr_differences_must_stay_in_the_zone() {
+        let zone: Name = "example.com.".parse().unwrap();
+        let a = |name: &str| {
+            Record::from_rdata(
+                Name::from_ascii(name).unwrap(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A::new(192, 0, 2, 1)),
+            )
+        };
+        let (s1, s2) = (soa_record(&zone, 1), soa_record(&zone, 2));
+        let answer = |added: Record| vec![s2.clone(), s1.clone(), s2.clone(), added, s2.clone()];
+        assert!(matches!(
+            parse_ixfr(&zone, 1, &answer(a("www.example.com."))),
+            Ok(ParsedIxfr::Delta(_))
+        ));
+        assert!(parse_ixfr(&zone, 1, &answer(a("www.other.test."))).is_err());
+        let mut chaos = a("www.example.com.");
+        chaos.dns_class = hickory_proto::rr::DNSClass::CH;
+        assert!(parse_ixfr(&zone, 1, &answer(chaos)).is_err());
     }
 
     #[test]

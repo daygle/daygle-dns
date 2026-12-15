@@ -15,7 +15,8 @@
 use crate::model::RecordInput;
 use daygle_dns_core::error::{DaygleError, Result};
 
-/// Parse a zone file into record inputs plus the inferred origin.
+/// Parse a zone file into record inputs (owners made absolute against
+/// `$ORIGIN`, lowercase).
 pub fn parse_zone_file(text: &str) -> Result<Vec<RecordInput>> {
     let mut records = Vec::new();
     let mut origin = String::new();
@@ -32,23 +33,33 @@ pub fn parse_zone_file(text: &str) -> Result<Vec<RecordInput>> {
             continue;
         }
 
-        // Directives (allow optional leading whitespace).
-        let upper = line.trim_start().to_ascii_uppercase();
-        if let Some(rest) = upper.strip_prefix("$ORIGIN") {
-            origin = rest.trim().trim_end_matches('.').to_ascii_lowercase();
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("$TTL") {
-            default_ttl = rest
-                .trim()
-                .parse()
-                .map_err(|_| DaygleError::InvalidRecord(format!("bad $TTL in '{line}'")))?;
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix("$INCLUDE") {
-            return Err(DaygleError::InvalidRecord(format!(
-                "$INCLUDE is not supported: '{rest}'"
-            )));
+        // Directives (allow optional leading whitespace): the keyword is a
+        // whole token, so `$TTLX` is not `$TTL`.
+        let (keyword, argument) = split_first(line);
+        match keyword.as_deref().map(str::to_ascii_uppercase).as_deref() {
+            Some("$ORIGIN") => {
+                origin = argument.trim().trim_end_matches('.').to_ascii_lowercase();
+                continue;
+            }
+            Some("$TTL") => {
+                default_ttl = argument
+                    .trim()
+                    .parse()
+                    .map_err(|_| DaygleError::InvalidRecord(format!("bad $TTL in '{line}'")))?;
+                continue;
+            }
+            Some("$INCLUDE") => {
+                return Err(DaygleError::InvalidRecord(format!(
+                    "$INCLUDE is not supported: '{}'",
+                    argument.trim()
+                )));
+            }
+            Some(other) if other.starts_with('$') => {
+                return Err(DaygleError::InvalidRecord(format!(
+                    "unsupported directive in '{line}'"
+                )));
+            }
+            _ => {}
         }
 
         let (owner, mut rest) = split_owner(line, &origin, &last_owner)?;
@@ -127,7 +138,7 @@ fn split_owner(line: &str, origin: &str, last_owner: &str) -> Result<(String, St
     let (owner, rest) = line
         .split_once(char::is_whitespace)
         .ok_or_else(|| DaygleError::InvalidRecord(format!("cannot parse '{line}'")))?;
-    let owner = owner.trim();
+    let owner = owner.trim().to_ascii_lowercase();
 
     let owner = if owner == "@" {
         if origin.is_empty() {
@@ -136,22 +147,15 @@ fn split_owner(line: &str, origin: &str, last_owner: &str) -> Result<(String, St
             ));
         }
         origin.to_string()
-    } else if owner.contains('.') {
-        // Either FQDN (trailing dot) or relative-with-dots; resolve against origin.
-        if owner.ends_with('.') {
-            owner.trim_end_matches('.').to_ascii_lowercase()
-        } else if !origin.is_empty() && !owner.ends_with(&format!(".{origin}")) {
-            format!("{owner}.{origin}")
-        } else {
-            owner.to_ascii_lowercase()
-        }
+    } else if let Some(absolute) = owner.strip_suffix('.') {
+        absolute.to_string()
+    } else if origin.is_empty() || owner.ends_with(&format!(".{origin}")) {
+        // Already under the origin (forgiving: written without its trailing
+        // dot), or there is none to add.
+        owner
     } else {
-        // Bare label: relative to origin.
-        if origin.is_empty() {
-            owner.to_ascii_lowercase()
-        } else {
-            format!("{owner}.{origin}")
-        }
+        // Relative: append the origin.
+        format!("{owner}.{origin}")
     };
 
     Ok((owner, rest.trim_start().to_string()))
@@ -173,38 +177,43 @@ fn split_first(s: &str) -> (Option<String>, String) {
 }
 
 /// Combine physical lines, honoring parentheses and stripping comments.
+/// Quoted strings are kept as written: a `;`, `(` or `)` inside one is data,
+/// and a backslash escapes the next character (`\"` does not end a string).
 fn logical_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut depth = 0usize;
 
-    for raw in text.lines() {
-        let mut line = raw;
-        // Strip comments (naive but adequate for zone files; `;` inside quoted
-        // TXT strings is rare and can be escaped).
-        let mut in_quotes = false;
-        let mut filtered = String::new();
-        for ch in line.chars() {
-            if ch == '"' {
-                in_quotes = !in_quotes;
-                filtered.push(ch);
-            } else if ch == ';' && !in_quotes {
-                break;
-            } else {
-                filtered.push(ch);
-            }
+    for line in text.lines() {
+        if depth > 0 {
+            // Physical lines inside parentheses are separate tokens.
+            current.push(' ');
         }
-        line = filtered.as_str();
-
-        for ch in line.chars() {
-            if ch == '(' {
-                depth += 1;
-                current.push(' ');
-            } else if ch == ')' {
-                depth = depth.saturating_sub(1);
-                current.push(' ');
-            } else {
-                current.push(ch);
+        let mut in_quotes = false;
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    current.push(ch);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                '"' => {
+                    in_quotes = !in_quotes;
+                    current.push(ch);
+                }
+                _ if in_quotes => current.push(ch),
+                ';' => break,
+                '(' => {
+                    depth += 1;
+                    current.push(' ');
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    current.push(' ');
+                }
+                _ => current.push(ch),
             }
         }
 
@@ -293,5 +302,33 @@ example.com. IN TXT (
         let records = parse_zone_file(text).unwrap();
         assert_eq!(records[0].content, "192.0.2.9");
         assert_eq!(records[0].ttl, 60);
+    }
+
+    #[test]
+    fn quoted_strings_keep_parentheses_semicolons_and_escapes() {
+        let text = r#"$ORIGIN example.com.
+txt IN TXT "a (b) ; c" "say \"hi\" ; ok" ; real comment
+multi IN TXT ( "one"
+"two" )
+"#;
+        let records = parse_zone_file(text).unwrap();
+        assert_eq!(records[0].content, r#""a (b) ; c" "say \"hi\" ; ok""#);
+        assert_eq!(records[1].content, r#""one" "two""#);
+    }
+
+    #[test]
+    fn directives_are_whole_words_and_origins_ignore_case() {
+        assert!(parse_zone_file(
+            "$TTLX 60
+"
+        )
+        .is_err());
+        let text = "$ORIGIN Example.COM.
+WWW.EXAMPLE.COM 60 IN A 192.0.2.1
+Mail 60 IN A 192.0.2.2
+";
+        let records = parse_zone_file(text).unwrap();
+        assert_eq!(records[0].name, "www.example.com");
+        assert_eq!(records[1].name, "mail.example.com");
     }
 }
