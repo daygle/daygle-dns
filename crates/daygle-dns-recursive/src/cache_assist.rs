@@ -43,6 +43,11 @@ pub const STALE_TTL_SECS: u32 = 30;
 /// stream of random query names makes the steady state.
 const EVICT_BATCH: usize = MAX_TRACKED_ENTRIES / 10;
 
+/// How far past a snapshot's deadline a cache hit's rebuilt deadline may
+/// land and still count as the same answer (Hickory rounds the remaining
+/// TTL to whole seconds, so in practice it lands earlier, not later).
+const SAME_EPOCH_SLACK: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Debug, Default)]
 pub struct PrefetchConfig {
     pub enabled: bool,
@@ -173,7 +178,7 @@ impl CacheAssistant {
         } else {
             original_deadline
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             query: lookup.query().clone(),
             answers: clamp_answer_ttls(lookup.answers(), self.config.max_cache_ttl),
             valid_until: effective_deadline,
@@ -190,13 +195,20 @@ impl CacheAssistant {
         }
         // The new snapshot carries no cached failure: a real answer beats it.
         // The epoch's full TTL is measured from when the answer was first
-        // observed. A Hickory cache hit re-serves the same entry with an
-        // unchanged deadline, so keep the previous snapshot's `fetched_at` in
-        // that case; overwriting it on every hit would make the full TTL
-        // equal the remaining TTL and the prefetch trigger below could never
-        // fire for any configured fraction (validation caps it at 100).
+        // observed. A Hickory cache hit re-serves the same entry, so keep the
+        // previous snapshot's `fetched_at` in that case; overwriting it on
+        // every hit would make the full TTL equal the remaining TTL and the
+        // prefetch trigger below could never fire for any configured
+        // fraction (validation caps it at 100). A hit's deadline is rebuilt
+        // as now plus the remaining whole seconds, so it lands at or up to a
+        // second before the stored one, never later; a fresh upstream answer
+        // starts a new epoch with a later deadline.
         let full_ttl = match snapshots.get(key) {
-            Some(prev) if prev.valid_until == effective_deadline && effective_deadline > now => {
+            Some(prev)
+                if effective_deadline > now
+                    && effective_deadline <= prev.valid_until + SAME_EPOCH_SLACK =>
+            {
+                snapshot.fetched_at = prev.fetched_at;
                 effective_deadline.saturating_duration_since(prev.fetched_at)
             }
             _ => effective_deadline.saturating_duration_since(now),
@@ -385,6 +397,20 @@ impl CacheAssistant {
     pub fn try_begin_prefetch(&self, key: &CacheKey) -> bool {
         let mut in_flight = self.in_flight.lock();
         in_flight.insert(key.clone())
+    }
+
+    /// The owner names in the answer held for `key` (the name asked and,
+    /// for a CNAME chain, each name along it), which a refresh must drop
+    /// from the resolver's cache to fetch the chain anew.
+    pub fn answer_owners(&self, key: &CacheKey) -> Vec<hickory_proto::rr::Name> {
+        let snapshots = self.snapshots.lock();
+        let mut owners: Vec<hickory_proto::rr::Name> = Vec::new();
+        for record in snapshots.get(key).into_iter().flat_map(|s| &s.answers) {
+            if !owners.contains(&record.name) {
+                owners.push(record.name.clone());
+            }
+        }
+        owners
     }
 
     /// Clear the in-flight marker when a prefetch finishes.
@@ -815,6 +841,61 @@ mod tests {
         // A brand-new epoch with the full TTL remaining never fires, even
         // though the name is popular.
         assert!(!ca.on_success(&key, &lookup_a("late.example.", 100)));
+    }
+
+    #[test]
+    fn rounded_cache_hit_deadlines_stay_in_the_same_epoch() {
+        let ca = CacheAssistant::new(config()); // 10 % threshold, min 2 queries
+        let key = key_for("round.example.");
+        assert!(!ca.on_success(&key, &lookup_a("round.example.", 100)));
+
+        // 95 s into the epoch, the forwarding cache re-serves the entry with
+        // a deadline rebuilt from whole seconds: a fraction of a second
+        // before the stored one. It is still the same answer, so the epoch
+        // keeps its start and the prefetch fires.
+        let now = Instant::now();
+        let (query, answers) = {
+            let mut snaps = ca.snapshots.lock();
+            let s = snaps.get_mut(&key).unwrap();
+            s.fetched_at = now.checked_sub(Duration::from_secs(95)).unwrap();
+            s.valid_until = now + Duration::from_millis(5_400);
+            (s.query.clone(), s.answers.clone())
+        };
+        let hit = Lookup::new_with_deadline(query, answers, now + Duration::from_secs(5));
+        assert!(ca.on_success(&key, &hit));
+    }
+
+    #[test]
+    fn answer_owners_lists_each_name_of_a_cname_chain_once() {
+        let ca = CacheAssistant::new(config());
+        let key = key_for("www.example.");
+        let www = Name::from_utf8("www.example.").unwrap();
+        let target = Name::from_utf8("target.example.").unwrap();
+        let answers = [
+            Record::from_rdata(
+                www.clone(),
+                60,
+                RData::CNAME(hickory_proto::rr::rdata::CNAME(target.clone())),
+            ),
+            Record::from_rdata(
+                target.clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::a::A(Ipv4Addr::new(192, 0, 2, 7))),
+            ),
+            Record::from_rdata(
+                target.clone(),
+                60,
+                RData::A(hickory_proto::rr::rdata::a::A(Ipv4Addr::new(192, 0, 2, 8))),
+            ),
+        ];
+        let lookup = Lookup::new_with_deadline(
+            Query::query(www.clone(), RecordType::A),
+            answers,
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(ca.answer_owners(&key).is_empty());
+        ca.on_success(&key, &lookup);
+        assert_eq!(ca.answer_owners(&key), [www, target]);
     }
 
     #[test]
