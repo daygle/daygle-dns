@@ -81,6 +81,32 @@ fi
 
 log() { printf '\033[1;32m[daygle-dns-install]\033[0m %s\n' "$1"; }
 
+# These paths and the account name are baked into root-run helper scripts
+# (inside shell strings) and a sed command: plain characters only.
+for value in "$PREFIX" "$CONFIG_DIR" "$DATA_DIR" "$SERVICE_USER"; do
+    case "$value" in
+        '' | *[!A-Za-z0-9/._+-]*)
+            printf 'error: %s is not a plain path or name (letters, digits, / . _ + - only).\n' "$value" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# The admin username is written into a TOML string: refuse one that could
+# end it (a quote, a backslash, a control character) before anything runs.
+if [ -n "${DAYGLE_DNS_ADMIN_USER:-}" ]; then
+    case "$DAYGLE_DNS_ADMIN_USER" in
+        *[\"\\]* | *[[:space:]]* | *[[:cntrl:]]*)
+            printf '%s\n' 'error: DAYGLE_DNS_ADMIN_USER must have no spaces, quotes, backslashes or control characters.' >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#DAYGLE_DNS_ADMIN_USER}" -gt 64 ]; then
+        printf '%s\n' 'error: DAYGLE_DNS_ADMIN_USER must be 1-64 characters.' >&2
+        exit 1
+    fi
+fi
+
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
 # The binary, unit files and /etc paths all need root: check now rather than
@@ -93,15 +119,22 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# HTTPS only (redirects included), with timeouts, so a stalled or
+# downgraded connection cannot hang or feed the install.
 download_url() {
     if have_cmd curl; then
-        curl -fsSL --retry 3 --connect-timeout 15 "$1"
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+            --connect-timeout 15 --max-time 120 "$1"
     elif have_cmd wget; then
-        wget -qO- "$1"
+        wget --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=3 -qO- "$1"
     else
         return 1
     fi
 }
+
+# A value made safe for the right-hand side of a sed `s|...|...|`: the
+# delimiter, `&` and backslashes are literal.
+sed_escape() { printf '%s' "$1" | sed 's/[\\|&]/\\&/g'; }
 
 need_cargo() { ! have_cmd cargo; }
 need_git() { ! have_cmd git; }
@@ -227,7 +260,7 @@ install_rust() {
     if have_cmd curl; then
         curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
     elif have_cmd wget; then
-        wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
+        wget --https-only -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
     else
         return 1
     fi
@@ -259,7 +292,7 @@ install_update_service() {
     # bake in the concrete binary/updates paths.
     run_as_root install -m 0700 "$SRC_DIR/crates/daygle-dns-api/src/update-apply.sh" "$APPLY_HELPER" || return 1
     run_as_root chown root:root "$APPLY_HELPER" || return 1
-    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$PREFIX/bin/daygle-dns|; s|__DAYGLE_DNS_UPDATES_DIR__|$DATA_DIR/updates|; s|__DAYGLE_DNS_MODELS_DIR__|$CONFIG_DIR/models|; s|__DAYGLE_DNS_USER__|$SERVICE_USER|" "$APPLY_HELPER" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$(sed_escape "$PREFIX/bin/daygle-dns")|; s|__DAYGLE_DNS_UPDATES_DIR__|$(sed_escape "$DATA_DIR/updates")|; s|__DAYGLE_DNS_MODELS_DIR__|$(sed_escape "$CONFIG_DIR/models")|; s|__DAYGLE_DNS_USER__|$(sed_escape "$SERVICE_USER")|" "$APPLY_HELPER" || return 1
     # The Ollama setup helper the apply step runs when the console asks to
     # install, update or remove a local Ollama (root-owned, never taken from
     # a service-writable path).
@@ -313,12 +346,12 @@ install_ha_service() {
     fi
     run_as_root install -m 0700 "$SRC_DIR/crates/daygle-dns-api/src/ha-apply.sh" "$HA_HELPER" || return 1
     run_as_root chown root:root "$HA_HELPER" || return 1
-    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$PREFIX/bin/daygle-dns|; s|__DAYGLE_DNS_CONFIG__|$CONFIG_FILE|; s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|; s|__DAYGLE_DNS_NOTIFY__|$HA_NOTIFY|; s|__DAYGLE_DNS_USER__|$SERVICE_USER|" "$HA_HELPER" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_EXE__|$(sed_escape "$PREFIX/bin/daygle-dns")|; s|__DAYGLE_DNS_CONFIG__|$(sed_escape "$CONFIG_FILE")|; s|__DAYGLE_DNS_HA_DIR__|$(sed_escape "$DATA_DIR/ha")|; s|__DAYGLE_DNS_NOTIFY__|$(sed_escape "$HA_NOTIFY")|; s|__DAYGLE_DNS_USER__|$(sed_escape "$SERVICE_USER")|" "$HA_HELPER" || return 1
     # keepalived runs the notify script as the service account and refuses
     # it unless root owns it and nobody else can write it.
     run_as_root install -m 0755 "$SRC_DIR/crates/daygle-dns-api/src/ha-notify.sh" "$HA_NOTIFY" || return 1
     run_as_root chown root:root "$HA_NOTIFY" || return 1
-    run_as_root sed -i "s|__DAYGLE_DNS_HA_DIR__|$DATA_DIR/ha|" "$HA_NOTIFY" || return 1
+    run_as_root sed -i "s|__DAYGLE_DNS_HA_DIR__|$(sed_escape "$DATA_DIR/ha")|" "$HA_NOTIFY" || return 1
     run_as_root tee /etc/systemd/system/daygle-dns-ha.service > /dev/null <<EOF
 [Unit]
 Description=Daygle DNS high availability apply step (root oneshot)

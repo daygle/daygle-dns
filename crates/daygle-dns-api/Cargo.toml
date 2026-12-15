@@ -14,9 +14,6 @@ daygle-dns-dhcp = { path = "../daygle-dns-dhcp" }
 hickory-proto.workspace = true
 hickory-server.workspace = true
 async-trait.workspace = true
-# Host stats (`/api/host-stats`) read the kernel directly; the `fs` feature
-# brings `statvfs(2)` (CPU, load, memory come from /proc text files).
-nix = { workspace = true, features = ["fs", "net"] }
 daygle-dns-dot = { path = "../daygle-dns-dot" }
 daygle-dns-policy = { path = "../daygle-dns-policy" }
 daygle-dns-recursive = { path = "../daygle-dns-recursive" }
@@ -40,6 +37,12 @@ rustls.workspace = true
 tracing.workspace = true
 lettre.workspace = true
 reqwest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Host stats (`/api/host-stats`) read the kernel directly; the `fs` feature
+# brings `statvfs(2)` (CPU, load, memory come from /proc text files), `net`
+# the interface list for High Availability.
+nix = { workspace = true, features = ["fs", "net"] }
 
 [features]
 default = ["verifier-onnx"]

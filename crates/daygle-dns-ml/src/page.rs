@@ -630,7 +630,17 @@ impl AddressPolicy {
                     // Documentation 2001:db8::/32, Teredo 2001::/32 and the
                     // discard-only 100::/64.
                     || (s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0))
-                    || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]))
+                    || (s[0] == 0x0100 && s[1..4] == [0, 0, 0])
+                    // Local-use NAT64 64:ff9b:1::/48 (RFC 8215): translated
+                    // by the operator's own gateway.
+                    || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1)
+                    // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765).
+                    || (s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
+                    // Benchmarking 2001:2::/48, ORCHID 2001:10::/28 and
+                    // ORCHIDv2 2001:20::/28: not reachable addresses.
+                    || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                    || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
+                    || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020))
             }
         }
     }
@@ -849,6 +859,17 @@ fn normalise_host(domain: &str) -> Option<String> {
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
+        return None;
+    }
+    // A name ending in a number (`127.1`, `0x7f.1`) is an IPv4 address in
+    // shorthand to the URL parser (WHATWG) and to `inet_aton`: no real
+    // top-level domain is numeric, so it is not a name.
+    let last = labels[labels.len() - 1];
+    let numeric = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if numeric {
         return None;
     }
     for label in labels {
@@ -1822,6 +1843,9 @@ mod tests {
             "-example.com",
             "example..com",
             "user@example.com",
+            "127.1",
+            "0x7f.1",
+            "10.0.0.010",
         ] {
             assert!(normalise_host(bad).is_none(), "{bad:?} should be refused");
         }
@@ -2132,11 +2156,16 @@ mod tests {
     #[test]
     fn translated_and_special_ipv6_addresses_are_refused() {
         for ip in [
-            "64:ff9b::a00:1",   // NAT64 of 10.0.0.1
-            "2002:c0a8:101::1", // 6to4 of 192.168.1.1
-            "fec0::1",          // site-local
-            "2001:db8::1",      // documentation
-            "::a00:1",          // IPv4-compatible
+            "64:ff9b::a00:1",     // NAT64 of 10.0.0.1
+            "2002:c0a8:101::1",   // 6to4 of 192.168.1.1
+            "fec0::1",            // site-local
+            "2001:db8::1",        // documentation
+            "::a00:1",            // IPv4-compatible
+            "64:ff9b:1::808:808", // local-use NAT64
+            "::ffff:0:808:808",   // IPv4-translated
+            "2001:2::1",          // benchmarking
+            "2001:10::1",         // ORCHID
+            "2001:20::1",         // ORCHIDv2
         ] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(!public().allows(ip), "{ip} must be refused");

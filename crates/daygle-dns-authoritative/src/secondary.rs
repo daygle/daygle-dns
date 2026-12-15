@@ -199,6 +199,9 @@ impl SecondaryRefresher {
             || zone_has_no_data(&self.store, &zone.id)?
             || self.store.transfer_data(&zone.id)?.is_none();
         let mut last_error: Option<DaygleError> = None;
+        // A master that has nothing newer does not end the refresh: another
+        // may be ahead of it (as BIND does, the next master is asked).
+        let mut up_to_date = false;
         for master in &config.masters {
             let addr = daygle_dns_core::config::parse_transfer_master(master)
                 .map_err(|e| DaygleError::Config(format!("bad master '{master}': {e}")))?;
@@ -210,20 +213,21 @@ impl SecondaryRefresher {
                     .transfer_from(
                         &addr,
                         &zone_name,
-                        zone.serial,
                         (!full).then_some(zone.serial),
                         tsig.as_ref(),
                         &zone.id,
                     )
                     .await
                 {
-                    Ok(changed) => return Ok(changed),
+                    Ok(true) => return Ok(true),
+                    Ok(false) => up_to_date = true,
                     Err(e) => {
                         warn!(zone = %zone.name, %master, error = %e, "signed transfer failed");
                         last_error = Some(e);
-                        continue;
                     }
                 }
+                // Never on to the unsigned SOA query below.
+                continue;
             }
             match self.client.query_soa(&addr, &zone_name).await {
                 Ok(Some(soa)) => {
@@ -238,20 +242,21 @@ impl SecondaryRefresher {
                     // A copy kept before transfers were stored verbatim is
                     // pulled once more, so it is served as the master signed it.
                     if !full && !serial_newer(master_serial, current_serial) {
-                        return Ok(false);
+                        up_to_date = true;
+                        continue;
                     }
                     match self
                         .transfer_from(
                             &addr,
                             &zone_name,
-                            master_serial,
                             (!full).then_some(current_serial),
                             None,
                             &zone.id,
                         )
                         .await
                     {
-                        Ok(changed) => return Ok(changed),
+                        Ok(true) => return Ok(true),
+                        Ok(false) => up_to_date = true,
                         Err(e) => {
                             warn!(zone = %zone.name, %master, error = %e, "transfer failed");
                             last_error = Some(e);
@@ -268,6 +273,9 @@ impl SecondaryRefresher {
             }
         }
 
+        if up_to_date {
+            return Ok(false);
+        }
         Err(last_error.unwrap_or_else(|| {
             DaygleError::Proto(format!(
                 "no reachable master for secondary zone '{}'",
@@ -282,7 +290,6 @@ impl SecondaryRefresher {
         &self,
         master: &daygle_dns_core::config::TransferMaster,
         zone_name: &Name,
-        master_serial: u32,
         current_serial: Option<u32>,
         tsig: Option<&crate::tsig::TsigKey>,
         zone_id: &str,
@@ -297,11 +304,13 @@ impl SecondaryRefresher {
             },
             None => self.client.axfr_signed(master, zone_name, tsig).await?,
         };
-        // A transfer opens and closes with the SOA. Anything else (an empty
-        // answer, a cut-off stream) must not replace the zone.
-        let complete = records.len() >= 2
-            && records.first().map(Record::record_type) == Some(RecordType::SOA)
-            && records.last().map(Record::record_type) == Some(RecordType::SOA);
+        // A transfer opens and closes with the zone's own SOA. Anything else
+        // (an empty answer, a cut-off stream, another zone's data) must not
+        // replace the zone.
+        let zone_soa = |record: Option<&Record>| {
+            record.is_some_and(|r| r.record_type() == RecordType::SOA && r.name == *zone_name)
+        };
+        let complete = records.len() >= 2 && zone_soa(records.first()) && zone_soa(records.last());
         if !complete {
             return Err(DaygleError::Proto(format!(
                 "incomplete transfer of {zone_name} from {master}"
@@ -311,28 +320,14 @@ impl SecondaryRefresher {
 
         // Apply the transfer: extract SOA metadata, store the rest.
         let (soa, inputs) = records_to_inputs(&records);
-        if let Some((mname, rname, serial, refresh, retry, expire, minimum)) = soa {
-            self.store.set_zone_soa(
-                zone_id, &mname, &rname, serial, refresh, retry, expire, minimum,
-            )?;
-        } else {
-            // Some masters do not include the SOA in the record list; apply
-            // the serial we learned from the SOA query.
-            let zone = self
-                .store
-                .get_zone(zone_id)?
-                .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
-            self.store.set_zone_soa(
-                zone_id,
-                &zone.primary_ns,
-                &zone.admin_mailbox,
-                master_serial,
-                zone.refresh,
-                zone.retry,
-                zone.expire,
-                zone.minimum,
-            )?;
-        }
+        let Some((mname, rname, serial, refresh, retry, expire, minimum)) = soa else {
+            return Err(DaygleError::Proto(format!(
+                "the transfer of {zone_name} from {master} has no readable SOA"
+            )));
+        };
+        self.store.set_zone_soa(
+            zone_id, &mname, &rname, serial, refresh, retry, expire, minimum,
+        )?;
 
         // A master's data is stored as it came: a record it should not have
         // (beside a CNAME, say) is left out rather than failing the transfer.

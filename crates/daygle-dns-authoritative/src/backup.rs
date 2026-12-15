@@ -78,6 +78,11 @@ impl ZoneStore {
         let dest_text = dest
             .to_str()
             .ok_or_else(|| DaygleError::Config("backup path is not valid UTF-8".into()))?;
+        // Owner-only from the first byte: `VACUUM INTO` would create the file
+        // with the default mode.
+        if !dest.exists() {
+            create_private(dest)?;
+        }
         // A consistent copy, taken under the store's lock.
         self.with_conn(|conn| {
             conn.execute("VACUUM INTO ?1", params![dest_text])
@@ -260,9 +265,19 @@ pub fn stage_restore(database: &str, backup: &Path) -> Result<BackupInfo> {
     let info = check_backup(backup)?;
     let staged = pending_restore_path(database);
     let partial = PathBuf::from(format!("{database}.restore.partial"));
-    std::fs::copy(backup, &partial)?;
-    restrict(&partial);
-    std::fs::rename(&partial, &staged)?;
+    // Written into an owner-only file (`fs::copy` would take the backup
+    // file's own mode, and leave it readable until changed).
+    let _ = std::fs::remove_file(&partial);
+    let copied = create_private(&partial).and_then(|mut out| {
+        let mut input = std::fs::File::open(backup)?;
+        std::io::copy(&mut input, &mut out)?;
+        out.sync_all()?;
+        Ok(())
+    });
+    if let Err(e) = copied.and_then(|()| Ok(std::fs::rename(&partial, &staged)?)) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
     Ok(info)
 }
 
@@ -304,13 +319,23 @@ pub fn apply_pending_restore(database: &str) -> Result<Option<PathBuf>> {
     move_aside(Path::new(database), &aside)?;
     // The query log goes with it: the restored database brings the backup's
     // (moved into a fresh query log file when it is opened).
-    if let Some(log) = crate::store::query_log_path(database) {
-        move_aside(
-            &log,
-            &PathBuf::from(format!("{}.before-restore-{time}", log.display())),
-        )?;
+    let log = crate::store::query_log_path(database).map(|log| {
+        let log_aside = PathBuf::from(format!("{}.before-restore-{time}", log.display()));
+        (log, log_aside)
+    });
+    let swapped = log
+        .as_ref()
+        .map_or(Ok(()), |(log, log_aside)| move_aside(log, log_aside))
+        .and_then(|()| Ok(std::fs::rename(&staged, database)?));
+    if let Err(e) = swapped {
+        // Put everything back: the server must not start without its
+        // database, or with an empty query log beside the old one.
+        if let Some((log, log_aside)) = &log {
+            let _ = move_aside(log_aside, log);
+        }
+        let _ = move_aside(&aside, Path::new(database));
+        return Err(e);
     }
-    std::fs::rename(&staged, database)?;
     Ok(Some(aside))
 }
 
@@ -380,6 +405,15 @@ impl ZoneStore {
             moved.map_err(|e| db_err("cannot restore AI overrides", e))
         })
     }
+}
+
+/// Create `path` (which must not exist) owner-only on Unix.
+fn create_private(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
 }
 
 /// Backups hold private keys and password hashes: owner-only.

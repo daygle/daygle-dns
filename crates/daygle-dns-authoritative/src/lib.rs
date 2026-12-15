@@ -68,6 +68,13 @@ pub fn validate_name(name: &str, allow_relative: bool) -> Result<()> {
     if trimmed.is_empty() {
         return Err(DaygleError::InvalidRecord("empty name".to_string()));
     }
+    // RFC 1035 §2.3.4: 255 bytes on the wire, so 253 in presentation form
+    // (without the trailing dot).
+    if trimmed.len() > 253 {
+        return Err(DaygleError::InvalidRecord(format!(
+            "name '{trimmed}' exceeds 253 bytes"
+        )));
+    }
     for label in trimmed.split('.') {
         if label.is_empty() {
             return Err(DaygleError::InvalidRecord(format!(
@@ -128,6 +135,10 @@ mod tests {
         assert!(validate_name("a..b", true).is_err());
         assert!(validate_name("-bad.example.com", true).is_err());
         assert!(validate_name("*.example.com", false).is_err());
+        let long = format!("{}.com", vec!["a".repeat(60); 4].join("."));
+        assert_eq!(long.len(), 247);
+        assert!(validate_name(&long, false).is_ok());
+        assert!(validate_name(&format!("abcdefg.{long}"), false).is_err());
     }
 
     #[test]

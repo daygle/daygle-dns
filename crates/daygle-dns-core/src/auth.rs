@@ -2,7 +2,7 @@
 //!
 //! Uses PBKDF2-HMAC-SHA256 (NIST SP 800-132) implemented on top of `sha2`
 //! and `hmac` - no C dependencies, and the primitive is already in the
-//! dependency tree via rustls/ring. Hashes are serialized as
+//! dependency tree via aws-lc-rs. Hashes are serialized as
 //!
 //! ```text
 //! pbkdf2-sha256$<iterations>$<salt-base64>$<hash-base64>

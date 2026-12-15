@@ -93,6 +93,10 @@ fn parse_time(text: &str) -> Result<u32, String> {
     let bad = || format!("'{text}' is not a time (use HH:MM, 24-hour)");
     let (h, m) = text.trim().split_once(':').ok_or_else(bad)?;
     let (hl, ml) = (h.len(), m.len());
+    // `u32::from_str` accepts a leading '+': only plain digits are a time.
+    if !h.bytes().chain(m.bytes()).all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
     let h: u32 = h.parse().map_err(|_| bad())?;
     let m: u32 = m.parse().map_err(|_| bad())?;
     if !(1..=2).contains(&hl) || ml != 2 || h > 23 || m > 59 {
@@ -230,5 +234,7 @@ mod tests {
         assert!(validate(&[w(&[], "24:00", "17:00")]).is_err());
         assert!(validate(&[w(&[], "8", "17:00")]).is_err());
         assert!(validate(&[w(&[], "08:000", "17:00")]).is_err());
+        assert!(validate(&[w(&[], "+8:30", "17:00")]).is_err());
+        assert!(validate(&[w(&[], "08:+5", "17:00")]).is_err());
     }
 }

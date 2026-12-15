@@ -1347,10 +1347,9 @@ impl DnsDispatcher {
         // DNS labels are case-insensitive by design, so queries are normalized to
         // lowercase early. This is the canonical form used by policy evaluation,
         // authoritative lookup, split-horizon matching, recursive resolution, and the
-        // statistics/logs. Any cookie, header, or other non-DNS identifier layer added
-        // later must not assume this casing contract; cookies in particular have their
-        // own RFC 6265 matching rules and should be normalized separately at the
-        // response layer rather than inheriting DNS lowercasing.
+        // statistics/logs. It applies to names only: DNS cookies (RFC 7873) and
+        // other EDNS option data are opaque bytes, compared exactly, never
+        // case-folded.
         //
         // RFC 2136 dynamic updates and RFC 1996 NOTIFY do NOT need request_info()
         // parsing - they operate on the raw request and have their own validation
@@ -2880,6 +2879,10 @@ impl DnsDispatcher {
     /// The EDNS Client Subnet to send upstream for `client` (`[ecs]`).
     fn client_subnet(&self, client: IpAddr) -> Option<daygle_dns_recursive::EcsSubnet> {
         let config = self.config.as_ref()?.load();
+        // Off (the usual case): nothing to parse on every lookup.
+        if !config.ecs.enabled {
+            return None;
+        }
         let ecs = config.ecs.compile().ok().flatten()?;
         Some(daygle_dns_recursive::EcsSubnet {
             net: ecs.subnet_for(client)?,
@@ -2896,6 +2899,9 @@ impl DnsDispatcher {
         request: &Request,
     ) -> Option<daygle_dns_core::config::Dns64> {
         let config = self.config.as_ref()?.load();
+        if !config.dns64.enabled {
+            return None;
+        }
         let dns64 = config
             .dns64
             .compile(&config.all_networks())
@@ -3772,9 +3778,11 @@ impl DnsDispatcher {
             let target = target.trim_end_matches('.').to_string();
             tokio::spawn(async move {
                 let _permit = permit;
+                // The client's resolution policy applies, as to its own
+                // lookups (the target is the operator's, never the client's).
                 daygle_dns_recursive::track_stale(daygle_dns_recursive::with_client_subnet(
                     subnet,
-                    resolver.lookup(&target, rtype),
+                    resolver.lookup_for_client(client, &target, rtype),
                 ))
                 .await
             })

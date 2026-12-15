@@ -781,6 +781,7 @@ impl ZoneStore {
             .admin_mailbox
             .clone()
             .unwrap_or_else(|| format!("admin.{name}."));
+        validate_soa_names(&primary_ns, &admin_mailbox)?;
 
         let now = Utc::now().to_rfc3339();
         let zone = Zone {
@@ -892,6 +893,7 @@ impl ZoneStore {
         expire: u32,
         minimum: u32,
     ) -> Result<()> {
+        validate_soa_names(primary_ns, admin_mailbox)?;
         let conn = self.lock_conn()?;
         let changed = conn.execute(
             "UPDATE zones SET primary_ns = ?2, admin_mailbox = ?3, serial = ?4,
@@ -1393,16 +1395,17 @@ impl ZoneStore {
         // Enabling puts it in service: the CNAME rules a new record meets
         // apply (a disabled record is a staging copy, free to conflict).
         if !disabled {
-            let (name, rtype, zone_name): (String, String, String) = tx.query_row(
-                "SELECT r.name, r.rtype, z.name FROM records r JOIN zones z ON z.id = r.zone_id
-                 WHERE r.id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            if !matches!(rtype.as_str(), "ALIAS" | "AUTOPTR") {
-                if let Some(conflict) = cname_conflict(&tx, &zone_id, &zone_name, &name, &rtype)? {
-                    return Err(DaygleError::InvalidRecord(conflict));
-                }
+            let (name, rtype, content, zone_name): (String, String, String, String) = tx
+                .query_row(
+                    "SELECT r.name, r.rtype, r.content, z.name FROM records r
+                     JOIN zones z ON z.id = r.zone_id WHERE r.id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            if let Some(conflict) =
+                enable_conflict(&tx, &zone_id, &zone_name, &name, &rtype, &content)?
+            {
+                return Err(DaygleError::InvalidRecord(conflict));
             }
         }
         let before = journal_snapshot(&tx, &zone_id)?;
@@ -3469,6 +3472,72 @@ impl ZoneStore {
         Ok(())
     }
 
+    /// Apply several changes to a console account at once: all of them or,
+    /// on any error, none. `None` leaves a field unchanged. Refuses, like
+    /// [`Self::set_console_user_role`] and [`Self::set_console_user_enabled`],
+    /// a change that would leave no enabled admin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_console_user(
+        &self,
+        username: &str,
+        password_hash: Option<&str>,
+        role: Option<Role>,
+        enabled: Option<bool>,
+        first_name: Option<&str>,
+        last_name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let (current_role, was_enabled): (String, i64) = conn
+            .query_row(
+                "SELECT role, enabled FROM console_users WHERE username = ?1",
+                [username],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| DaygleError::Config(format!("user '{username}' not found")))?;
+        let enabled_admin = current_role == Role::Admin.as_str() && was_enabled != 0;
+        let demoted = role.is_some_and(|r| r != Role::Admin);
+        let disabled = enabled == Some(false);
+        if enabled_admin && (demoted || disabled) {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM console_users WHERE role = 'admin' AND enabled = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            if count <= 1 {
+                return Err(DaygleError::Config(if demoted {
+                    "cannot demote the last enabled admin".to_string()
+                } else {
+                    "cannot disable the last enabled admin".to_string()
+                }));
+            }
+        }
+        // One statement, under the writer lock: the changes land together.
+        let n = conn.execute(
+            "UPDATE console_users
+             SET password_hash = COALESCE(?2, password_hash),
+                 role          = COALESCE(?3, role),
+                 enabled       = COALESCE(?4, enabled),
+                 first_name    = COALESCE(?5, first_name),
+                 last_name     = COALESCE(?6, last_name),
+                 email         = COALESCE(?7, email)
+             WHERE username = ?1",
+            params![
+                username,
+                password_hash,
+                role.map(|r| r.as_str()),
+                enabled.map(i64::from),
+                first_name,
+                last_name,
+                email
+            ],
+        )?;
+        if n == 0 {
+            return Err(DaygleError::Config(format!("user '{username}' not found")));
+        }
+        Ok(())
+    }
+
     /// Set a console account's stored password hash.
     pub fn set_console_user_password(&self, username: &str, password_hash: &str) -> Result<()> {
         let conn = self.lock_conn()?;
@@ -3500,30 +3569,6 @@ impl ZoneStore {
             params![username, old_hash, new_hash],
         )?;
         Ok(n > 0)
-    }
-
-    /// Update a console account's profile fields (first name, last name,
-    /// email). Pass `None` to leave a field unchanged.
-    pub fn set_console_user_profile(
-        &self,
-        username: &str,
-        first_name: Option<&str>,
-        last_name: Option<&str>,
-        email: Option<&str>,
-    ) -> Result<()> {
-        let conn = self.lock_conn()?;
-        let n = conn.execute(
-            "UPDATE console_users
-             SET first_name = COALESCE(?2, first_name),
-                 last_name  = COALESCE(?3, last_name),
-                 email      = COALESCE(?4, email)
-             WHERE username = ?1",
-            params![username, first_name, last_name, email],
-        )?;
-        if n == 0 {
-            return Err(DaygleError::Config(format!("user '{username}' not found")));
-        }
-        Ok(())
     }
 
     /// Change a console account's role.
@@ -4220,16 +4265,20 @@ impl ZoneStore {
                 let Some(entry) = top_blocked.iter_mut().find(|n| n.name == name) else {
                     continue;
                 };
+                // Blocks logged without a reason name no rule: they must not
+                // outrank one that does (which group comes first is up to
+                // SQLite).
+                if source.is_empty() {
+                    continue;
+                }
                 let best = best.entry(name).or_insert(0);
                 // Keep the rule with the largest share of the name's
                 // blocks; the total count on the entry stays the total.
                 if count > *best {
                     *best = count;
-                    if !source.is_empty() {
-                        entry.source = source;
-                        entry.group = group;
-                        entry.matched = matched;
-                    }
+                    entry.source = source;
+                    entry.group = group;
+                    entry.matched = matched;
                 }
             }
         }
@@ -5016,7 +5065,12 @@ fn insert_record_in_tx(
         0
     };
 
-    let name = qualify_name(&input.name, zone_name)?;
+    let name = match qualify_name(&input.name, zone_name) {
+        Ok(name) => name,
+        // A record outside the zone is left out of data from elsewhere.
+        Err(_) if mode == AddMode::Lenient => return Ok(Added::Skipped),
+        Err(e) => return Err(e),
+    };
     crate::validate_owner_name(&name)?;
 
     // Reject content the catalog could not serve: it parses records with the
@@ -5104,6 +5158,60 @@ fn insert_record_in_tx(
         ],
     )?;
     Ok(Added::Inserted(record))
+}
+
+/// Why a staged (disabled) record cannot be enabled: the rules a new
+/// enabled record meets in [`insert_record_in_tx`] - no identical enabled
+/// record, the CNAME rules, and the ALIAS and AUTOPTR clashes. The record
+/// itself is still disabled, so it never conflicts with itself.
+fn enable_conflict(
+    tx: &rusqlite::Transaction<'_>,
+    zone_id: &str,
+    zone_name: &str,
+    name: &str,
+    rtype: &str,
+    content: &str,
+) -> Result<Option<String>> {
+    let enabled_at = |types: &str| -> Result<Option<String>> {
+        Ok(tx
+            .query_row(
+                &format!(
+                    "SELECT rtype FROM records
+                     WHERE zone_id = ?1 AND name = ?2 AND disabled = 0 AND rtype IN ({types})
+                     LIMIT 1"
+                ),
+                params![zone_id, name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    match rtype {
+        "ALIAS" => Ok(enabled_at("'A', 'AAAA', 'CNAME', 'ALIAS'")?.map(|other| {
+            if other == "ALIAS" {
+                format!("{name} already has an ALIAS record")
+            } else {
+                format!("{name} has {other} records: an ALIAS supplies the addresses itself, so remove them first")
+            }
+        })),
+        "AUTOPTR" => Ok(enabled_at("'AUTOPTR'")?
+            .map(|_| format!("{name} already has an AUTOPTR record"))),
+        _ => {
+            if identical_record(tx, zone_id, name, rtype, content)?.is_some() {
+                return Ok(Some(format!(
+                    "{name} already has an identical enabled {rtype} record"
+                )));
+            }
+            if let Some(conflict) = cname_conflict(tx, zone_id, zone_name, name, rtype)? {
+                return Ok(Some(conflict));
+            }
+            if matches!(rtype, "A" | "AAAA" | "CNAME") && enabled_at("'ALIAS'")?.is_some() {
+                return Ok(Some(format!(
+                    "{name} has an ALIAS record, which supplies its addresses: remove it to enable {rtype} records"
+                )));
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// The enabled record at `name` of type `rtype` whose data means the same as
@@ -5233,7 +5341,8 @@ fn check_auto_ptr(
     template: &str,
     disabled: bool,
 ) -> Result<String> {
-    if !(name.ends_with("in-addr.arpa") || name.ends_with("ip6.arpa")) {
+    let under = |suffix: &str| name == suffix || name.ends_with(&format!(".{suffix}"));
+    if !(under("in-addr.arpa") || under("ip6.arpa")) {
         return Err(DaygleError::InvalidRecord(
             "AUTOPTR records belong in a reverse zone (in-addr.arpa or ip6.arpa)".to_string(),
         ));
@@ -5279,22 +5388,54 @@ fn check_auto_ptr(
     Ok(format!("{template}."))
 }
 
+/// Check the SOA's primary name server and administrator mailbox (RNAME,
+/// whose first label may hold escaped dots: `jane\.doe.example.com.`):
+/// each must be one domain name, which the served SOA and an exported zone
+/// file write as given.
+fn validate_soa_names(primary_ns: &str, admin_mailbox: &str) -> Result<()> {
+    for (label, value) in [
+        ("primary name server", primary_ns),
+        ("administrator mailbox", admin_mailbox),
+    ] {
+        let value = value.trim();
+        let plain = !value.is_empty()
+            && value.len() <= 254
+            && value
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, ';' | '(' | ')' | '"' | '@' | '$'));
+        if !plain || hickory_proto::rr::Name::from_ascii(value).is_err() {
+            return Err(DaygleError::InvalidRecord(format!(
+                "the SOA {label} '{value}' is not a domain name"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `@`, bare relative names, and trailing dots against the zone name.
+/// A name that ends up outside the zone is refused.
 pub fn qualify_name(owner: &str, zone_name: &str) -> Result<String> {
-    let owner = owner.trim();
-    let zone = zone_name.trim().trim_end_matches('.');
+    let owner = owner.trim().to_ascii_lowercase();
+    let zone = zone_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let in_zone =
+        |name: &str| zone.is_empty() || name == zone || name.ends_with(&format!(".{zone}"));
     // The bare zone name is the apex too: the console's edit form fills in a
     // stored record's full name, which for an apex record is the zone itself.
-    let resolved = if owner == "@" || owner.is_empty() || owner.eq_ignore_ascii_case(zone) {
-        zone.to_string()
+    let resolved = if owner == "@" || owner.is_empty() || owner == zone {
+        zone.clone()
     } else if let Some(stripped) = owner.strip_suffix('.') {
         stripped.to_string()
-    } else if owner.ends_with(&format!(".{zone}")) {
-        owner.to_string()
+    } else if in_zone(&owner) {
+        owner
     } else {
         format!("{owner}.{zone}")
     };
-    Ok(resolved.to_ascii_lowercase())
+    if !in_zone(&resolved) {
+        return Err(DaygleError::InvalidRecord(format!(
+            "{resolved} is outside the zone {zone}"
+        )));
+    }
+    Ok(resolved)
 }
 
 /// Normalize an FQDN: trim, strip a single trailing dot, lowercase.
@@ -6897,6 +7038,47 @@ mod tests {
         assert!(!s.move_blocking_group("nope", 1).unwrap());
     }
 
+    /// A combined account change is all or nothing: demoting the last admin
+    /// is refused, and the password given with it is not saved either.
+    #[test]
+    fn console_user_updates_land_together_or_not_at_all() {
+        let s = store();
+        s.create_console_user("alice", &console_admin("alice"))
+            .unwrap();
+        let before = s.get_console_user("alice").unwrap().unwrap();
+        let err = s
+            .update_console_user(
+                "alice",
+                Some("new-hash"),
+                Some(Role::Viewer),
+                None,
+                Some("Alice"),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("last enabled admin"), "{err}");
+        let after = s.get_console_user("alice").unwrap().unwrap();
+        assert_eq!(after.password_hash, before.password_hash);
+        assert_eq!(after.role, Role::Admin);
+
+        s.update_console_user(
+            "alice",
+            Some("new-hash"),
+            None,
+            None,
+            Some("Alice"),
+            None,
+            None,
+        )
+        .unwrap();
+        let after = s.get_console_user("alice").unwrap().unwrap();
+        assert_eq!(after.password_hash, "new-hash");
+        assert!(s
+            .update_console_user("nobody", None, None, None, None, None, None)
+            .is_err());
+    }
+
     #[test]
     fn password_upgrade_only_replaces_the_hash_it_was_given() {
         let s = store();
@@ -7746,6 +7928,14 @@ mod tests {
             qualify_name("WWW", "EXAMPLE.COM").unwrap(),
             "www.example.com"
         );
+        // A name already in the zone is not qualified twice, whatever its case.
+        assert_eq!(
+            qualify_name("WWW.Example.COM", "example.com").unwrap(),
+            "www.example.com"
+        );
+        // An absolute name outside the zone is refused.
+        assert!(qualify_name("www.other.org.", "example.com").is_err());
+        assert!(qualify_name("badexample.com.", "example.com").is_err());
     }
 
     #[test]
@@ -8452,6 +8642,29 @@ mod tests {
         let err = s.set_record_disabled(&staged.id, false).unwrap_err();
         assert!(err.to_string().contains("CNAME"), "{err}");
         assert!(s.get_record(&staged.id).unwrap().unwrap().disabled);
+    }
+
+    /// Enabling a staged record also meets the duplicate and ALIAS rules.
+    #[test]
+    fn enabling_a_record_checks_duplicates_and_alias() {
+        let s = store();
+        let zone = zone_in(&s, "stage2.test");
+        s.upsert_record(&zone.id, &rec("www", "A", "192.0.2.1"))
+            .unwrap();
+        let mut copy = rec("www", "A", "192.0.2.1");
+        copy.disabled = true;
+        let copy = s.upsert_record(&zone.id, &copy).unwrap();
+        let err = s.set_record_disabled(&copy.id, false).unwrap_err();
+        assert!(err.to_string().contains("identical"), "{err}");
+
+        let mut alias = rec("www", "ALIAS", "target.example.");
+        alias.disabled = true;
+        let alias = s.upsert_record(&zone.id, &alias);
+        // An ALIAS beside A records cannot be staged at all, or not enabled.
+        if let Ok(alias) = alias {
+            let err = s.set_record_disabled(&alias.id, false).unwrap_err();
+            assert!(err.to_string().contains("ALIAS"), "{err}");
+        }
     }
 
     /// The zone's SOA comes from its settings; one cannot be added as a

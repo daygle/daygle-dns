@@ -193,11 +193,11 @@ pub fn response_edns(
 ) -> Option<Edns> {
     edns.map(|edns| {
         let mut edns = edns.clone();
-        if cookie.is_some() {
-            edns.options_mut()
-                .as_mut()
-                .retain(|(code, _)| *code != EdnsCode::Cookie);
-        }
+        // Never echo the client's own COOKIE option: only a server reply
+        // cookie goes back.
+        edns.options_mut()
+            .as_mut()
+            .retain(|(code, _)| *code != EdnsCode::Cookie);
         if let Some(cookie) = cookie {
             edns.options_mut().insert(EdnsOption::Unknown(
                 u16::from(EdnsCode::Cookie),
@@ -297,6 +297,8 @@ mod tests {
 
         let without_keepalive = response_edns(Some(&request), None, None).unwrap();
         assert!(without_keepalive.option(EdnsCode::Keepalive).is_none());
+        // No reply cookie: the client's own cookie is not echoed back.
+        assert!(without_keepalive.option(EdnsCode::Cookie).is_none());
     }
 
     #[test]

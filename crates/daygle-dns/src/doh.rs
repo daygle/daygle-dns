@@ -72,6 +72,15 @@ const MAX_HEADER_LIST_SIZE: u32 = 128 * 1024;
 /// The `application/dns-message` media type (RFC 8484 §2.1).
 const MIME_APPLICATION_DNS: &str = "application/dns-message";
 
+/// Whether a Content-Type names `application/dns-message`: media types are
+/// case-insensitive and may carry parameters (RFC 9110 §8.3.1).
+fn is_dns_message(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case(MIME_APPLICATION_DNS))
+}
+
 /// Listener settings.
 #[derive(Clone)]
 pub struct DohOptions {
@@ -357,7 +366,7 @@ async fn answer(
                 .get(http::header::CONTENT_TYPE)
                 .map(|v| v.to_str())
             {
-                Some(Ok(ctype)) if ctype == MIME_APPLICATION_DNS => {}
+                Some(Ok(ctype)) if is_dns_message(ctype) => {}
                 _ => {
                     return Err(reject(
                         &mut respond,
@@ -590,7 +599,16 @@ impl ResponseHandler for H2Responder {
 
 #[cfg(test)]
 mod tests {
-    use super::path_client_id;
+    use super::{is_dns_message, path_client_id};
+
+    #[test]
+    fn dns_message_media_type_ignores_case_and_parameters() {
+        assert!(is_dns_message("application/dns-message"));
+        assert!(is_dns_message("Application/DNS-Message"));
+        assert!(is_dns_message("application/dns-message; charset=binary"));
+        assert!(!is_dns_message("application/dns-messages"));
+        assert!(!is_dns_message("text/plain; x=application/dns-message"));
+    }
 
     #[test]
     fn account_client_ids_ride_in_the_path() {
