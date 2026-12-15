@@ -201,10 +201,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # Every file under crates/*/tests links its own binary, and with debug
-      # info each is ~470 MB: with ~60 of them the runner ran out of disk.
-      # Without it they are ~60 MB each. Failing assertions still report
-      # their file and line; only full backtraces lose line numbers.
+      # Each test program links the whole server, ~470 MB with debug info.
+      # Most of daygle-dns's integration tests are one program
+      # (crates/daygle-dns/tests/integration), but the crates still build
+      # over a dozen, and without debug info each is ~60 MB and links
+      # faster. Failing assertions still report their file and line; only
+      # full backtraces lose line numbers.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
