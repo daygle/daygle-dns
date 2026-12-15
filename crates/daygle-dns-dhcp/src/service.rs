@@ -180,7 +180,8 @@ impl DhcpService {
     }
 
     /// Whether something answers on `address` (a ping, or the test
-    /// stand-in).
+    /// stand-in). Only the Linux listener asks.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     async fn in_use(&self, address: IpAddr) -> bool {
         let probe = self.probe_override.lock().clone();
         if let Some(probe) = probe {

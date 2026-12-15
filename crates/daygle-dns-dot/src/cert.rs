@@ -132,8 +132,20 @@ pub fn generate_self_signed(cert_path: &str, key_path: &str, server_name: &str) 
     }
     let (cert_pem, key_pem) = generate_self_signed_pem(server_name)?;
 
-    write_pem_file(cert_path, cert_pem.as_bytes(), false)?;
-    write_pem_file(key_path, key_pem.as_bytes(), true)?;
+    // Half a pair would stop every later start ("key is missing"): on a
+    // failed write, remove what this call created.
+    let existed = (Path::new(cert_path).exists(), Path::new(key_path).exists());
+    let written = write_pem_file(cert_path, cert_pem.as_bytes(), false)
+        .and_then(|()| write_pem_file(key_path, key_pem.as_bytes(), true));
+    if let Err(e) = written {
+        if !existed.0 {
+            let _ = fs::remove_file(cert_path);
+        }
+        if !existed.1 {
+            let _ = fs::remove_file(key_path);
+        }
+        return Err(e);
+    }
     info!("generated self-signed certificate for '{server_name}' at '{cert_path}'");
     Ok(())
 }

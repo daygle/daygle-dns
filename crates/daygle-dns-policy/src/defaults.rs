@@ -94,16 +94,19 @@ pub fn explicit_sections(group: &BlockingGroup) -> Option<BTreeMap<GroupSection,
 /// with `exact`: regex sources that differ only in case can mean different
 /// things (`\d` and `\D`), even though they match ignoring case.
 fn union(base: &[String], extra: &[String], exact: bool) -> Vec<String> {
+    // Held entries by key (as written, or lowercase when case does not
+    // count): one set lookup per entry, not a scan of the list.
+    let key = |e: &String| {
+        if exact {
+            e.clone()
+        } else {
+            e.to_ascii_lowercase()
+        }
+    };
+    let mut held: std::collections::HashSet<String> = base.iter().map(key).collect();
     let mut out = base.to_vec();
     for e in extra {
-        let held = |o: &String| {
-            if exact {
-                o == e
-            } else {
-                o.eq_ignore_ascii_case(e)
-            }
-        };
-        if !out.iter().any(held) {
+        if held.insert(key(e)) {
             out.push(e.clone());
         }
     }

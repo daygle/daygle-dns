@@ -305,7 +305,13 @@ impl SafeBrowsing {
                 negative.insert(prefix, now + negative_ttl);
             }
         }
-        found.map_or(Lookup::Unlisted, Lookup::Listed)
+        match found {
+            Some(threat) => Lookup::Listed(threat),
+            // A miss only says "not listed" while the local lists are
+            // current: stale lists may lack a prefix for another expression.
+            None if self.current() => Lookup::Unlisted,
+            None => Lookup::Unknown,
+        }
     }
 
     /// Whether an API key is set.
@@ -418,12 +424,12 @@ impl SafeBrowsing {
             .json(&json!({ "client": client_info(), "listUpdateRequests": requests }))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
         let status = body.status();
         if !status.is_success() {
             return Err(format!("threatListUpdates:fetch answered {status}"));
         }
-        let body: Value = body.json().await.map_err(|e| e.to_string())?;
+        let body: Value = body.json().await.map_err(|e| e.without_url().to_string())?;
         let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
         for update in body["listUpdateResponses"].as_array().into_iter().flatten() {
             let Some(list) = db.lists.iter_mut().find(|l| {
@@ -459,7 +465,7 @@ impl SafeBrowsing {
             .get(url)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!(
@@ -467,7 +473,10 @@ impl SafeBrowsing {
                 url.split('?').next().unwrap_or(url)
             ));
         }
-        response.json().await.map_err(|e| e.to_string())
+        response
+            .json()
+            .await
+            .map_err(|e| e.without_url().to_string())
     }
 }
 
