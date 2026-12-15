@@ -403,7 +403,25 @@ fn check_command(state: &AppState) -> String {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| daygle_dns_core::DEFAULT_CONFIG_PATH.to_string());
-    format!("{exe} ha-check --config {config}")
+    format!(
+        "{} ha-check --config {}",
+        script_word(&exe),
+        script_word(&config)
+    )
+}
+
+/// One word of the keepalived script line: as is when plain, else in single
+/// quotes (keepalived splits the line itself), as `ha-apply.sh` writes it.
+fn script_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._+:-".contains(&b));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{word}'")
+    }
 }
 
 /// The keepalived configuration the settings render to (what the root
@@ -728,10 +746,6 @@ pub(crate) async fn save_ha(state: &AppState, mut settings: HaSettings) -> Resul
         return Err(map_err(e));
     }
     state.config.store(Arc::new(config));
-    if !settings.is_backup() {
-        // Not (or no longer) a backup: nothing synced blocks here.
-        state.ha.synced_ai.clear();
-    }
     match stage_keepalived(state, &settings, old.ha.enabled) {
         Ok(true) => {}
         Ok(false) if settings.enabled => state.logs.warn(
@@ -740,7 +754,24 @@ pub(crate) async fn save_ha(state: &AppState, mut settings: HaSettings) -> Resul
                 .to_string(),
         ),
         Ok(false) => {}
-        Err(e) => return Err(error_response(StatusCode::BAD_REQUEST, e)),
+        Err(e) => {
+            // Not staged: put back the settings saved and published above,
+            // so what is saved still matches what keepalived runs.
+            let store = state.catalog.store().clone();
+            let overlay = RuntimeSettings::capture(&old);
+            if let Err(err) = run_blocking(move || store.put_runtime_settings(&overlay)).await {
+                state.logs.warn(
+                    "ha",
+                    format!("could not restore the previous High Availability settings: {err}"),
+                );
+            }
+            state.config.store(Arc::new(old));
+            return Err(error_response(StatusCode::BAD_REQUEST, e));
+        }
+    }
+    if !settings.is_backup() {
+        // Not (or no longer) a backup: nothing synced blocks here.
+        state.ha.synced_ai.clear();
     }
     if settings.is_backup() {
         state.ha.wake.notify_one();
@@ -888,10 +919,28 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
     {
         return map_err(e);
     }
-    if config.ha.peer_url != url {
+    // A pairing that cannot be saved or cannot sync is not kept: the old
+    // secrets, and the old peer URL when `old_url` is given, stand again.
+    let restore = |previous: HaSecrets, old_url: Option<String>| {
+        let state = state.clone();
+        async move {
+            let store = state.catalog.store().clone();
+            let _ = run_blocking(move || store.put_named_setting(SECRETS_KEY, &previous)).await;
+            if let Some(peer_url) = old_url {
+                let ha = HaSettings {
+                    peer_url,
+                    ..state.config.load().ha.clone()
+                };
+                let _ = save_ha(&state, ha).await;
+            }
+        }
+    };
+    let url_changed = config.ha.peer_url != url;
+    if url_changed {
         let mut ha = config.ha.clone();
         ha.peer_url = url;
         if let Err(response) = save_ha(&state, ha).await {
+            restore(previous, None).await;
             return response;
         }
     }
@@ -908,17 +957,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
             .into_response()
         }
         Err(e) => {
-            // A pairing that cannot sync is not kept: the old secrets stand.
-            let _ = run_blocking({
-                let state = state.clone();
-                move || {
-                    state
-                        .catalog
-                        .store()
-                        .put_named_setting(SECRETS_KEY, &previous)
-                }
-            })
-            .await;
+            restore(previous, url_changed.then(|| config.ha.peer_url.clone())).await;
             error_response(
                 StatusCode::BAD_GATEWAY,
                 format!("the first sync failed: {e}"),

@@ -196,10 +196,23 @@ validate_apply() {
 
 # --- actions ----------------------------------------------------------------
 
+# One word of the keepalived script line: as is when it is plain, else in
+# single quotes (keepalived splits the line itself; no shell runs it). A path
+# holding a quote cannot be written safely, so it is refused.
+script_word() {
+  case "$1" in
+    *[\'\"]*) fail "Refused the HA request: the path $1 holds a quote." ;;
+    *[!A-Za-z0-9/._+:-]*) printf "'%s'" "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 render() {
+  exe_word="$(script_word "$EXE")"
+  config_word="$(script_word "$CONFIG_FILE")"
   printf '%s\n' "$HEADER"
   printf 'global_defs {\n    enable_script_security\n    script_user %s\n}\n\n' "$SERVICE_USER"
-  printf 'vrrp_script daygle_dns_check {\n    script "%s ha-check --config %s"\n' "$EXE" "$CONFIG_FILE"
+  printf 'vrrp_script daygle_dns_check {\n    script "%s ha-check --config %s"\n' "$exe_word" "$config_word"
   printf '    interval 2\n    timeout 2\n    fall 2\n    rise 2\n    weight -60\n}\n\n'
   printf 'vrrp_instance DAYGLE_DNS {\n    state BACKUP\n'
   printf '    interface %s\n    virtual_router_id %s\n    priority %s\n' "$IFACE" "$VRID" "$PRIORITY"

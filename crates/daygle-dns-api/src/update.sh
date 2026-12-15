@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Daygle DNS in-place update, driven by the web console.
 #
-# Usage: sh daygle-dns-update.sh [--models] <current-binary> <state-dir>
+# Usage: sh daygle-dns-update.sh [--models] [--automatic] <current-binary> <state-dir>
 #
 # Default path: stage the canonical installer (the same one-line
 # `curl -fsSL .../install.sh | sudo sh` an operator would run by hand) and hand it
@@ -44,12 +44,17 @@ set -eu
 # since models are platform-independent data.
 MODE="install"
 AUTOMATIC=0
-if [ "$1" = "--models" ]; then
-  MODE="models"
-  shift
-elif [ "$1" = "--automatic" ]; then
-  AUTOMATIC=1
-  shift
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --models) MODE="models"; shift ;;
+    --automatic) AUTOMATIC=1; shift ;;
+    --*) printf 'daygle-dns-update: unknown option %s\n' "$1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+if [ "$#" -ne 2 ]; then
+  printf 'usage: %s [--models] [--automatic] <current-binary> <state-dir>\n' "$0" >&2
+  exit 2
 fi
 
 EXE="$1"

@@ -5213,6 +5213,8 @@ pub async fn import_zone(
             return map_err(e);
         }
         if let Err(e) = state.catalog.reload() {
+            // As when a zone is created: one that cannot be served is not kept.
+            let _ = store.delete_zone(&zone.id);
             return map_err(e);
         }
         (StatusCode::CREATED, Json(zone)).into_response()
@@ -8619,29 +8621,20 @@ pub async fn update_user(
             return map_err(e);
         }
     }
-    if let Some(password) = &input.password {
-        let password_hash = hash_password(password).await;
-        if let Err(e) = store.set_console_user_password(&username, &password_hash) {
-            return map_err(e);
-        }
-    }
-    if let Some(role) = new_role {
-        if let Err(e) = store.set_console_user_role(&username, role) {
-            return map_err(e);
-        }
-    }
-    if let Some(enabled) = input.enabled {
-        if let Err(e) = store.set_console_user_enabled(&username, enabled) {
-            return map_err(e);
-        }
-    }
-    if input.first_name.is_some() || input.last_name.is_some() || input.email.is_some() {
-        let first = input.first_name.as_deref().map(str::trim);
-        let last = input.last_name.as_deref().map(str::trim);
-        let email = input.email.as_deref().map(str::trim);
-        if let Err(e) = store.set_console_user_profile(&username, first, last, email) {
-            return map_err(e);
-        }
+    let password_hash = match &input.password {
+        Some(password) => Some(hash_password(password).await),
+        None => None,
+    };
+    if let Err(e) = store.update_console_user(
+        &username,
+        password_hash.as_deref(),
+        new_role,
+        input.enabled,
+        input.first_name.as_deref().map(str::trim),
+        input.last_name.as_deref().map(str::trim),
+        input.email.as_deref().map(str::trim),
+    ) {
+        return map_err(e);
     }
 
     let user = match store.get_console_user(&username) {
