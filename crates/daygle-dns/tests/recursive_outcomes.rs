@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,16 @@ async fn fake_upstream_with(
     delay_ms: Arc<AtomicU64>,
     ttl: u32,
 ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    fake_upstream_switchable(delay_ms, ttl, Arc::new(AtomicBool::new(false))).await
+}
+
+/// [`fake_upstream_with`] that answers every name NXDOMAIN while
+/// `nxdomain` is set.
+async fn fake_upstream_switchable(
+    delay_ms: Arc<AtomicU64>,
+    ttl: u32,
+    nxdomain: Arc<AtomicBool>,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = socket.local_addr().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
@@ -48,6 +58,7 @@ async fn fake_upstream_with(
             seen.fetch_add(1, Ordering::SeqCst);
             let socket = socket.clone();
             let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
+            let nxdomain = nxdomain.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
                 let q = query.queries[0].clone();
@@ -55,7 +66,7 @@ async fn fake_upstream_with(
                 reply.metadata.recursion_desired = true;
                 reply.metadata.recursion_available = true;
                 reply.add_query(q.clone());
-                if q.name().to_string().starts_with("missing.") {
+                if nxdomain.load(Ordering::SeqCst) || q.name().to_string().starts_with("missing.") {
                     reply.metadata.response_code = ResponseCode::NXDomain;
                 } else if q.query_type() == RecordType::A {
                     reply.add_answer(Record::from_rdata(
@@ -382,6 +393,52 @@ async fn a_failing_prefetch_keeps_serving_the_valid_answer() {
     // A failed refresh is retried on a later hit, one at a time, so the
     // upstream saw the lookup and at least one refresh.
     assert!(count.load(Ordering::SeqCst) >= 2, "a refresh was attempted");
+
+    shutdown(server).await;
+}
+
+/// A prefetch refresh that finds the name gone stops the kept answer from
+/// being served: the next queries get the NXDOMAIN, not the old address
+/// until its TTL runs out.
+#[tokio::test]
+async fn a_prefetch_that_finds_the_name_gone_stops_serving_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let nxdomain = Arc::new(AtomicBool::new(false));
+    let (upstream, _) =
+        fake_upstream_switchable(Arc::new(AtomicU64::new(0)), 4, nxdomain.clone()).await;
+    let mut cfg = forwarding_config(&dir.path().join("d.db"), upstream);
+    cfg.recursive.prefetch_enabled = true;
+    cfg.recursive.prefetch_min_queries = 2;
+    cfg.recursive.prefetch_ttl_fraction_pct = 50;
+    cfg.recursive.min_cache_ttl = 0;
+    let server = spawn(cfg).await;
+    let udp = server.udp_addr.expect("UDP enabled");
+
+    let first = udp_query(udp, "removed.example.", RecordType::A).await;
+    assert_eq!(first_answer(&first).as_deref(), Some("192.0.2.1"));
+    nxdomain.store(true, Ordering::SeqCst);
+
+    // Before the 4 s TTL runs out, a prefetch (once under 2 s remain) learns
+    // the name is gone, and the answers after it say so.
+    let started = Instant::now();
+    let mut gone_at = None;
+    while started.elapsed() < Duration::from_millis(3500) {
+        let reply = udp_query(udp, "removed.example.", RecordType::A).await;
+        match (gone_at, reply.response_code) {
+            (None, ResponseCode::NXDomain) => gone_at = Some(started.elapsed()),
+            (None, _) => assert_eq!(first_answer(&reply).as_deref(), Some("192.0.2.1")),
+            (Some(at), code) => assert_eq!(
+                code,
+                ResponseCode::NXDomain,
+                "NXDOMAIN since {at:?}, then {reply:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        gone_at.is_some(),
+        "the refresh's NXDOMAIN must replace the answer before it expires"
+    );
 
     shutdown(server).await;
 }
