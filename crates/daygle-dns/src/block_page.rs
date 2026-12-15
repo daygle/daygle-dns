@@ -164,7 +164,11 @@ fn strip_port(host: &str) -> &str {
         return rest.split(']').next().unwrap_or(rest);
     }
     match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        // One colon only: an unbracketed IPv6 address (several colons) has
+        // no port to strip.
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name
+        }
         _ => host,
     }
 }
@@ -235,6 +239,7 @@ mod tests {
         assert_eq!(strip_port("ads.example:8080"), "ads.example");
         assert_eq!(strip_port("ads.example"), "ads.example");
         assert_eq!(strip_port("[2001:db8::1]:80"), "2001:db8::1");
+        assert_eq!(strip_port("2001:db8::1"), "2001:db8::1");
         let html = render("<x>", Some("on 'list' & more"), "Call <b>me</b>");
         assert!(html.contains("&lt;x&gt;"));
         assert!(html.contains("on &#39;list&#39; &amp; more"));

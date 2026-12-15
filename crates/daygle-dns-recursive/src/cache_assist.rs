@@ -173,7 +173,7 @@ impl CacheAssistant {
         } else {
             original_deadline
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             query: lookup.query().clone(),
             answers: clamp_answer_ttls(lookup.answers(), self.config.max_cache_ttl),
             valid_until: effective_deadline,
@@ -188,10 +188,7 @@ impl CacheAssistant {
         if snapshots.len() >= MAX_TRACKED_ENTRIES && !snapshots.contains_key(key) {
             evict_batch(&mut snapshots, |snap| snap.fetched_at);
         }
-        // Clear any in-effect cached failure; a real answer beats it.
-        if let Some(prev) = snapshots.get_mut(key) {
-            prev.failure_until = None;
-        }
+        // The new snapshot carries no cached failure: a real answer beats it.
         // The epoch's full TTL is measured from when the answer was first
         // observed. A Hickory cache hit re-serves the same entry with an
         // unchanged deadline, so keep the previous snapshot's `fetched_at` in
@@ -200,6 +197,7 @@ impl CacheAssistant {
         // fire for any configured fraction (validation caps it at 100).
         let full_ttl = match snapshots.get(key) {
             Some(prev) if prev.valid_until == effective_deadline && effective_deadline > now => {
+                snapshot.fetched_at = prev.fetched_at;
                 effective_deadline.saturating_duration_since(prev.fetched_at)
             }
             _ => effective_deadline.saturating_duration_since(now),
@@ -430,8 +428,12 @@ impl CacheAssistant {
 
     fn export_persisted_at(&self, now: Instant) -> Vec<PersistedEntry> {
         let unix_now = unix_secs();
-        let through =
-            |deadline: Instant| unix_now + deadline.saturating_duration_since(now).as_secs();
+        // A deadline already passed keeps how long ago it passed, so an
+        // expired answer's serve-stale time does not start over on restore.
+        let through = |deadline: Instant| match deadline.checked_duration_since(now) {
+            Some(left) => unix_now + left.as_secs(),
+            None => unix_now.saturating_sub(now.saturating_duration_since(deadline).as_secs()),
+        };
         self.snapshots
             .lock()
             .iter()
@@ -512,7 +514,9 @@ impl CacheAssistant {
                     valid_until: if capped_valid > 0 {
                         now + Duration::from_secs(capped_valid)
                     } else {
-                        now_in_the_past()
+                        // Expired as long ago as it was when saved.
+                        now.checked_sub(Duration::from_secs(expired_for.max(1)))
+                            .unwrap_or_else(now_in_the_past)
                     },
                     fetched_at: now,
                     failure_until,
@@ -869,6 +873,30 @@ mod tests {
             snapshots.get(&key3).unwrap().answers.first().unwrap().ttl
         };
         assert_eq!(stored3_ttl, 300);
+    }
+
+    /// An answer that had expired when saved keeps its age across a
+    /// restore: serve-stale time does not start over.
+    #[test]
+    fn expired_answers_keep_their_age_across_a_restore() {
+        let mut cfg = config();
+        cfg.serve_stale_secs = 3600;
+        let ca = CacheAssistant::new(cfg.clone());
+        let key = key_for("aged.example.");
+        ca.on_success(&key, &lookup_a("aged.example.", 300));
+        ca.snapshots.lock().get_mut(&key).unwrap().valid_until =
+            Instant::now() - Duration::from_secs(600);
+        let saved = ca.export_persisted();
+        let age = unix_secs().saturating_sub(saved[0].valid_through_secs);
+        assert!((599..=601).contains(&age), "{age}");
+
+        let restored = CacheAssistant::new(cfg);
+        assert_eq!(restored.import_persisted(saved), 1);
+        let valid_until = restored.snapshots.lock().get(&key).unwrap().valid_until;
+        let expired_for = Instant::now()
+            .saturating_duration_since(valid_until)
+            .as_secs();
+        assert!((599..=601).contains(&expired_for), "{expired_for}");
     }
 
     #[test]

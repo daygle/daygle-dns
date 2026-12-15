@@ -773,10 +773,14 @@ fn glue_as_answer(query: &Query, response: DnsResponse) -> DnsResponse {
         && response.response_code == ResponseCode::NoError
         && !response.authoritative
         && response.answers.is_empty()
-        && response
-            .authorities
-            .iter()
-            .any(|r| r.record_type() == RecordType::NS && r.name.zone_of(query.name()))
+        // The name asked for is one of the referral's own name servers, in
+        // the zone it delegates (the glueless case above): an address for
+        // any other name in the additional section is not taken as an answer.
+        && response.authorities.iter().any(|r| {
+            r.record_type() == RecordType::NS
+                && r.name.zone_of(query.name())
+                && matches!(&r.data, RData::NS(ns) if ns.0 == *query.name())
+        })
         && response.additionals.iter().any(is_glue);
     if !referral {
         return response;
