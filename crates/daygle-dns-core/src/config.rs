@@ -1791,7 +1791,7 @@ pub struct AiSettings {
     /// Threat candidates whose page is read per scan cycle (1-64).
     pub page_candidates_per_scan: u32,
     /// What a page reading may do to the threat verdict: `evidence` (note
-    /// only, the default), `corroborate` (agreement can raise confidence) or
+    /// only), `corroborate` (agreement can raise confidence; the default) or
     /// `decide` (agreement raises; a page with no threat cue that reads as an
     /// ordinary category caps it - the site writes its own page, so this
     /// direction can be gamed).
@@ -4537,6 +4537,12 @@ impl DaygleConfig {
                 "authoritative.default_record_ttl must be >= 1".to_string(),
             ));
         }
+        parse_dnssec_algorithm(&dnssec.dnssec_algorithm).map_err(|e| match e {
+            DaygleError::Config(m) => {
+                DaygleError::Config(format!("authoritative.dnssec_algorithm: {m}"))
+            }
+            other => other,
+        })?;
         if dnssec.dnssec_sig_validity_days == 0 {
             return Err(DaygleError::Config(
                 "authoritative.dnssec_sig_validity_days must be >= 1".to_string(),
