@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Release gate: the tagged commit must have a successful CI run on main. The
-# checks a release does not repeat (fmt, clippy, msrv, openapi, fuzz) count
-# only through that run, so a red, missing or running one stops the release.
+# Release gate: the tagged commit must have a successful CI run on main. A
+# release repeats none of CI's checks, so they count only through that run,
+# and a red, missing or running one stops the release.
 set -euo pipefail
 sha=${GITHUB_SHA:?}
 repo=${GITHUB_REPOSITORY:?}
