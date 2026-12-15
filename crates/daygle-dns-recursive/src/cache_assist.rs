@@ -173,7 +173,7 @@ impl CacheAssistant {
         } else {
             original_deadline
         };
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             query: lookup.query().clone(),
             answers: clamp_answer_ttls(lookup.answers(), self.config.max_cache_ttl),
             valid_until: effective_deadline,
@@ -197,7 +197,6 @@ impl CacheAssistant {
         // fire for any configured fraction (validation caps it at 100).
         let full_ttl = match snapshots.get(key) {
             Some(prev) if prev.valid_until == effective_deadline && effective_deadline > now => {
-                snapshot.fetched_at = prev.fetched_at;
                 effective_deadline.saturating_duration_since(prev.fetched_at)
             }
             _ => effective_deadline.saturating_duration_since(now),
