@@ -338,3 +338,50 @@ async fn prefetch_refreshes_reach_the_upstream() {
 
     shutdown(server).await;
 }
+
+/// A prefetch refresh drops the resolver's cached copy before asking the
+/// upstream. While it runs, and when it fails, clients keep getting the
+/// still-valid answer at once instead of waiting on a dead upstream.
+#[tokio::test]
+async fn a_failing_prefetch_keeps_serving_the_valid_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let (upstream, count) = fake_upstream_with(delay_ms.clone(), 4).await;
+    let mut cfg = forwarding_config(&dir.path().join("d.db"), upstream);
+    cfg.recursive.prefetch_enabled = true;
+    cfg.recursive.prefetch_min_queries = 2;
+    cfg.recursive.prefetch_ttl_fraction_pct = 50;
+    cfg.recursive.min_cache_ttl = 0;
+    cfg.recursive.timeout_secs = 1;
+    cfg.recursive.attempts = 1;
+    let server = spawn(cfg).await;
+    let udp = server.udp_addr.expect("UDP enabled");
+
+    let first = udp_query(udp, "kept.example.", RecordType::A).await;
+    assert_eq!(first_answer(&first).as_deref(), Some("192.0.2.1"));
+    // The upstream stops answering in time: the refresh will fail.
+    delay_ms.store(5000, Ordering::SeqCst);
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        let asked = Instant::now();
+        let reply = udp_query(udp, "kept.example.", RecordType::A).await;
+        assert_eq!(
+            first_answer(&reply).as_deref(),
+            Some("192.0.2.1"),
+            "at {:?}: {reply:?}",
+            started.elapsed()
+        );
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "at {:?}: the answer waited on the upstream",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // A failed refresh is retried on a later hit, one at a time, so the
+    // upstream saw the lookup and at least one refresh.
+    assert!(count.load(Ordering::SeqCst) >= 2, "a refresh was attempted");
+
+    shutdown(server).await;
+}

@@ -1159,6 +1159,8 @@ impl Inner {
         let (route, _, _) = self.route(&name, self.policy_for_scope(key.scope), false);
         // The resolver still holds the entry being refreshed: drop it (and,
         // for a CNAME chain, each name along it) so the lookup goes upstream.
+        // Until the refresh succeeds, the cache assistant answers instead.
+        self.cache_assist.serve_during_refresh(&key);
         let mut names = self.cache_assist.answer_owners(&key);
         if !names.contains(&name) {
             names.push(name.clone());
@@ -1171,7 +1173,7 @@ impl Inner {
             route.lookup(name, record_type, nta).await,
         ) {
             Ok(lookup) => {
-                self.cache_assist.on_success(&key, &lookup);
+                self.cache_assist.on_refreshed(&key, &lookup);
             }
             Err(e) => {
                 debug!(name = %key.name, error = %e, "prefetch refresh failed");

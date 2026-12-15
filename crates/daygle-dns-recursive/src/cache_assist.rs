@@ -166,6 +166,33 @@ impl CacheAssistant {
     /// If a cached failure was in effect for this key, it is cleared so the next
     /// real answer (even if short-lived) beats the failure cache.
     pub fn on_success(&self, key: &CacheKey, lookup: &Lookup) -> bool {
+        self.record_success(key, lookup, false)
+    }
+
+    /// Record the answer a prefetch refresh fetched from upstream. It always
+    /// starts a new epoch: its deadline says nothing about whether it is the
+    /// cached answer again (a shorter new TTL can land before the old
+    /// deadline).
+    pub fn on_refreshed(&self, key: &CacheKey, lookup: &Lookup) {
+        self.record_success(key, lookup, true);
+    }
+
+    /// A prefetch refresh is about to drop the resolver's cached copy of
+    /// this answer: serve the still-valid answer from here instead (as for
+    /// an entry restored at start-up) while the refresh runs. If the refresh
+    /// fails, it is served until it expires, when serve-stale takes over,
+    /// rather than every query waiting on the upstream meanwhile; a
+    /// successful refresh replaces it.
+    pub fn serve_during_refresh(&self, key: &CacheKey) {
+        let now = Instant::now();
+        if let Some(snapshot) = self.snapshots.lock().get_mut(key) {
+            if !snapshot.answers.is_empty() && snapshot.valid_until > now {
+                snapshot.restored = true;
+            }
+        }
+    }
+
+    fn record_success(&self, key: &CacheKey, lookup: &Lookup, new_epoch: bool) -> bool {
         let now = Instant::now();
         let original_deadline = lookup.valid_until();
         // Apply the server-wide max TTL cap to both the stored record TTLs and the
@@ -205,10 +232,16 @@ impl CacheAssistant {
         // starts a new epoch with a later deadline.
         let full_ttl = match snapshots.get(key) {
             Some(prev)
-                if effective_deadline > now
+                if !new_epoch
+                    && prev.valid_until > now
+                    && effective_deadline > now
                     && effective_deadline <= prev.valid_until + SAME_EPOCH_SLACK =>
             {
                 snapshot.fetched_at = prev.fetched_at;
+                // An entry served from here (restored at start-up, or kept
+                // after a failed refresh) stays served from here: the
+                // resolver's cache does not hold it.
+                snapshot.restored = prev.restored;
                 effective_deadline.saturating_duration_since(prev.fetched_at)
             }
             _ => effective_deadline.saturating_duration_since(now),
@@ -863,6 +896,65 @@ mod tests {
         };
         let hit = Lookup::new_with_deadline(query, answers, now + Duration::from_secs(5));
         assert!(ca.on_success(&key, &hit));
+    }
+
+    #[test]
+    fn a_refreshed_answer_starts_a_new_epoch() {
+        let ca = CacheAssistant::new(config()); // 10 % threshold, min 2 queries
+        let key = key_for("shrunk.example.");
+        assert!(!ca.on_success(&key, &lookup_a("shrunk.example.", 3600)));
+
+        // The refresh brings a much shorter TTL, so its deadline lands
+        // before the old one; it is still a new answer, not a cache hit.
+        let refreshed = lookup_a("shrunk.example.", 60);
+        ca.on_refreshed(&key, &refreshed);
+
+        // The next hit re-serves it with 59 s left of a 60 s epoch: no
+        // prefetch (measured against the old 3600 s epoch, it would fire).
+        let (query, answers) = {
+            let snaps = ca.snapshots.lock();
+            let s = snaps.get(&key).unwrap();
+            (s.query.clone(), s.answers.clone())
+        };
+        let hit =
+            Lookup::new_with_deadline(query, answers, Instant::now() + Duration::from_secs(59));
+        assert!(!ca.on_success(&key, &hit));
+    }
+
+    #[test]
+    fn an_answer_being_refreshed_is_served_from_here_until_replaced() {
+        let ca = CacheAssistant::new(config());
+        let key = key_for("kept.example.");
+        ca.on_success(&key, &lookup_a("kept.example.", 100));
+        assert!(
+            ca.fresh_answer(&key).is_none(),
+            "the resolver's cache answers"
+        );
+
+        ca.serve_during_refresh(&key);
+        let served = ca
+            .fresh_answer(&key)
+            .expect("served while the refresh runs");
+        // Serving it records a hit; it stays served from here (the refresh
+        // may have failed, and the resolver's copy is gone).
+        ca.on_success(&key, &served);
+        assert!(ca.fresh_answer(&key).is_some());
+
+        ca.on_refreshed(&key, &lookup_a("kept.example.", 100));
+        assert!(
+            ca.fresh_answer(&key).is_none(),
+            "the refreshed answer is the resolver's again"
+        );
+    }
+
+    #[test]
+    fn an_expired_answer_is_not_served_during_a_refresh() {
+        let ca = CacheAssistant::new(config());
+        let key = key_for("gone.example.");
+        ca.on_success(&key, &lookup_a("gone.example.", 100));
+        ca.snapshots.lock().get_mut(&key).unwrap().valid_until = now_in_the_past();
+        ca.serve_during_refresh(&key);
+        assert!(ca.fresh_answer(&key).is_none());
     }
 
     #[test]
