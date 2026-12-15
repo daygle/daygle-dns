@@ -375,6 +375,26 @@ enum Route {
 }
 
 impl Route {
+    /// Drop the cached `record_type` answers for `names` from this route's
+    /// resolver, so the next lookup asks upstream (a prefetch refresh: the
+    /// resolver would otherwise hand back the entry being refreshed).
+    fn forget(&self, names: &[Name], record_type: RecordType) {
+        match self {
+            Route::Forward(resolver) => {
+                for name in names {
+                    resolver.clear_lookup_cache(name.clone(), record_type);
+                }
+            }
+            Route::Recursive(slot) => {
+                for name in names {
+                    slot.recursor
+                        .clear_query_cache(&Query::query(name.clone(), record_type));
+                }
+            }
+            Route::NoSuchTld | Route::NoRecursor => {}
+        }
+    }
+
     /// Resolve through this route. Negative answers come back as
     /// [`DaygleError::Resolution`] with their response code (NODATA as
     /// `NoError`); transport failures carry none.
@@ -1137,6 +1157,13 @@ impl Inner {
         // again here (acyclic => provably `Send`).
         // Refreshes send no client subnet: they keep the shared cache.
         let (route, _, _) = self.route(&name, self.policy_for_scope(key.scope), false);
+        // The resolver still holds the entry being refreshed: drop it (and,
+        // for a CNAME chain, each name along it) so the lookup goes upstream.
+        let mut names = self.cache_assist.answer_owners(&key);
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        route.forget(&names, record_type);
         let nta = self.under_negative_trust_anchor(&name);
         match reject_bogus(
             &self.settings,

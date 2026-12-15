@@ -306,3 +306,35 @@ async fn negative_answers_carry_the_soa_so_clients_can_cache_them() {
 
     shutdown(server).await;
 }
+
+/// A prefetch refresh must ask the upstream, not the resolver's own cache:
+/// a popular name with a 4 s TTL is refreshed once its remaining TTL drops
+/// below half, before it expires, and only once.
+#[tokio::test]
+async fn prefetch_refreshes_reach_the_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, count) = fake_upstream_with(Arc::new(AtomicU64::new(0)), 4).await;
+    let mut cfg = forwarding_config(&dir.path().join("d.db"), upstream);
+    cfg.recursive.prefetch_enabled = true;
+    cfg.recursive.prefetch_min_queries = 2;
+    cfg.recursive.prefetch_ttl_fraction_pct = 50;
+    cfg.recursive.min_cache_ttl = 0;
+    let server = spawn(cfg).await;
+    let udp = server.udp_addr.expect("UDP enabled");
+
+    // Ask every quarter second for 3.5 s: the answer is still cached
+    // throughout, so only a prefetch can reach the upstream again.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        let reply = udp_query(udp, "popular.example.", RecordType::A).await;
+        assert_eq!(first_answer(&reply).as_deref(), Some("192.0.2.1"));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "one lookup, then one prefetch refresh that reached the upstream"
+    );
+
+    shutdown(server).await;
+}

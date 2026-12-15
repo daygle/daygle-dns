@@ -373,6 +373,20 @@ impl<P: ConnectionProvider> Recursor<P> {
         }
     }
 
+    /// Drop the cached response for `query` (validated and raw), so the next
+    /// [`Self::resolve`] for it asks the authoritative servers again: a cache
+    /// refresh before the entry expires. The name server cache is kept.
+    pub fn clear_query_cache(&self, query: &Query) {
+        match &self.mode {
+            RecursorMode::NonValidating { handle } => handle.clear_query_cache(query),
+            #[cfg(feature = "__dnssec")]
+            RecursorMode::Validating(validating) => {
+                validating.validated_response_cache.clear_query(query);
+                validating.handle.inner().clear_query_cache(query);
+            }
+        }
+    }
+
     /// Get the recursor's [`PoolContext`].
     pub fn pool_context(&self) -> &Arc<PoolContext> {
         match &self.mode {

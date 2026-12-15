@@ -566,3 +566,59 @@ async fn an_ns_nodata_with_a_short_soa_minimum_is_not_asked_again() {
         "the NODATA for edge.cdn.test. NS came from the cache\n{trace:#?}"
     );
 }
+
+/// A prefetch refresh drops the cached answer first (vendor change 12):
+/// a second lookup is answered from the cache, and once every name of the
+/// CNAME chain is cleared the next one asks the authority again, with
+/// DNSSEC validation (its own response cache) and without.
+#[tokio::test]
+async fn clearing_a_query_makes_the_recursor_ask_again() {
+    const CHAIN: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
+    let port = spawn_hierarchy(vec![
+        root(),
+        tld(vec![("chain.test.", vec![("ns.chain.test.", Some(CHAIN))])]),
+        authority(
+            CHAIN,
+            "chain.test.",
+            vec![
+                cname("www.chain.test.", "target.chain.test."),
+                a("target.chain.test.", Ipv4Addr::new(198, 51, 100, 12)),
+            ],
+            Vec::new(),
+        ),
+    ])
+    .await;
+
+    for validate in [false, true] {
+        let settings = settings(port, validate);
+        let recursor = build(&settings, None, Arc::new(Metrics::default())).expect("a recursor");
+        let slot = RecursorSlot::new(recursor, None, &settings);
+        let www = || trace_queries(lookup(&slot, name("www.chain.test."), RecordType::A));
+
+        let (first, trace) = www().await;
+        assert_eq!(
+            answer_ips(&first),
+            ["198.51.100.12"],
+            "{first:?}\n{trace:#?}"
+        );
+        let (cached, trace) = www().await;
+        assert_eq!(answer_ips(&cached), ["198.51.100.12"], "{cached:?}");
+        assert!(
+            asked(&trace, "www.chain.test.", "A").is_empty(),
+            "validate={validate}: the second lookup came from the cache\n{trace:#?}"
+        );
+
+        for owner in ["www.chain.test.", "target.chain.test."] {
+            slot.recursor
+                .clear_query_cache(&Query::query(name(owner), RecordType::A));
+        }
+        let (refreshed, trace) = www().await;
+        assert_eq!(answer_ips(&refreshed), ["198.51.100.12"], "{refreshed:?}");
+        for owner in ["www.chain.test.", "target.chain.test."] {
+            assert!(
+                !asked(&trace, owner, "A").is_empty(),
+                "validate={validate}: {owner} was asked again\n{trace:#?}"
+            );
+        }
+    }
+}

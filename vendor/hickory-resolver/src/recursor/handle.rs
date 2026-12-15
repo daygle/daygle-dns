@@ -332,6 +332,11 @@ impl<P: ConnectionProvider> RecursorDnsHandle<P> {
         Ok(response)
     }
 
+    /// Drop the cached response for `query` (see [`super::Recursor::clear_query_cache`]).
+    pub(crate) fn clear_query_cache(&self, query: &Query) {
+        self.response_cache.clear_query(query);
+    }
+
     pub(crate) fn pool_context(&self) -> &Arc<PoolContext> {
         &self.pool_context
     }

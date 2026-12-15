@@ -140,6 +140,17 @@ All are worth offering upstream.
     with ring, as `daygle-dns-dot` `cert.rs` does, until it moves to aws-lc-rs.
     Drop this once upstream handles the deprecation.
 
+12. **One query's cached response can be dropped from the recursor**
+    (`hickory-resolver` `recursor/mod.rs`, `recursor/handle.rs`).
+    `Recursor::clear_query_cache` removes the response for one query from
+    the validated and raw response caches, as `Resolver::clear_lookup_cache`
+    does for a forwarding resolver. A prefetch refresh calls it first:
+    `resolve` otherwise returns the still-valid cached entry and the refresh
+    changes nothing. Checked by `prefetch_refreshes_reach_the_upstream` in
+    `crates/daygle-dns/tests/recursive_outcomes.rs` (forwarding) and
+    `clearing_a_query_makes_the_recursor_ask_again` in
+    `crates/daygle-dns-recursive/src/recursor/hierarchy_tests.rs`.
+
 ## Upgrading hickory
 
 Bump the version in the workspace `Cargo.toml`, replace each directory here
