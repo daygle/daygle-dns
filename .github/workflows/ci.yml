@@ -234,6 +234,10 @@ jobs:
         env:
           DAYGLE_DNS_TEST_KEEPALIVED: "1"
           DAYGLE_REQUIRE_KDC: "1"
+          # Most integration tests wait on sockets and timers rather than
+          # the CPU, so twice the runner's four cores run them in about 60%
+          # of the time (measured: daygle-dns's 39 s -> 23 s).
+          RUST_TEST_THREADS: "8"
         run: cargo test --locked --workspace
 
   # The Rust tests hold the OpenAPI path table against the router, but they

@@ -240,7 +240,29 @@ mod tests {
         ] {
             store.set_category_override(domain, label).unwrap();
         }
+        // A small starter corpus beside the (unused) fastText model path:
+        // this test is about when a rebuild happens, and embedding the
+        // bundled corpus of 1,500 names took 45 s.
+        let corpus: String = [
+            ("news", "dailynews.example"),
+            ("news", "worldnews.example"),
+            ("news", "headlines.example"),
+            ("shopping", "bigshop.example"),
+            ("shopping", "cartmall.example"),
+            ("shopping", "buystore.example"),
+            ("gambling", "casino.example"),
+            ("gambling", "pokerroom.example"),
+            ("gambling", "sportsbet.example"),
+            ("social", "friendsnet.example"),
+            ("social", "chatroom.example"),
+            ("social", "sharepics.example"),
+        ]
+        .iter()
+        .map(|(label, domain)| format!("__label__{label} {domain}\n"))
+        .collect();
+        std::fs::write(dir.path().join(crate::learn::STARTER_CORPUS_FILE), corpus).unwrap();
         let settings = AiSettings {
+            model_path: dir.path().join("model.bin").display().to_string(),
             verifier_model_path: model.display().to_string(),
             ..AiSettings::default()
         };
