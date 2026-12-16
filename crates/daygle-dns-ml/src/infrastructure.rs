@@ -197,6 +197,38 @@ const KNOWN_LABELS: &[(&str, &str)] = &[
     ("hotjar.com", "telemetry"),
     ("omtrdc.net", "telemetry"),
     ("nelreports.net", "telemetry"),
+    ("adobedtm.com", "telemetry"),
+    ("adjust.com", "telemetry"),
+    // More advertising and audience sync hosts read as dating or remote
+    // access.
+    ("zeotap.com", "ads"),
+    ("sharethrough.com", "ads"),
+    ("rundsp.com", "ads"),
+    ("ctnsnet.com", "ads"),
+    ("eskimi.com", "ads"),
+    ("bidtheatre.com", "ads"),
+    ("clmbtech.com", "ads"),
+    ("ambientdsp.com", "ads"),
+    ("ml314.com", "ads"),
+    ("inner-active.mobi", "ads"),
+    ("tremorhub.com", "ads"),
+    ("crwdcntrl.net", "ads"),
+    // Ordinary services read as remote access, dynamic DNS, URL
+    // shorteners or file sharing.
+    ("taobao.com", "shopping"),
+    ("shop.app", "shopping"),
+    ("alipay.com", "finance"),
+    ("zip.co", "finance"),
+    ("devolutions.net", "business"),
+    ("acrobat.com", "business"),
+    ("bitwarden.com", "security"),
+    ("bitwarden.net", "security"),
+    ("pythonhosted.org", "developer"),
+    ("ntfy.sh", "messaging"),
+    ("wikimedia.org", "education"),
+    ("wikipedia.org", "education"),
+    ("openai.com", "ai"),
+    ("icanhazip.com", "internet-infrastructure"),
 ];
 
 /// First labels that name a certificate service on any authority's domain
@@ -340,6 +372,18 @@ mod tests {
             ("us.i.posthog.com", "telemetry"),
             ("cdn.cookielaw.org", "business"),
             ("choices.trustarc.com", "business"),
+            ("ut.taobao.com", "shopping"),
+            ("iclientgw.alipay.com", "finance"),
+            ("assets.adobedtm.com", "telemetry"),
+            ("app.adjust.com", "telemetry"),
+            ("spl.zeotap.com", "ads"),
+            ("match.sharethrough.com", "ads"),
+            ("icons.bitwarden.net", "security"),
+            ("files.pythonhosted.org", "developer"),
+            ("upload.wikimedia.org", "education"),
+            ("files.openai.com", "ai"),
+            ("ntfy.sh", "messaging"),
+            ("ipv4.icanhazip.com", "internet-infrastructure"),
         ] {
             assert_eq!(known_category(name), Some(label), "{name}");
         }

@@ -74,8 +74,11 @@ and verdict TTL.
   "streaming", as is Disney+ (`bamgrid.com`), Minecraft and Xbox are "gaming", Microsoft's and HP's sites
   and the OneTrust and TrustArc cookie-consent services are "business",
   common advertising and audience-sync hosts are "ads",
-  Microsoft Clarity and similar analytics are "telemetry", and a few CDN,
-  cloud and developer hosts are labelled as such. Infrastructure named more
+  Microsoft Clarity, Adobe and Adjust analytics are "telemetry", Taobao and
+  Shop are "shopping", Alipay and Zip are "finance", Bitwarden is
+  "security", Wikipedia is "education", OpenAI is "ai", and a few CDN,
+  cloud and developer hosts (PyPI's downloads among them) are labelled as
+  such. Infrastructure named more
   specifically stays infrastructure: Windows Update and SmartScreen under
   `microsoft.com` still never block. A group blocking "gaming" still
   blocks Minecraft; your own relabel still wins. Retraining learns these
