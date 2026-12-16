@@ -329,8 +329,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # A dated nightly, not the latest: the build cache's key includes the
+      # compiler version, so a nightly that changed every day missed the
+      # cache on the first run of each day and rebuilt every crate (15-18
+      # minutes instead of 10-12). Move it forward now and then.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-14
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
@@ -343,9 +349,15 @@ jobs:
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # No AddressSanitizer (cargo-fuzz's default): it finds memory errors
+      # in unsafe code, and none of the targets reaches any (the only
+      # unsafe code is the GSS-API binding and the update helper). Without
+      # it the build is about a third faster and each target runs about
+      # five times as many inputs in its minute. Panics, hangs and stack
+      # overflows are still caught.
       - name: Build the targets
         working-directory: fuzz
-        run: cargo fuzz build
+        run: cargo fuzz build --sanitizer none
 
       # Each target is one single-threaded fuzzer, so the runner's four
       # cores run them side by side: every target still gets its 60 s.
@@ -355,7 +367,7 @@ jobs:
           set -u
           targets="$(cargo fuzz list)"
           for target in $targets; do
-            cargo fuzz run "$target" -- -max_total_time=60 > "$RUNNER_TEMP/fuzz-$target.log" 2>&1 &
+            cargo fuzz run --sanitizer none "$target" -- -max_total_time=60 > "$RUNNER_TEMP/fuzz-$target.log" 2>&1 &
             echo "$!" > "$RUNNER_TEMP/fuzz-$target.pid"
           done
           failed=""
