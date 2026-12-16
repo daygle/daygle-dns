@@ -40,18 +40,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/manual-release.sh check
 
-  # Only the checks on the files a release ships: the console bundle, the tests
-  # and the release scripts. The rest ran on main, and main-ci proves it.
-  checks:
-    needs: validate
-    uses: ./.github/workflows/ci.yml
-    with:
-      release_checks: true
-
-  # The checks a release no longer repeats (fmt, clippy, msrv, openapi, fuzz)
-  # count only if main's CI passed for this commit, so stop when that run is
-  # red, missing or still running. GITHUB_SHA is the commit main built, and on a
-  # manual dispatch the commit the publish job tags, so it covers both paths.
+  # A release repeats none of CI: the commit it tags must have a green CI
+  # run on main (fmt, clippy, msrv, tests, shell scripts, console bundle,
+  # OpenAPI, fuzz), so stop when that run is red, missing or still running.
+  # The tree is the one main tested; only the build job below rewrites the
+  # version. GITHUB_SHA is the commit main built, and on a manual dispatch the
+  # commit the publish job tags, so it covers both paths.
   main-ci:
     name: Check main CI for this commit
     needs: validate
@@ -180,7 +174,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [main-ci, checks, build-glibc-x86_64, build-models-bundle]
+    needs: [main-ci, build-glibc-x86_64, build-models-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

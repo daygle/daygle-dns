@@ -1,14 +1,6 @@
 name: CI
 
 on:
-  workflow_call:
-    inputs:
-      # The release workflow tags a commit that main already tested, so it asks
-      # for the checks on the shipped files only.
-      release_checks:
-        description: 'Run only gui-bundle, test and shell; skip the jobs that ran on the push to main'
-        type: boolean
-        default: false
   pull_request:
   push:
     branches: [main]
@@ -27,7 +19,6 @@ jobs:
   # gate (same script the release workflow enforces, caught at PR time).
   fmt:
     name: Format
-    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -89,7 +80,6 @@ jobs:
   # Every warning is an error so lints cannot silently accumulate.
   clippy:
     name: Clippy
-    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -115,7 +105,6 @@ jobs:
   # The version is read from Cargo.toml so the two cannot drift.
   msrv:
     name: Minimum Rust version
-    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -241,7 +230,6 @@ jobs:
   # generator.
   openapi:
     name: OpenAPI document
-    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -330,7 +318,6 @@ jobs:
   # for a developer's machine (see fuzz/README.md).
   fuzz:
     name: Fuzz
-    if: inputs.release_checks != true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
