@@ -326,6 +326,16 @@ jobs:
     name: Fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Cargo decides whether a crate is up to date by its files' timestamps,
+    # and a fresh checkout makes every file new, so it rebuilt all our own
+    # crates on every run even when the cache held them (about 8 of the
+    # build's minutes). These two make it compare the files' contents
+    # instead (nightly only), so a crate is rebuilt only if it changed
+    # since the cache was saved. Being CARGO_ variables, they are also part
+    # of the cache key.
+    env:
+      CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
+      CARGO_BUILD_FINGERPRINT: content
     steps:
       - uses: actions/checkout@v7
 
@@ -348,6 +358,15 @@ jobs:
           # Pull requests restore main's cache but do not save their own,
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The GUI crate's build script watches web/dist, which cargo checks
+      # by timestamp even with the setting above, so the fresh checkout
+      # would rebuild the GUI crate and the server crates above it on every
+      # run (2-4 minutes). An old fixed time stops that. The cost: a pull
+      # request that changes web/dist fuzzes binaries holding the cached
+      # copy of the GUI, which none of the targets touches.
+      - name: Keep web/dist from looking changed
+        run: find web/dist -exec touch -d '2000-01-01T00:00:00Z' {} +
 
       # No AddressSanitizer (cargo-fuzz's default): it finds memory errors
       # in unsafe code, and none of the targets reaches any (the only
