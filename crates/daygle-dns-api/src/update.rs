@@ -1660,6 +1660,22 @@ fn models_bundle_differs(installed: &[ModelFileInfo], manifest: &[(String, Strin
     })
 }
 
+/// Whether the latest release's models should be installed: its files
+/// differ from those on disk, or the installed bundle records an older
+/// release (or none). The second covers a release that ships the same files
+/// as the one before: the run then verifies them and records the new
+/// version without a restart (see update-apply.sh), so the AI page names
+/// the release the server is on rather than the one that last changed them.
+fn models_update_due(
+    installed: &[ModelFileInfo],
+    recorded: Option<&str>,
+    latest: &str,
+    manifest: &[(String, String)],
+) -> bool {
+    models_bundle_differs(installed, manifest)
+        || recorded.is_none_or(|version| version_lt(version, latest))
+}
+
 /// The latest release's models manifest as last fetched by the models
 /// auto-refresh check: the release version and its `(file, sha256)` list.
 /// A release often ships the same model files as the one before (only the
@@ -1687,7 +1703,7 @@ pub fn models_current_with(installed: &[ModelFileInfo]) -> Option<String> {
 /// `[updates].auto_refresh_models` is on (plus the usual self-update host
 /// gate around the whole warmer); triggered when no run is active, a models
 /// directory exists and the installed files differ from the latest
-/// release's models manifest. It then starts exactly the run the console's
+/// release's models manifest or record an older release. It then starts exactly the run the console's
 /// "Update AI Models" button starts: checksum-verified bundle, root-side
 /// apply, rollback + health check on failure. Anything unknown (no tag yet,
 /// unreachable GitHub, unsupported manifest) skips this cycle; the next one
@@ -1712,7 +1728,8 @@ fn auto_models_tick() -> ModelsTick {
         *guard = Some((latest.clone(), manifest.clone()));
     }
     let (_, installed) = model_status(config_dir);
-    if !models_bundle_differs(&installed, &manifest) {
+    let recorded = model_bundle_info(config_dir).map(|info| info.version);
+    if !models_update_due(&installed, recorded.as_deref(), &latest, &manifest) {
         return ModelsTick::Done;
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -2405,6 +2422,45 @@ mod tests {
             file_info("leftover.bin", true, Some("dead")),
         ];
         assert!(!models_bundle_differs(&extra, &manifest));
+    }
+
+    #[test]
+    fn models_update_is_due_for_every_newer_release() {
+        let manifest = vec![("a.bin".to_string(), "1111".to_string())];
+        let same = vec![file_info("a.bin", true, Some("1111"))];
+        let changed = vec![file_info("a.bin", true, Some("9999"))];
+        // Same files, same release recorded: nothing to do.
+        assert!(!models_update_due(
+            &same,
+            Some("1.0.144"),
+            "1.0.144",
+            &manifest
+        ));
+        // Same files but an older release recorded: the run records the new
+        // one (without a restart), so the AI page names the latest release.
+        assert!(models_update_due(
+            &same,
+            Some("1.0.143"),
+            "1.0.144",
+            &manifest
+        ));
+        // No release recorded (installed before versions were tracked).
+        assert!(models_update_due(&same, None, "1.0.144", &manifest));
+        // Different files always install, whatever is recorded.
+        assert!(models_update_due(
+            &changed,
+            Some("1.0.144"),
+            "1.0.144",
+            &manifest
+        ));
+        // A newer recorded release (e.g. a pre-release installed by hand) is
+        // never replaced by an older one with the same files.
+        assert!(!models_update_due(
+            &same,
+            Some("1.0.145"),
+            "1.0.144",
+            &manifest
+        ));
     }
 
     #[test]

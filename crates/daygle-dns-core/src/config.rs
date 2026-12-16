@@ -1313,16 +1313,17 @@ pub struct UpdateCheckSettings {
     pub enabled: bool,
     /// Seconds between background checks.
     pub check_interval_secs: u64,
-    /// When a release ships a *different* AI models bundle than the one
-    /// installed, download and install it automatically at the check
-    /// cadence (the same verified checksum + rollback-protected apply path
-    /// the console's "Update AI Models" button uses; each install restarts
-    /// the service, a brief DNS pause). Default on: the classifier and
-    /// verifier files, including the bundled `daygle-starter.bin`, keep pace
-    /// with the release that ships them, so a fix or retrained model reaches
-    /// every install without an operator pressing the button. The comparison
-    /// is by content hash, so a release that ships unchanged models causes
-    /// no run and no restart. An `[updates]` section that does not name the
+    /// Apply each new release's AI models bundle automatically at the check
+    /// cadence, through the same verified checksum + rollback-protected
+    /// apply path the console's "Update AI Models" button uses. When the
+    /// release's files differ from the installed ones they are installed
+    /// and the service restarts (a brief DNS pause); when they match, the
+    /// bundle is still verified and its release recorded as installed, so
+    /// the AI page names the latest release, without a restart. Default on:
+    /// the classifier and verifier files, including the bundled
+    /// `daygle-starter.bin`, keep pace with the release that ships them, so
+    /// a fix or retrained model reaches every install without an operator
+    /// pressing the button. An `[updates]` section that does not name the
     /// key (any config saved before it existed) gets the default too, not
     /// "off".
     #[serde(default = "default_true_alert")]

@@ -863,6 +863,7 @@ if [ "$KIND" = "models" ]; then
       fi
     fi
   done
+  CHANGED=0
   for f in $VALID; do
     # A file already identical to the bundle's is left alone: rewriting it
     # would only give it a new timestamp, and nothing about it changed.
@@ -870,6 +871,7 @@ if [ "$KIND" = "models" ]; then
       log "model $f unchanged; left in place"
       continue
     fi
+    CHANGED=1
     if ! model_write "$WORK/$f" "$f" 2>>"$LOG"; then
       FAILED="$FAILED $f"
       break
@@ -883,6 +885,23 @@ if [ "$KIND" = "models" ]; then
     else
       fail "installing the AI model files failed (${FAILED}), and some previous files could not be restored. Check apply.log and restore from backup."
     fi
+    exit 1
+  fi
+
+  # Every file already matches this release's (a release often ships the
+  # same models as the one before): the bundle is verified and nothing on
+  # disk changed, so the running service already uses exactly these files.
+  # Record the release without a restart, so an update never pauses DNS
+  # just to move the version shown on the AI page.
+  if [ "$CHANGED" -eq 0 ]; then
+    as_service rm -f -- "$REQ.processing" "$MANIFEST" "$STAGED_BIN"
+    if printf '%s\n' "$VERSION" > "$WORK/$MODEL_VERSION_FILE" 2>>"$LOG" \
+       && model_write "$WORK/$MODEL_VERSION_FILE" "$MODEL_VERSION_FILE" 2>>"$LOG"; then
+      log "models bundle v${VERSION} matches the installed files; recorded it without a restart"
+      state "done" "AI model files verified: they already match v${VERSION}, so no restart was needed."
+      exit 0
+    fi
+    fail "the AI model files already match v${VERSION}, but that version could not be recorded. See apply.log."
     exit 1
   fi
 

@@ -229,3 +229,127 @@ exit 0
         "the pinned sample is reused: {posted}"
     );
 }
+
+/// A release that ships the same model files as the installed ones: the
+/// bundle is still verified, the release is recorded as the installed
+/// bundle, and the service is not restarted (nothing it loads changed).
+#[test]
+fn an_identical_bundle_records_its_version_without_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let models = root.join("models");
+    let updates = root.join("updates");
+    let staging = updates.join("staging");
+    let bundle_dir = root.join("bundle");
+    let gui = root.join("gui");
+    let bin = root.join("bin");
+    for path in [&models, &staging, &bundle_dir, &gui, &bin] {
+        fs::create_dir_all(path).unwrap();
+    }
+
+    fs::write(models.join("daygle-starter.bin"), b"same model").unwrap();
+    fs::write(models.join("bundle-version"), "1.0.143\n").unwrap();
+    fs::write(
+        root.join("daygle-dns.toml"),
+        "[api]\nlisten = \"127.0.0.1\"\nport = 5380\n",
+    )
+    .unwrap();
+
+    let model = bundle_dir.join("daygle-starter.bin");
+    fs::write(&model, b"same model").unwrap();
+    let model_sha = sha256(&model);
+    fs::write(
+        bundle_dir.join("manifest.json"),
+        format!("{{\"files\":[{{\"name\":\"daygle-starter.bin\",\"sha256\":\"{model_sha}\"}}]}}"),
+    )
+    .unwrap();
+    let bundle = staging.join("apply.bin");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&bundle)
+        .arg("-C")
+        .arg(&bundle_dir)
+        .arg("manifest.json")
+        .arg("daygle-starter.bin")
+        .status()
+        .unwrap();
+    assert!(status.success(), "tar bundle");
+    let bundle_sha = sha256(&bundle);
+    fs::write(
+        staging.join("apply.json"),
+        format!("{{\"kind\":\"models\",\"version\":\"1.0.144\",\"sha256\":\"{bundle_sha}\"}}"),
+    )
+    .unwrap();
+    fs::write(updates.join("request"), "").unwrap();
+
+    let restarts = root.join("restarts.log");
+    let script =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/update-apply.sh"))
+            .unwrap()
+            .replace("__DAYGLE_DNS_EXE__", "/bin/true")
+            .replace("__DAYGLE_DNS_UPDATES_DIR__", &updates.display().to_string())
+            .replace("__DAYGLE_DNS_MODELS_DIR__", &models.display().to_string())
+            .replace("__DAYGLE_DNS_USER__", &current_user());
+    fs::write(root.join("apply.sh"), script).unwrap();
+    write_exec(
+        &bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\nrestart) echo restart >> '{}' ;;\nis-active) exit 0 ;;\nshow) echo 123 ;;\nstart) exit 0 ;;\nesac\nexit 0\n",
+            restarts.display()
+        ),
+    );
+    // The published bundle checksum; the model probe reports unavailable.
+    write_exec(
+        &bin.join("curl"),
+        &format!(
+            r#"#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out=$arg; fi
+  prev=$arg
+done
+case "$*" in
+  *model-health*) printf '%s\n' '{{"available":false}}'; exit 0 ;;
+  *api/health*) exit 0 ;;
+esac
+if [ -n "$out" ]; then
+  printf '%s  daygle-dns-models.tar.gz\n' '{bundle_sha}' > "$out"
+fi
+exit 0
+"#
+        ),
+    );
+
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new("sh")
+        .arg(root.join("apply.sh"))
+        .env("PATH", path)
+        .env("DAYGLE_DNS_UPDATE_DIR", &gui)
+        .output()
+        .unwrap();
+    let log = fs::read_to_string(gui.join("apply.log")).unwrap_or_default();
+    assert!(output.status.success(), "the apply succeeds: {log}");
+
+    assert_eq!(
+        fs::read_to_string(models.join("bundle-version")).unwrap(),
+        "1.0.144\n",
+        "the release is recorded as the installed bundle"
+    );
+    assert!(
+        !restarts.exists(),
+        "nothing the service loads changed, so it is not restarted"
+    );
+    assert!(
+        !updates.join("request.processing").exists(),
+        "the run consumes its request"
+    );
+    assert!(log.contains("recorded it without a restart"), "{log}");
+    let state = fs::read_to_string(gui.join("state.json")).unwrap();
+    assert!(state.contains("\"phase\":\"done\""), "{state}");
+    assert!(state.contains("no restart was needed"), "{state}");
+}
