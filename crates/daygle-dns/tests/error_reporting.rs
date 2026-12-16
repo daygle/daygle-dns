@@ -388,7 +388,8 @@ async fn a_failed_lookup_is_reported_to_the_zones_agent() {
     assert_eq!(first_answer(&reply).as_deref(), Some("198.51.100.9"));
     let reply = udp_query(udp, "quiet.broken.test.", RecordType::AAAA).await;
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
-    assert!(!wait_for_report("_er.28.quiet.broken.test.22._er.agent.test.").await);
+    // Checked below, once a later report has arrived: a report for this
+    // failure would have been sent first, so it would be there by then.
     shutdown(server).await;
 
     // On: the zone named the agent in its answer; the failure reaches it.
@@ -402,6 +403,11 @@ async fn a_failed_lookup_is_reported_to_the_zones_agent() {
     assert!(
         wait_for_report("_er.28.www.broken.test.22._er.agent.test.").await,
         "no report; the agent saw {:?}",
+        REPORTS.lock().unwrap()
+    );
+    assert!(
+        !REPORTS.lock().unwrap().iter().any(|r| r.contains("quiet")),
+        "reported with reporting off: {:?}",
         REPORTS.lock().unwrap()
     );
 

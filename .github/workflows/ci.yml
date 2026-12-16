@@ -190,10 +190,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      # Every file under crates/*/tests links its own binary, and with debug
-      # info each is ~470 MB: with ~60 of them the runner ran out of disk.
-      # Without it they are ~60 MB each. Failing assertions still report
-      # their file and line; only full backtraces lose line numbers.
+      # Each test program links the whole server, ~470 MB with debug info.
+      # Most of daygle-dns's integration tests are one program
+      # (crates/daygle-dns/tests/integration), but the crates still build
+      # over a dozen, and without debug info each is ~60 MB and links
+      # faster. Failing assertions still report their file and line; only
+      # full backtraces lose line numbers.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
@@ -221,6 +223,10 @@ jobs:
         env:
           DAYGLE_DNS_TEST_KEEPALIVED: "1"
           DAYGLE_REQUIRE_KDC: "1"
+          # Most integration tests wait on sockets and timers rather than
+          # the CPU, so twice the runner's four cores run them in about 60%
+          # of the time (measured: daygle-dns's 39 s -> 23 s).
+          RUST_TEST_THREADS: "8"
         run: cargo test --locked --workspace
 
   # The Rust tests hold the OpenAPI path table against the router, but they
@@ -337,15 +343,34 @@ jobs:
           # which would crowd main's out of the repository's cache quota.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Build the targets
+        working-directory: fuzz
+        run: cargo fuzz build
+
+      # Each target is one single-threaded fuzzer, so the runner's four
+      # cores run them side by side: every target still gets its 60 s.
       - name: Run each target for 60 seconds
         working-directory: fuzz
         run: |
-          set -eu
-          for target in $(cargo fuzz list); do
-            echo "::group::$target"
-            cargo fuzz run "$target" -- -max_total_time=60
-            echo "::endgroup::"
+          set -u
+          targets="$(cargo fuzz list)"
+          for target in $targets; do
+            cargo fuzz run "$target" -- -max_total_time=60 > "$RUNNER_TEMP/fuzz-$target.log" 2>&1 &
+            echo "$!" > "$RUNNER_TEMP/fuzz-$target.pid"
           done
+          failed=""
+          for target in $targets; do
+            status=0
+            wait "$(cat "$RUNNER_TEMP/fuzz-$target.pid")" || status=$?
+            echo "::group::$target (exit $status)"
+            cat "$RUNNER_TEMP/fuzz-$target.log"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::fuzz target $target failed"
+              failed="$failed $target"
+            fi
+          done
+          [ -z "$failed" ]
 
       - name: Keep the crashing inputs
         if: failure()

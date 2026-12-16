@@ -125,7 +125,7 @@ All are worth offering upstream.
     once. Covered by
     `an_ns_question_only_answered_with_broken_replies_is_not_asked_again` and
     `a_valid_ns_reply_after_a_malformed_one_is_cached` in
-    `crates/daygle-dns/tests/recursive_lame_servers.rs`.
+    `crates/daygle-dns/tests/integration/recursive_lame_servers.rs`.
 
 10. **The HTTP/3 connection state is built only with `__h3`**
     (`hickory-resolver` `name_server.rs`). 0.26.4 creates the `h3`
@@ -147,7 +147,7 @@ All are worth offering upstream.
     does for a forwarding resolver. A prefetch refresh calls it first:
     `resolve` otherwise returns the still-valid cached entry and the refresh
     changes nothing. Checked by `prefetch_refreshes_reach_the_upstream` in
-    `crates/daygle-dns/tests/recursive_outcomes.rs` (forwarding) and
+    `crates/daygle-dns/tests/integration/recursive_outcomes.rs` (forwarding) and
     `clearing_a_query_makes_the_recursor_ask_again` in
     `crates/daygle-dns-recursive/src/recursor/hierarchy_tests.rs`.
 
