@@ -93,9 +93,10 @@
 <div class="card" style="margin-bottom: 14px">
   <h3 style="margin: 0 0 10px">AI Models</h3>
   <p class="muted help" style="margin: 0 0 10px">
-    The model files the AI uses. Updating downloads the latest release,
-    checks it and restarts the service (a brief DNS pause); a failed update
-    is rolled back automatically.
+    The model files the AI uses. Updating downloads the latest release and
+    checks it. If any file changed it restarts the service (a brief DNS
+    pause), and a failed update is rolled back automatically; if none did,
+    it only records the new release.
   </p>
   {#if notice}<p class="muted" role="status" style="margin: 0 0 10px">{notice}</p>{/if}
   {#if error}<p class="dialog-error" role="alert" style="margin: 0 0 10px">{error}</p>{/if}

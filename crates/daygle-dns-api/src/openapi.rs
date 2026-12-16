@@ -3149,7 +3149,9 @@ fn ai_schemas() -> Value {
                     "description": "The latest release (no `v`) whose models manifest \
                         matches the installed files, from the last automatic models check; \
                         null when none has run or the files differ. A release that ships \
-                        unchanged model files leaves `bundle` on the earlier release."
+                        unchanged model files leaves `bundle` on the earlier release \
+                        until a models update records it (automatic with \
+                        `[updates] auto_refresh_models`)."
                 },
                 "state": {
                     "description": "The shared update state; poll until `done`/`error`."

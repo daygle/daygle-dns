@@ -2045,11 +2045,14 @@ the shared update state (so an in-flight update can be followed from there).
 installs that predate the marker, and the console's AI page shows it above
 the file table. `current_with` is the latest release whose models manifest
 matches the installed files, from the last automatic models check (null until
-one has run, or when the files differ): a release that ships unchanged model
-files installs nothing, so `bundle` keeps naming the earlier release while
+one has run, or when the files differ). With `[updates] auto_refresh_models`
+on, every new release's bundle is applied: when its files match the installed
+ones it is only recorded, so `bundle` names the latest release too; with it
+off, `bundle` keeps naming the release that was last applied while
 `current_with` names the latest. `POST /api/ai/update-models` starts a models-only update -
 download the models bundle from the latest release and hand it to the
 privileged apply service, which installs the files and restarts the server.
+When every file already matches, it records the release and does not restart.
 A `202` only means the update began; poll `GET /api/ai/model-status` until
 `done`/`error`.
 
