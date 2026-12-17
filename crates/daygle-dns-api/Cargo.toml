@@ -32,8 +32,10 @@ chrono.workspace = true
 sha2.workspace = true
 instant-acme.workspace = true
 rustls-pki-types.workspace = true
-# High Availability: the backup pins the primary's console certificate.
+# High Availability: the backup pins the primary's console certificate,
+# and follows a renewal when the new one is publicly trusted (webpki-roots).
 rustls.workspace = true
+webpki-roots.workspace = true
 tracing.workspace = true
 lettre.workspace = true
 reqwest.workspace = true
@@ -51,5 +53,7 @@ verifier-onnx = ["daygle-dns-ml/verifier-onnx"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# HA: certificates for the pinned verifier's tests.
+rcgen.workspace = true
 # Fault injection in the AI tests: a SQLite trigger on the engine database.
 rusqlite.workspace = true

@@ -3105,7 +3105,7 @@ badge reads:
 
 ```json
 { "enabled": true, "role": "primary", "node_name": "dns1",
-  "badge": "Primary · holding 192.168.20.5",
+  "badge": "Primary · Holding 192.168.20.5",
   "virtual_address": "192.168.20.5/24", "holds_virtual_address": true,
   "vrrp_state": "MASTER", "vrrp_since": 1792540000,
   "helper_installed": true, "helper_error": null,
@@ -3136,8 +3136,10 @@ primary's AI marked "not a threat"); `q` filters by domain and `limit` is
 primary presents, to compare before pairing. `POST /api/ha/pair` (backup)
 with `{ "url", "token", "fingerprint" }` pins the certificate, pulls
 everything once and follows the primary's catalog zone; a pairing whose first
-sync fails is not kept (`502` with the reason). `POST /api/ha/sync/now`
-(backup) pulls now.
+sync fails is not kept (`502` with the reason). When the primary later
+presents a different certificate that the public roots trust for the URL's
+host (a renewal), the next sync pins it in place of the old one. `POST
+/api/ha/sync/now` (backup) pulls now.
 
 `POST /api/ha/zones` (primary), optionally with `{ "catalog_zone": "..." }`,
 sets up zone replication to the backup: a catalog zone, zone transfers to

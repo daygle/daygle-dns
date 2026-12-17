@@ -717,6 +717,10 @@ pub(crate) fn synced_settings_differ(
 
 // ---- TLS: the pinned client ------------------------------------------
 
+/// The fingerprint of a renewed primary certificate the pinned client
+/// accepted, for the sync to pin once the primary has taken the token.
+pub(crate) type Renewed = Arc<parking_lot::Mutex<Option<String>>>;
+
 #[derive(Debug)]
 struct PinnedVerifier {
     /// Lowercase hex SHA-256 of the expected end-entity certificate; empty
@@ -724,6 +728,13 @@ struct PinnedVerifier {
     pin: String,
     /// The fingerprint seen (for the probe).
     seen: Arc<parking_lot::Mutex<Option<String>>>,
+    /// When the certificate is not the pinned one: accept it anyway if this
+    /// verifier (the public roots) trusts it for the URL's host, so a
+    /// primary's renewed Let's Encrypt certificate does not stop the sync.
+    /// A self-signed certificate that changes still needs a new pairing.
+    renewal: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>>,
+    /// Where an accepted renewal's fingerprint goes.
+    renewed: Renewed,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -731,23 +742,35 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &rustls_pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
-        _server_name: &rustls_pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls_pki_types::UnixTime,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        server_name: &rustls_pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls_pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let fingerprint = ha::hex(&ha::sha256(end_entity.as_ref()));
         *self.seen.lock() = Some(fingerprint.clone());
         if self.pin.is_empty()
             || daygle_dns_core::auth::constant_time_eq(fingerprint.as_bytes(), self.pin.as_bytes())
         {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(format!(
-                "the primary's certificate changed: it is {} but {} was pinned when pairing",
-                ha::display_fingerprint(&fingerprint),
-                ha::display_fingerprint(&self.pin)
-            )))
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let changed = format!(
+            "the primary's certificate changed: it is {} but {} was pinned when pairing",
+            ha::display_fingerprint(&fingerprint),
+            ha::display_fingerprint(&self.pin)
+        );
+        let Some(renewal) = &self.renewal else {
+            return Err(rustls::Error::General(changed));
+        };
+        match renewal.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Ok(verified) => {
+                *self.renewed.lock() = Some(fingerprint);
+                Ok(verified)
+            }
+            Err(e) => Err(rustls::Error::General(format!(
+                "{changed}, and the new one is not publicly trusted for this address ({e}): pair again"
+            ))),
         }
     }
 
@@ -786,15 +809,38 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     }
 }
 
+/// The public roots (webpki-roots), as a verifier of the URL's host name:
+/// what a renewed primary certificate must pass to replace the pin.
+fn public_verifier(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(verifier)
+}
+
 fn client_with(
     pin: &str,
     seen: Arc<parking_lot::Mutex<Option<String>>>,
+    renewed: Option<Renewed>,
 ) -> Result<reqwest::Client, String> {
     // The same provider as the rest of the server's TLS.
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let (renewal, renewed) = match renewed {
+        Some(renewed) => (Some(public_verifier(&provider)?), renewed),
+        None => (None, Arc::default()),
+    };
     let verifier = Arc::new(PinnedVerifier {
         pin: pin.to_string(),
         seen,
+        renewal,
+        renewed,
         provider: provider.clone(),
     });
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -813,25 +859,30 @@ fn client_with(
         .map_err(|e| e.to_string())
 }
 
-/// A client that only talks to the server whose certificate has the
-/// pinned fingerprint.
-pub(crate) fn pinned_client(fingerprint: &str) -> Result<reqwest::Client, String> {
+/// A client that only talks to the primary: the server whose certificate
+/// has the pinned fingerprint or, once that certificate is renewed, one
+/// the public roots trust for the URL's host. An accepted renewal's
+/// fingerprint lands in `renewed`, for the caller to pin.
+pub(crate) fn pinned_client(
+    fingerprint: &str,
+    renewed: Renewed,
+) -> Result<reqwest::Client, String> {
     if fingerprint.is_empty() {
         return Err("no certificate is pinned: pair with the primary first".to_string());
     }
-    client_with(fingerprint, Arc::default())
+    client_with(fingerprint, Arc::default(), Some(renewed))
 }
 
 /// A client that accepts any certificate: for health checks and the
 /// notify call, which send and read nothing secret.
 pub(crate) fn unverified_client() -> Result<reqwest::Client, String> {
-    client_with("", Arc::default())
+    client_with("", Arc::default(), None)
 }
 
 /// The fingerprint of the certificate `url` presents.
 pub(crate) async fn probe_fingerprint(url: &str) -> Result<String, String> {
     let seen = Arc::new(parking_lot::Mutex::new(None));
-    let client = client_with("", seen.clone())?;
+    let client = client_with("", seen.clone(), None)?;
     let result = client
         .get(format!("{url}/api/health"))
         .timeout(Duration::from_secs(5))
@@ -932,7 +983,8 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
     if secrets.peer_token.is_empty() {
         return Err("not paired with the primary yet".to_string());
     }
-    let client = pinned_client(&secrets.peer_fingerprint)?;
+    let renewed = Renewed::default();
+    let client = pinned_client(&secrets.peer_fingerprint, renewed.clone())?;
     let previous = sync_state(state);
     let revision = get_json(
         &client,
@@ -940,6 +992,12 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
         &secrets.peer_token,
     )
     .await?;
+    // The primary renewed its certificate and took the token: pin the new
+    // one, so the next sync does not depend on the public roots again.
+    let renewal = renewed.lock().take();
+    if let Some(fingerprint) = renewal {
+        repin(state, secrets.clone(), fingerprint).await?;
+    }
     let schema = revision["schema"].as_u64().unwrap_or(0);
     if schema > u64::from(SNAPSHOT_SCHEMA) {
         return Err(format!(
@@ -980,6 +1038,52 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
         primary_node: snapshot.node_name.clone(),
         catalog_zone: snapshot.catalog_zone.clone(),
     })
+}
+
+/// Pin the primary's renewed certificate, and record it.
+async fn repin(
+    state: &AppState,
+    secrets: ha::HaSecrets,
+    fingerprint: String,
+) -> Result<(), String> {
+    let old = secrets.peer_fingerprint.clone();
+    let mut updated = secrets;
+    updated.peer_fingerprint = fingerprint.clone();
+    run_blocking({
+        let state = state.clone();
+        move || {
+            state
+                .catalog
+                .store()
+                .put_named_setting(ha::SECRETS_KEY, &updated)
+        }
+    })
+    .await
+    .map_err(|e| format!("could not pin the primary's renewed certificate: {e}"))?;
+    let primary = Some(sync_state(state).primary_node)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "the primary".to_string());
+    let message = format!(
+        "Pinned {primary}'s renewed console certificate {} (was {})",
+        ha::display_fingerprint(&fingerprint),
+        ha::display_fingerprint(&old)
+    );
+    state.logs.info("ha", message.clone());
+    crate::audit::record(
+        state,
+        daygle_dns_authoritative::store::AuditEntry {
+            id: 0,
+            ts: now(),
+            username: primary.chars().take(64).collect(),
+            via: "ha-sync".to_string(),
+            client: state.config.load().ha.peer_address.clone(),
+            action: message,
+            method: "SYNC".to_string(),
+            path: "/api/ha/sync/revision".to_string(),
+            status: 200,
+        },
+    );
+    Ok(())
 }
 
 /// DHCP failover: take in the leases the primary holds, so this node knows
@@ -1753,6 +1857,144 @@ async fn notify_backup(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- The pinned verifier and certificate renewal ----
+
+    use rustls::client::danger::ServerCertVerifier;
+
+    struct TestCa {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        der: rustls_pki_types::CertificateDer<'static>,
+    }
+
+    fn test_ca() -> TestCa {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let der = params.self_signed(&key).unwrap().der().clone();
+        TestCa { params, key, der }
+    }
+
+    fn leaf(ca: &TestCa, host: &str) -> rustls_pki_types::CertificateDer<'static> {
+        let params = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let issuer = rcgen::Issuer::new(ca.params.clone(), &ca.key);
+        params.signed_by(&key, &issuer).unwrap().der().clone()
+    }
+
+    fn self_signed(host: &str) -> rustls_pki_types::CertificateDer<'static> {
+        let params = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().clone()
+    }
+
+    /// A verifier pinned to `pin` whose "public roots" are `ca` alone
+    /// (`None`: no renewal accepted).
+    fn verifier(pin: &str, ca: Option<&TestCa>) -> (PinnedVerifier, Renewed) {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let renewed = Renewed::default();
+        let renewal = ca.map(|ca| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.der.clone()).unwrap();
+            let v: Arc<dyn ServerCertVerifier> =
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider.clone(),
+                )
+                .build()
+                .unwrap();
+            v
+        });
+        let verifier = PinnedVerifier {
+            pin: pin.to_string(),
+            seen: Arc::default(),
+            renewal,
+            renewed: renewed.clone(),
+            provider,
+        };
+        (verifier, renewed)
+    }
+
+    fn check(
+        verifier: &PinnedVerifier,
+        cert: &rustls_pki_types::CertificateDer<'static>,
+        host: &str,
+    ) -> Result<(), String> {
+        let name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+        verifier
+            .verify_server_cert(cert, &[], &name, &[], rustls_pki_types::UnixTime::now())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn fingerprint(cert: &rustls_pki_types::CertificateDer<'_>) -> String {
+        ha::hex(&ha::sha256(cert.as_ref()))
+    }
+
+    #[test]
+    fn pinned_certificate_passes_without_a_renewal() {
+        let ca = test_ca();
+        let cert = leaf(&ca, "dns.lan.example.net");
+        let (v, renewed) = verifier(&fingerprint(&cert), Some(&ca));
+        assert_eq!(check(&v, &cert, "dns.lan.example.net"), Ok(()));
+        assert_eq!(*renewed.lock(), None);
+    }
+
+    #[test]
+    fn renewed_publicly_trusted_certificate_is_accepted_and_reported() {
+        let ca = test_ca();
+        let old = leaf(&ca, "dns.lan.example.net");
+        let new = leaf(&ca, "dns.lan.example.net");
+        let (v, renewed) = verifier(&fingerprint(&old), Some(&ca));
+        assert_eq!(check(&v, &new, "dns.lan.example.net"), Ok(()));
+        assert_eq!(*renewed.lock(), Some(fingerprint(&new)));
+    }
+
+    #[test]
+    fn renewed_certificate_for_another_host_is_refused() {
+        let ca = test_ca();
+        let old = leaf(&ca, "dns.lan.example.net");
+        let other = leaf(&ca, "elsewhere.example.net");
+        let (v, renewed) = verifier(&fingerprint(&old), Some(&ca));
+        let err = check(&v, &other, "dns.lan.example.net").unwrap_err();
+        assert!(err.contains("certificate changed"), "{err}");
+        assert!(err.contains("not publicly trusted"), "{err}");
+        assert!(err.contains("pair again"), "{err}");
+        assert_eq!(*renewed.lock(), None);
+    }
+
+    #[test]
+    fn changed_self_signed_certificate_still_needs_pairing() {
+        let ca = test_ca();
+        let old = self_signed("dns.lan.example.net");
+        let new = self_signed("dns.lan.example.net");
+        let (v, renewed) = verifier(&fingerprint(&old), Some(&ca));
+        let err = check(&v, &new, "dns.lan.example.net").unwrap_err();
+        assert!(err.contains("not publicly trusted"), "{err}");
+        assert_eq!(*renewed.lock(), None);
+    }
+
+    #[test]
+    fn without_renewal_a_changed_certificate_is_refused() {
+        let ca = test_ca();
+        let old = leaf(&ca, "dns.lan.example.net");
+        let new = leaf(&ca, "dns.lan.example.net");
+        let (v, renewed) = verifier(&fingerprint(&old), None);
+        let err = check(&v, &new, "dns.lan.example.net").unwrap_err();
+        assert!(err.contains("certificate changed"), "{err}");
+        assert_eq!(*renewed.lock(), None);
+    }
+
+    #[test]
+    fn public_roots_build() {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        assert!(public_verifier(&provider).is_ok());
+    }
 
     /// Every section of the runtime settings is either synced or local: a
     /// new section (a new settings write path) fails here until it is put

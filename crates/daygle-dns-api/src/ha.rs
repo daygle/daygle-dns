@@ -494,7 +494,8 @@ async fn peer_reachable(state: &AppState, settings: &HaSettings) -> Option<serde
     }
     let secrets = secrets(state);
     let client = if settings.role == HaRole::Backup && !secrets.peer_fingerprint.is_empty() {
-        crate::ha_sync::pinned_client(&secrets.peer_fingerprint)
+        // A renewal it accepts is pinned by the next sync, not here.
+        crate::ha_sync::pinned_client(&secrets.peer_fingerprint, Default::default())
     } else {
         // Health only: nothing secret is sent or read.
         crate::ha_sync::unverified_client()
@@ -590,9 +591,9 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
             HaRole::Backup => "Backup",
         };
         if holds {
-            format!("{role} · holding {vip}")
+            format!("{role} · Holding {vip}")
         } else {
-            format!("{role} · standby")
+            format!("{role} · Standby")
         }
     };
     serde_json::json!({

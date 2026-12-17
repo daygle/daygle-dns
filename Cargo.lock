@@ -794,6 +794,7 @@ dependencies = [
  "nix",
  "parking_lot 0.13.0",
  "rand",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -807,6 +808,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
