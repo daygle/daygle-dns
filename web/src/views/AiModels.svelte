@@ -21,15 +21,19 @@
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
   async function loadModels() {
+    if (destroyed) return;
     modelsError = null;
     try {
-      models = await api.aiModelStatus();
-      modelRun = models?.state?.phase ? models.state : null;
+      const next = await api.aiModelStatus();
+      if (destroyed) return;
+      models = next;
+      modelRun = next?.state?.phase ? next.state : null;
       // Follow an active run so the button state reflects the server.
       if (isRunning(modelRun?.phase)) {
         scheduleModelPoll();
       }
     } catch (e) {
+      if (destroyed) return;
       models = null;
       modelsError = formatApiError(e);
     }
@@ -47,6 +51,7 @@
     pollTimer = setTimeout(async () => {
       try {
         const run = (await api.updateStatus())?.state;
+        if (destroyed) return;
         modelRun = run?.phase ? run : null;
         if (isRunning(modelRun?.phase)) {
           scheduleModelPoll();
@@ -59,6 +64,7 @@
           await loadModels();
         }
       } catch {
+        if (destroyed) return;
         if (attempt < POLL_ATTEMPTS) {
           scheduleModelPoll(attempt + 1);
         } else {
