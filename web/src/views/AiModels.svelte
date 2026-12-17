@@ -51,8 +51,11 @@
         if (isRunning(modelRun?.phase)) {
           scheduleModelPoll();
         } else if (modelRun?.phase) {
-          // Terminal: surface the result and refresh the file listing.
+          // Terminal: refresh once without recursively polling the old run.
           notice = modelRun.message;
+          await loadModels();
+        } else {
+          // An update may finish while the service restarts and clears state.
           await loadModels();
         }
       } catch {
@@ -117,7 +120,7 @@
     </p>
   {/if}
   {#if modelsError}
-    <p style="color: var(--danger)">{modelsError}</p>
+    <p role="alert" style="color: var(--danger)">{modelsError}</p>
   {:else if models}
     <table class="stacked-rows">
       <thead>
