@@ -13,15 +13,19 @@
   let feedsBusy = $state(false);
   let feedsBusyTimer = null;
   let feedTimers = [];
+  let statusRequest = 0;
 
   // Viewers are read-only; with sign-in off there is no stored user at all.
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
   async function load() {
+    const request = ++statusRequest;
     error = null;
     try {
-      status = await api.aiStatus();
+      const next = await api.aiStatus();
+      if (request === statusRequest) status = next;
     } catch (e) {
+      if (request !== statusRequest) return;
       status = null;
       error = e.status === 404 ? null : formatApiError(e);
     }
@@ -30,6 +34,7 @@
   async function saveSwitch(body, apply, message) {
     if (switching) return;
     switching = true;
+    ++statusRequest; // An older refresh must not overwrite this switch's result.
     notice = null;
     error = null;
     try {
@@ -68,6 +73,7 @@
   // The download runs in the background: re-read the status a few times so
   // the table shows each feed's result as it lands.
   async function updateFeeds() {
+    if (feedsBusy) return;
     notice = null;
     error = null;
     feedsBusy = true;
@@ -75,7 +81,7 @@
       await api.aiUpdateThreatFeeds();
       notice = 'Downloading the threat feeds. The table below updates as each one finishes.';
       feedTimers.forEach(clearTimeout);
-      feedTimers = [5000, 15000, 40000].map((ms) => setTimeout(() => load(true), ms));
+      feedTimers = [5000, 15000, 40000].map((ms) => setTimeout(() => load(), ms));
       clearTimeout(feedsBusyTimer);
       feedsBusyTimer = setTimeout(() => (feedsBusy = false), 15000);
     } catch (e) {
