@@ -8,6 +8,7 @@ export {
   backupBanner,
   syncedReadOnly,
   usersReadOnly,
+  acmeReadOnly,
   mixedNotice,
   isBackup,
   primaryName,

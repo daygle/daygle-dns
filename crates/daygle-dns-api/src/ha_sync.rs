@@ -132,6 +132,9 @@ pub struct SyncState {
     /// The primary turned on DHCP failover: its `[dhcp]` is copied here and
     /// this node serves DHCP only while it holds the floating address.
     pub dhcp_failover: bool,
+    /// The snapshot carried the primary's ACME settings (CA, email, DNS
+    /// challenge token): they are read-only here.
+    pub acme_synced: bool,
 }
 
 /// A certificate shared with the backup, private key included.
@@ -191,6 +194,12 @@ pub struct Snapshot {
     /// out: those stay each node's own).
     #[serde(default)]
     pub dhcp: Option<DhcpSettings>,
+    /// The primary's ACME settings (CA, email, Cloudflare token), so this
+    /// node can renew the shared certificates once it is promoted or makes
+    /// one its own, and request its own. `None`: never saved there, or an
+    /// older primary; the backup then keeps its own.
+    #[serde(default)]
+    pub acme: Option<crate::acme::AcmeSettings>,
 }
 
 /// `[dhcp]` as the other node gets it.
@@ -387,6 +396,7 @@ fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<Sy
             zone_extras: store.export_zone_extras()?,
             dhcp_failover: config.ha.dhcp_failover,
             dhcp: config.ha.dhcp_failover.then(|| shared_dhcp(&config.dhcp)),
+            acme: crate::acme::stored_settings(store)?,
         },
         labels,
     ))
@@ -648,6 +658,11 @@ fn synced_write(path: &str, method: &Method, users_synced: bool) -> bool {
             || under("/auth/tokens"))
 }
 
+/// `PUT /api/acme`: the ACME settings, synced when the primary sends them.
+fn acme_settings_write(path: &str, method: &Method) -> bool {
+    path.strip_prefix("/api").unwrap_or(path) == "/acme" && *method == Method::PUT
+}
+
 /// Middleware (inside authorization): on a backup, refuse writes to synced
 /// data with 409; on a primary, note that something may have changed.
 pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -659,7 +674,7 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     let path_for_poke = req.uri().path().to_string();
     if backup && mutating && !is_sync_path(req.uri().path()) {
         let path = req.uri().path().to_string();
-        let users = sync_state(&state).users_synced;
+        let sync = sync_state(&state);
         let synced_cert = path
             .strip_prefix("/api")
             .unwrap_or(&path)
@@ -667,7 +682,10 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
             .map(|rest| rest.trim_end_matches("/renew"))
             .filter(|name| !name.contains('/'))
             .is_some_and(|name| ha::synced_certificates(&state).contains_key(name));
-        if synced_write(&path, req.method(), users) || synced_cert {
+        if synced_write(&path, req.method(), sync.users_synced)
+            || (sync.acme_synced && acme_settings_write(&path, req.method()))
+            || synced_cert
+        {
             return ha::backup_conflict(&state);
         }
     }
@@ -1245,6 +1263,7 @@ pub async fn apply_snapshot(
     }
     apply_zone_extras(state, snapshot).await?;
     apply_dhcp(state, snapshot).await?;
+    apply_acme(state, snapshot).await?;
     apply_ai(state, snapshot, labels).await?;
     let mut sync = sync_state(state);
     sync.revision = Some(snapshot.revision);
@@ -1253,6 +1272,7 @@ pub async fn apply_snapshot(
     sync.users_synced = snapshot.users;
     sync.primary_dhcp_enabled = snapshot.dhcp_enabled;
     sync.dhcp_failover = snapshot.dhcp_failover;
+    sync.acme_synced = snapshot.acme.is_some();
     put_sync_state(state, &sync);
     let message = format!(
         "Synced revision {} from {}",
@@ -1280,6 +1300,25 @@ pub async fn apply_snapshot(
             status: 200,
         },
     );
+    Ok(())
+}
+
+/// Store the primary's ACME settings (left alone when it sends none).
+async fn apply_acme(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
+    let Some(settings) = snapshot.acme.clone() else {
+        return Ok(());
+    };
+    let st = state.clone();
+    let changed =
+        run_blocking(move || crate::acme::put_synced_settings(st.catalog.store(), &settings))
+            .await
+            .map_err(|e| format!("could not store the primary's ACME settings: {e}"))?;
+    if changed {
+        state.logs.info(
+            "ha",
+            "Copied the primary's Let's Encrypt settings".to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -2060,11 +2099,22 @@ mod tests {
             zone_extras: Vec::new(),
             dhcp_failover: false,
             dhcp: None,
+            acme: Some(crate::acme::AcmeSettings {
+                email: "ops@example.net".into(),
+                cloudflare_api_token: "cf-token".into(),
+                agree_terms: true,
+                ..Default::default()
+            }),
         };
         let value = serde_json::to_value(&snapshot).unwrap();
         let back = parse_snapshot(value.clone()).unwrap();
         assert_eq!(back.revision, 7);
+        assert_eq!(back.acme, snapshot.acme);
         assert_eq!(digest_of(&back), digest_of(&snapshot));
+        // An older primary sends no ACME settings: the backup keeps its own.
+        let mut older = value.clone();
+        older.as_object_mut().unwrap().remove("acme");
+        assert_eq!(parse_snapshot(older).unwrap().acme, None);
         let mut newer = value;
         newer["schema"] = serde_json::json!(SNAPSHOT_SCHEMA + 1);
         assert!(parse_snapshot(newer)
@@ -2095,6 +2145,18 @@ mod tests {
         assert!(differ(&|c| c.display.time_zone = "Europe/London".into()));
         assert!(differ(&|c| c.recursive.enabled = !c.recursive.enabled));
         assert!(differ(&|c| c.doh.certificate = "service".into()));
+    }
+
+    #[test]
+    fn acme_settings_writes() {
+        assert!(acme_settings_write("/api/acme", &Method::PUT));
+        assert!(acme_settings_write("/acme", &Method::PUT));
+        assert!(!acme_settings_write("/api/acme", &Method::GET));
+        // Requesting or renewing a certificate stays this node's own.
+        assert!(!acme_settings_write(
+            "/api/certificates/acme",
+            &Method::POST
+        ));
     }
 
     #[test]

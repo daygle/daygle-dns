@@ -170,6 +170,7 @@ was and shows the error on the HA page.
 | Console users, two-factor, API tokens (`sync_users`, on by default) | `[web]`, `[updates]`, `[logging]` |
 | AI results (see below) | Ports, certificate file paths and anything else only in the TOML file |
 | Certificates marked **Shared with backup** | Query logs, statistics |
+| Let's Encrypt settings: CA, email, Cloudflare token (once saved on the primary) | Each node's ACME account (the backup registers its own) |
 | `[dhcp]` and the DHCP leases, with **DHCP failover** on (see DHCP) | `[dhcp]` and the leases otherwise |
 | Record weights, failover priorities, health checks, zone aliases (see Zones) | Zone records (replicated by catalog zone and zone transfer instead) |
 
@@ -230,6 +231,13 @@ the listeners using it without a restart. When a synced certificate expires
 within 14 days and no sync succeeded for 24 hours, the HA page warns and
 offers **Make local**, which turns it into the backup's own certificate.
 
+The primary's **Let's Encrypt settings** (the CA, the contact email and the
+Cloudflare API token for the DNS challenge) are copied too, once they have
+been saved on the primary, and are read-only on the backup. So a promoted
+backup, a certificate made local, or a certificate the backup requests for
+its own console (for example `dns2.lan.example.net`) renews with them. A
+primary on an older version sends none, and the backup keeps its own.
+
 ### DHCP
 
 Without DHCP failover, DHCP is each node's own: run it on one node only, or
@@ -277,7 +285,7 @@ With **DHCP failover** (a checkbox on the primary's HA page,
 
 If the primary is gone for good, **Promote to primary** on the backup: it
 stops pulling, the synced certificates become its own (with their ACME
-settings, so it renews them), the synced AI results are dropped, and the
+settings and the primary's Let's Encrypt settings, so it renews them), the synced AI results are dropped, and the
 sync token is forgotten. Its settings stay as they were synced, DHCP
 failover included. Set up a new
 backup by pairing it with the promoted node.

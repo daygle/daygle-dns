@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { backupBanner, syncedReadOnly, usersReadOnly, mixedNotice } from './haBanner.js';
+import { backupBanner, syncedReadOnly, usersReadOnly, acmeReadOnly, mixedNotice } from './haBanner.js';
 
 test('only an enabled backup shows the banner', () => {
   assert.equal(backupBanner(null), '');
@@ -34,4 +34,12 @@ test('synced sections are read-only only on a backup', () => {
 test('users are read-only only when the primary sends them', () => {
   assert.equal(usersReadOnly(backup), '');
   assert.match(usersReadOnly({ ...backup, sync: { ...backup.sync, users_synced: true } }), /dns1/);
+});
+
+test('Let\'s Encrypt settings are read-only only on a backup that received them', () => {
+  assert.equal(acmeReadOnly(null), '');
+  assert.equal(acmeReadOnly(primary), '');
+  assert.equal(acmeReadOnly(backup), '');
+  const synced = { ...backup, sync: { ...backup.sync, acme_synced: true } };
+  assert.match(acmeReadOnly(synced), /Managed on dns1/);
 });
