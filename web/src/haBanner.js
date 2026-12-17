@@ -30,6 +30,12 @@ export function usersReadOnly(status) {
   return isBackup(status) && status.sync?.users_synced ? syncedReadOnly(status) : '';
 }
 
+/** The same, for the Let's Encrypt settings, which sync only when the
+ *  primary has saved some (an older primary never sends them). */
+export function acmeReadOnly(status) {
+  return isBackup(status) && status.sync?.acme_synced ? syncedReadOnly(status) : '';
+}
+
 /** The note on a page that mixes this node's own values with synced ones. */
 export function mixedNotice(status, own) {
   return isBackup(status)

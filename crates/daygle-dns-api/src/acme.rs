@@ -139,6 +139,28 @@ pub fn renewal_window_days(store: &daygle_dns_authoritative::ZoneStore) -> u32 {
     stored.renew_days()
 }
 
+/// The stored ACME settings, `None` when they were never saved (what an HA
+/// primary sends its backup).
+pub fn stored_settings(
+    store: &daygle_dns_authoritative::ZoneStore,
+) -> daygle_dns_core::Result<Option<AcmeSettings>> {
+    store.get_named_setting(SETTINGS_KEY)
+}
+
+/// Store ACME settings a backup received from its primary, unchecked
+/// beyond what the primary checked when they were saved there. Returns
+/// whether they changed.
+pub fn put_synced_settings(
+    store: &daygle_dns_authoritative::ZoneStore,
+    settings: &AcmeSettings,
+) -> daygle_dns_core::Result<bool> {
+    if stored_settings(store)?.as_ref() == Some(settings) {
+        return Ok(false);
+    }
+    store.put_named_setting(SETTINGS_KEY, settings)?;
+    Ok(true)
+}
+
 pub fn save_settings(state: &AppState, settings: &AcmeSettings) -> Result<(), String> {
     settings.check()?;
     state

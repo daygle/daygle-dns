@@ -6,7 +6,7 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
-  import { ha } from '../ha.svelte.js';
+  import { ha, acmeReadOnly } from '../ha.svelte.js';
 
   let certs = $state([]);
   let loading = $state(true);
@@ -33,6 +33,8 @@
   // High Availability: a primary chooses which certificates the backup
   // gets; on a backup those arrive read-only until made local.
   const haPrimary = $derived(ha.status?.enabled && ha.status.role === 'primary');
+  // On a backup the primary's Let's Encrypt settings arrive by sync.
+  const acmeSynced = $derived(acmeReadOnly(ha.status));
 
   async function setShared(cert, shared) {
     busy = true;
@@ -670,6 +672,8 @@
         <button type="button" class="secondary" style="padding: 2px 10px" onclick={() => (acmeForm = null)} aria-label="Close">✕</button>
       </div>
       {#if acmeError}<p class="dialog-error">{acmeError}</p>{/if}
+      {#if acmeSynced}<p class="muted help" style="margin-top: 0">{acmeSynced}</p>{/if}
+      <fieldset class="plain" disabled={!!acmeSynced}>
       <label>
         <span>Certificate Authority</span>
         <select bind:value={acmeForm.ca}>
@@ -711,8 +715,9 @@
         private CA such as step-ca works too: give its ACME directory and,
         if browsers do not trust it, its root certificate.
       </p>
+      </fieldset>
       <div class="row actions">
-        <button type="submit" disabled={busy}>{busy ? 'Saving...' : 'Save Settings'}</button>
+        <button type="submit" disabled={busy || !!acmeSynced}>{busy ? 'Saving...' : 'Save Settings'}</button>
         <button type="button" class="secondary" onclick={() => (acmeForm = null)} disabled={busy}>Cancel</button>
       </div>
     </form>
@@ -720,6 +725,9 @@
 {/if}
 
 <style>
+  /* Groups the Let's Encrypt fields to disable them together, without
+     changing the dialog's layout. */
+  fieldset.plain { display: contents; }
   .check { flex-direction: row; align-items: flex-start; gap: 8px; }
   .check input { width: auto; margin-top: 2px; }
   .check span { color: var(--text); }

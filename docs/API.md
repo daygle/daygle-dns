@@ -1407,7 +1407,10 @@ to renew. `cloudflare_api_token` is write-only: `GET` shows `"[redacted]"`
 when one is stored, sending `"[redacted]"` back keeps it, and `""` clears
 it. `GET /api/acme` returns the `settings`, the `directory_url` in use,
 and the Let's Encrypt (`lets_encrypt`, `lets_encrypt_staging`) directories.
-An account with the CA is created on first use and kept in the database.
+An account with the CA is created on first use and kept in the database. On
+an HA backup that received the primary's settings
+(`sync.acme_synced` in `GET /api/ha`), `PUT /api/acme` answers `409`: they
+are managed on the primary.
 
 `POST /api/certificates/acme` `{name, domains, challenge}` requests a
 certificate (`agree_terms` must be set). It answers `202` and runs in the
