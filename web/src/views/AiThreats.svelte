@@ -176,6 +176,7 @@
 
   async function saveThreatLabels(list = threatLabels) {
     if (savingLabels) return;
+    if (removedVerdictTotal > 0 && !confirm(`Saving these labels permanently removes ${fmt(removedVerdictTotal)} stored threat verdicts. Continue?`)) return;
     savingLabels = true;
     labelsNotice = null;
     labelsError = null;
