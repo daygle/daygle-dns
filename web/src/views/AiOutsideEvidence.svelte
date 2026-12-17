@@ -14,6 +14,7 @@
   let feedsBusyTimer = null;
   let feedTimers = [];
   let statusRequest = 0;
+  let destroyed = false;
 
   // Viewers are read-only; with sign-in off there is no stored user at all.
   const isAdmin = getStoredUser()?.role !== 'viewer';
@@ -23,9 +24,9 @@
     error = null;
     try {
       const next = await api.aiStatus();
-      if (request === statusRequest) status = next;
+      if (!destroyed && request === statusRequest) status = next;
     } catch (e) {
-      if (request !== statusRequest) return;
+      if (destroyed || request !== statusRequest) return;
       status = null;
       error = e.status === 404 ? null : formatApiError(e);
     }
@@ -95,6 +96,8 @@
   }
 
   onDestroy(() => {
+    destroyed = true;
+    ++statusRequest;
     clearTimeout(feedsBusyTimer);
     feedTimers.forEach(clearTimeout);
   });
