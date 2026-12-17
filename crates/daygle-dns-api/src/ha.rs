@@ -590,9 +590,9 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
             HaRole::Backup => "Backup",
         };
         if holds {
-            format!("{role} · holding {vip}")
+            format!("{role} · Holding {vip}")
         } else {
-            format!("{role} · standby")
+            format!("{role} · Standby")
         }
     };
     serde_json::json!({

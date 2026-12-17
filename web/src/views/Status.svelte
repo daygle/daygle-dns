@@ -276,8 +276,8 @@
   <div class="card ha-badge">
     <span class="pill" class:ok={ha.status.holds_virtual_address}>{ha.status.badge}</span>
     <span class="muted small">{ha.status.node_name}</span>
-    {#if ha.status.vrrp_state === 'FAULT'}<span class="pill bad">keepalived fault</span>{/if}
-    {#if ha.status.sync_error}<span class="pill bad">Sync failing</span>{/if}
+    {#if ha.status.vrrp_state === 'FAULT'}<span class="pill bad">keepalived Fault</span>{/if}
+    {#if ha.status.sync_error}<span class="pill bad">Sync Failing</span>{/if}
   </div>
 {/if}
 {#if status?.update_available}

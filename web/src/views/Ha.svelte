@@ -117,6 +117,17 @@
     await run(() => api.haPromote(), () => 'This node is now the primary.');
   }
 
+  // keepalived reports MASTER, BACKUP or FAULT; show them as words.
+  const VRRP_STATES = { MASTER: 'Master', BACKUP: 'Backup', FAULT: 'Fault' };
+  function vrrpState(state) {
+    return state ? VRRP_STATES[state] || state : 'Unknown';
+  }
+
+  function count(n, noun) {
+    const v = n ?? 0;
+    return `${v.toLocaleString()} ${noun}${v === 1 ? '' : 's'}`;
+  }
+
   function ago(ts) {
     return ts ? formatDateTime(ts * 1000) : 'Never';
   }
@@ -150,26 +161,28 @@
       </div>
       <div class="status-grid" style="margin-top: 10px">
         <span class="muted">Role</span><span>{status.role === 'primary' ? 'Primary' : 'Backup'}</span>
-        <span class="muted">Floating address</span><code>{status.virtual_address}</code>
-        <span class="muted">VRRP state</span>
-        <span>{status.vrrp_state || 'Unknown'}{#if status.vrrp_since}<span class="muted"> since {ago(status.vrrp_since)}</span>{/if}</span>
+        <span class="muted">Floating Address</span><code>{status.virtual_address}</code>
+        <span class="muted">VRRP State</span><span>{vrrpState(status.vrrp_state)}</span>
+        {#if status.vrrp_since}
+          <span class="muted">State Since</span><span>{ago(status.vrrp_since)}</span>
+        {/if}
         <span class="muted">Peer</span>
         <span>
           <code>{status.peer.address || '-'}</code>
           {#if status.peer.health}
             <span class="pill" class:ok={status.peer.health.reachable} class:bad={!status.peer.health.reachable}>
-              {status.peer.health.reachable ? 'Console reachable' : 'Console unreachable'}
+              {status.peer.health.reachable ? 'Console Reachable' : 'Console Unreachable'}
             </span>
           {/if}
         </span>
         {#if status.role === 'primary'}
           <span class="muted">Revision</span><span>{status.revision ?? '-'}</span>
         {:else}
-          <span class="muted">Synced revision</span><span>{status.sync?.revision ?? 'Not synced yet'}</span>
-          <span class="muted">Last sync</span><span>{ago(status.sync?.synced_at)}</span>
-          <span class="muted">Primary last answered</span><span>{ago(status.sync?.last_contact)}</span>
-          <span class="muted">Synced AI results</span>
-          <span>{status.synced_ai.threats} threats, {status.synced_ai.labels} labels, {status.synced_ai.exemptions} exemptions</span>
+          <span class="muted">Synced Revision</span><span>{status.sync?.revision ?? 'Not synced yet'}</span>
+          <span class="muted">Last Sync</span><span>{ago(status.sync?.synced_at)}</span>
+          <span class="muted">Primary Last Answered</span><span>{ago(status.sync?.last_contact)}</span>
+          <span class="muted">Synced AI Results</span>
+          <span>{count(status.synced_ai.threats, 'threat')}, {count(status.synced_ai.labels, 'label')}, {count(status.synced_ai.exemptions, 'exemption')}</span>
         {/if}
         {#if status.dhcp?.failover}
           <span class="muted">DHCP</span>

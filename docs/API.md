@@ -3105,7 +3105,7 @@ badge reads:
 
 ```json
 { "enabled": true, "role": "primary", "node_name": "dns1",
-  "badge": "Primary · holding 192.168.20.5",
+  "badge": "Primary · Holding 192.168.20.5",
   "virtual_address": "192.168.20.5/24", "holds_virtual_address": true,
   "vrrp_state": "MASTER", "vrrp_since": 1792540000,
   "helper_installed": true, "helper_error": null,

@@ -107,7 +107,7 @@ carry Daygle's header line (restoring the earlier hand-written file).
 keepalived records each VRRP state change through
 `/usr/local/lib/daygle-dns/ha-notify.sh`, which writes `MASTER`, `BACKUP` or
 `FAULT` and a timestamp to `$DATA_DIR/ha/state`. The dashboard badge reads
-it: "Primary · holding 192.168.20.5".
+it: "Primary · Holding 192.168.20.5".
 
 ### Listening on the floating address
 
