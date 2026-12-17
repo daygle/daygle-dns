@@ -176,7 +176,9 @@
 
   async function saveThreatLabels(list = threatLabels) {
     if (savingLabels) return;
-    if (removedVerdictTotal > 0 && !confirm(`Saving these labels permanently removes ${fmt(removedVerdictTotal)} stored threat verdicts. Continue?`)) return;
+    const dropped = savedLabels.filter((label) => !list.some((selected) => selected.toLowerCase() === label.toLowerCase()));
+    const droppedCount = dropped.reduce((total, label) => total + Number(threatCounts[label.toLowerCase()] || 0), 0);
+    if (droppedCount > 0 && !confirm(`Saving these labels permanently removes ${fmt(droppedCount)} stored threat verdicts. Continue?`)) return;
     savingLabels = true;
     labelsNotice = null;
     labelsError = null;
