@@ -93,6 +93,7 @@
   }
 
   async function rollbackTrial(trial) {
+    if (!confirm(`Undo trial #${trial.id} and restore the previous block threshold? The model stays unchanged.`)) return;
     trialBusy = `rollback-${trial.id}`;
     trialNotice = null;
     trialError = null;
@@ -218,7 +219,7 @@
       </details>
     {/if}
     {#if trialNotice}<p class="muted" role="status" style="margin: 8px 0 0">{trialNotice}</p>{/if}
-    {#if trialError}<p class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
+    {#if trialError}<p role="alert" class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
     {#if hiddenTrialCount || (isAdmin && unsuccessfulCount)}
       <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 8px">
         {#if hiddenTrialCount}
