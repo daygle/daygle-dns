@@ -11,6 +11,7 @@
   let notice = $state(null);
   let search = $state('');
   let reasonFilter = $state('');
+  let requestSeq = 0;
   let disabled = $state(false); // true when the scanner is off (404)
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
@@ -26,18 +27,22 @@
   });
 
   async function load() {
+    const seq = ++requestSeq;
     loading = true;
     error = null;
     try {
-      rows = (await api.aiOverrides())?.overrides || [];
+      const response = await api.aiOverrides();
+      if (seq !== requestSeq) return;
+      rows = response?.overrides || [];
       disabled = false;
     } catch (e) {
+      if (seq !== requestSeq) return;
       rows = [];
       // 404 means the scanner is off: an empty state, not a failure.
       disabled = e.status === 404;
       if (!disabled) error = formatApiError(e);
     } finally {
-      loading = false;
+      if (seq === requestSeq) loading = false;
     }
   }
 
@@ -78,7 +83,7 @@
         <option value="provided">Reason Provided</option>
         <option value="empty">No Reason</option>
       </select>
-      <button class="secondary" onclick={load}>Reload</button>
+      <button class="secondary" onclick={load} disabled={loading}>Reload</button>
     </div>
   </div>
   <p class="muted" style="margin: 0 0 12px">
