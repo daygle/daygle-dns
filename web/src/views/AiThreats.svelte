@@ -73,6 +73,9 @@
   // Text fallback: with the scanner off there is no model to list labels
   // from, but the saved list can still be edited for when it is turned on.
   let labelsText = $state('');
+  const labelsDirty = $derived([...threatLabels].sort().join('\u0000') !== [...savedLabels].sort().join('\u0000'));
+  const labelsTextDirty = $derived(labelsText.split(',').map((label) => label.trim().toLowerCase()).filter(Boolean).sort().join('\u0000') !== [...savedLabels].sort().join('\u0000'));
+  let changingFinding = $state(false);
   // "Not a threat" corrections, and the explain-this-domain panel.
   let correctionDomain = $state(null);
   let explainInput = $state('');
@@ -172,6 +175,7 @@
   }
 
   async function saveThreatLabels(list = threatLabels) {
+    if (savingLabels) return;
     savingLabels = true;
     labelsNotice = null;
     labelsError = null;
@@ -348,16 +352,28 @@
   }
 
   async function applyCorrection(domain, reason, category) {
-    correctionDomain = null;
+    if (changingFinding) return;
+    changingFinding = true;
     notice = null;
     error = null;
     try {
       await api.aiOverride(domain, 'not_threat', reason);
-      if (category) await api.aiOverride(domain, 'category', '', category);
+      if (category) {
+        try {
+          await api.aiOverride(domain, 'category', '', category);
+        } catch (e) {
+          error = `${domain} was marked not a threat, but the category change failed: ${formatApiError(e)}`;
+          await load();
+          return;
+        }
+      }
       notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. It no longer blocks.`;
       await load();
+      correctionDomain = null;
     } catch (e) {
       error = formatApiError(e);
+    } finally {
+      changingFinding = false;
     }
   }
 
@@ -444,13 +460,13 @@
         They apply when it runs again.
       </p>
       <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <input bind:value={labelsText} placeholder="malware, phishing, scam" style="flex: 1; min-width: min(100%, 200px)" />
-        <button onclick={() => saveThreatLabels(labelsText.split(',').map((l) => l.trim().toLowerCase()).filter(Boolean))} disabled={savingLabels}>
+        <input bind:value={labelsText} aria-label="Threat labels, comma separated" placeholder="malware, phishing, scam" style="flex: 1; min-width: min(100%, 200px)" />
+        <button onclick={() => saveThreatLabels(labelsText.split(',').map((l) => l.trim().toLowerCase()).filter(Boolean))} disabled={savingLabels || !labelsTextDirty}>
           {savingLabels ? 'Saving...' : 'Save Labels'}
         </button>
       </div>
-      {#if labelsNotice}<p class="muted" style="color: var(--ok); margin: 8px 0 0">{labelsNotice}</p>{/if}
-      {#if labelsError}<p class="dialog-error" style="margin: 8px 0 0">{labelsError}</p>{/if}
+      {#if labelsNotice}<p class="muted" role="status" style="color: var(--ok); margin: 8px 0 0">{labelsNotice}</p>{/if}
+      {#if labelsError}<p role="alert" class="dialog-error" style="margin: 8px 0 0">{labelsError}</p>{/if}
     </div>
   {/if}
 {:else}
@@ -458,7 +474,7 @@
     <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
       <h3 style="margin: 0">Labels Treated as Threats</h3>
       {#if isAdmin}
-        <button onclick={() => saveThreatLabels()} disabled={savingLabels}>
+        <button onclick={() => saveThreatLabels()} disabled={savingLabels || !labelsDirty}>
           {savingLabels ? 'Saving...' : 'Save Labels'}
         </button>
       {/if}
@@ -514,6 +530,7 @@
     <div class="row" style="gap: 8px; flex-wrap: wrap">
       <input
         bind:value={explainInput}
+        aria-label="Domain to explain"
         disabled={explaining}
         placeholder="news.example.com"
         spellcheck="false"
@@ -524,7 +541,7 @@
         {explaining ? 'Checking...' : 'Explain'}
       </button>
     </div>
-    {#if explainError}<p class="dialog-error" style="margin: 8px 0 0">{explainError}</p>{/if}
+    {#if explainError}<p role="alert" class="dialog-error" style="margin: 8px 0 0">{explainError}</p>{/if}
     {#if explainResult}
       <div class="explain" aria-live="polite">
         <div class="row" style="gap: 8px; flex-wrap: wrap">
@@ -805,6 +822,7 @@
 {#if correctionDomain}
   <AiCorrectionDialog
     domain={correctionDomain}
+    busy={changingFinding}
     categories={categories.filter((c) => !threatLabels.some((l) => l.toLowerCase() === c.toLowerCase()))}
     onCancel={() => (correctionDomain = null)}
     onConfirm={(reason, category) => applyCorrection(correctionDomain, reason, category)}
