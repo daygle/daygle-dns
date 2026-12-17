@@ -646,6 +646,39 @@ async fn update_refuses_deleting_last_apex_ns() {
     shutdown(server).await;
 }
 
+#[tokio::test]
+async fn update_replaces_last_apex_ns_in_one_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daygle-dns.db");
+    let server = spawn(config_with_updates(&db)).await;
+    setup_zone(&server, "ns.test").await;
+    let udp = server.udp_addr.expect("UDP is enabled");
+
+    // Deleting the apex NS RRset and adding a new NS in the same message
+    // leaves the zone with an apex NS: it must be applied, not refused.
+    let new_ns = Record::from_rdata(
+        Name::from_utf8("ns.test.").unwrap(),
+        300,
+        RData::NS(hickory_proto::rr::rdata::NS(
+            Name::from_utf8("ns2.ns.test.").unwrap(),
+        )),
+    );
+    let msg = update_message(
+        "ns.test.",
+        vec![],
+        vec![delete_rrset("ns.test.", RecordType::NS), new_ns],
+    );
+    assert_eq!(
+        udp_send(udp, &msg).await.response_code,
+        ResponseCode::NoError
+    );
+    let query = udp_query(udp, "ns.test.", RecordType::NS).await;
+    assert_eq!(query.response_code, ResponseCode::NoError);
+    assert_eq!(first_answer(&query).as_deref(), Some("ns2.ns.test."));
+
+    shutdown(server).await;
+}
+
 /// Updates to an internationalized zone apply: its names arrive and are
 /// stored in punycode (they were once compared, and written, in Unicode,
 /// so the zone was never found and such updates were refused).

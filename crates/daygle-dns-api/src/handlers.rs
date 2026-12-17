@@ -1593,7 +1593,7 @@ pub async fn query_logs(
             Ok(filter) => filter,
             Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
         };
-        if query.format.as_deref() == Some("csv") {
+        if wants_csv(query.format.as_deref()) {
             // Export: the full filtered set, capped sanely so a huge retention
             // window cannot produce an unbounded response.
             let mut filter = filter;

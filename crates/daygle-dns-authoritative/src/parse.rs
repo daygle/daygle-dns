@@ -149,9 +149,9 @@ fn split_owner(line: &str, origin: &str, last_owner: &str) -> Result<(String, St
         origin.to_string()
     } else if let Some(absolute) = owner.strip_suffix('.') {
         absolute.to_string()
-    } else if origin.is_empty() || owner.ends_with(&format!(".{origin}")) {
-        // Already under the origin (forgiving: written without its trailing
-        // dot), or there is none to add.
+    } else if origin.is_empty() || owner == origin || owner.ends_with(&format!(".{origin}")) {
+        // Already at or under the origin (forgiving: written without its
+        // trailing dot), or there is none to add.
         owner
     } else {
         // Relative: append the origin.
@@ -330,5 +330,13 @@ Mail 60 IN A 192.0.2.2
         let records = parse_zone_file(text).unwrap();
         assert_eq!(records[0].name, "www.example.com");
         assert_eq!(records[1].name, "mail.example.com");
+    }
+
+    #[test]
+    fn apex_owner_without_trailing_dot_is_not_doubled() {
+        let text = "$ORIGIN example.com.\nExample.COM 60 IN A 192.0.2.1\nwww 60 IN A 192.0.2.2\n";
+        let records = parse_zone_file(text).unwrap();
+        assert_eq!(records[0].name, "example.com");
+        assert_eq!(records[1].name, "www.example.com");
     }
 }

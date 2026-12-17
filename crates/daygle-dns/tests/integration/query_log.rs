@@ -158,6 +158,14 @@ async fn db_query_log_records_filters_and_clears() {
     ));
     assert_eq!(csv.lines().count(), 4);
 
+    // The format name is case-insensitive, like the other list endpoints.
+    let csv_upper = reqwest_text(&format!("{api}/querylogs?format=CSV"))
+        .await
+        .unwrap();
+    assert!(csv_upper.starts_with(
+        "timestamp,client,qname,qtype,protocol,outcome,rcode,elapsed_ms,block_source,block_group,block_matched,block_reason\n"
+    ));
+
     // Clear empties the log.
     let status = reqwest_delete(&format!("{api}/querylogs")).await;
     assert!(status.is_success());

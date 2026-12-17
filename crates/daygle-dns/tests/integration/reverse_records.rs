@@ -166,6 +166,56 @@ async fn ptr_records_follow_their_address_records() {
     );
     assert_eq!(ptr(udp, "6.20.168.192.in-addr.arpa.").await, None);
 
+    // A disabled PTR in the reverse zone is not served, so it must not stand
+    // in for the PTR of a record that needs one.
+    let zones: Value = client
+        .get(format!("{base}/zones"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reverse_id = zones
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|z| z["name"] == "20.168.192.in-addr.arpa")
+        .expect("the created reverse zone")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .put(format!("{base}/zones/{reverse_id}/records"))
+        .json(&json!({
+            "name": "8",
+            "rtype": "PTR",
+            "content": "host.lan.example.",
+            "ttl": 300,
+            "disabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: Value = client
+        .put(format!("{base}/zones/{zone_id}/records?update_ptr=true"))
+        .json(&json!({"name": "host", "rtype": "A", "content": "192.168.20.8", "ttl": 300}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        body["reverse"]["added"][0], "8.20.168.192.in-addr.arpa",
+        "{body}"
+    );
+    assert_eq!(
+        ptr(udp, "8.20.168.192.in-addr.arpa.").await.as_deref(),
+        Some("host.lan.example.")
+    );
+
     // Without update_ptr, nothing changes (and the response is the record).
     let body: Value = client
         .put(format!("{base}/zones/{zone_id}/records"))

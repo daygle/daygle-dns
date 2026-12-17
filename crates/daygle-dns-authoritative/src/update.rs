@@ -694,40 +694,55 @@ fn build_update(
 }
 
 /// True when applying `plan` would delete every NS record at the zone apex.
+///
+/// An update that deletes the apex NS RRset or name and adds a new apex NS
+/// record in the same message leaves the zone with an NS record, so it is
+/// allowed. Deletes run before adds, and a delete spec removes every record
+/// it matches: matching records are removed from the surviving set, so
+/// duplicate delete specs for the same NS do not count twice.
 fn would_remove_last_apex_ns(zone: &Zone, records: &[DbRecord], plan: &DynamicUpdate) -> bool {
-    let apex_ns: Vec<&DbRecord> = records
+    let is_apex_ns = |name: &str, rtype: &str, disabled: bool| {
+        !disabled
+            && name.trim_end_matches('.').eq_ignore_ascii_case(&zone.name)
+            && rtype.eq_ignore_ascii_case("NS")
+    };
+    let mut remaining: Vec<&DbRecord> = records
         .iter()
-        .filter(|r| !r.disabled && r.name == zone.name && r.rtype == "NS")
+        .filter(|r| is_apex_ns(&r.name, &r.rtype, r.disabled))
         .collect();
-    if apex_ns.is_empty() {
+    if remaining.is_empty() {
         return false;
     }
-    let mut remaining = apex_ns.len();
     for del in &plan.deletes {
-        if del.name != zone.name {
+        if !del
+            .name
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&zone.name)
+        {
             continue;
         }
         match del.rtype.as_deref() {
-            None => remaining = 0,
-            Some("NS") => {
-                if let Some(content) = &del.content {
-                    if apex_ns
-                        .iter()
-                        .any(|r| crate::store::same_rdata("NS", &r.content, content))
-                    {
-                        // saturating: duplicate delete specs for the same NS
-                        // must not underflow (which would wrap and bypass the
-                        // last-NS guard in release builds).
-                        remaining = remaining.saturating_sub(1);
-                    }
-                } else {
-                    remaining = 0;
+            None => remaining.clear(),
+            Some(rtype) if rtype.eq_ignore_ascii_case("NS") => match &del.content {
+                Some(content) => {
+                    remaining.retain(|r| !crate::store::same_rdata("NS", &r.content, content))
                 }
-            }
+                None => remaining.clear(),
+            },
             _ => {}
         }
     }
-    remaining == 0
+    // Adds are applied after all deletes. A wire-format apex NS add is valid
+    // (the apex exists and cannot hold a CNAME), so the store inserts it or
+    // finds an identical enabled NS already there: either way a NS remains.
+    if plan
+        .adds
+        .iter()
+        .any(|a| is_apex_ns(&a.name, &a.rtype, a.disabled))
+    {
+        return false;
+    }
+    remaining.is_empty()
 }
 
 fn name_has_records(zone: &Zone, records: &[DbRecord], name: &str) -> bool {
@@ -893,9 +908,89 @@ mod tests {
         assert_eq!(round, rdata);
     }
 
+    fn apex_ns(content: &str) -> DbRecord {
+        DbRecord {
+            id: String::new(),
+            zone_id: "z".to_string(),
+            name: "example.com".to_string(),
+            rtype: "NS".to_string(),
+            content: content.to_string(),
+            ttl: 3600,
+            priority: 0,
+            disabled: false,
+            last_modified_at: String::new(),
+            last_used_at: None,
+        }
+    }
+
+    fn add_record(name: &str, rtype: &str, content: &str) -> RecordInput {
+        RecordInput {
+            name: name.to_string(),
+            rtype: rtype.to_string(),
+            content: content.to_string(),
+            ttl: 300,
+            priority: 0,
+            disabled: false,
+        }
+    }
+
+    fn delete_spec(name: &str, rtype: Option<&str>, content: Option<&str>) -> DeleteSpec {
+        DeleteSpec {
+            name: name.to_string(),
+            rtype: rtype.map(str::to_string),
+            content: content.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn apex_soa_is_always_present() {
-        let zone = Zone {
+    fn replacing_all_apex_ns_in_one_update_is_allowed() {
+        let zone = test_zone();
+        let records = [apex_ns("ns1.example.com.")];
+        let mut plan = DynamicUpdate {
+            deletes: vec![delete_spec("example.com", Some("NS"), None)],
+            adds: vec![add_record("example.com.", "NS", "ns2.example.com.")],
+            ..Default::default()
+        };
+        assert!(!would_remove_last_apex_ns(&zone, &records, &plan));
+
+        // Delete by RRset then add, and delete everything at the name then add.
+        plan.deletes = vec![delete_spec("example.com", None, None)];
+        assert!(!would_remove_last_apex_ns(&zone, &records, &plan));
+
+        // An NS record added at another name does not replace the apex NS.
+        plan.adds = vec![add_record("www.example.com.", "NS", "ns2.example.com.")];
+        assert!(would_remove_last_apex_ns(&zone, &records, &plan));
+
+        // Without an apex NS add, deleting the apex NS is still refused.
+        plan.adds.clear();
+        assert!(would_remove_last_apex_ns(&zone, &records, &plan));
+    }
+
+    #[test]
+    fn deleting_the_same_apex_ns_twice_leaves_the_other() {
+        let zone = test_zone();
+        let records = [apex_ns("ns1.example.com."), apex_ns("ns2.example.com.")];
+        let plan = DynamicUpdate {
+            deletes: vec![
+                delete_spec("example.com", Some("NS"), Some("ns1.example.com.")),
+                delete_spec("example.com", Some("NS"), Some("ns1.example.com.")),
+            ],
+            ..Default::default()
+        };
+        assert!(!would_remove_last_apex_ns(&zone, &records, &plan));
+
+        let both = DynamicUpdate {
+            deletes: vec![
+                delete_spec("example.com", Some("NS"), Some("ns1.example.com.")),
+                delete_spec("example.com", Some("NS"), Some("ns2.example.com.")),
+            ],
+            ..Default::default()
+        };
+        assert!(would_remove_last_apex_ns(&zone, &records, &both));
+    }
+
+    fn test_zone() -> Zone {
+        Zone {
             id: "z".to_string(),
             name: "example.com".to_string(),
             primary_ns: "ns1.example.com.".to_string(),
@@ -908,7 +1003,12 @@ mod tests {
             created_at: String::new(),
             enabled: true,
             last_modified_at: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn apex_soa_is_always_present() {
+        let zone = test_zone();
         assert!(rrset_exists(&zone, &[], "example.com", RecordType::SOA));
         assert!(!rrset_exists(&zone, &[], "www.example.com", RecordType::A));
         assert_eq!(
