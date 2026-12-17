@@ -372,10 +372,10 @@
       }
       notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. It no longer blocks.`;
       await load();
-      correctionDomain = null;
     } catch (e) {
       error = formatApiError(e);
     } finally {
+      correctionDomain = null;
       changingFinding = false;
     }
   }
