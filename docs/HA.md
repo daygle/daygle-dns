@@ -36,6 +36,8 @@ Each part works on its own, but they are meant to be used together.
   newer schema and says so; upgrade the backup first.
 - The primary's console served over **HTTPS**. The backup pins the
   certificate's SHA-256 fingerprint, so a self-signed certificate is fine.
+  A publicly trusted one (Let's Encrypt) is followed through its renewals
+  (see Pairing).
 - `keepalived` 2.x. Daygle installs it with `apt-get` or `dnf` when the
   "install keepalived" option is on (the default).
 
@@ -133,6 +135,18 @@ miss it.
 The token can only call `/api/ha/sync/*`, only from `peer_address`, and only
 over HTTPS to a pinned certificate. The primary stores only its hash. A new
 token replaces the old one; the backup must then pair again.
+
+**Certificate renewals.** When the primary presents a certificate other
+than the pinned one, the backup accepts it only if the public certificate
+authorities (the Mozilla roots Daygle ships) trust it for the host name in
+the primary's console URL, as a browser would. The backup then pins the
+new fingerprint once the primary has accepted its token, and records
+"Pinned dns1's renewed console certificate ..." in the audit log. So a
+primary with a Let's Encrypt certificate keeps syncing through its
+renewals. Use the name the certificate covers in the console URL (for
+example `https://dns1.example.net:8443`, not an IP address). A
+self-signed certificate, or one from a private CA, cannot be checked that
+way: when it changes, pair again.
 
 ### How it syncs
 
@@ -283,6 +297,8 @@ See [API.md](API.md#high-availability).
   (VRRP) is allowed between them, and that `virtual_router_id` and
   `vrrp_password` match.
 - **The backup cannot sync**: the HA page shows the last error. "the
-  primary's certificate changed" means the primary's console certificate was
-  replaced: pair again with the new fingerprint. A `403` means the request
-  did not come from `peer_address`.
+  primary's certificate changed ... not publicly trusted for this address"
+  means the primary's console certificate was replaced by one the backup
+  cannot check (self-signed, a private CA, or a name other than the one in
+  the console URL): pair again with the new fingerprint. A `403` means the
+  request did not come from `peer_address`.
