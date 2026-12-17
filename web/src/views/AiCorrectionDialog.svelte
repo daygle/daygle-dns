@@ -10,22 +10,22 @@
     'Other',
   ];
 
-  let { domain, categories = [], onCancel, onConfirm } = $props();
+  let { domain, categories = [], busy = false, onCancel, onConfirm } = $props();
   let reason = $state('');
   let category = $state('');
 </script>
 
-<Modal labelledBy="correction-title" describedBy="correction-desc" width={520} onDismiss={() => onCancel()}>
+<Modal labelledBy="correction-title" describedBy="correction-desc" width={520} onDismiss={() => { if (!busy) onCancel(); }}>
   <div class="spread modal-title">
     <h3 id="correction-title" style="margin: 0">Mark as Not a Threat</h3>
-    <button class="secondary" style="padding: 2px 10px" onclick={onCancel} aria-label="Close">✕</button>
+    <button class="secondary" style="padding: 2px 10px" onclick={onCancel} disabled={busy} aria-label="Close">✕</button>
   </div>
   <p class="muted" id="correction-desc">
     {domain} will stop being blocked. You can restore it later.
   </p>
   <label class="field">
     <span>Reason</span>
-    <select bind:value={reason} required>
+    <select bind:value={reason} required disabled={busy}>
       <option value="" disabled>Select a reason</option>
       {#each REASONS as option (option)}
         <option value={option}>{option}</option>
@@ -34,7 +34,7 @@
   </label>
   <label class="field">
     <span>Relabel As (optional)</span>
-    <select bind:value={category}>
+    <select bind:value={category} disabled={busy}>
       <option value="">Keep the scanner's label</option>
       {#each categories as option (option)}
         <option value={option}>{titleCase(option)}</option>
@@ -42,8 +42,8 @@
     </select>
   </label>
   <div class="actions">
-    <button class="secondary" onclick={onCancel}>Cancel</button>
-    <button onclick={() => onConfirm(reason, category)} disabled={!reason}>Mark Not a Threat</button>
+    <button class="secondary" onclick={onCancel} disabled={busy}>Cancel</button>
+    <button onclick={() => onConfirm(reason, category)} disabled={!reason || busy}>{busy ? "Saving..." : "Mark Not a Threat"}</button>
   </div>
 </Modal>
 
