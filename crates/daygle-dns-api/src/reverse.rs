@@ -155,11 +155,13 @@ fn add(
         ));
         return Ok(());
     }
+    // Disabled records are not served, so they do not stand in for the PTR
+    // this record needs (nor block another target).
     let existing: Vec<Record> = store
         .list_records(&zone.id)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|r| r.rtype == "PTR" && same_name(&r.name, &owner))
+        .filter(|r| r.rtype == "PTR" && !r.disabled && same_name(&r.name, &owner))
         .collect();
     if existing.iter().any(|r| same_name(&r.content, name)) {
         return Ok(());
