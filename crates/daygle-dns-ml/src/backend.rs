@@ -254,6 +254,8 @@ fn binary_blocking_excludes_starters_even_with_a_verifier() {
     assert!(supports_binary_blocking("fasttext-binary"));
     assert!(supports_binary_blocking("fasttext-binary+minilm-onnx"));
     assert!(!supports_binary_blocking("fasttext-binary+starter"));
-    assert!(!supports_binary_blocking("fasttext-binary+starter+minilm-onnx"));
+    assert!(!supports_binary_blocking(
+        "fasttext-binary+starter+minilm-onnx"
+    ));
     assert!(!supports_binary_blocking("fasttext"));
 }
