@@ -2474,8 +2474,7 @@ impl Scanner {
         let backend = self.threat.name();
         let version = (cfg.authority.enabled && cfg.authority.advancement)
             .then(|| self.verdict_scoring_version(cfg));
-        let binary_model = crate::backend::is_binary_backend(&backend)
-            && !crate::backend::is_binary_starter(&backend);
+        let binary_model = crate::backend::supports_binary_blocking(&backend);
         for candidate in self
             .store
             .fresh_blocked(now, cfg.block_threshold, cfg.fusion)?
@@ -2496,8 +2495,7 @@ impl Scanner {
             }
             let included = if candidate.category == crate::backend::BINARY_THREAT_LABEL {
                 binary_model
-                    && crate::backend::is_binary_backend(&candidate.backend)
-                    && !crate::backend::is_binary_starter(&candidate.backend)
+                    && crate::backend::supports_binary_blocking(&candidate.backend)
                     && cfg.label_role(&candidate.category)
                         != daygle_dns_core::config::LabelRole::Suppressed
             } else {

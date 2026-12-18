@@ -1,6 +1,6 @@
 <script>
   import { onDestroy, tick } from 'svelte';
-  import { latestRequest, canManageAi, activeThreatLabels, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+  import { latestRequest, canManageAi, activeThreatLabels, binaryPreference, binaryLabel, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
   import { blockSourceLabel } from '../blockSources.js';
   import AiFeedback from './AiFeedback.svelte';
   import IconButton from '../IconButton.svelte';
@@ -80,6 +80,7 @@
   let savedLabels = $state([]);
   // The families forced off, kept across saves: a label unticked here joins
   // them, and a family removed in an earlier visit stays off.
+  let binary = $state(null);
   let removalLabels = $state([]);
   let threatCounts = $state({});
   let modelLabels = $state([]);
@@ -119,10 +120,9 @@
     try {
       const status = await api.aiStatus();
       modelLabels = [...new Set(status?.backend_categories || [])].sort();
-      // `active_threat_labels` adds `binary-threat` while a binary detector
-      // runs (it counts as a threat unless unticked), so the box shows what
-      // is in force; `threat_labels` alone would show it unticked.
-      threatLabels = activeThreatLabels(status);
+      binary = binaryPreference(status);
+      threatLabels = activeThreatLabels(status).filter(l => l.toLowerCase() !== binaryLabel);
+      if (binary.allowed) threatLabels.push(binaryLabel);
       removalLabels = [...(status?.auto_block_removals || [])].map((l) => l.toLowerCase());
       savedLabels = [...threatLabels];
       threatCounts = status?.threat_counts || {};
@@ -131,6 +131,7 @@
       categoriesReady = true;
     } catch (e) {
       if (e.status !== 404) { labelsError = formatApiError(e); return; }
+      binary = null;
       modelLabels = [];
       categories = [];
       threatCounts = {};
@@ -174,7 +175,7 @@
 
   // The model's labels plus any already chosen that it no longer lists, so a
   // label set under another model can still be seen and unticked.
-  const labelChoices = $derived([...new Set([...modelLabels, ...savedLabels, ...threatLabels])].sort());
+  const labelChoices = $derived([...new Set([...modelLabels, ...savedLabels, ...threatLabels])].filter(l => l.toLowerCase() !== binaryLabel).sort());
 
   function toggleThreatLabel(label) {
     threatLabels = threatLabels.includes(label)
@@ -194,8 +195,10 @@
       // Unticking is expressed as a removal as well as by dropping the label
       // from the list: a built-in family the list still named (or one the
       // defaults name) stays off because a removal wins.
-      const next = [...list];
-      const lowered = next.map((l) => l.toLowerCase());
+      const next = binary?.allowed && !binary.listed
+        ? list.filter(l => l !== binaryLabel)
+        : [...list];
+      const lowered = list.map((l) => l.toLowerCase());
       const withdrawn = savedLabels
         .map((l) => l.toLowerCase())
         .filter((label) => !lowered.includes(label));
@@ -513,11 +516,30 @@
       {/if}
     </div>
     <p class="muted help" style="margin: 0 0 10px">
-      Malware, phishing and scam are threats unless you untick them, and so
-      is Binary Threat while the Binary Threat Detector runs. Only
-      ticked labels count as threats: in Enforce mode they block once
-      confident enough, and unticked labels do not auto-block as threats. Other DNS policies still apply.
+      Malware, phishing and scam are selected by default. In Enforce mode, selected
+      labels can block when confidence and enforcement requirements are met.
+      Other DNS policies still apply.
     </p>
+    {#if binary}
+      <label class="check" class:muted={!binary.active}>
+        <input type="checkbox" checked={threatLabels.includes(binaryLabel)}
+          disabled={!binary.active || !isAdmin || savingLabels || !categoriesReady}
+          onchange={() => toggleThreatLabel(binaryLabel)} aria-describedby="binary-help" />
+        <span>Allow Binary Threat Blocking</span>
+      </label>
+      <p class="muted help" id="binary-help" style="margin: 4px 0 10px">
+        {#if !binary.active}
+          No binary model is running. Your preference will apply when one is active.
+        {:else if binary.starter}
+          The starter model cannot block. Your preference applies when a trained binary model is active.
+        {:else}
+          Binary findings are eligible by default. Unticking this leaves detection running.
+        {/if}
+        {#if binary.active && binary.restricted}
+          <strong>Enforcement authority currently prevents model-only findings from blocking.</strong>
+        {/if}
+      </p>
+    {/if}
     {#if labelsNotice}<p class="muted" style="color: var(--ok); margin: 0 0 8px">{labelsNotice}</p>{/if}
     {#if labelsError}<p class="dialog-error">{labelsError}</p>{/if}
     {#if removedLabels.length}
@@ -549,8 +571,7 @@
           </label>
         {/each}
       </div>
-    {:else}
-      <p class="muted" style="margin: 0">No labels to choose from: the scanner has no model loaded.</p>
+
     {/if}
   </div>
 

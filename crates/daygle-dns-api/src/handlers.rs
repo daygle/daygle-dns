@@ -1738,6 +1738,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         Err(e) => return map_err(e),
     };
     let snapshot = ai.snapshot().load();
+    let threat_backend = ai.threat_backend_name();
     Json(serde_json::json!({
         "enabled": settings.enabled,
         "mode": match settings.mode {
@@ -1748,7 +1749,9 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         // falls back to the heuristic rules whatever the paths say).
         "backend": ai.backend_name(),
         "content_backend": ai.content_backend_name(),
-        "threat_backend": ai.threat_backend_name(),
+        "threat_backend": threat_backend,
+        "binary_detector_active": daygle_dns_ml::backend::is_binary_backend(&threat_backend),
+        "binary_backend_can_block": daygle_dns_ml::backend::supports_binary_blocking(&threat_backend),
         "workers": settings.workers,
         "scan_interval_secs": settings.scan_interval_secs,
         "expire_check_secs": settings.expire_check_secs,
@@ -1852,7 +1855,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         "verifier_supported": daygle_dns_ml::VERIFIER_SUPPORTED,
         "verifier_enabled": !settings.verifier_model_path.trim().is_empty(),
         "verifier_installed": bundled_verifier(&settings.model_path).is_some(),
-        "verifier_running": ai.threat_backend_name().contains("minilm"),
+        "verifier_running": threat_backend.contains("minilm"),
         // Shipped model bundles installed automatically by the updater (the
         // `[updates]` section), shown here so the AI page can say whether the
         // reference model keeps itself current too.

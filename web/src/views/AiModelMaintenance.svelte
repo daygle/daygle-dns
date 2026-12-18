@@ -235,7 +235,7 @@
             onchange={(event) => setSwitch('binary_threat_detector', event.currentTarget.checked)}
             disabled={switching}
           />
-          <span>Binary Threat Detector</span>
+          <span>Enable Binary Threat Detection</span>
         </label>
         {#if status.verifier_supported === false}
           <label class="row muted" style="gap: 6px; align-items: center; font-size: 0.85rem" title="This build has no ONNX support. The threat feeds and evidence checks stand in for it.">
@@ -291,8 +291,9 @@
           rolled back automatically and you are alerted.</li>
         <li><strong>Learn "Not a Threat":</strong> your "not a threat" marks also
           train the model. Turn off if it starts missing threats.</li>
-        <li><strong>Binary Threat Detector:</strong> a separate threat-or-not
-          model finds threats, while the category model keeps naming sites. It
+        <li><strong>Enable Binary Threat Detection</strong> runs a separate threat-or-not
+          model while the category model keeps naming sites. Set Allow Binary Threat Blocking
+          on the Threats tab to control blocking separately. The detector
           catches more new threats that no feed lists yet, and flags a few more
           ordinary sites. It retrains on its own, and a new version goes live
           only if it catches no fewer unseen feed names and flags no more of

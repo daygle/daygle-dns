@@ -24,6 +24,24 @@ export function activeThreatLabels(status) {
   return (status?.auto_block_categories || []).filter(l => !removed.has(l.toLowerCase()));
 }
 
+export const binaryLabel = 'binary-threat';
+
+// An implicit opt-in must survive a detector restart without becoming an
+// explicit category just because an unrelated checkbox was saved.
+export function binaryPreference(status) {
+  const includesBinary = labels => labels?.some(l => l.toLowerCase() === binaryLabel) ?? false;
+  const active = status.binary_detector_active ?? /^fasttext-binary(?:\+|$)/.test(status.threat_backend);
+  const authority = status.authority;
+  const stage = authority?.effective_stages?.model ?? authority?.model_stage;
+  return {
+    active,
+    allowed: !includesBinary(status.auto_block_removals),
+    listed: includesBinary(status.auto_block_categories),
+    starter: active && status.binary_backend_can_block === false,
+    restricted: authority?.enabled && ['monitor', 'propose'].includes(stage),
+  };
+}
+
 // The correction and optional relabel are two distinct API writes. Never
 // present a partial success as a failed correction, or retry the first write.
 export async function correctFinding(override, domain, reason, category) {
