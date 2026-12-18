@@ -1798,7 +1798,7 @@ impl DnsDispatcher {
                     if rcode != ResponseCode::NoError {
                         return send_error(&mut response_handle, request, rcode, ede).await;
                     }
-                    return send_records(&mut response_handle, request, &answers, None).await;
+                    return send_records(&mut response_handle, request, &answers, ede).await;
                 }
             }
         }
@@ -1879,7 +1879,7 @@ impl DnsDispatcher {
                     .into_iter()
                     .map(|(ttl, rdata)| Record::from_rdata(owner.clone(), ttl, rdata))
                     .collect();
-                return send_records(&mut response_handle, request, &answers, None).await;
+                return send_records(&mut response_handle, request, &answers, ede).await;
             }
         }
 
@@ -3776,6 +3776,7 @@ impl DnsDispatcher {
             };
             let subnet = self.client_subnet(client);
             let target = target.trim_end_matches('.').to_string();
+            let resolver = Arc::clone(&resolver);
             tokio::spawn(async move {
                 let _permit = permit;
                 // The client's resolution policy applies, as to its own
@@ -3809,14 +3810,31 @@ impl DnsDispatcher {
                 Vec::new(),
                 Some(Ede::new(ede::OTHER, e.to_string())),
             ),
-            Err(_) => (
-                ResponseCode::ServFail,
-                Vec::new(),
-                Some(Ede::new(
-                    ede::NO_REACHABLE_AUTHORITY,
-                    format!("no answer for the ALIAS target {target} in time"),
-                )),
-            ),
+            // Out of time: the target's last good answer when it expired
+            // recently enough (RFC 8767 client response timer, as for a
+            // plain recursive query). The lookup carries on and refreshes
+            // the cache.
+            Err(_) => {
+                match resolver.stale_answer_for_client(client, target.trim_end_matches('.'), rtype)
+                {
+                    Some(stale) => (
+                        ResponseCode::NoError,
+                        collect(stale.answers().to_vec()),
+                        Some(Ede::new(
+                            ede::STALE_ANSWER,
+                            format!("no answer for {target} in time; serving an expired answer"),
+                        )),
+                    ),
+                    None => (
+                        ResponseCode::ServFail,
+                        Vec::new(),
+                        Some(Ede::new(
+                            ede::NO_REACHABLE_AUTHORITY,
+                            format!("no answer for the ALIAS target {target} in time"),
+                        )),
+                    ),
+                }
+            }
         }
     }
 }

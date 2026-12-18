@@ -201,6 +201,46 @@ async fn slow_lookup_serves_a_stale_answer_when_one_is_on_hand() {
     shutdown(server).await;
 }
 
+/// A Safe Search rewrite looks up the safe address during the query. When
+/// that lookup is slow, the address's expired answer is served, as for any
+/// other name, rather than SERVFAIL at the client timeout.
+#[tokio::test]
+async fn slow_safe_search_lookup_serves_a_stale_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let (upstream, _) = fake_upstream_with(delay_ms.clone(), 1).await;
+    let mut cfg = forwarding_config(&dir.path().join("d.db"), upstream);
+    cfg.server.client_timeout_ms = 1000;
+    cfg.recursive.timeout_secs = 3;
+    cfg.recursive.attempts = 1;
+    cfg.recursive.min_cache_ttl = 0;
+    cfg.recursive.prefetch_enabled = false;
+    cfg.policy.safe_search = true;
+    let server = spawn(cfg).await;
+    let udp = server.udp_addr.expect("UDP enabled");
+
+    let fresh = udp_query(udp, "www.google.com.", RecordType::A).await;
+    assert_eq!(fresh.response_code, ResponseCode::NoError);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    delay_ms.store(1500, Ordering::SeqCst);
+    let started = Instant::now();
+    let slow = udp_query(udp, "www.google.com.", RecordType::A).await;
+    assert_eq!(slow.response_code, ResponseCode::NoError, "{slow:?}");
+    assert!(
+        slow.answers
+            .iter()
+            .any(|r| matches!(&r.data, RData::A(a) if a.0.to_string() == "192.0.2.1")),
+        "the safe address's expired answer is served: {slow:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "the stale answer must not wait for the upstream"
+    );
+
+    shutdown(server).await;
+}
+
 #[tokio::test]
 async fn client_timeout_changes_from_the_console_apply_live() {
     let dir = tempfile::tempdir().unwrap();
