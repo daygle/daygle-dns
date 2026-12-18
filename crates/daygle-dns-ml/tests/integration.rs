@@ -2288,6 +2288,10 @@ fn a_decide_reading_empties_the_block_snapshot() {
         ai.scanner.set_page_reader(Box::new(FixedReader)),
         "one reader per scanner"
     );
+    // Finish the initial model-recheck round on an empty store. Otherwise
+    // seeded verdicts can be reclassified when the next cycle lands in a
+    // different UNIX second, before the page rule under test runs.
+    ai.scanner.run_cycle(0, zones.as_ref()).unwrap();
     ai.store.observe("phishy.example").unwrap();
     ai.store
         .save_verdict(
@@ -2400,6 +2404,8 @@ fn a_corroborating_page_raises_and_a_disagreeing_one_does_not() {
         ai.scanner.set_page_reader(Box::new(OneAgrees)),
         "one reader per scanner"
     );
+    // Initialize the model recheck before inserting synthetic verdicts.
+    ai.scanner.run_cycle(0, zones.as_ref()).unwrap();
     for domain in ["agree.example", "disagree.example"] {
         ai.store.observe(domain).unwrap();
         ai.store
@@ -2514,6 +2520,8 @@ fn an_evidence_reading_never_moves_confidence() {
         },
     );
     assert!(ai.scanner.set_page_reader(Box::new(OneAgrees)));
+    // Initialize the model recheck before inserting synthetic verdicts.
+    ai.scanner.run_cycle(0, zones.as_ref()).unwrap();
     for domain in ["agree.example", "disagree.example"] {
         ai.store.observe(domain).unwrap();
         ai.store
@@ -2569,6 +2577,8 @@ fn readings_below_the_floor_never_move_confidence() {
         },
     );
     assert!(ai.scanner.set_page_reader(Box::new(WeakReads)));
+    // Initialize the model recheck before inserting synthetic verdicts.
+    ai.scanner.run_cycle(0, zones.as_ref()).unwrap();
     for domain in ["agree.example", "disagree.example"] {
         ai.store.observe(domain).unwrap();
         ai.store
