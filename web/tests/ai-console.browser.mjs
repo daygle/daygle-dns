@@ -33,7 +33,8 @@ const domain = 'suspect.example.com';
 const row = {domain, category:'phishing', backend:'fasttext-binary', severity:'threat', decision:'block', blocked:true, confidence:.97, threat_score:.95, observations:7, signals:[{signal:'model',direction:'threat',value:.95,detail:'Model score'}], reason:'model finding', evidence:'Model flagged the domain'};
 const status = {enabled:true,mode:'enforce',workers:2,backend:'fasttext',threat_backend:'fasttext-binary',block_threshold:.9,confidence_floor:.5,scan_interval_secs:300,expire_check_secs:300,category_ttl_secs:86400,threat_ttl_secs:86400,active_threat_labels:['phishing','binary-threat'],backend_categories:['news','phishing','binary-threat'],threat_counts:{phishing:1},snapshot_len:1,authority:{enabled:true,effective_stages:{feed:'enforce',model:'propose'},feed_stage:'enforce',model_stage:'enforce'}};
 const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_score:.96,threat:{...row,over_threshold:true},reasons:['Current snapshot contains this name.'],signals:row.signals,category_blocking_groups:['Kids']};
-async function open(role = 'admin', width = 1280) {
+async function open(role = 'admin', width = 1280, overrides = {}) {
+  const live = {...status, ...overrides};
   const page = await browser.newPage({ viewport:{width,height:900} });
   page.setDefaultTimeout(10000);
   const errors = [];
@@ -52,8 +53,10 @@ async function open(role = 'admin', width = 1280) {
     if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
     switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
-      case '/ai/status': data = status; break;
-      case '/config': data = {ai:{...status, autonomy:true,max_domains_per_scan:500,threshold_fpr_target:.01,authority:{}}}; break;
+      case '/ai/status': data = live; break;
+      case '/config':
+        if (method === 'PUT') Object.assign(live, route.request().postDataJSON().ai);
+        data = {ai:{...live, autonomy:true,max_domains_per_scan:500,threshold_fpr_target:.01,authority:{}}}; break;
       case '/ai/threats':
         if (url.searchParams.get('q') === 'slow') await new Promise(r => setTimeout(r, 700));
         data = {entries:url.searchParams.get('q') === 'slow' ? [{...row, domain:'stale.example.com'}] : [row],total:1,page:1}; break;
@@ -185,3 +188,49 @@ test('AI Settings loads once, preserves edits and handles navigation and explici
     assert.deepEqual(errors,[]);
   } finally {await page.close();}
 });
+
+test('binary blocking respects effective authority and persists opt-out and restoration', async () => {
+  const {page, writes, errors} = await open();
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Threats'}).click();
+    const box = page.getByRole('checkbox',{name:'Allow Binary Threat Blocking'});
+    const save = page.getByRole('button',{name:'Save Labels'});
+    await page.getByText(/authority currently prevents model-only/).waitFor();
+    assert.equal(await box.isChecked(), true);
+    await box.uncheck();
+    await save.click();
+    await page.getByText(/Threat labels saved and applied/).waitFor();
+    assert.deepEqual(writes[0].body.ai.auto_block_removals, ['binary-threat']);
+    assert.equal(await box.isChecked(), false);
+    await box.check();
+    await save.click();
+    await page.getByText(/Threat labels saved and applied/).waitFor();
+    assert.deepEqual(writes[1].body.ai.auto_block_removals, []);
+    assert.equal(await box.isChecked(), true);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+for (const allowed of [true, false]) {
+  test('inactive detector preserves binary preference on unrelated save, allowed=' + allowed, async () => {
+    const removals = allowed ? [] : ['binary-threat'];
+    const {page, writes, errors} = await open('admin', 1280, {
+      binary_detector_active:false, threat_backend:'fasttext',
+      active_threat_labels:['phishing'], auto_block_removals:removals,
+    });
+    try {
+      await page.getByRole('button',{name:'AI',exact:true}).click();
+      await page.getByRole('tab',{name:'Threats'}).click();
+      const box = page.getByRole('checkbox',{name:'Allow Binary Threat Blocking'});
+      assert.equal(await box.isDisabled(), true);
+      assert.equal(await box.isChecked(), allowed);
+      await page.getByRole('checkbox',{name:'News',exact:true}).check();
+      await page.getByRole('button',{name:'Save Labels'}).click();
+      await page.getByText(/Threat labels saved and applied/).waitFor();
+      assert.deepEqual(writes[0].body.ai.auto_block_removals, removals);
+      assert.deepEqual(writes[0].body.ai.auto_block_categories, ['phishing','news']);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+}

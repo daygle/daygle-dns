@@ -117,11 +117,18 @@ pub(crate) fn is_binary_starter(name: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('+'))
 }
 
-pub(crate) fn is_binary_backend(name: &str) -> bool {
+/// Whether the pipeline includes a binary detector, including the starter.
+pub fn is_binary_backend(name: &str) -> bool {
     name == BINARY_BACKEND_NAME
         || name
             .strip_prefix(BINARY_BACKEND_NAME)
             .is_some_and(|suffix| suffix.starts_with('+'))
+}
+
+/// Only a trained binary pipeline can supply a blockable binary verdict.
+/// Both the live pipeline and the verdict's original pipeline must qualify.
+pub fn supports_binary_blocking(name: &str) -> bool {
+    is_binary_backend(name) && !is_binary_starter(name)
 }
 
 /// Input delivered to a backend for one domain.
@@ -240,4 +247,15 @@ impl<T: DomainClassifier + ?Sized> DomainClassifier for Box<T> {
     fn label_scores(&self, input: &ClassificationInput) -> Vec<(String, f32)> {
         (**self).label_scores(input)
     }
+}
+
+#[test]
+fn binary_blocking_excludes_starters_even_with_a_verifier() {
+    assert!(supports_binary_blocking("fasttext-binary"));
+    assert!(supports_binary_blocking("fasttext-binary+minilm-onnx"));
+    assert!(!supports_binary_blocking("fasttext-binary+starter"));
+    assert!(!supports_binary_blocking(
+        "fasttext-binary+starter+minilm-onnx"
+    ));
+    assert!(!supports_binary_blocking("fasttext"));
 }

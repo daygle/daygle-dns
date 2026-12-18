@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { latestRequest, canManageAi, activeThreatLabels, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+import { latestRequest, canManageAi, activeThreatLabels, binaryPreference, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
 
 test('latest response wins, even after invalidation or teardown', () => {
   const gate = latestRequest();
@@ -53,4 +53,33 @@ test('historical outcome matches the exact queried name, not substring matches',
   const rows = [{qname:'sub.example.com',outcome:'blocked'}, exact, {qname:'example.com',outcome:'blocked'}];
   assert.equal(latestExactQuery(rows,'example.com'), exact);
   assert.equal(latestExactQuery(rows,'other.example.com'), null);
+});
+
+test('binary preferences follow the running backend independently of saved labels', () => {
+  for (const active of [true, false]) {
+    for (const listed of [true, false]) {
+      for (const removed of [true, false]) {
+        const pref = binaryPreference({
+          binary_detector_active: active,
+          binary_threat_detector: !active,
+          auto_block_categories: listed ? ['Binary-Threat'] : [],
+          auto_block_removals: removed ? ['BINARY-THREAT'] : [],
+        });
+        assert.equal(pref.active, active);
+        assert.equal(pref.allowed, !removed);
+        assert.equal(pref.listed, listed);
+      }
+    }
+  }
+});
+
+test('starter limitations and authority restrictions are independent', () => {
+  const status = {binary_detector_active:true, binary_backend_can_block:false};
+  assert.equal(binaryPreference(status).starter, true);
+  for (const model of ['monitor','propose','enforce']) {
+    const authority = {enabled:true, model_stage:'enforce', effective_stages:{model}};
+    assert.equal(binaryPreference({...status, authority}).restricted, model !== 'enforce');
+    authority.enabled = false;
+    assert.equal(binaryPreference({...status, authority}).restricted, false);
+  }
 });
