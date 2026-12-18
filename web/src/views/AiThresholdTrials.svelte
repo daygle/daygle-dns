@@ -1,4 +1,7 @@
 <script>
+  import { onDestroy } from "svelte";
+  import { latestRequest, canManageAi } from "./aiWorkflow.js";
+  import AiFeedback from "./AiFeedback.svelte";
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDate } from '../datetime.svelte.js';
   import { percent, stampTime } from '../aiLabels.js';
@@ -25,14 +28,17 @@
     : recentTrials.filter((trial, index) => index === 0 || trial.passed || trial.in_force));
 
   // Viewers are read-only; with sign-in off there is no stored user at all.
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  const isAdmin = canManageAi(getStoredUser());
+  const requests = latestRequest();
+  onDestroy(() => requests.close());
+  let loadError = $state(null);
 
   function insufficientEvidence(trial) {
     return trial.report?.tuning?.enough_benign === false || trial.report?.holdout?.enough_benign === false;
   }
 
   async function saveEvidence(domain) {
-    if (evidenceBusy) return;
+    if (!isAdmin || evidenceBusy || trialBusy) return;
     evidenceBusy = true;
     evidenceError = null;
     try {
@@ -52,15 +58,20 @@
   }
 
   async function loadThreshold() {
+    const current = requests.begin();
+    loadError = null;
     try {
-      threshold = await api.aiThreshold();
-    } catch {
-      // The scanner is off (404): there is no threshold to tune.
-      threshold = null;
+      const next = await api.aiThreshold();
+      if (current()) threshold = next;
+    } catch (e) {
+      if (!current()) return;
+      if (e.status === 404) threshold = null;
+      else loadError = formatApiError(e);
     }
   }
 
   async function runTrial() {
+    if (!isAdmin || trialBusy || evidenceBusy) return;
     trialBusy = 'run';
     trialNotice = null;
     trialError = null;
@@ -77,6 +88,7 @@
   }
 
   async function applyTrial(trial) {
+    if (!isAdmin || trialBusy || evidenceBusy) return;
     if (!confirm(`Set the block threshold to ${percent(trial.candidate)}? The model stays ${trial.model}.`)) return;
     trialBusy = `apply-${trial.id}`;
     trialNotice = null;
@@ -93,6 +105,8 @@
   }
 
   async function rollbackTrial(trial) {
+    if (!isAdmin || trialBusy || evidenceBusy) return;
+    if (!confirm(`Undo trial #${trial.id} and restore the previous block threshold? The model stays unchanged.`)) return;
     trialBusy = `rollback-${trial.id}`;
     trialNotice = null;
     trialError = null;
@@ -108,6 +122,7 @@
   }
 
   async function deleteTrial(trial) {
+    if (!isAdmin || trialBusy || evidenceBusy) return;
     if (!confirm(`Delete the trial from ${stampTime(trial.created_at, formatDate)}? The threshold and model stay as they are.`)) return;
     trialBusy = `delete-${trial.id}`;
     trialNotice = null;
@@ -124,6 +139,7 @@
   }
 
   async function deleteUnsuccessful() {
+    if (!isAdmin || trialBusy || evidenceBusy) return;
     if (!confirm(`Delete ${fmt(unsuccessfulCount)} unsuccessful ${unsuccessfulCount === 1 ? 'trial' : 'trials'}? Passed trials and the one in force are kept.`)) return;
     trialBusy = 'delete-unsuccessful';
     trialNotice = null;
@@ -146,6 +162,7 @@
   loadThreshold();
 </script>
 
+<AiFeedback error={loadError} />
 {#if threshold}
   <div class="card" style="margin-bottom: 14px">
     <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
@@ -189,9 +206,9 @@
         <p class="muted small">Add independently verified hostnames as trial evidence. These labels do not block, allow, or relabel DNS traffic.</p>
         <form onsubmit={(event) => { event.preventDefault(); saveEvidence(); }}>
           <label for="ai-threshold-domains">Hostnames, one per line</label>
-          <textarea id="ai-threshold-domains" rows="3" bind:value={verifiedInput} disabled={evidenceBusy} style="display: block; width: min(100%, 440px); margin: 4px 0 8px"></textarea>
+          <textarea id="ai-threshold-domains" rows="3" bind:value={verifiedInput} disabled={evidenceBusy || !!trialBusy} style="display: block; width: min(100%, 440px); margin: 4px 0 8px"></textarea>
           <div class="row" style="gap: 8px; flex-wrap: wrap">
-            <select aria-label="Verified label" bind:value={verifiedLabel} disabled={evidenceBusy}>
+            <select aria-label="Verified label" bind:value={verifiedLabel} disabled={evidenceBusy || !!trialBusy}>
               <option value="benign">Benign</option>
               <option value="threat">Threat</option>
             </select>
@@ -208,7 +225,7 @@
                   <tr>
                     <td><span class="stack-label">Hostname</span><code>{entry.domain}</code></td>
                     <td><span class="stack-label">Label</span>{entry.threat ? 'Threat' : 'Benign'}</td>
-                    <td class="actions-cell"><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
+                    <td class="actions-cell"><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy || !!trialBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
                   </tr>
                 {/each}
               </tbody>
@@ -218,7 +235,7 @@
       </details>
     {/if}
     {#if trialNotice}<p class="muted" role="status" style="margin: 8px 0 0">{trialNotice}</p>{/if}
-    {#if trialError}<p class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
+    {#if trialError}<p role="alert" class="dialog-error" style="margin: 8px 0 0">{trialError}</p>{/if}
     {#if hiddenTrialCount || (isAdmin && unsuccessfulCount)}
       <div class="row" style="gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 8px">
         {#if hiddenTrialCount}
@@ -228,7 +245,7 @@
           </label>
         {/if}
         {#if isAdmin && unsuccessfulCount}
-          <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete every failed or insufficient-evidence trial. Passed trials and the one in force are kept." onclick={deleteUnsuccessful} disabled={!!trialBusy}>
+          <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete every failed or insufficient-evidence trial. Passed trials and the one in force are kept." onclick={deleteUnsuccessful} disabled={!!trialBusy || evidenceBusy}>
             {trialBusy === 'delete-unsuccessful' ? 'Deleting...' : `Delete Unsuccessful Trials (${fmt(unsuccessfulCount)})`}
           </button>
         {/if}
@@ -276,16 +293,16 @@
                 {#if isAdmin}
                   <td class="num actions-cell">
                     {#if t.in_force}
-                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Put back the threshold this trial replaced; the model is left alone" onclick={() => rollbackTrial(t)} disabled={!!trialBusy}>
+                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Put back the threshold this trial replaced; the model is left alone" onclick={() => rollbackTrial(t)} disabled={!!trialBusy || evidenceBusy}>
                         {trialBusy === `rollback-${t.id}` ? 'Undoing...' : 'Undo Threshold'}
                       </button>
                     {:else if t.passed}
-                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Use this trial's threshold; the model is left alone" onclick={() => applyTrial(t)} disabled={!!trialBusy}>
+                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Use this trial's threshold; the model is left alone" onclick={() => applyTrial(t)} disabled={!!trialBusy || evidenceBusy}>
                         {trialBusy === `apply-${t.id}` ? 'Applying...' : 'Apply Threshold'}
                       </button>
                     {/if}
                     {#if !t.in_force}
-                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete this trial from the history; the threshold and model are left alone" onclick={() => deleteTrial(t)} disabled={!!trialBusy}>
+                      <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Delete this trial from the history; the threshold and model are left alone" onclick={() => deleteTrial(t)} disabled={!!trialBusy || evidenceBusy}>
                         {trialBusy === `delete-${t.id}` ? 'Deleting...' : 'Delete'}
                       </button>
                     {/if}

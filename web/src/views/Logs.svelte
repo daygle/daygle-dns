@@ -14,7 +14,7 @@
   import { saveBlob } from '../download.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
-  let { initialClient = null } = $props();
+  let { initialClient = null, initialDomain = null } = $props();
 
   // The query log's columns (Columns menu); Domain is always shown.
   const QUERY_COLUMNS = [
@@ -365,7 +365,7 @@
   // would poll the server in a loop while the log is empty, and an effect
   // would re-run on every keystroke in the filter fields it reads.)
   // A device passed in by another page (Reports) opens filtered to it.
-  onMount(() => (initialClient ? filterBy('client', initialClient) : runQuery(1)));
+  onMount(() => (initialDomain ? filterBy('qname', initialDomain) : initialClient ? filterBy('client', initialClient) : runQuery(1)));
 </script>
 
 <PageHeader icon={icons.logs} title="Logs" tagline={current.tagline} />

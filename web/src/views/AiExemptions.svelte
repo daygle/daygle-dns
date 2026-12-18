@@ -1,4 +1,6 @@
 <script>
+  import { onDestroy } from "svelte";
+  import { latestRequest, canManageAi } from "./aiWorkflow.js";
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
@@ -11,9 +13,11 @@
   let notice = $state(null);
   let search = $state('');
   let reasonFilter = $state('');
+  const requests = latestRequest();
+  onDestroy(() => requests.close());
   let disabled = $state(false); // true when the scanner is off (404)
 
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  const isAdmin = canManageAi(getStoredUser());
   const filtered = $derived.by(() => {
     const q = search.trim().toLowerCase();
     const reasonQuery = reasonFilter.trim().toLowerCase();
@@ -26,18 +30,22 @@
   });
 
   async function load() {
+    const current = requests.begin();
     loading = true;
     error = null;
     try {
-      rows = (await api.aiOverrides())?.overrides || [];
+      const response = await api.aiOverrides();
+      if (!current()) return;
+      rows = response?.overrides || [];
       disabled = false;
     } catch (e) {
+      if (!current()) return;
       rows = [];
       // 404 means the scanner is off: an empty state, not a failure.
       disabled = e.status === 404;
       if (!disabled) error = formatApiError(e);
     } finally {
-      loading = false;
+      if (current()) loading = false;
     }
   }
 
@@ -78,7 +86,7 @@
         <option value="provided">Reason Provided</option>
         <option value="empty">No Reason</option>
       </select>
-      <button class="secondary" onclick={load}>Reload</button>
+      <button class="secondary" onclick={load} disabled={loading}>Reload</button>
     </div>
   </div>
   <p class="muted" style="margin: 0 0 12px">

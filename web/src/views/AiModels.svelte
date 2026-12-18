@@ -21,15 +21,19 @@
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
   async function loadModels() {
+    if (destroyed) return;
     modelsError = null;
     try {
-      models = await api.aiModelStatus();
-      modelRun = models?.state?.phase ? models.state : null;
+      const next = await api.aiModelStatus();
+      if (destroyed) return;
+      models = next;
+      modelRun = next?.state?.phase ? next.state : null;
       // Follow an active run so the button state reflects the server.
       if (isRunning(modelRun?.phase)) {
         scheduleModelPoll();
       }
     } catch (e) {
+      if (destroyed) return;
       models = null;
       modelsError = formatApiError(e);
     }
@@ -47,15 +51,20 @@
     pollTimer = setTimeout(async () => {
       try {
         const run = (await api.updateStatus())?.state;
+        if (destroyed) return;
         modelRun = run?.phase ? run : null;
         if (isRunning(modelRun?.phase)) {
           scheduleModelPoll();
         } else if (modelRun?.phase) {
-          // Terminal: surface the result and refresh the file listing.
+          // Terminal: refresh once without recursively polling the old run.
           notice = modelRun.message;
+          await loadModels();
+        } else {
+          // An update may finish while the service restarts and clears state.
           await loadModels();
         }
       } catch {
+        if (destroyed) return;
         if (attempt < POLL_ATTEMPTS) {
           scheduleModelPoll(attempt + 1);
         } else {
@@ -117,7 +126,7 @@
     </p>
   {/if}
   {#if modelsError}
-    <p style="color: var(--danger)">{modelsError}</p>
+    <p role="alert" style="color: var(--danger)">{modelsError}</p>
   {:else if models}
     <table class="stacked-rows">
       <thead>

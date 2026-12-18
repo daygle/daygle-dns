@@ -7,19 +7,25 @@
   import AiTuning from './AiTuning.svelte';
   import AiVerdicts from './AiVerdicts.svelte';
   import AiSettings from './AiSettings.svelte';
-  import AiLlm from './AiLlm.svelte';
   import AiSynced from './AiSynced.svelte';
   import { ha, isBackup } from '../ha.svelte.js';
 
   // `canEdit` is false for read-only accounts, who get no Settings tab.
-  let { canEdit = true } = $props();
+  let { canEdit = true, onShowQueries = null } = $props();
+  let settingsPage = $state();
+  let threatsPage = $state();
+  let tuningPage = $state();
+  let engineeringTab = $state("threshold");
+  export function allowNavigation() {
+    return (settingsPage?.allowNavigation() ?? true) && (threatsPage?.allowNavigation() ?? true) && (tuningPage?.allowNavigation() ?? true);
+  }
 
   // The AI page groups the scanner overview and the per-domain verdicts as
   // tabs (same pattern as Settings and Logs).
   const TABS = [
     {
       id: 'scanner',
-      label: 'Scanner',
+      label: 'Overview',
       tagline:
         'Sorts the domains your network looks up into categories and spots threats, in the background. Train mode only records; Enforce mode also blocks threats.',
     },
@@ -37,15 +43,8 @@
     },
     {
       id: 'tuning',
-      label: 'Tuning',
-      tagline:
-        'How the scanner judges: the block threshold, what the model learns from, the evidence it checks against, and the model files. Nothing here changes enforcement until you apply it.',
-    },
-    {
-      id: 'llm',
-      label: 'Language Model',
-      tagline:
-        'An optional local language model (Ollama) that reads the pages the AI fetched, for the domains it is least sure of. Install it, pick and update models, and update Ollama here.',
+      label: 'Engineering',
+      tagline: 'Evaluate thresholds and calibration, manage the primary AI models, review outside evidence, and configure optional Ollama.',
     },
     {
       id: 'settings',
@@ -62,6 +61,7 @@
 
   let pageTabs = $state();
   function selectTab(id) {
+    if (id !== tab && !allowNavigation()) return;
     tab = id;
     pageTabs?.focusTab(id);
   }
@@ -69,18 +69,16 @@
 
 <PageHeader icon={icons.ai} title="AI" tagline={current.tagline} />
 
-<PageTabs label="AI" tabs={tabs} active={current.id} onSelect={(id) => (tab = id)} bind:this={pageTabs}>
+<PageTabs label="AI" tabs={tabs} active={current.id} onSelect={selectTab} bind:this={pageTabs}>
   {#if current.id === 'scanner'}
-    <AiStatus onOpenThreats={() => selectTab('threats')} />
+    <AiStatus onOpenThreats={() => selectTab('threats')} onOpenThreshold={() => { engineeringTab = 'threshold'; selectTab('tuning'); }} />
   {:else if current.id === 'settings'}
-    <AiSettings />
+    <AiSettings bind:this={settingsPage} onOpenThreshold={() => { engineeringTab = 'threshold'; selectTab('tuning'); }} />
   {:else if current.id === 'threats'}
     {#if isBackup(ha.status)}<AiSynced />{/if}
-    <AiThreats />
+    <AiThreats bind:this={threatsPage} {canEdit} {onShowQueries} />
   {:else if current.id === 'tuning'}
-    <AiTuning />
-  {:else if current.id === 'llm'}
-    <AiLlm />
+    <AiTuning bind:this={tuningPage} bind:tab={engineeringTab} onOpenSettings={canEdit ? () => selectTab('settings') : null} />
   {:else}
     <AiVerdicts />
   {/if}

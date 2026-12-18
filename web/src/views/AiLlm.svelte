@@ -18,6 +18,14 @@
   let pollTimer = null;
   let destroyed = false;
   let loadVersion = 0;
+  const dirty = $derived(!!form && !!llm && (
+    form.enabled !== !!llm.enabled || normUrl(form.url) !== normUrl(llm.url) ||
+    form.model.trim() !== (llm.model ?? '') || Number(form.perScan) !== llm.candidates_per_scan ||
+    Number(form.timeout) !== llm.timeout_secs || form.release !== (llm.release_after_scan !== false)
+  ));
+  export function allowNavigation() {
+    return !busy && (!dirty || confirm('Discard unsaved Ollama settings?'));
+  }
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
@@ -124,6 +132,7 @@
 
   // The question runs on the server; the page checks back for the answer.
   async function test() {
+    if (testing || testRunning) return;
     testing = true;
     testResult = null;
     try {
@@ -174,7 +183,7 @@
   }
 
   async function useModel(model) {
-    if (busy || urlPending) return;
+    if (busy || managing || pulling || urlPending) return;
     busy = true;
     notice = null;
     error = null;
@@ -304,15 +313,16 @@
     {/if}
     {#if isAdmin}
       <div class="row" style="margin-top: 10px; gap: 10px; flex-wrap: wrap">
-        <button onclick={() => save()} disabled={busy}>{busy ? 'Saving...' : 'Save'}</button>
-        <button class="secondary" onclick={test} disabled={testing || testRunning}>{testing || testRunning ? 'Testing...' : 'Test'}</button>
+        <button onclick={() => save()} disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save'}</button>
+        <button class="secondary" onclick={test} disabled={testing || testRunning || busy}>{testing || testRunning ? 'Testing...' : 'Test'}</button>
+        {#if urlPending}<span class="muted small">Test checks the address in this form, even before you save it. Model management uses the saved address.</span>{/if}
         {#if testing || testRunning}
           <span class="muted small">The first answer can take a few minutes while the model loads.</span>
         {/if}
       </div>
     {/if}
     {#if shownTest}
-      <p class="small" style="margin: 10px 0 0">
+      <p class="small" role={shownTest.ok ? 'status' : 'alert'} style="margin: 10px 0 0">
         {#if shownTest.ok}
           {shownTest.model ? `${shownTest.model} answered` : 'Answered'} in {(shownTest.seconds || 0).toFixed(1)}s: a sample careers page reads as
           <strong>{shownTest.category ? titleCase(shownTest.category) : 'no listed category'}</strong>
@@ -358,7 +368,7 @@
                 {#if isAdmin}
                   <td class="actions actions-cell">
                     {#if m.name !== llm.model}
-                      <button class="secondary small-btn" onclick={() => useModel(m.name)} disabled={busy || urlPending} aria-label={`Use ${m.name}`}>Use</button>
+                      <button class="secondary small-btn" onclick={() => useModel(m.name)} disabled={busy || managing || pulling || urlPending} aria-label={`Use ${m.name}`}>Use</button>
                     {/if}
                     <button class="secondary small-btn" onclick={() => pull(m.name)} disabled={managing || pulling || urlPending} aria-label={`Update ${m.name}`} title="Download what changed since this model was fetched">Update</button>
                     <button class="secondary small-btn" onclick={() => remove(m.name)} disabled={managing || pulling || urlPending} aria-label={`Delete ${m.name}`}>Delete</button>

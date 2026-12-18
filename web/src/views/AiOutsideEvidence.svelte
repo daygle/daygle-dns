@@ -1,4 +1,6 @@
 <script>
+  import AiFeedback from './AiFeedback.svelte';
+  import { latestRequest, canManageAi } from './aiWorkflow.js';
   import { onDestroy } from 'svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
@@ -9,37 +11,46 @@
   let status = $state(null);
   let notice = $state(null);
   let error = $state(null);
+  let refreshError = $state(null);
   let switching = $state(false);
   let feedsBusy = $state(false);
   let feedsBusyTimer = null;
   let feedTimers = [];
+  const requests = latestRequest();
+  let destroyed = false;
 
   // Viewers are read-only; with sign-in off there is no stored user at all.
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  const isAdmin = canManageAi(getStoredUser());
 
-  async function load() {
-    error = null;
+  async function load({ duringSwitch = false } = {}) {
+    if (destroyed || (switching && !duringSwitch)) return;
+    const current = requests.begin();
+    refreshError = null;
     try {
-      status = await api.aiStatus();
+      const next = await api.aiStatus();
+      if (current()) status = next;
     } catch (e) {
-      status = null;
-      error = e.status === 404 ? null : formatApiError(e);
+      if (!current()) return;
+      if (e.status === 404) status = null;
+      else refreshError = formatApiError(e);
     }
   }
 
   async function saveSwitch(body, apply, message) {
-    if (switching) return;
+    if (!isAdmin || switching || destroyed) return;
     switching = true;
+    requests.invalidate(); // An older refresh must not overwrite this switch's result.
     notice = null;
     error = null;
     try {
       await api.updateSettings(body);
+      if (destroyed) return;
       if (apply) status = { ...status, ...apply };
       notice = message;
-      if (!apply) await load();
+      await load({ duringSwitch: true });
     } catch (e) {
       error = formatApiError(e);
-      await load();
+      await load({ duringSwitch: true });
     } finally {
       switching = false;
     }
@@ -68,14 +79,16 @@
   // The download runs in the background: re-read the status a few times so
   // the table shows each feed's result as it lands.
   async function updateFeeds() {
+    if (!isAdmin || feedsBusy || switching || destroyed) return;
     notice = null;
     error = null;
     feedsBusy = true;
     try {
       await api.aiUpdateThreatFeeds();
+      if (destroyed) return;
       notice = 'Downloading the threat feeds. The table below updates as each one finishes.';
       feedTimers.forEach(clearTimeout);
-      feedTimers = [5000, 15000, 40000].map((ms) => setTimeout(() => load(true), ms));
+      feedTimers = [5000, 15000, 40000].map((ms) => setTimeout(() => load(), ms));
       clearTimeout(feedsBusyTimer);
       feedsBusyTimer = setTimeout(() => (feedsBusy = false), 15000);
     } catch (e) {
@@ -89,6 +102,8 @@
   }
 
   onDestroy(() => {
+    destroyed = true;
+    requests.close();
     clearTimeout(feedsBusyTimer);
     feedTimers.forEach(clearTimeout);
   });
@@ -96,6 +111,8 @@
   load();
 </script>
 
+{#if refreshError}<AiFeedback error={refreshError} />{/if}
+{#if !status && error}<AiFeedback {error} />{/if}
 {#if status}
   <div class="card" style="margin-bottom: 14px">
     <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
@@ -204,7 +221,7 @@
     {/if}
     {#if isAdmin}
       <div class="row" style="margin-top: 10px; gap: 10px; align-items: center; flex-wrap: wrap">
-        <button class="secondary" onclick={updateFeeds} disabled={feedsBusy || !status.threat_feeds}>
+        <button class="secondary" onclick={updateFeeds} disabled={feedsBusy || switching || !status.threat_feeds}>
           {feedsBusy ? 'Updating...' : 'Update Now'}
         </button>
         <span class="muted" style="font-size: 12px">
