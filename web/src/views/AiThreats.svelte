@@ -1,4 +1,8 @@
 <script>
+  import { onDestroy, tick } from 'svelte';
+  import { latestRequest, canManageAi, activeThreatLabels, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+  import { blockSourceLabel } from '../blockSources.js';
+  import AiFeedback from './AiFeedback.svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
@@ -9,6 +13,18 @@
   import AiExemptionDialog from './AiExemptionDialog.svelte';
   import AiCorrectionDialog from './AiCorrectionDialog.svelte';
   import AiExemptions from './AiExemptions.svelte';
+
+  let { onShowQueries = null, canEdit = true } = $props();
+  let explainStatus = $state(null);
+  let recentQuery = $state(null);
+  let queryError = $state(false);
+  let explainField = $state();
+  let categoriesReady = $state(false);
+  let correctionError = $state(null);
+  export function allowNavigation() {
+    if (savingLabels || changingFinding) return false;
+    return !(disabled ? labelsTextDirty : labelsDirty) || confirm('Discard unsaved threat labels?');
+  }
 
   const COLUMNS = [
     { key: 'domain', label: 'Domain', locked: true },
@@ -93,52 +109,44 @@
 
   // Viewers are read-only (the server refuses their exemption changes);
   // with sign-in off there is no stored user at all.
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  const isAdmin = $derived(canEdit && canManageAi(getStoredUser()));
 
   // The labels that count as threats: the built-in families minus the
   // removals, plus the listed labels. The status endpoint reports that set;
   // fall back to computing it when only the list and removals are known.
-  function effectiveThreatLabels(effective, list, removals) {
-    if (Array.isArray(effective)) return [...effective];
-    const off = (removals || []).map((l) => l.toLowerCase());
-    return (list || []).filter((l) => !off.includes(l.toLowerCase()));
-  }
-
   async function loadCategories() {
+    categoriesReady = false;
     try {
       const status = await api.aiStatus();
       modelLabels = [...new Set(status?.backend_categories || [])].sort();
       // `active_threat_labels` adds `binary-threat` while a binary detector
       // runs (it counts as a threat unless unticked), so the box shows what
       // is in force; `threat_labels` alone would show it unticked.
-      threatLabels = effectiveThreatLabels(
-        status?.active_threat_labels ?? status?.threat_labels,
-        status?.auto_block_categories,
-        status?.auto_block_removals,
-      );
+      threatLabels = activeThreatLabels(status);
       removalLabels = [...(status?.auto_block_removals || [])].map((l) => l.toLowerCase());
       savedLabels = [...threatLabels];
       threatCounts = status?.threat_counts || {};
       labelsText = threatLabels.join(', ');
       categories = modelLabels;
-    } catch {
+      categoriesReady = true;
+    } catch (e) {
+      if (e.status !== 404) { labelsError = formatApiError(e); return; }
       modelLabels = [];
       categories = [];
       threatCounts = {};
       // 404: the scanner is off. The saved list still lives in the config.
       try {
         const config = await api.config();
-        threatLabels = effectiveThreatLabels(
-          config?.ai?.threat_labels,
-          config?.ai?.auto_block_categories,
-          config?.ai?.auto_block_removals,
-        );
+        threatLabels = activeThreatLabels(config?.ai);
         removalLabels = [...(config?.ai?.auto_block_removals || [])].map((l) => l.toLowerCase());
         savedLabels = [...threatLabels];
         labelsText = threatLabels.join(', ');
+        categoriesReady = true;
       } catch {
         threatLabels = [];
         savedLabels = [];
+        categoriesReady = false;
+        labelsError = 'Could not load the saved threat labels. Reload before making changes.';
       }
     }
   }
@@ -166,7 +174,7 @@
 
   // The model's labels plus any already chosen that it no longer lists, so a
   // label set under another model can still be seen and unticked.
-  const labelChoices = $derived([...new Set([...modelLabels, ...threatLabels])].sort());
+  const labelChoices = $derived([...new Set([...modelLabels, ...savedLabels, ...threatLabels])].sort());
 
   function toggleThreatLabel(label) {
     threatLabels = threatLabels.includes(label)
@@ -175,7 +183,7 @@
   }
 
   async function saveThreatLabels(list = threatLabels) {
-    if (savingLabels) return;
+    if (!isAdmin || !categoriesReady || savingLabels) return;
     const dropped = savedLabels.filter((label) => !list.some((selected) => selected.toLowerCase() === label.toLowerCase()));
     const droppedCount = dropped.reduce((total, label) => total + Number(threatCounts[label.toLowerCase()] || 0), 0);
     if (droppedCount > 0 && !confirm(`Saving these labels permanently removes ${fmt(droppedCount)} stored threat verdicts. Continue?`)) return;
@@ -197,7 +205,7 @@
       await api.updateSettings({
         ai: { auto_block_categories: next, auto_block_removals: removals },
       });
-      labelsNotice = 'Threat labels saved and applied live.';
+      labelsNotice = disabled ? 'Threat labels saved for the next scanner start.' : 'Threat labels saved and applied live.';
       await Promise.all([loadCategories(), load()]);
     } catch (e) {
       labelsError = formatApiError(e);
@@ -219,15 +227,16 @@
 
   // Only the newest request may update the table: a slow response for an
   // old filter must not overwrite the one for the filter now shown.
-  let requestSeq = 0;
+  const requests = latestRequest();
+  onDestroy(() => requests.close());
 
   async function load() {
-    const seq = ++requestSeq;
+    const current = requests.begin();
     loading = rows.length === 0;
     error = null;
     try {
       const data = await api.aiThreats(qs());
-      if (seq !== requestSeq) return;
+      if (!current()) return;
       rows = data.entries || [];
       total = data.total || 0;
       disabled = false;
@@ -239,7 +248,7 @@
         return load();
       }
     } catch (e) {
-      if (seq !== requestSeq) return;
+      if (!current()) return;
       rows = [];
       total = 0;
       // 404 means the scanner is off: an empty state, not a failure.
@@ -249,7 +258,7 @@
         error = formatApiError(e);
       }
     } finally {
-      if (seq === requestSeq) loading = false;
+      if (current()) loading = false;
     }
   }
 
@@ -267,6 +276,8 @@
   }
 
   async function applyExemption(domain, exempt, reason) {
+    if (!isAdmin || changingFinding) return;
+    changingFinding = true;
     exemptionDomain = null;
     notice = null;
     error = null;
@@ -278,7 +289,7 @@
       await load();
     } catch (e) {
       error = formatApiError(e);
-    }
+    } finally { changingFinding = false; }
   }
 
   // Every finding the filters match, monitored and disputed included, with
@@ -345,8 +356,22 @@
     explaining = true;
     explainError = null;
     explainResult = null;
+    explainStatus = null;
+    recentQuery = null;
+    queryError = false;
     try {
-      explainResult = await api.aiExplain(domain);
+      const [result, status] = await Promise.all([api.aiExplain(domain), api.aiStatus().catch(() => null)]);
+      explainResult = result;
+      explainStatus = status;
+      // Historical query outcomes are separate from current eligibility.
+      // Search results are newest first, but may include substring matches.
+      try {
+        const qs = new URLSearchParams({ qname: result.domain, page: '1', per_page: '50' });
+        const logs = await api.queryLogs(qs.toString());
+        recentQuery = latestExactQuery(logs.entries, result.domain);
+      } catch {
+        queryError = true;
+      }
     } catch (e) {
       explainError = formatApiError(e);
     } finally {
@@ -356,21 +381,19 @@
 
   async function applyCorrection(domain, reason, category) {
     if (changingFinding) return;
+    if (!isAdmin) return;
     changingFinding = true;
+    correctionError = null;
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, 'not_threat', reason);
-      if (category) {
-        try {
-          await api.aiOverride(domain, 'category', '', category);
-        } catch (e) {
-          error = `${domain} was marked not a threat, but the category change failed: ${formatApiError(e)}`;
-          await load();
-          return;
-        }
+      const result = await correctFinding(api.aiOverride, domain, reason, category);
+      if (result.partial) {
+        await load();
+        correctionError = `${domain} was marked not a threat, but the category change failed: ${formatApiError(result.error)}`;
+        return;
       }
-      notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. It no longer blocks.`;
+      notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. This threat detection no longer auto-blocks.`;
       await load();
     } catch (e) {
       error = formatApiError(e);
@@ -382,6 +405,9 @@
 
   // Drop the operator's label: the AI's own verdict decides again.
   async function clearLabel(domain) {
+    if (!isAdmin || changingFinding) return;
+    if (!confirm('Restore AI decision-making for this domain? It may become block eligible.')) return;
+    changingFinding = true;
     notice = null;
     error = null;
     try {
@@ -390,10 +416,13 @@
       await load();
     } catch (e) {
       error = formatApiError(e);
-    }
+    } finally { changingFinding = false; }
   }
 
   async function restoreThreat(domain) {
+    if (!isAdmin || changingFinding) return;
+    if (!confirm('Restore AI decision-making for this domain? It may become block eligible.')) return;
+    changingFinding = true;
     notice = null;
     error = null;
     try {
@@ -402,7 +431,7 @@
       await load();
     } catch (e) {
       error = formatApiError(e);
-    }
+    } finally { changingFinding = false; }
   }
 
   function pages() {
@@ -435,6 +464,7 @@
   });
 </script>
 
+{#if correctionError}<AiFeedback error={correctionError} />{/if}
 {#if notice}
   <div class="card" role="status" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
 {/if}
@@ -463,8 +493,8 @@
         They apply when it runs again.
       </p>
       <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <input bind:value={labelsText} aria-label="Threat labels, comma separated" placeholder="malware, phishing, scam" style="flex: 1; min-width: min(100%, 200px)" />
-        <button onclick={() => saveThreatLabels(labelsText.split(',').map((l) => l.trim().toLowerCase()).filter(Boolean))} disabled={savingLabels || !labelsTextDirty}>
+        <input bind:value={labelsText} disabled={savingLabels || !categoriesReady} aria-label="Threat labels, comma separated" placeholder="malware, phishing, scam" style="flex: 1; min-width: min(100%, 200px)" />
+        <button onclick={() => saveThreatLabels(labelsText.split(',').map((l) => l.trim().toLowerCase()).filter(Boolean))} disabled={savingLabels || !categoriesReady || !labelsTextDirty}>
           {savingLabels ? 'Saving...' : 'Save Labels'}
         </button>
       </div>
@@ -477,7 +507,7 @@
     <div class="spread" style="margin-bottom: 8px; gap: 10px; flex-wrap: wrap">
       <h3 style="margin: 0">Labels Treated as Threats</h3>
       {#if isAdmin}
-        <button onclick={() => saveThreatLabels()} disabled={savingLabels || !labelsDirty}>
+        <button onclick={() => saveThreatLabels()} disabled={savingLabels || !categoriesReady || !labelsDirty}>
           {savingLabels ? 'Saving...' : 'Save Labels'}
         </button>
       {/if}
@@ -486,7 +516,7 @@
       Malware, phishing and scam are threats unless you untick them, and so
       is Binary Threat while the Binary Threat Detector runs. Only
       ticked labels count as threats: in Enforce mode they block once
-      confident enough, and unticked labels never block.
+      confident enough, and unticked labels do not auto-block as threats. Other DNS policies still apply.
     </p>
     {#if labelsNotice}<p class="muted" style="color: var(--ok); margin: 0 0 8px">{labelsNotice}</p>{/if}
     {#if labelsError}<p class="dialog-error">{labelsError}</p>{/if}
@@ -513,7 +543,7 @@
               type="checkbox"
               checked={threatLabels.includes(label)}
               onchange={() => toggleThreatLabel(label)}
-              disabled={!isAdmin}
+              disabled={!isAdmin || savingLabels || !categoriesReady}
             />
             <span>{titleCase(label)}{#if !modelLabels.includes(label)}<span class="muted"> (not in the loaded model)</span>{/if}</span>
           </label>
@@ -528,16 +558,17 @@
   <div class="card" style="margin-bottom: 14px">
     <h3 style="margin: 0 0 8px">Check a Domain</h3>
     <p class="muted help" style="margin: 0 0 10px">
-      Enter a domain to see whether it is blocked, and why.
+      Inspect the stored verdict, evidence, enforcement eligibility and actual query history.
     </p>
     <div class="row" style="gap: 8px; flex-wrap: wrap">
       <input
         bind:value={explainInput}
+        bind:this={explainField}
         aria-label="Domain to explain"
         disabled={explaining}
         placeholder="news.example.com"
         spellcheck="false"
-        style="flex: 1; min-width: 220px"
+        style="flex: 1; min-width: min(100%, 220px)"
         onkeydown={(event) => event.key === 'Enter' && runExplain()}
       />
       <button onclick={runExplain} disabled={explaining || !explainInput.trim()}>
@@ -549,29 +580,47 @@
       <div class="explain" aria-live="polite">
         <div class="row" style="gap: 8px; flex-wrap: wrap">
           <code>{explainResult.domain}</code>
-          {#if explainResult.blocked}
-            <span class="pill err">Blocked</span>
-          {:else}
-            <span class="pill">Not Blocked</span>
-          {/if}
-          <span class="muted small">
-            {titleCase(explainResult.mode)} mode, block threshold {percent(explainResult.block_threshold)}
-          </span>
+          <span class="pill" class:err={explainResult.blocked === true}>{explainEligibility(explainResult)}</span>
+          {#if explainResult.mode}<span class="muted small">{titleCase(explainResult.mode)} mode</span>{/if}
         </div>
+        <dl class="decision-grid">
+          <div><dt>Stored detection</dt><dd>{explainResult.threat ? titleCase(explainResult.threat.category) : 'No direct threat verdict'}{#if explainResult.threat?.severity === 'disputed'} (Disputed){/if}</dd></div>
+          <div><dt>Model threat score</dt><dd>{explainResult.threat?.threat_score != null ? percent(explainResult.threat.threat_score) : 'Not available'}{#if explainResult.threat?.backend}<div class="muted small">{backendLabel(explainResult.threat.backend)}</div>{/if}</dd></div>
+          <div><dt>Verdict confidence</dt><dd>{explainResult.threat?.confidence != null ? percent(explainResult.threat.confidence) : 'Not available'}</dd></div>
+          <div><dt>Enforcement gate</dt><dd>{explainResult.threat && explainResult.block_threshold != null
+            ? `${percent(explainResult.gate_score ?? explainResult.threat.confidence)} / ${percent(explainResult.block_threshold)} threshold`
+            : 'Not available'}{#if explainResult.threat?.over_threshold != null} {' · '}{explainResult.threat.over_threshold ? 'Threshold met' : 'Below threshold'}{/if}</dd></div>
+          <div><dt>Current source authority (server-wide)</dt><dd>{#if explainStatus?.authority?.enabled}
+            Feed: {titleCase(explainStatus.authority.effective_stages?.feed || 'unknown')} · Model: {titleCase(explainStatus.authority.effective_stages?.model || 'unknown')}
+          {:else if explainStatus?.authority?.enabled === false}Source grading off{:else}Not available{/if}</dd></div>
+          {#if explainResult.category_blocking_groups?.length}<div><dt>Category filtering groups</dt><dd>{explainResult.category_blocking_groups.join(', ')}</dd></div>{/if}
+          <div><dt>Actual DNS outcome (latest matching query)</dt><dd>
+            {#if recentQuery}
+              <strong>{titleCase(recentQuery.outcome)}</strong>{#if recentQuery.rcode} · {recentQuery.rcode}{/if}
+              {#if recentQuery.outcome === 'blocked' && recentQuery.block?.source}<div class="muted small">Blocked by {blockSourceLabel(recentQuery.block.source)}</div>{/if}
+              <div class="muted small">{formatDateTime(recentQuery.ts)} · {recentQuery.client}</div>
+            {:else if explaining}Checking query history…
+            {:else if queryError}Query history unavailable.
+            {:else}No exact match in the 50 most recent search results.
+            {/if}
+            <div class="muted small">Historical and client-specific, not a prediction of the next query.</div>
+            {#if onShowQueries}<button class="link" onclick={() => onShowQueries(explainResult.domain)}>View Query Log</button>{/if}</dd></div>
+        </dl>
+        <h4>Server reasons and evidence</h4>
+        <p class="muted small">These reasons describe global policy and stored findings, not a particular client query.</p>
         <ul>
-          {#each explainResult.reasons as reason, i (i)}
+          {#each (explainResult.reasons || []) as reason, i (i)}
             <li>{reason}</li>
           {/each}
         </ul>
         <p class="muted small" style="margin: 0">
           {#if explainResult.threat}
-            Threat label {titleCase(explainResult.threat.category)} at {percent(explainResult.threat.confidence)}{#if explainResult.gate_score != null && explainResult.gate_score !== explainResult.threat.confidence} (gate score {percent(explainResult.gate_score)}){/if}{#if explainResult.threat.threat_score != null} (model threat score {percent(explainResult.threat.threat_score)}){:else} (not scored by the model){/if}{#if explainResult.threat.over_threshold}, at or above the threshold{:else}, below the threshold{/if}{#if explainResult.threat.severity === 'disputed'}, disputed{/if}.
             {#if explainResult.threat.evidence}
               <span class="evidence-line">Evidence: {explainResult.threat.evidence}.</span>
             {/if}
             {#if explainResult.page_reading}
               The page read as <strong>{titleCase(explainResult.page_reading.category)}</strong>
-              at {percent(explainResult.page_reading.confidence)}{#if explainResult.page_reading.cues.length}
+              at {percent(explainResult.page_reading.confidence)}{#if explainResult.page_reading.cues?.length}
                 ({explainResult.page_reading.cues.slice(0, 3).join(', ')}){/if}.
             {/if}
             {#if explainResult.page_adjustment}
@@ -610,8 +659,7 @@
             {/each}
           </dl>
           <p class="muted small" style="margin: 0">
-            These inputs are scored on their own. None of them decides: the
-            confidence and the block threshold still do.
+            These inputs are scored on their own. The gate can compare confidence or the fused/calibrated score. Authority, overrides and client filtering also affect enforcement.
           </p>
         {/if}
       </div>
@@ -681,7 +729,7 @@
         {#each rows as r (r.domain)}
           <tr>
             <td class="threat-domain"><span class="stack-label">Domain</span>
-              <code>{r.domain}</code>
+              <button class="link domain-link" onclick={async () => { explainInput = r.domain; await tick(); explainField?.focus(); explainField?.scrollIntoView({ block: 'center' }); runExplain(); }} disabled={explaining}><code>{r.domain}</code></button>
             </td>
             {#if show('category')}
             <td><span class="stack-label">Category</span>
@@ -768,17 +816,17 @@
             {#if isAdmin}
               <td class="num actions-cell">
                 {#if r.not_threat}
-                  <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Restore: treat this detection as a threat again" onclick={() => restoreThreat(r.domain)}>Restore</button>
+                  <button class="secondary" style="padding: 2px 8px; font-size: 0.75rem" title="Restore: treat this detection as a threat again" disabled={changingFinding} onclick={() => restoreThreat(r.domain)}>Restore</button>
                 {:else}
                   {#if r.overridden}
-                    <IconButton icon="disallow" label="Unexempt: let the AI block this domain again" onclick={() => setExempt(r.domain, false)} />
+                    <IconButton disabled={changingFinding} icon="disallow" label="Unexempt: let the AI block this domain again" onclick={() => setExempt(r.domain, false)} />
                   {:else}
-                    <IconButton icon="allow" label="Exempt: never let the AI block this domain or its subdomains" onclick={() => setExempt(r.domain, true)} />
+                    <IconButton disabled={changingFinding} icon="allow" label="Exempt: never let the AI block this domain or its subdomains" onclick={() => setExempt(r.domain, true)} />
                   {/if}
                   {#if r.category_override}
-                    <IconButton icon="undo" label="Remove your label: let the AI decide again" onclick={() => clearLabel(r.domain)} />
+                    <IconButton disabled={changingFinding} icon="undo" label="Remove your label: let the AI decide again" onclick={() => clearLabel(r.domain)} />
                   {:else}
-                    <IconButton icon="tag" label="Mislabelled: not a threat, record a correction that stops this detection blocking" title="Not a threat: record a correction that stops this detection blocking" onclick={() => (correctionDomain = r.domain)} />
+                    <IconButton disabled={changingFinding} icon="tag" label="Mislabelled: not a threat, record a correction that stops this detection blocking" title="Not a threat: record a correction that stops this detection blocking" onclick={() => (correctionDomain = r.domain)} />
                   {/if}
                 {/if}
               </td>
@@ -826,13 +874,18 @@
   <AiCorrectionDialog
     domain={correctionDomain}
     busy={changingFinding}
-    categories={categories.filter((c) => !threatLabels.some((l) => l.toLowerCase() === c.toLowerCase()))}
+    categories={categories.filter((c) => !savedLabels.some((l) => l.toLowerCase() === c.toLowerCase()))}
     onCancel={() => (correctionDomain = null)}
     onConfirm={(reason, category) => applyCorrection(correctionDomain, reason, category)}
   />
 {/if}
 
 <style>
+  .decision-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; margin: 12px 0; }
+  .decision-grid > div { min-width: 0; padding: 10px; background: var(--panel-2); border-radius: 6px; }
+  .decision-grid dt { color: var(--muted); font-size: .8rem; }
+  .decision-grid dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+  .domain-link { max-width: 100%; text-align: left; overflow-wrap: anywhere; white-space: normal; }
   .explain { margin-top: 12px; }
   .explain ul { margin: 8px 0; padding-left: 18px; font-size: 0.85rem; }
   .explain li { margin: 2px 0; }

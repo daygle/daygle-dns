@@ -1,0 +1,147 @@
+// Exercises the production console against deterministic API responses.
+// Run npm run build, then npm run test:browser. Install Chromium with
+// npx playwright install chromium (or set CHROMIUM_PATH to a local binary).
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { resolve, extname } from 'node:path';
+
+const dist = resolve('dist');
+const server = createServer(async (req, res) => {
+  try {
+    const path = resolve(dist, '.' + new URL(req.url, 'http://localhost').pathname.replace(/\/$/, '/index.html'));
+    if (!path.startsWith(dist + '/')) throw new Error('Invalid path');
+    const body = await readFile(path);
+    res.setHeader('Content-Type', ({'.js':'text/javascript','.css':'text/css','.html':'text/html','.svg':'image/svg+xml'})[extname(path)] || 'application/octet-stream');
+    res.end(body);
+  } catch { res.writeHead(404).end(); }
+});
+let browser, base;
+before(async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  base = 'http://127.0.0.1:' + server.address().port;
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined, args: ['--no-sandbox'] });
+});
+after(async () => {
+  await browser?.close();
+  server.close();
+});
+
+const domain = 'suspect.example.com';
+const row = {domain, category:'phishing', backend:'fasttext-binary', severity:'threat', decision:'block', blocked:true, confidence:.97, threat_score:.95, observations:7, signals:[{signal:'model',direction:'threat',value:.95,detail:'Model score'}], reason:'model finding', evidence:'Model flagged the domain'};
+const status = {enabled:true,mode:'enforce',workers:2,backend:'fasttext',threat_backend:'fasttext-binary',block_threshold:.9,confidence_floor:.5,scan_interval_secs:300,expire_check_secs:300,category_ttl_secs:86400,threat_ttl_secs:86400,active_threat_labels:['phishing','binary-threat'],backend_categories:['news','phishing','binary-threat'],threat_counts:{phishing:1},snapshot_len:1,authority:{enabled:true,effective_stages:{feed:'enforce',model:'propose'},feed_stage:'enforce',model_stage:'enforce'}};
+const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_score:.96,threat:{...row,over_threshold:true},reasons:['Current snapshot contains this name.'],signals:row.signals,category_blocking_groups:['Kids']};
+async function open(role = 'admin', width = 1280) {
+  const page = await browser.newPage({ viewport:{width,height:900} });
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  const writes = [];
+  const queries = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(role => localStorage.setItem('daygle_user', JSON.stringify({username:'operator',role})), role);
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.slice(4);
+    const method = route.request().method();
+    let data = null;
+    let code = 200;
+    if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
+    switch (path) {
+      case '/auth/me': data = {username:'operator',role}; break;
+      case '/ai/status': data = status; break;
+      case '/config': data = {ai:{...status, autonomy:true,max_domains_per_scan:500,threshold_fpr_target:.01,authority:{}}}; break;
+      case '/ai/threats':
+        if (url.searchParams.get('q') === 'slow') await new Promise(r => setTimeout(r, 700));
+        data = {entries:url.searchParams.get('q') === 'slow' ? [{...row, domain:'stale.example.com'}] : [row],total:1,page:1}; break;
+      case '/ai/verdicts': data = {entries:[],total:0,page:1}; break;
+      case '/ai/explain': data = explain; break;
+      case '/ai/overrides': data = []; break;
+      case '/ai/threshold': data = {block_threshold:.9,model:'test-model',fpr_target:.01,trials:[],readiness:{ready:true}}; break;
+      case '/ai/calibration': data = {candidates:[],live_model:'test-model',calibration_active:false}; break;
+      case '/ai/override':
+        if (route.request().postDataJSON().action === 'category') {code=500;data={error:'relabel rejected'};}
+        else data={};
+        break;
+      case '/querylogs': queries.push(url.searchParams.get('qname')); data={entries:[{id:1,qname:domain,ts:'2026-12-17T23:00:00Z',client:'192.168.1.15',qtype:'A',protocol:'udp',outcome:'recursive',rcode:'NOERROR',elapsed_us:1500}],total:1}; break;
+      case '/blocking/groups': data=[]; break;
+      default: code=404; data={error:'not available in fixture'};
+    }
+    await route.fulfill({status:code,json:data});
+  });
+  await page.goto(base);
+  if (width < 900) await page.getByRole('button',{name:'Menu'}).click();
+  await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
+  return {page,errors,writes,queries};
+}
+
+test('desktop decision, nested engineering tabs, keyboard and historical DNS outcome', async () => {
+  const {page,errors,queries} = await open();
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    const overview=page.getByRole('tab',{name:'Overview'});
+    await overview.focus();
+    await overview.press('ArrowRight');
+    assert.equal(await page.getByRole('tab',{name:'Classifications'}).evaluate(el=>el===document.activeElement),true);
+    await page.getByRole('button',{name:'Threshold trials',exact:true}).click();
+    await page.getByRole('heading',{name:'Threshold Trials'}).waitFor();
+    await page.getByRole('tab',{name:'Primary Models'}).waitFor();
+    await page.getByRole('tab',{name:'Threats'}).click();
+    await page.getByRole('button',{name:domain,exact:true}).click();
+    await page.getByText('Actual DNS outcome (latest matching query)',{exact:true}).waitFor();
+    assert.match(await page.locator('.decision-grid').innerText(),/96% \/ 90% threshold/);
+    assert.match(await page.locator('.decision-grid').innerText(),/Model: Propose/);
+    await page.locator('.decision-grid').getByText('Recursive',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'View Query Log'}).click();
+    await page.getByRole('tab',{name:'Query Log'}).waitFor();
+    await page.waitForFunction(() => document.body.innerText.includes('Query Log'));
+    await new Promise(r=>setTimeout(r,150));
+    assert.ok(queries.filter(q=>q===domain).length >= 2);
+    assert.deepEqual(errors,[]);
+  } finally {await page.close();}
+});
+
+test('correction partial save is retained, stale table results are ignored, destructive cancel is safe', async () => {
+  const {page,errors,writes} = await open();
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Threats'}).click();
+    await page.getByRole('button',{name:domain,exact:true}).waitFor();
+    const search=page.getByRole('searchbox',{name:'Search domains',exact:true});
+    await search.fill('slow'); await new Promise(r=>setTimeout(r,350));
+    await search.fill('new'); await new Promise(r=>setTimeout(r,950));
+    assert.equal(await page.getByText('stale.example.com',{exact:true}).count(),0);
+    await page.getByRole('checkbox',{name:'Phishing',exact:true}).uncheck();
+    page.once('dialog',d=>d.dismiss());
+    await page.getByRole('button',{name:'Save Labels'}).click();
+    assert.equal(writes.length,0);
+    await page.getByRole('button',{name:/Mislabelled: not a threat/}).click();
+    const dialog=page.getByRole('dialog');
+    await dialog.getByLabel('Reason',{exact:true}).selectOption('Misclassified');
+    await dialog.getByLabel('Relabel As (optional)').selectOption('news');
+    await dialog.getByRole('button',{name:'Mark Not a Threat'}).click();
+    await page.getByRole('alert').filter({hasText:'was marked not a threat, but the category change failed'}).waitFor();
+    assert.deepEqual(writes.map(x=>x.body.action),['not_threat','category']);
+    assert.deepEqual(errors,[]);
+  } finally {await page.close();}
+});
+
+test('mobile widths fit the viewport, and viewer cannot access AI admin screen', async () => {
+  for (const width of [390,320]) {
+    const {page,errors} = await open('admin',width);
+    try {
+      await page.getByRole('button',{name:'AI',exact:true}).click();
+      await page.getByRole('tab',{name:'Threats'}).click();
+      await page.getByRole('button',{name:domain,exact:true}).click();
+      await page.getByText('Actual DNS outcome (latest matching query)',{exact:true}).waitFor();
+      await page.evaluate(() => scrollTo(0,0));
+      if (process.env.AI_SCREENSHOT_DIR) await page.screenshot({path:resolve(process.env.AI_SCREENSHOT_DIR,'daygle-ai-'+width+'.png'),fullPage:true});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth+1),'page overflows at '+width);
+      assert.deepEqual(errors,[]);
+    } finally {await page.close();}
+  }
+  const {page} = await open('viewer');
+  try {assert.equal(await page.getByRole('button',{name:'AI',exact:true}).count(),0);}
+  finally {await page.close();}
+});

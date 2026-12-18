@@ -18,6 +18,14 @@
   let pollTimer = null;
   let destroyed = false;
   let loadVersion = 0;
+  const dirty = $derived(!!form && !!llm && (
+    form.enabled !== !!llm.enabled || normUrl(form.url) !== normUrl(llm.url) ||
+    form.model.trim() !== (llm.model ?? '') || Number(form.perScan) !== llm.candidates_per_scan ||
+    Number(form.timeout) !== llm.timeout_secs || form.release !== (llm.release_after_scan !== false)
+  ));
+  export function allowNavigation() {
+    return !busy && (!dirty || confirm('Discard unsaved Ollama settings?'));
+  }
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
@@ -305,7 +313,7 @@
     {/if}
     {#if isAdmin}
       <div class="row" style="margin-top: 10px; gap: 10px; flex-wrap: wrap">
-        <button onclick={() => save()} disabled={busy}>{busy ? 'Saving...' : 'Save'}</button>
+        <button onclick={() => save()} disabled={busy || !dirty}>{busy ? 'Saving...' : 'Save'}</button>
         <button class="secondary" onclick={test} disabled={testing || testRunning || busy}>{testing || testRunning ? 'Testing...' : 'Test'}</button>
         {#if urlPending}<span class="muted small">Test checks the address in this form, even before you save it. Model management uses the saved address.</span>{/if}
         {#if testing || testRunning}

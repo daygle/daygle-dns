@@ -1,4 +1,6 @@
 <script>
+  import { onDestroy } from "svelte";
+  import { latestRequest, activeThreatLabels, canManageAi } from "./aiWorkflow.js";
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
@@ -62,7 +64,7 @@
 
   // Viewers are read-only (the server refuses their exemption changes);
   // with sign-in off there is no stored user at all.
-  const isAdmin = getStoredUser()?.role !== 'viewer';
+  const isAdmin = canManageAi(getStoredUser());
 
   async function loadCategories() {
     try {
@@ -70,7 +72,7 @@
       categories = [...new Set(status?.backend_categories || [])].sort();
       // The effective set: the built-in families minus the operator's
       // removals, plus the labels they added.
-      threatLabels = (status?.threat_labels || status?.auto_block_categories || []).map((l) =>
+      threatLabels = activeThreatLabels(status).map((l) =>
         l.toLowerCase(),
       );
     } catch {
@@ -93,15 +95,16 @@
 
   // Only the newest request may update the table: a slow response for an
   // old filter must not overwrite the one for the filter now shown.
-  let requestSeq = 0;
+  const requests = latestRequest();
+  onDestroy(() => requests.close());
 
   async function load() {
-    const seq = ++requestSeq;
+    const current = requests.begin();
     loading = rows.length === 0;
     error = null;
     try {
       const data = await api.aiVerdicts(qs());
-      if (seq !== requestSeq) return;
+      if (!current()) return;
       rows = data.entries || [];
       total = data.total || 0;
       disabled = false;
@@ -113,7 +116,7 @@
         return load();
       }
     } catch (e) {
-      if (seq !== requestSeq) return;
+      if (!current()) return;
       rows = [];
       total = 0;
       // 404 means the scanner is off: an empty state, not a failure.
@@ -123,7 +126,7 @@
         error = formatApiError(e);
       }
     } finally {
-      if (seq === requestSeq) loading = false;
+      if (current()) loading = false;
     }
   }
 

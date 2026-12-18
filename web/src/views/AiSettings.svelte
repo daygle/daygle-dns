@@ -7,7 +7,7 @@
   // block. Saved on its own (a partial `ai` update), so the switches on the
   // Scanner tab and the threat labels on the Threats tab are left alone.
   // `onSaved` lets the page refresh what depends on these values.
-  let { onSaved = () => {} } = $props();
+  let { onSaved = () => {}, onOpenThreshold = null } = $props();
 
   // The fields this form edits, and the units it shows them in (minutes,
   // days, percent); turned back into seconds and fractions on save.
@@ -40,7 +40,12 @@
   let ai_ = $state(null);
   let aiForm = $state({});
   // Whether a scanner is running now (it is only built at startup).
-  let aiRunning = $state(false);
+  let aiRunning = $state(null);
+  let effectiveThreshold = $state(null);
+  let loading = $state(false);
+  export function allowNavigation() {
+    return !busy && !loading && (!dirty || confirm("Discard unsaved AI settings?"));
+  }
   let savedBody = $state('');
   let busy = $state(false);
   let notice = $state(null);
@@ -108,6 +113,8 @@
   }
 
   async function load() {
+    if (loading) return;
+    loading = true;
     error = null;
     try {
       const config = await api.config();
@@ -116,7 +123,9 @@
     } catch (e) {
       error = formatApiError(e);
     }
-    api.aiStatus().then(() => { aiRunning = true; }).catch(() => { aiRunning = false; });
+    try { const status = await api.aiStatus(); aiRunning = true; effectiveThreshold = status.block_threshold; }
+    catch (e) { aiRunning = e.status === 404 ? false : null; effectiveThreshold = null; }
+    finally { loading = false; }
   }
 
   function reload() {
@@ -184,7 +193,7 @@
       const patch = changedAiSettings(JSON.parse(savedBody), body);
       if (Object.keys(patch).length === 0) return;
       await api.updateSettings({ ai: patch });
-      notice = 'AI settings saved and applied.';
+      notice = patch.enabled === true && aiRunning === false ? 'AI settings saved. Restart required to start the scanner.' : 'AI settings saved. Running scanner settings apply live.';
       await load();
       onSaved();
     } catch (e) {
@@ -217,7 +226,7 @@
   });
 </script>
 
-<SettingsForm loaded={ai_ != null} {dirty} {busy} {notice} {error} onSave={save} onReload={reload} onReset={reset}>
+<SettingsForm loaded={ai_ != null} {dirty} busy={busy || loading} {notice} {error} onSave={save} onReload={reload} onReset={reset}>
   <div class="card" style="margin-bottom: 14px">
     <h3 style="margin: 0 0 10px">AI Safety Scanner</h3>
     <div class="form-grid">
@@ -231,7 +240,7 @@
         </select>
       </label>
     </div>
-    {#if ai_.enabled && !aiRunning}
+    {#if ai_.enabled && aiRunning === false}
       <p class="help restart">The scanner starts after the next restart.</p>
     {/if}
     <p class="muted help">
@@ -261,9 +270,11 @@
       <label><span>Confidence Floor (%)</span><input type="number" min="0" max="99" step="any" bind:value={aiForm.floorPct} /></label>
       <label><span>False-Positive Target (%)</span><input type="number" min="0" max="50" step="any" bind:value={aiForm.fprPct} /></label>
     </div>
+    <p class="muted help">Current effective threshold: {effectiveThreshold == null ? 'Unavailable (scanner not running or status unavailable)' : `${round2(effectiveThreshold * 100)}%`}.
+      {#if onOpenThreshold}<button class="link" onclick={onOpenThreshold}>Review threshold trials</button>{/if}
+    </p>
     <p class="muted help">
-      In Enforce mode a threat blocks once its confidence reaches the block
-      threshold, unless it is disputed. Detections below the confidence floor
+      In Enforce mode an eligible threat can block when its gate score reaches the threshold, subject to authority, disputes, operator overrides and client filtering. Detections below the confidence floor
       are ignored. Which labels count as threats is set on the Threats tab.
     </p>
     <p class="muted help">

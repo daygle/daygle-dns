@@ -67,7 +67,15 @@
 
   // A device the Logs page opens its Query Log filtered to (set by Reports).
   let logsClient = $state(null);
+  let logsDomain = $state(null);
+  let aiPage = $state();
+  function openDomainLogs(domain) {
+    logsClient = null;
+    logsDomain = domain;
+    navigate("logs");
+  }
   function openLogs(client) {
+    logsDomain = null;
     logsClient = client;
     navigate('logs');
   }
@@ -230,7 +238,7 @@
   }
 
   async function navigate(next) {
-    if (next !== view && settingsPage && !settingsPage.allowNavigation()) return;
+    if (next !== view && ((settingsPage && !settingsPage.allowNavigation()) || (aiPage && !aiPage.allowNavigation()))) return;
     drawerOpen = false;
     view = next;
     await tick();
@@ -339,6 +347,7 @@
             aria-current={view === tab.id ? 'page' : undefined}
             onclick={() => {
               logsClient = null;
+              logsDomain = null;
               navigate(tab.id);
             }}
           >
@@ -393,7 +402,7 @@
       {:else if view === 'certificates'}
         <Certificates />
       {:else if view === 'ai'}
-        <Ai canEdit={!isViewer} />
+        <Ai canEdit={!isViewer} bind:this={aiPage} onShowQueries={openDomainLogs} />
       {:else if view === 'about'}
         <About />
       {:else if view === 'donate'}
@@ -403,8 +412,8 @@
       {:else if view === 'reports'}
         <Reports onShowQueries={openLogs} />
       {:else if view === 'logs'}
-        {#key logsClient}
-          <Logs initialClient={logsClient} />
+        {#key [logsClient, logsDomain].join("|")}
+          <Logs initialClient={logsClient} initialDomain={logsDomain} />
         {/key}
       {:else}
         <Settings bind:this={settingsPage} />

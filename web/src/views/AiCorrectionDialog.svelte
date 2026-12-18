@@ -21,11 +21,11 @@
     <button class="secondary" style="padding: 2px 10px" onclick={onCancel} disabled={busy} aria-label="Close">✕</button>
   </div>
   <p class="muted" id="correction-desc">
-    {domain} will stop being blocked. You can restore it later.
+    {domain} will stop being auto-blocked by this threat detection. Other DNS rules may still block it. You can restore the detection later.
   </p>
   <label class="field">
     <span>Reason</span>
-    <select bind:value={reason} required disabled={busy}>
+    <select aria-label="Reason" bind:value={reason} required disabled={busy}>
       <option value="" disabled>Select a reason</option>
       {#each REASONS as option (option)}
         <option value={option}>{option}</option>
@@ -34,7 +34,7 @@
   </label>
   <label class="field">
     <span>Relabel As (optional)</span>
-    <select bind:value={category} disabled={busy}>
+    <select aria-label="Relabel As (optional)" bind:value={category} disabled={busy}>
       <option value="">Keep the scanner's label</option>
       {#each categories as option (option)}
         <option value={option}>{titleCase(option)}</option>

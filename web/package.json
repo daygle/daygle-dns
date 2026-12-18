@@ -9,10 +9,12 @@
     "build": "vite build && node scripts/normalize-dist.mjs",
     "preview": "vite preview",
     "sync-version": "node scripts/sync-version.mjs --check",
-    "test": "node --test \"src/**/*.test.js\""
+    "test": "node --test \"src/**/*.test.js\"",
+    "test:browser": "node --test tests/ai-console.browser.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "playwright": "^1.66.0",
     "svelte": "^5.60.2",
     "vite": "^8.4.2"
   },

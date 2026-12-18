@@ -17,10 +17,10 @@
 </script>
 
 {#if notice}
-  <div class="card" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
+  <div class="card" role="status" style="border-color: var(--ok); margin-bottom: 14px">{notice}</div>
 {/if}
 {#if error}
-  <div class="card" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px">{error}</div>
+  <div class="card" role="alert" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px">{error}</div>
 {/if}
 
 {#if loaded}
@@ -30,9 +30,9 @@
     {#if onReset}<button class="secondary" onclick={onReset} disabled={busy}>Restore Defaults</button>{/if}
     {#if dirty}<span class="unsaved">Unsaved changes</span>{/if}
   </div>
-  <div class="settings-form">
+  <fieldset class="settings-form" disabled={busy}>
     {@render children()}
-  </div>
+  </fieldset>
 {:else if !error}
   <div class="card"><p class="muted">Loading...</p></div>
 {/if}
@@ -42,6 +42,7 @@
   .actions {
     display: flex;
     gap: 10px;
+    flex-wrap: wrap;
     margin-bottom: 16px;
     position: sticky;
     top: 0;
@@ -50,11 +51,12 @@
     padding: 10px 0;
     background: var(--bg);
   }
+  .settings-form { border: 0; padding: 0; margin: 0; min-width: 0; }
   .unsaved { color: var(--warn); font-size: 0.85rem; }
   .settings-form :global(.stacked) { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; }
   .settings-form :global(.form-grid) {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
     gap: 12px;
     align-items: end;
   }
