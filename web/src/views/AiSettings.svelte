@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
   import { changedAiSettings } from './aiSettingsPatch.js';
   import SettingsForm from './SettingsForm.svelte';
@@ -221,8 +222,10 @@
     }
   }
 
-  $effect(() => {
-    load();
+  // Mount once: load() reads and updates loading, which must not become
+  // an effect dependency and cause a reload every time a request finishes.
+  onMount(() => {
+    void load();
   });
 </script>
 

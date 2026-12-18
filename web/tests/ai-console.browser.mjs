@@ -39,12 +39,14 @@ async function open(role = 'admin', width = 1280) {
   const errors = [];
   const writes = [];
   const queries = [];
+  const requests = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript(role => localStorage.setItem('daygle_user', JSON.stringify({username:'operator',role})), role);
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
     const path = url.pathname.slice(4);
     const method = route.request().method();
+    requests.push({path,method});
     let data = null;
     let code = 200;
     if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
@@ -73,7 +75,7 @@ async function open(role = 'admin', width = 1280) {
   await page.goto(base);
   if (width < 900) await page.getByRole('button',{name:'Menu'}).click();
   await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
-  return {page,errors,writes,queries};
+  return {page,errors,writes,queries,requests};
 }
 
 test('desktop decision, nested engineering tabs, keyboard and historical DNS outcome', async () => {
@@ -144,4 +146,42 @@ test('mobile widths fit the viewport, and viewer cannot access AI admin screen',
   const {page} = await open('viewer');
   try {assert.equal(await page.getByRole('button',{name:'AI',exact:true}).count(),0);}
   finally {await page.close();}
+});
+
+test('AI Settings loads once, preserves edits and handles navigation and explicit reload', async () => {
+  const {page,errors,requests} = await open();
+  const countConfig = () => requests.filter(r => r.path === '/config' && r.method === 'GET').length;
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Overview'}).waitFor();
+    await page.getByRole('button',{name:'Threshold trials',exact:true}).waitFor();
+    const before = countConfig();
+    await page.getByRole('tab',{name:'Settings'}).click();
+    const threshold = page.getByRole('spinbutton',{name:'Block Threshold (%)',exact:true});
+    await threshold.waitFor();
+    await page.waitForFunction(() => !document.querySelector('fieldset.settings-form')?.disabled);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(countConfig(), before + 1, 'settings must not reload when loading becomes false');
+    await threshold.fill('92');
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(await threshold.inputValue(), '92');
+    assert.equal(countConfig(), before + 1);
+    assert.equal(await page.getByRole('button',{name:'Save Changes'}).isEnabled(), true);
+
+    page.once('dialog', d => d.dismiss());
+    await page.getByRole('tab',{name:'Overview'}).click();
+    assert.equal(await page.getByRole('tab',{name:'Settings'}).getAttribute('aria-selected'), 'true');
+    assert.equal(await threshold.inputValue(), '92');
+
+    page.once('dialog', d => d.accept());
+    await page.getByRole('button',{name:'Discard Changes',exact:true}).click();
+    await page.getByRole('button',{name:'Reload',exact:true}).waitFor();
+    await page.waitForFunction(() => !document.querySelector('fieldset.settings-form')?.disabled);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(countConfig(), before + 2, 'explicit reload should fetch configuration once');
+    assert.equal(await threshold.inputValue(), '90');
+    await page.getByRole('tab',{name:'Overview'}).click();
+    assert.equal(await page.getByRole('tab',{name:'Overview'}).getAttribute('aria-selected'), 'true');
+    assert.deepEqual(errors,[]);
+  } finally {await page.close();}
 });
