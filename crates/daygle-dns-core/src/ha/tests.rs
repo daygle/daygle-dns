@@ -159,3 +159,13 @@ fn peer_url_allows_a_base_path_but_not_query_or_fragment() {
     assert!(check_peer_url("https://dns.example/?q=1").is_err());
     assert!(check_peer_url("https://dns.example/#admin").is_err());
 }
+
+#[test]
+fn existing_ha_settings_continue_to_share_all_ai_results() {
+    let old: HaSettings = serde_json::from_str("{}").unwrap();
+    let ai = old.sync_ai;
+    assert!(ai.enabled && ai.threats && ai.labels && ai.exemptions);
+    let partial: HaSettings = serde_json::from_str(r#"{"sync_ai":{"enabled":false}}"#).unwrap();
+    assert!(!partial.sync_ai.shares_labels());
+    assert!(partial.sync_ai.labels);
+}

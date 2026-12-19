@@ -953,6 +953,9 @@ preempt_delay_secs = 60
 sync_interval_secs = 60
 # Also copy console users, two-factor and API tokens to the backup.
 sync_users = true
+# Primary only. Withdrawn results are removed on the next successful sync.
+# Scanner settings, model files and training data stay local.
+sync_ai = { enabled = true, threats = true, labels = true, exemptions = true }
 # Let the root helper install keepalived (apt-get/dnf) when it is missing.
 install_keepalived = true
 # Primary: DHCP failover. The backup copies [dhcp] and the leases, and only

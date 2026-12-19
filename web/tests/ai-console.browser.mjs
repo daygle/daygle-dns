@@ -35,6 +35,15 @@ const status = {enabled:true,mode:'enforce',workers:2,backend:'fasttext',threat_
 const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_score:.96,threat:{...row,over_threshold:true},reasons:['Current snapshot contains this name.'],signals:row.signals,category_blocking_groups:['Kids']};
 async function open(role = 'admin', width = 1280, overrides = {}) {
   const live = {...status, ...overrides};
+  const haSettings = {
+    role: overrides.haRole || 'primary', enabled: true, sync_interval_secs: 60,
+    sync_ai: {enabled:true, threats:true, labels:true, exemptions:true},
+  };
+  const haStatus = () => ({
+    role:haSettings.role, enabled:true, warnings:[], peer:{}, synced_ai:{threats:2, labels:5, exemptions:1},
+    sync:{last_contact:Math.floor(Date.now()/1000)}, node_name:'dns1',
+    ai_source:{selection:haSettings.sync_ai, backend:'fasttext-binary', enforce:true},
+  });
   const page = await browser.newPage({ viewport:{width,height:900} });
   page.setDefaultTimeout(10000);
   const errors = [];
@@ -53,6 +62,10 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
     if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
     switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
+      case '/ha/status': data = haStatus(); break;
+      case '/ha':
+        if (method === 'PUT') Object.assign(haSettings, route.request().postDataJSON());
+        data = {settings:haSettings, status:haStatus()}; break;
       case '/ai/status': data = live; break;
       case '/config':
         if (method === 'PUT') Object.assign(live, route.request().postDataJSON().ai);
@@ -234,3 +247,36 @@ for (const allowed of [true, false]) {
     } finally { await page.close(); }
   });
 }
+
+
+test('HA AI Sync confirms withdrawals and shows the applied selection on the backup', async () => {
+  for (const haRole of ['primary', 'backup']) {
+    const {page, writes, errors} = await open('admin', 1280, {haRole});
+    try {
+      await page.getByRole('button', {name:'High Availability', exact:true}).first().click();
+      await page.getByRole('tab', {name:'AI Sync'}).click();
+      await page.getByText('fasttext-binary', {exact:true}).waitFor();
+      const save = page.getByRole('button', {name:'Save AI Sync'});
+      if (haRole === 'primary') {
+        const master = page.getByRole('checkbox', {name:/Sync AI results/});
+        const labels = page.getByRole('checkbox', {name:/Category labels/});
+        await master.uncheck();
+        assert.equal(await labels.isDisabled(), true);
+        await master.check();
+        await labels.uncheck();
+        page.once('dialog', d => d.dismiss());
+        await save.click();
+        assert.equal(writes.length, 0);
+        page.once('dialog', d => d.accept());
+        await save.click();
+        await page.getByText(/AI sync settings saved/).waitFor();
+        assert.deepEqual(writes[0].body.sync_ai, {enabled:true, threats:true, labels:false, exemptions:true});
+      } else {
+        assert.equal(await save.count(), 0);
+        await page.getByText('In contact', {exact:true}).waitFor();
+        await page.getByText(/2 threats, 5 labels, 1 exemption/).waitFor();
+      }
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  }
+});

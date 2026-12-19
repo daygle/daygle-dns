@@ -621,6 +621,9 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
         "revision": revision,
         "sync": sync,
         "sync_error": state.ha.last_error.lock().clone(),
+        "ai_source": if ha.is_primary() {
+            Some(crate::ha_sync::AiSource::current(state, ha.sync_ai))
+        } else { sync.ai_source.clone() },
         "synced_ai": {
             "threats": threats,
             "labels": labels,
@@ -753,7 +756,19 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
         return Err(map_err(e));
     }
     state.config.store(Arc::new(config));
-    match stage_keepalived(state, &settings, old.ha.enabled) {
+    // Changing only the AI export should not reload VRRP.
+    let ai_only = old.ha.sync_ai != settings.sync_ai
+        && settings
+            == HaSettings {
+                sync_ai: settings.sync_ai,
+                ..old.ha.clone()
+            };
+    let staged = if ai_only {
+        Ok(true)
+    } else {
+        stage_keepalived(state, &settings, old.ha.enabled)
+    };
+    match staged {
         Ok(true) => {}
         Ok(false) if settings.enabled => state.logs.warn(
             "ha",
@@ -780,7 +795,7 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
         // Not (or no longer) a backup: nothing synced blocks here.
         state.ha.synced_ai.clear();
     }
-    if !settings.is_primary() {
+    if !settings.is_primary() || !settings.sync_ai.shares_labels() {
         *state.ha.label_transfer.lock() = None;
     }
     if settings.is_backup() {
@@ -1012,6 +1027,9 @@ pub async fn promote(State(state): State<AppState>) -> Response {
     // DHCP failover stays as the old primary had it, so a new backup paired
     // with this node takes the DHCP settings and leases over again.
     ha.dhcp_failover = sync.dhcp_failover;
+    if let Some(source) = sync.ai_source {
+        ha.sync_ai = source.selection;
+    }
     let primary = sync.primary_node;
     if let Err(response) = save_ha(&state, ha).await {
         return response;

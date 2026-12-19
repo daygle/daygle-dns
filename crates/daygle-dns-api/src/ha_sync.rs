@@ -42,6 +42,7 @@ use axum::Json;
 use daygle_dns_authoritative::ha_store::{SyncRow, SyncedAiKind, SyncedAiResult, USER_TABLES};
 use daygle_dns_core::config::{DaygleConfig, RuntimeSettings};
 use daygle_dns_core::dhcp::{DhcpLease, DhcpSettings};
+use daygle_dns_core::ha::AiSyncSettings;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -125,6 +126,8 @@ pub struct SyncState {
     pub last_error: String,
     /// The digest of the AI labels held.
     pub labels_digest: String,
+    /// Last applied primary selection and model status, absent on older peers.
+    pub ai_source: Option<AiSource>,
     /// Whether the snapshot carried the console users.
     pub users_synced: bool,
     pub primary_dhcp_enabled: bool,
@@ -149,15 +152,37 @@ pub struct SharedCertificate {
     pub acme: Option<daygle_dns_authoritative::store::AcmeCertificate>,
 }
 
+/// Display-only metadata. Never copy local paths, credentials or model files.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AiSource {
+    pub selection: AiSyncSettings,
+    pub backend: Option<String>,
+    pub enforce: bool,
+}
+
+impl AiSource {
+    pub(crate) fn current(state: &AppState, selection: AiSyncSettings) -> Self {
+        let engine = state.ai.as_ref();
+        Self {
+            selection,
+            backend: engine.map(|ai| ai.backend_name()),
+            enforce: engine.is_some_and(|ai| {
+                ai.settings.load().mode == daygle_dns_core::config::AiMode::Enforce
+            }),
+        }
+    }
+}
+
 /// What the primary's AI found (results only, never the AI itself).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AiResults {
-    /// The primary's `ai.mode` is `enforce` (else `threats` is empty).
+    pub source: Option<AiSource>,
+    /// Enforced threat blocks are shared by the primary.
     pub enforce: bool,
     /// The primary's block snapshot.
     pub threats: Vec<SyncedAiResult>,
-    /// Operator corrections ("allow", "not a threat").
+    /// Explicit allow overrides. A correction only withdraws the corresponding threat.
     pub exemptions: Vec<SyncedAiResult>,
     /// The labels are paged separately (`/api/ha/sync/ai-labels`); this
     /// says whether they changed.
@@ -344,10 +369,19 @@ fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<Sy
             });
         }
     }
-    let mut ai = AiResults::default();
-    let labels = ai_labels(state);
+    let selection = config.ha.sync_ai;
+    let source = AiSource::current(state, selection);
+    let mut ai = AiResults {
+        enforce: selection.enabled && selection.threats && source.enforce,
+        source: Some(source),
+        ..Default::default()
+    };
+    let labels = if selection.shares_labels() {
+        ai_labels(state)
+    } else {
+        Vec::new()
+    };
     if let Some(engine) = &state.ai {
-        ai.enforce = engine.settings.load().mode == daygle_dns_core::config::AiMode::Enforce;
         if ai.enforce {
             let blocks = engine.snapshot();
             let blocks = blocks.load();
@@ -363,20 +397,22 @@ fn build_snapshot(state: &AppState) -> daygle_dns_core::Result<(Snapshot, Vec<Sy
                 .collect();
             ai.threats.sort_by(|a, b| a.domain.cmp(&b.domain));
         }
-        let mut exempt: Vec<SyncedAiResult> = engine
-            .store
-            .allow_overrides()?
-            .into_iter()
-            .map(|domain| SyncedAiResult {
-                domain,
-                category: String::new(),
-                expires_at: i64::MAX,
-                exact_host: false,
-                can_block: false,
-            })
-            .collect();
-        exempt.sort_by(|a, b| a.domain.cmp(&b.domain));
-        ai.exemptions = exempt;
+        if selection.enabled && selection.exemptions {
+            let mut exempt: Vec<SyncedAiResult> = engine
+                .store
+                .allow_overrides()?
+                .into_iter()
+                .map(|domain| SyncedAiResult {
+                    domain,
+                    category: String::new(),
+                    expires_at: i64::MAX,
+                    exact_host: false,
+                    can_block: false,
+                })
+                .collect();
+            exempt.sort_by(|a, b| a.domain.cmp(&b.domain));
+            ai.exemptions = exempt;
+        }
     }
     ai.labels_digest = digest_of(&labels);
     ai.labels_count = labels.len();
@@ -495,6 +531,15 @@ pub(crate) struct LabelTransfer {
 }
 
 impl LabelTransfer {
+    fn new(items: Vec<SyncedAiResult>) -> Self {
+        Self {
+            digest: digest_of(&items),
+            total: items.len(),
+            items,
+            created: std::time::Instant::now(),
+        }
+    }
+
     fn page(&self, offset: usize) -> serde_json::Value {
         let end = offset.saturating_add(LABEL_PAGE).min(self.items.len());
         serde_json::json!({
@@ -514,6 +559,10 @@ pub async fn get_ai_labels(
     Query(page): Query<LabelPage>,
 ) -> Response {
     run_blocking(move || {
+        // A disabled export must also close direct and cached page reads.
+        if !state.config.load().ha.sync_ai.shares_labels() {
+            return Json(LabelTransfer::new(Vec::new()).page(page.offset)).into_response();
+        }
         let cached = {
             let mut cache = state.ha.label_transfer.lock();
             let found = cache
@@ -528,15 +577,7 @@ pub async fn get_ai_labels(
             }
             found
         };
-        let transfer = cached.unwrap_or_else(|| {
-            let items = ai_labels(&state);
-            Arc::new(LabelTransfer {
-                digest: digest_of(&items),
-                total: items.len(),
-                items,
-                created: std::time::Instant::now(),
-            })
-        });
+        let transfer = cached.unwrap_or_else(|| Arc::new(LabelTransfer::new(ai_labels(&state))));
         Json(transfer.page(page.offset)).into_response()
     })
     .await
@@ -1381,6 +1422,7 @@ pub async fn apply_snapshot(
     sync.revision = Some(snapshot.revision);
     sync.primary_node = snapshot.node_name.clone();
     sync.synced_at = now();
+    sync.ai_source.clone_from(&snapshot.ai.source);
     sync.users_synced = snapshot.users;
     sync.primary_dhcp_enabled = snapshot.dhcp_enabled;
     sync.dhcp_failover = snapshot.dhcp_failover;

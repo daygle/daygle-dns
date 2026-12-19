@@ -1429,3 +1429,72 @@ fn free_udp_port() -> u16 {
         .unwrap()
         .port()
 }
+
+#[tokio::test]
+async fn primary_selects_ai_results_and_backup_removes_withdrawn_data() {
+    let pair = pair_with(|cfg| {
+        cfg.ai.enabled = true;
+        cfg.ai.mode = daygle_dns_core::config::AiMode::Enforce;
+    })
+    .await;
+    let client = client();
+    for (domain, action, category) in [
+        ("threat.test", "category", "malware"),
+        ("label.test", "category", "gambling"),
+        ("exempt.test", "allow", ""),
+    ] {
+        let (code, body) = send(client.post(format!("{}/ai/override", pair.primary_http))
+            .json(&json!({"domain": domain, "action":action, "category":category, "reason":"HA test"}))).await;
+        assert_eq!(code, 200, "{body}");
+    }
+    let url = format!("{}/ha", pair.primary_http);
+    let (_, settings) = send(client.get(&url)).await;
+    let mut form = settings["settings"].clone();
+    for (enabled, threats, labels, exemptions) in [
+        (true, true, true, true),
+        (true, false, true, true),
+        (true, true, false, true),
+        (true, true, true, false),
+        (false, true, true, true),
+        (true, true, true, true),
+    ] {
+        form["sync_ai"] =
+            json!({"enabled":enabled,"threats":threats,"labels":labels,"exemptions":exemptions});
+        let (code, body) = send(client.put(&url).json(&form)).await;
+        assert_eq!(code, 200, "{body}");
+        pair.sync().await;
+        let (_, status) = send(client.get(format!("{}/ha/status", pair.backup_http))).await;
+        assert_eq!(status["ai_source"]["selection"], form["sync_ai"]);
+        assert_eq!(status["ai_source"]["enforce"], true);
+        assert!(status["ai_source"]["backend"].is_string());
+        for (kind, domain, selected) in [
+            ("threat", "threat.test", threats),
+            ("label", "label.test", labels),
+            ("exempt", "exempt.test", exemptions),
+        ] {
+            let (_, results) = send(client.get(format!(
+                "{}/ha/synced-ai?kind={kind}&q={domain}",
+                pair.backup_http
+            )))
+            .await;
+            assert_eq!(
+                results["total"],
+                json!(usize::from(enabled && selected)),
+                "{kind} {form} {results}"
+            );
+        }
+        if !enabled || !labels {
+            let (code, page) = send(
+                client
+                    .get(format!("{}/api/ha/sync/ai-labels", pair.primary_https))
+                    .bearer_auth(&pair.token),
+            )
+            .await;
+            assert_eq!(code, 200, "{page}");
+            assert_eq!(page["total"], 0);
+        }
+    }
+    assert_eq!(config(&pair.backup_http).await["ai"]["enabled"], false);
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
