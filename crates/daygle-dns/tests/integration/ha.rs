@@ -598,6 +598,29 @@ async fn backup_applies_the_primary_ai_results() {
     );
     assert!(wait_rcode(&pair.backup, "bets.test.", ResponseCode::NXDomain).await);
 
+    // The persisted revision and digest survive disabling HA, but the
+    // in-memory maps are cleared. Re-enabling must reload unchanged labels.
+    let url = format!("{}/ha", pair.backup_http);
+    let (_, saved) = send(client.get(&url)).await;
+    let mut settings = saved["settings"].clone();
+    for enabled in [false, true] {
+        settings["enabled"] = json!(enabled);
+        let (status, body) = send(client.put(&url).json(&settings)).await;
+        assert_eq!(status, 200, "{body}");
+        if !enabled {
+            let (_, empty) = send(client.get(format!("{url}/synced-ai?kind=label"))).await;
+            assert_eq!(empty["total"], json!(0));
+            assert!(empty["origin"].is_null());
+        }
+    }
+    pair.sync().await;
+    let (_, restored) = send(client.get(format!("{url}/synced-ai?kind=label&q=bets"))).await;
+    assert_eq!(
+        restored["items"][0]["category"],
+        json!("gambling"),
+        "{restored}"
+    );
+
     // Train mode on the primary: no threat blocks are synced.
     let (status, body) = send(client.post(format!("{}/ai/override", pair.primary_http)).json(&json!({
         "domain": "other-threat.test", "action": "category", "category": "malware", "reason": "",

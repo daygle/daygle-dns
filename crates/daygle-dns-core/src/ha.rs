@@ -236,6 +236,9 @@ pub fn check_peer_url(url: &str) -> Result<(), String> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err("ha.peer_url has no host".to_string());
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("ha.peer_url must not contain a query or fragment".to_string());
+    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("ha.peer_url must not carry credentials".to_string());
     }

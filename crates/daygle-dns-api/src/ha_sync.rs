@@ -64,13 +64,12 @@ pub(crate) const SYNC_STATE_KEY: &str = "ha_sync_state";
 
 /// `RuntimeSettings` sections that stay per node.
 pub const LOCAL_SECTIONS: &[&str] = &[
-    // This node's part in the pair.
-    "ha",      // The AI's settings: the backup may not be able to run it at all.
-    "ai",      // How this node's own console is reached (its own certificate).
-    "web",     // Copied only with DHCP failover (see [`Snapshot::dhcp`]).
-    "dhcp",    // Each node updates itself.
-    "updates", // Query log storage holds a local directory.
-    "logging",
+    "ha",      // This node's part in the pair.
+    "ai",      // The backup may not run the AI.
+    "web",     // Each node's console and certificate.
+    "dhcp",    // Copied separately for DHCP failover.
+    "updates", // Each node updates itself.
+    "logging", // Query log storage holds a local directory.
 ];
 
 /// `RuntimeSettings` sections the backup copies (some fields of `dot`,
@@ -442,10 +441,39 @@ pub async fn get_revision(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub struct SnapshotRequest {
+    /// Digest already loaded by the backup. Absent on older clients.
+    labels_digest: Option<String>,
+}
+
 /// `GET /api/ha/sync/snapshot`
-pub async fn get_snapshot(State(state): State<AppState>) -> Response {
+pub async fn get_snapshot(
+    State(state): State<AppState>,
+    Query(request): Query<SnapshotRequest>,
+) -> Response {
     match current_snapshot(&state).await {
-        Ok((snapshot, _)) => Json(snapshot).into_response(),
+        Ok((snapshot, mut items)) => {
+            // Reuse the exact sorted rows hashed for this snapshot, even if
+            // the scanner publishes a new generation between page requests.
+            if !items.is_empty()
+                && request
+                    .labels_digest
+                    .as_ref()
+                    .is_some_and(|d| d != &snapshot.ai.labels_digest)
+            {
+                let total = items.len();
+                items.truncate(MAX_SYNCED_LABELS);
+                items.shrink_to_fit();
+                *state.ha.label_transfer.lock() = Some(Arc::new(LabelTransfer {
+                    digest: snapshot.ai.labels_digest.clone(),
+                    total,
+                    items,
+                    created: std::time::Instant::now(),
+                }));
+            }
+            Json(snapshot).into_response()
+        }
         Err(e) => crate::handlers::map_err(e),
     }
 }
@@ -454,6 +482,29 @@ pub async fn get_snapshot(State(state): State<AppState>) -> Response {
 #[serde(default)]
 pub struct LabelPage {
     pub offset: usize,
+    pub digest: Option<String>,
+}
+
+/// Retain at most one transfer up to the backup's limit. Older clients
+/// without a digest always get the current data.
+pub(crate) struct LabelTransfer {
+    created: std::time::Instant,
+    digest: String,
+    total: usize,
+    items: Vec<SyncedAiResult>,
+}
+
+impl LabelTransfer {
+    fn page(&self, offset: usize) -> serde_json::Value {
+        let end = offset.saturating_add(LABEL_PAGE).min(self.items.len());
+        serde_json::json!({
+            "digest": self.digest,
+            "total": self.total,
+            "offset": offset,
+            "next": (end < self.total).then_some(end),
+            "items": &self.items[offset.min(end)..end],
+        })
+    }
 }
 
 /// `GET /api/ha/sync/ai-labels?offset=N`: the AI's category labels, a page
@@ -462,27 +513,33 @@ pub async fn get_ai_labels(
     State(state): State<AppState>,
     Query(page): Query<LabelPage>,
 ) -> Response {
-    let labels = run_blocking({
-        let state = state.clone();
-        move || ai_labels(&state)
+    run_blocking(move || {
+        let cached = {
+            let mut cache = state.ha.label_transfer.lock();
+            let found = cache
+                .as_ref()
+                .filter(|t| page.digest.as_ref() == Some(&t.digest) && page.offset < t.items.len())
+                .cloned();
+            if found
+                .as_ref()
+                .is_some_and(|t| page.offset.saturating_add(LABEL_PAGE) >= t.items.len())
+            {
+                *cache = None;
+            }
+            found
+        };
+        let transfer = cached.unwrap_or_else(|| {
+            let items = ai_labels(&state);
+            Arc::new(LabelTransfer {
+                digest: digest_of(&items),
+                total: items.len(),
+                items,
+                created: std::time::Instant::now(),
+            })
+        });
+        Json(transfer.page(page.offset)).into_response()
     })
-    .await;
-    let digest = digest_of(&labels);
-    let total = labels.len();
-    let items: Vec<SyncedAiResult> = labels
-        .into_iter()
-        .skip(page.offset)
-        .take(LABEL_PAGE)
-        .collect();
-    let next = (page.offset + items.len() < total).then_some(page.offset + items.len());
-    Json(serde_json::json!({
-        "digest": digest,
-        "total": total,
-        "offset": page.offset,
-        "next": next,
-        "items": items,
-    }))
-    .into_response()
+    .await
 }
 
 /// `GET /api/ha/sync/dhcp-leases`: with DHCP failover, the leases bound
@@ -671,19 +728,19 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     let primary = config.ha.is_primary();
     drop(config);
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    let path_for_poke = req.uri().path().to_string();
-    if backup && mutating && !is_sync_path(req.uri().path()) {
-        let path = req.uri().path().to_string();
+    let path = req.uri().path();
+    let local_write = mutating && !is_sync_path(path);
+    if backup && local_write {
         let sync = sync_state(&state);
         let synced_cert = path
             .strip_prefix("/api")
-            .unwrap_or(&path)
+            .unwrap_or(path)
             .strip_prefix("/certificates/")
             .map(|rest| rest.trim_end_matches("/renew"))
             .filter(|name| !name.contains('/'))
             .is_some_and(|name| ha::synced_certificates(&state).contains_key(name));
-        if synced_write(&path, req.method(), sync.users_synced)
-            || (sync.acme_synced && acme_settings_write(&path, req.method()))
+        if synced_write(path, req.method(), sync.users_synced)
+            || (sync.acme_synced && acme_settings_write(path, req.method()))
             || synced_cert
         {
             return ha::backup_conflict(&state);
@@ -691,7 +748,7 @@ pub async fn guard(State(state): State<AppState>, req: Request, next: Next) -> R
     }
     let response = next.run(req).await;
     // The peer's own calls (lease exchange) change nothing it syncs.
-    if primary && mutating && response.status().is_success() && !is_sync_path(&path_for_poke) {
+    if primary && local_write && response.status().is_success() {
         state.ha.poke();
     }
     response
@@ -969,15 +1026,22 @@ async fn get_json(
 /// Poll the primary once; pull and apply when its revision is new (or
 /// `force`).
 pub async fn sync_once(state: &AppState, force: bool) -> Result<SyncOutcome, String> {
-    let _lock = state.ha.sync_lock.lock().await;
+    let guard = state.ha.sync_lock.lock().await;
+    sync_locked(state, force, &guard).await
+}
+
+/// Pairing already holds this lock across the temporary credentials and rollback.
+pub(crate) async fn sync_locked(
+    state: &AppState,
+    force: bool,
+    _guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<SyncOutcome, String> {
     let result = sync_inner(state, force).await;
     let mut sync = sync_state(state);
     sync.last_attempt = now();
     match &result {
         Ok(_) => {
-            sync = sync_state(state);
-            sync.last_attempt = now();
-            sync.last_contact = now();
+            sync.last_contact = sync.last_attempt;
             sync.last_error.clear();
             state.ha.last_error.lock().clear();
         }
@@ -1022,8 +1086,17 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
             "the primary sends snapshot schema {schema}, newer than this node understands ({SNAPSHOT_SCHEMA}): upgrade this backup"
         ));
     }
-    let rev = revision["revision"].as_u64().unwrap_or(0);
-    if !force && previous.revision == Some(rev) {
+    let rev = revision["revision"]
+        .as_u64()
+        .filter(|_| schema != 0)
+        .ok_or("the primary sent an invalid revision")?;
+    // Leaving backup mode clears the live maps, but keeps the persisted revision.
+    let loaded = state.ha.synced_ai.origin().is_some();
+    if !force
+        && loaded
+        && previous.revision == Some(rev)
+        && revision["labels_digest"].as_str() == Some(previous.labels_digest.as_str())
+    {
         if previous.dhcp_failover {
             exchange_dhcp_leases(state, &client, &base, &secrets.peer_token).await?;
         }
@@ -1034,15 +1107,25 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
             catalog_zone: String::new(),
         });
     }
+    let known = if loaded
+        && previous
+            .labels_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        &previous.labels_digest
+    } else {
+        ""
+    };
     let value = get_json(
         &client,
-        &format!("{base}/api/ha/sync/snapshot"),
+        &format!("{base}/api/ha/sync/snapshot?labels_digest={known}"),
         &secrets.peer_token,
     )
     .await?;
     let snapshot = parse_snapshot(value)?;
-    let labels = if snapshot.ai.labels_digest != previous.labels_digest {
-        Some(fetch_labels(&client, &base, &secrets.peer_token).await?)
+    let labels = if !loaded || snapshot.ai.labels_digest != previous.labels_digest {
+        Some(fetch_labels(&client, &base, &secrets.peer_token, &snapshot.ai).await?)
     } else {
         None
     };
@@ -1197,38 +1280,63 @@ pub fn parse_snapshot(value: serde_json::Value) -> Result<Snapshot, String> {
     serde_json::from_value(value).map_err(|e| format!("cannot read the primary's snapshot: {e}"))
 }
 
+#[derive(Deserialize)]
+struct LabelBatch {
+    digest: String,
+    total: usize,
+    offset: usize,
+    next: Option<usize>,
+    items: Vec<SyncedAiResult>,
+}
+
+impl LabelBatch {
+    fn validate(&self, expected: &AiResults, offset: usize) -> Result<(), String> {
+        if self.digest != expected.labels_digest || self.total != expected.labels_count {
+            return Err("AI labels changed during sync; retry with a fresh snapshot".into());
+        }
+        let end = offset
+            .checked_add(self.items.len())
+            .ok_or("invalid AI label offset")?;
+        if self.offset != offset
+            || end > self.total
+            || (self.items.is_empty() && offset < self.total)
+            || self.next != (end < self.total).then_some(end)
+        {
+            return Err("incomplete or out-of-order AI label page from the primary".into());
+        }
+        Ok(())
+    }
+}
+
 async fn fetch_labels(
     client: &reqwest::Client,
     base: &str,
     token: &str,
+    expected: &AiResults,
 ) -> Result<(String, Vec<SyncedAiResult>), String> {
-    let mut offset = 0usize;
-    let mut labels = Vec::new();
-    let mut digest;
-    loop {
-        let page = get_json(
+    let digest = &expected.labels_digest;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid AI labels digest from the primary".into());
+    }
+    let limit = expected.labels_count.min(MAX_SYNCED_LABELS);
+    let mut labels = Vec::with_capacity(limit);
+    while labels.len() < limit {
+        let offset = labels.len();
+        let value = get_json(
             client,
-            &format!("{base}/api/ha/sync/ai-labels?offset={offset}"),
+            &format!("{base}/api/ha/sync/ai-labels?offset={offset}&digest={digest}"),
             token,
         )
         .await?;
-        digest = page["digest"].as_str().unwrap_or_default().to_string();
-        let items: Vec<SyncedAiResult> = serde_json::from_value(page["items"].clone())
+        let page: LabelBatch = serde_json::from_value(value)
             .map_err(|e| format!("bad AI labels from the primary: {e}"))?;
-        labels.extend(items);
-        if labels.len() >= MAX_SYNCED_LABELS {
-            labels.truncate(MAX_SYNCED_LABELS);
-            tracing::warn!(
-                "the primary has more AI labels than this backup keeps ({MAX_SYNCED_LABELS}); the rest are left out"
-            );
-            break;
-        }
-        match page["next"].as_u64() {
-            Some(next) if next as usize > offset => offset = next as usize,
-            _ => break,
-        }
+        page.validate(expected, offset)?;
+        labels.extend(page.items.into_iter().take(limit - offset));
     }
-    Ok((digest, labels))
+    if expected.labels_count > limit {
+        tracing::warn!("the primary has more AI labels than this backup keeps ({MAX_SYNCED_LABELS}); the rest are left out");
+    }
+    Ok((digest.clone(), labels))
 }
 
 /// Apply a snapshot: certificates, tables, settings, AI results, in that
@@ -1264,8 +1372,12 @@ pub async fn apply_snapshot(
     apply_zone_extras(state, snapshot).await?;
     apply_dhcp(state, snapshot).await?;
     apply_acme(state, snapshot).await?;
+    let digest = labels.as_ref().map(|(digest, _)| digest.clone());
     apply_ai(state, snapshot, labels).await?;
     let mut sync = sync_state(state);
+    if let Some(digest) = digest {
+        sync.labels_digest = digest;
+    }
     sync.revision = Some(snapshot.revision);
     sync.primary_node = snapshot.node_name.clone();
     sync.synced_at = now();
@@ -1677,42 +1789,32 @@ async fn apply_ai(
     labels: Option<(String, Vec<SyncedAiResult>)>,
 ) -> Result<(), String> {
     let synced = state.ha.synced_ai.clone();
-    synced.set_origin(Some(snapshot.node_name.clone()));
+    let origin = snapshot.node_name.clone();
     let threats = if snapshot.ai.enforce {
         snapshot.ai.threats.clone()
     } else {
         Vec::new()
     };
     let exemptions = snapshot.ai.exemptions.clone();
-    synced.set(SyncedAiKind::Threat, &threats);
-    synced.set(SyncedAiKind::Exempt, &exemptions);
-    let labels_digest = labels.as_ref().map(|(d, _)| d.clone());
-    if let Some((_, labels)) = &labels {
-        synced.set(SyncedAiKind::Label, labels);
-    }
-    let st = state.clone();
-    run_blocking(move || -> Result<(), String> {
-        let store = st.catalog.store();
-        store
-            .replace_synced_ai_results(SyncedAiKind::Threat, &threats)
-            .map_err(|e| e.to_string())?;
-        store
-            .replace_synced_ai_results(SyncedAiKind::Exempt, &exemptions)
-            .map_err(|e| e.to_string())?;
-        if let Some((_, labels)) = labels {
-            store
-                .replace_synced_ai_results(SyncedAiKind::Label, &labels)
-                .map_err(|e| e.to_string())?;
+    let store = state.catalog.store().clone();
+    run_blocking(move || {
+        let mut changes = vec![
+            (SyncedAiKind::Threat, threats.as_slice()),
+            (SyncedAiKind::Exempt, exemptions.as_slice()),
+        ];
+        if let Some((_, labels)) = &labels {
+            changes.push((SyncedAiKind::Label, labels.as_slice()));
         }
+        store
+            .replace_synced_ai_batch(&changes)
+            .map_err(|e| e.to_string())?;
+        for (kind, results) in changes {
+            synced.set(kind, results);
+        }
+        synced.set_origin(Some(origin));
         Ok(())
     })
-    .await?;
-    if let Some(digest) = labels_digest {
-        let mut sync = sync_state(state);
-        sync.labels_digest = digest;
-        put_sync_state(state, &sync);
-    }
-    Ok(())
+    .await
 }
 
 /// Follow the primary's catalog zone (its zones become secondaries here),
@@ -1818,6 +1920,12 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
         } else if config.ha.is_primary() {
+            // Discard abandoned transfers even if the backup never reconnects.
+            state
+                .ha
+                .label_transfer
+                .lock()
+                .take_if(|t| t.created.elapsed() > Duration::from_secs(300));
             let url = config.ha.peer_url.trim().trim_end_matches('/').to_string();
             match current_snapshot(&state).await {
                 Ok((snapshot, _)) => {
@@ -1896,6 +2004,32 @@ async fn notify_backup(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_pages_must_cover_one_consistent_snapshot() {
+        let expected = AiResults {
+            labels_digest: "abc".into(),
+            labels_count: 2,
+            ..Default::default()
+        };
+        let mut batch: LabelBatch = serde_json::from_value(serde_json::json!({
+            "digest":"abc", "total":2, "offset":0, "next":1,
+            "items":[{"domain":"one.test","expires_at":123}]
+        }))
+        .unwrap();
+        assert!(batch.validate(&expected, 0).is_ok());
+        assert!(batch.validate(&expected, 1).is_err());
+        batch.next = None;
+        assert!(batch.validate(&expected, 0).is_err());
+        batch.offset = 1;
+        assert!(batch.validate(&expected, 1).is_ok());
+        batch.digest = "changed".into();
+        assert!(batch.validate(&expected, 1).is_err());
+        batch.digest = "abc".into();
+        batch.items.clear();
+        batch.next = Some(1);
+        assert!(batch.validate(&expected, 1).is_err());
+    }
 
     // ---- The pinned verifier and certificate renewal ----
 

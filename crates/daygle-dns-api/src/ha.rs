@@ -78,9 +78,11 @@ pub struct HaRuntime {
     /// Primary: something may have changed (check the revision, tell the
     /// backup).
     pub(crate) changed: tokio::sync::Notify,
+    /// One multi-page label transfer, shared only by requests for its digest.
+    pub(crate) label_transfer: parking_lot::Mutex<Option<Arc<crate::ha_sync::LabelTransfer>>>,
     /// Serializes revision bumps.
     pub(crate) revision_lock: tokio::sync::Mutex<()>,
-    /// Serializes syncs.
+    /// Serializes syncs, pairing and role changes. Take before config_write.
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     /// Backup: the last sync's outcome, kept in memory too.
     pub(crate) last_error: parking_lot::Mutex<String>,
@@ -96,6 +98,7 @@ impl Default for HaRuntime {
             synced_ai: Arc::new(daygle_dns_ml::synced::SyncedAi::new()),
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
+            label_transfer: parking_lot::Mutex::new(None),
             revision_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             last_error: parking_lot::Mutex::new(String::new()),
@@ -117,7 +120,10 @@ impl HaRuntime {
                     self.synced_ai.set(kind, &results);
                 }
             }
-            Err(e) => tracing::warn!("cannot load the AI results synced from the primary: {e}"),
+            Err(e) => {
+                tracing::warn!("cannot load the AI results synced from the primary: {e}");
+                return;
+            }
         }
         let state: crate::ha_sync::SyncState = store
             .get_named_setting(crate::ha_sync::SYNC_STATE_KEY)
@@ -719,7 +725,7 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
 
 /// Save `[ha]` (persisted with the runtime settings, published live), then
 /// stage keepalived for the root helper.
-pub(crate) async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Response> {
+async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Response> {
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
     if settings.vrrp_password == crate::handlers::REDACTED_VALUE {
@@ -774,6 +780,9 @@ pub(crate) async fn save_ha(state: &AppState, mut settings: HaSettings) -> Resul
         // Not (or no longer) a backup: nothing synced blocks here.
         state.ha.synced_ai.clear();
     }
+    if !settings.is_primary() {
+        *state.ha.label_transfer.lock() = None;
+    }
     if settings.is_backup() {
         state.ha.wake.notify_one();
     }
@@ -798,15 +807,18 @@ pub async fn put_settings(
     State(state): State<AppState>,
     Json(settings): Json<HaSettings>,
 ) -> Response {
+    let sync_guard = state.ha.sync_lock.lock().await;
     if let Err(response) = save_ha(&state, settings).await {
         return response;
     }
+    drop(sync_guard);
     get_settings(State(state)).await
 }
 
 /// `POST /api/ha/pairing-token` (primary): a new HA peer token, shown
 /// once. The backup pastes it; it can only call `/api/ha/sync/*`.
 pub async fn new_pairing_token(State(state): State<AppState>) -> Response {
+    let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
     if !config.ha.is_primary() {
         return error_response(
@@ -874,6 +886,7 @@ pub struct PairInput {
 /// certificate, sync everything once, then follow the primary's catalog
 /// zone so its zones appear here as secondaries.
 pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -> Response {
+    let sync_guard = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
     if !config.ha.is_backup() {
         return error_response(
@@ -945,7 +958,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
             return response;
         }
     }
-    match crate::ha_sync::sync_once(&state, true).await {
+    match crate::ha_sync::sync_locked(&state, true, &sync_guard).await {
         Ok(outcome) => {
             let catalog =
                 crate::ha_sync::follow_primary_catalog(&state, &outcome.catalog_zone).await;
@@ -988,6 +1001,7 @@ pub async fn sync_now(State(state): State<AppState>) -> Response {
 /// from the old primary become its own (renewed by its own ACME), and the
 /// synced AI results are dropped.
 pub async fn promote(State(state): State<AppState>) -> Response {
+    let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
     if !config.ha.is_backup() {
         return error_response(StatusCode::CONFLICT, "this node is not a backup");
@@ -1027,7 +1041,6 @@ pub async fn promote(State(state): State<AppState>) -> Response {
         }
     })
     .await;
-    state.ha.synced_ai.clear();
     match result {
         Ok(acme) => {
             let message = format!(

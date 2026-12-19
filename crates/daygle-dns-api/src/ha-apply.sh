@@ -99,11 +99,19 @@ if [ -L "$HA_DIR" ] || [ ! -d "$HA_DIR" ]; then
   exit 0
 fi
 
-# Take the request and remove it, as the service account, so a slow apply
-# cannot see a half-written follow-up and a repeat trigger is a no-op.
-if ! as_service sh -c 'test -f "$1/request" && head -c 4096 "$1/request" && rm -f "$1/request"' sh "$HA_DIR" >"$PRIV/request" 2>/dev/null; then
+# Claim this generation before reading. A concurrent save can then replace
+# request without our cleanup deleting it. Do nothing on unrelated path events.
+if ! as_service sh -c '
+  set -eu
+  test -f "$1/request" || exit 1
+  tmp=$(mktemp "$1/.request.XXXXXXXX")
+  trap '\''rm -f "$tmp"'\'' EXIT HUP INT TERM
+  mv -fT -- "$1/request" "$tmp"
+  head -c 4097 "$tmp"
+' sh "$HA_DIR" >"$PRIV/request" 2>/dev/null; then
   exit 0
 fi
+[ "$(wc -c <"$PRIV/request")" -le 4096 ] || fail "Refused the HA request: too large."
 
 ACTION=""
 INSTALL=""

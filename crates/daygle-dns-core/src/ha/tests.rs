@@ -152,3 +152,10 @@ fn state_file() {
     assert_eq!(parse_state_file("garbage"), None);
     assert_eq!(parse_state_file(""), None);
 }
+
+#[test]
+fn peer_url_allows_a_base_path_but_not_query_or_fragment() {
+    assert!(check_peer_url("https://dns.example/console").is_ok());
+    assert!(check_peer_url("https://dns.example/?q=1").is_err());
+    assert!(check_peer_url("https://dns.example/#admin").is_err());
+}

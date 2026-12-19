@@ -140,6 +140,7 @@ impl SyncedAi {
 
     /// Drop everything (the node was promoted, or HA turned off).
     pub fn clear(&self) {
+        self.set_origin(None);
         self.blocks.store(Arc::default());
         self.categories.store(Arc::default());
         self.exemptions.store(Arc::default());
@@ -388,5 +389,9 @@ mod tests {
         synced.set(SyncedAiKind::Exempt, &[result("bad.test", 0)]);
         let d = plugin.evaluate(&ctx("bad.test")).await.unwrap();
         assert_eq!(d.action, Action::Allow);
+        synced.clear();
+        assert_eq!(synced.origin(), None);
+        assert_eq!(synced.counts(), (0, 0, 0));
+        assert!(plugin.evaluate(&ctx("bad.test")).await.is_none());
     }
 }
