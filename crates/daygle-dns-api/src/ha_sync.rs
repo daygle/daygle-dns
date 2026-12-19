@@ -11,15 +11,13 @@
 //!
 //! **The backup** polls the revision every `ha.sync_interval_secs` (and at
 //! once when notified), and when it changed, pulls the snapshot and applies
-//! it live: certificates first, then tables (accounts, filtering groups,
-//! devices, split horizon, users), then the settings (validated, persisted,
-//! published, listeners rebound only if they changed), then the AI results.
-//! No restart.
+//! it live. Persist the complete snapshot and revision in one transaction.
+//! Only publish changes and rebind affected listeners after commit.
 //!
 //! **What syncs** is decided in one place: [`synced_settings`] (with
 //! [`LOCAL_SECTIONS`]), [`daygle_dns_authoritative::ha_store::SYNC_TABLES`],
 //! the certificates marked shared, and the AI's results. Never: `[ha]`,
-//! `[ai]`, the web console's listeners, DHCP, logging, update checks, the
+//! `[ai]`, the web console's listeners, logging, update checks, the
 //! zone-replication settings, anything in the TOML file, logs, stats.
 //!
 //! **Security.** The sync endpoints take only the HA peer token (stored
@@ -468,6 +466,8 @@ pub(crate) async fn current_snapshot(
 pub async fn get_revision(State(state): State<AppState>) -> Response {
     match current_snapshot(&state).await {
         Ok((snapshot, _)) => Json(serde_json::json!({
+            "holds_virtual_address": ha::holds_vip(&state, &state.config.load().ha),
+            "sync_models": state.config.load().ha.sync_models,
             "revision": snapshot.revision,
             "schema": SNAPSHOT_SCHEMA,
             "labels_digest": snapshot.ai.labels_digest,
@@ -1049,6 +1049,10 @@ async fn get_json(
         .send()
         .await
         .map_err(|e| describe_error(&e))?;
+    read_json(resp).await
+}
+
+async fn read_json(resp: reqwest::Response) -> Result<serde_json::Value, String> {
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
@@ -1109,12 +1113,59 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
     let renewed = Renewed::default();
     let client = pinned_client(&secrets.peer_fingerprint, renewed.clone())?;
     let previous = sync_state(state);
-    let revision = get_json(
-        &client,
-        &format!("{base}/api/ha/sync/revision"),
-        &secrets.peer_token,
-    )
-    .await?;
+    let response = client
+        .get(format!("{base}/api/ha/sync/revision"))
+        .bearer_auth(&secrets.peer_token)
+        .send()
+        .await;
+    // HTTP errors, rejected credentials and certificate failures are not
+    // evidence that the primary stopped running.
+    let unreachable = response.as_ref().is_err_and(|e| {
+        e.is_timeout()
+            || std::iter::successors(std::error::Error::source(e), |err| err.source()).any(|err| {
+                err.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::HostUnreachable
+                            | std::io::ErrorKind::NetworkUnreachable
+                            | std::io::ErrorKind::TimedOut
+                    )
+                })
+            })
+    });
+    {
+        let mut since = state.ha.unavailable.lock();
+        if unreachable
+            && previous.revision.is_some()
+            && config.ha.ai_failover_delay_secs > 0
+            && ha::holds_vip(state, &config.ha)
+        {
+            since.failed_poll(std::time::Instant::now());
+        } else {
+            *since = Default::default();
+            if config.ha.ai_failover_delay_secs > 0 {
+                if let Some(ai) = &state.ai {
+                    ai.set_ha_standby(true);
+                }
+            }
+        }
+    }
+    let revision = read_json(response.map_err(|e| describe_error(&e))?).await?;
+    {
+        let mut collision = state.ha.collision.lock();
+        if revision["holds_virtual_address"] == true && ha::holds_vip(state, &config.ha) {
+            if collision.is_none() {
+                state.logs.warn(
+                    "ha",
+                    "Both nodes report holding the floating address".to_string(),
+                );
+            }
+            *collision = Some(std::time::Instant::now());
+        } else {
+            *collision = None;
+        }
+    }
     // The primary renewed its certificate and took the token: pin the new
     // one, so the next sync does not depend on the public roots again.
     let renewal = renewed.lock().take();
@@ -1131,6 +1182,19 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
         .as_u64()
         .filter(|_| schema != 0)
         .ok_or("the primary sent an invalid revision")?;
+    if config.ha.sync_models {
+        if revision["sync_models"] == true {
+            crate::ha_models::schedule(
+                state,
+                client.clone(),
+                base.clone(),
+                secrets.peer_token.clone(),
+                force,
+            );
+        } else {
+            *state.ha.models.lock() = "Primary is not sharing models".into();
+        }
+    }
     // Leaving backup mode clears the live maps, but keeps the persisted revision.
     let loaded = state.ha.synced_ai.origin().is_some();
     if !force
@@ -1380,42 +1444,66 @@ async fn fetch_labels(
     Ok((digest.clone(), labels))
 }
 
-/// Apply a snapshot: certificates, tables, settings, AI results, in that
-/// order (settings may name a certificate or a network the earlier steps
-/// bring).
+/// Validate before opening the transaction. Never publish a partial snapshot.
 pub async fn apply_snapshot(
     state: &AppState,
     snapshot: &Snapshot,
     labels: Option<(String, Vec<SyncedAiResult>)>,
 ) -> Result<(), String> {
-    if snapshot.schema > SNAPSHOT_SCHEMA {
-        return Err("snapshot schema too new: upgrade this backup".to_string());
+    if snapshot.schema == 0 || snapshot.schema > SNAPSHOT_SCHEMA {
+        return Err("unsupported snapshot schema: upgrade this backup".into());
     }
-    let changed_certs = apply_certificates(state, snapshot).await?;
-    apply_tables(state, snapshot).await?;
-    let settings_changed = apply_settings(state, &snapshot.settings).await?;
-    if !changed_certs.is_empty() {
-        let config = state.config.load();
-        let in_use = [
-            &config.dot.certificate,
-            &config.doh.certificate,
-            &config.doq.certificate,
-        ]
-        .iter()
-        .any(|name| changed_certs.contains(*name));
-        if in_use {
-            // Hot-reload: the listeners rebind with the new certificate.
-            if let Some(rebuild) = &state.request_dns_rebuild {
-                rebuild();
+    let _write = state.config_write.lock().await;
+    let _credentials = if snapshot.users {
+        Some(state.sessions.credential_write.lock().await)
+    } else {
+        None
+    };
+    let old = state.config.load_full();
+    let mut new = (*old).clone();
+    let overlay = &snapshot.settings;
+    let mut overlay = overlay.clone();
+    // Whatever a snapshot says, these never come from it.
+    overlay.ha = None;
+    overlay.ai = None;
+    overlay.web = None;
+    overlay.dhcp = None;
+    overlay.updates = None;
+    overlay.logging = None;
+    overlay.apply_to(&mut new);
+
+    let mut sync = state
+        .catalog
+        .store()
+        .get_named_setting::<SyncState>(SYNC_STATE_KEY)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if snapshot.dhcp_failover {
+        let dhcp = snapshot
+            .dhcp
+            .as_ref()
+            .ok_or("missing DHCP failover settings")?;
+        new.dhcp = DhcpSettings {
+            port_v4: old.dhcp.port_v4,
+            port_v6: old.dhcp.port_v6,
+            ..dhcp.clone()
+        };
+        new.dhcp.check()?;
+    } else if sync.dhcp_failover {
+        new.dhcp.enabled = false;
+    }
+    let settings_changed = new != *old;
+    if settings_changed {
+        if let Err(e) = new.validate() {
+            if old.validate().err().as_ref().map(ToString::to_string) != Some(e.to_string()) {
+                return Err(format!("the primary's settings do not validate here: {e}"));
             }
         }
     }
-    apply_zone_extras(state, snapshot).await?;
-    apply_dhcp(state, snapshot).await?;
-    apply_acme(state, snapshot).await?;
-    let digest = labels.as_ref().map(|(digest, _)| digest.clone());
-    apply_ai(state, snapshot, labels).await?;
-    let mut sync = sync_state(state);
+    if let Some(acme) = &snapshot.acme {
+        acme.check()?;
+    }
+    let digest = labels.as_ref().map(|(d, _)| d.clone());
     if let Some(digest) = digest {
         sync.labels_digest = digest;
     }
@@ -1427,7 +1515,125 @@ pub async fn apply_snapshot(
     sync.primary_dhcp_enabled = snapshot.dhcp_enabled;
     sync.dhcp_failover = snapshot.dhcp_failover;
     sync.acme_synced = snapshot.acme.is_some();
-    put_sync_state(state, &sync);
+
+    let st = state.clone();
+    let incoming = snapshot.clone();
+    let config = new.clone();
+    let (changed, revoke, changed_certs, extras_changed) = run_blocking(move || {
+        for cert in &incoming.certificates {
+            crate::handlers::validate_certificate_name(&cert.name)
+                .map_err(|_| format!("invalid shared certificate name '{}'", cert.name))?;
+            daygle_dns_dot::validate_pem_pair(&cert.cert_pem, &cert.key_pem)
+                .map_err(|e| format!("invalid shared certificate '{}': {e}", cert.name))?;
+        }
+        let mut changes = vec![
+            (
+                SyncedAiKind::Threat,
+                if incoming.ai.enforce {
+                    incoming.ai.threats.as_slice()
+                } else {
+                    &[]
+                },
+            ),
+            (SyncedAiKind::Exempt, incoming.ai.exemptions.as_slice()),
+        ];
+        if let Some((_, labels)) = &labels {
+            changes.push((SyncedAiKind::Label, labels.as_slice()));
+        }
+        let result = st
+            .catalog
+            .store()
+            .ha_transaction(|store| {
+                let changed_certs =
+                    write_certificates(&st, store, &config, &incoming.certificates)?;
+                for name in [
+                    &config.dot.certificate,
+                    &config.doh.certificate,
+                    &config.doq.certificate,
+                ] {
+                    if !name.is_empty() && store.get_tls_certificate(name)?.is_none() {
+                        return Err(daygle_dns_core::DaygleError::Config(format!(
+                            "missing shared certificate '{name}'"
+                        )));
+                    }
+                }
+                let (changed, revoke) = write_tables(store, incoming.tables, incoming.users)?;
+                if settings_changed {
+                    store.put_runtime_settings(&RuntimeSettings::capture(&config))?;
+                }
+                let extras_changed = store.synced_zone_extras()? != incoming.zone_extras;
+                if extras_changed {
+                    store.replace_synced_zone_extras(&incoming.zone_extras)?;
+                }
+                if let Some(acme) = &incoming.acme {
+                    store.put_named_setting(crate::acme::SETTINGS_KEY, acme)?;
+                }
+                store.replace_synced_ai_batch(&changes)?;
+                store.put_named_setting(SYNC_STATE_KEY, &sync)?;
+                Ok((changed, revoke, changed_certs, extras_changed))
+            })
+            .map_err(|e| e.to_string())?;
+        for (kind, results) in changes {
+            st.ha.synced_ai.set(kind, results);
+        }
+        st.ha.synced_ai.set_origin(Some(incoming.node_name));
+        Ok::<_, String>(result)
+    })
+    .await?;
+    if !revoke.is_empty() {
+        state.sessions.invalidate_login_attempts();
+        for name in &revoke {
+            let _ = state.sessions.revoke_user(name);
+        }
+    }
+    let has = |t: &str| changed.iter().any(|c| c == t);
+    if has("dns_accounts") {
+        crate::accounts::load(state.catalog.store(), &state.accounts);
+    }
+    if has("dns_accounts") || has("blocking_groups") {
+        crate::handlers::rebuild_advanced_blocking(state);
+    }
+
+    drop(_credentials);
+    if settings_changed {
+        state.config.store(Arc::new(new.clone()));
+        publish_settings(state, &old, &new).await;
+    }
+    if old.dhcp != new.dhcp {
+        if let Some(dhcp) = &state.dhcp {
+            // On standby first (unless this node holds the floating address),
+            // so the new scopes are not served for a moment by both nodes.
+            let holds = ha::holds_vip(state, &new.ha);
+            let standby = ha::dhcp_standby(&new.ha, snapshot.dhcp_failover, holds);
+            let (dhcp, settings) = (dhcp.clone(), new.dhcp.clone());
+            run_blocking(move || {
+                dhcp.set_standby(standby);
+                dhcp.apply(&settings);
+            })
+            .await;
+        }
+    }
+    if extras_changed || has("split_horizon_networks") || has("split_horizon_entries") {
+        let catalog = state.catalog.clone();
+        if let Err(e) = run_blocking(move || catalog.reload()).await {
+            state.logs.warn(
+                "ha",
+                format!("snapshot committed but zone reload failed: {e}"),
+            );
+        }
+    }
+    if [
+        &new.dot.certificate,
+        &new.doh.certificate,
+        &new.doq.certificate,
+    ]
+    .iter()
+    .any(|name| changed_certs.contains(*name))
+    {
+        if let Some(rebuild) = &state.request_dns_rebuild {
+            rebuild();
+        }
+    }
     let message = format!(
         "Synced revision {} from {}",
         snapshot.revision, snapshot.node_name
@@ -1457,326 +1663,119 @@ pub async fn apply_snapshot(
     Ok(())
 }
 
-/// Store the primary's ACME settings (left alone when it sends none).
-async fn apply_acme(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
-    let Some(settings) = snapshot.acme.clone() else {
-        return Ok(());
-    };
-    let st = state.clone();
-    let changed =
-        run_blocking(move || crate::acme::put_synced_settings(st.catalog.store(), &settings))
-            .await
-            .map_err(|e| format!("could not store the primary's ACME settings: {e}"))?;
-    if changed {
-        state.logs.info(
-            "ha",
-            "Copied the primary's Let's Encrypt settings".to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Store the primary's zone extras and rebuild the zones when they changed
-/// (they are matched to the copied zones as the zones are built).
-async fn apply_zone_extras(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
-    let extras = snapshot.zone_extras.clone();
-    let st = state.clone();
-    let changed = run_blocking(move || -> Result<bool, String> {
-        let store = st.catalog.store();
-        let mut stored = store.synced_zone_extras().map_err(|e| e.to_string())?;
-        stored.sort_by(|a, b| {
-            (&a.zone, &a.kind, &a.name, &a.rtype, &a.content)
-                .cmp(&(&b.zone, &b.kind, &b.name, &b.rtype, &b.content))
-        });
-        if stored == extras {
-            return Ok(false);
-        }
-        store
-            .replace_synced_zone_extras(&extras)
-            .map_err(|e| e.to_string())?;
-        st.catalog.reload().map_err(|e| e.to_string())?;
-        Ok(true)
-    })
-    .await?;
-    if changed {
-        state.logs.info(
-            "ha",
-            format!(
-                "applied {} zone weight, failover, health check and alias settings from {}",
-                snapshot.zone_extras.len(),
-                snapshot.node_name
-            ),
-        );
-    }
-    Ok(())
-}
-
-/// Copy the shared certificates; returns the names whose material changed.
-async fn apply_certificates(
+fn write_certificates(
     state: &AppState,
-    snapshot: &Snapshot,
-) -> Result<BTreeSet<String>, String> {
-    let state = state.clone();
-    let certs = snapshot.certificates.clone();
-    run_blocking(move || -> Result<BTreeSet<String>, String> {
-        let store = state.catalog.store();
-        let mut synced = ha::synced_certificates(&state);
-        let mut changed = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        for cert in certs {
-            if crate::handlers::validate_certificate_name(&cert.name).is_err() {
-                state.logs.warn("ha", format!("skipped a shared certificate with an invalid name '{}'", cert.name));
-                continue;
-            }
-            if daygle_dns_dot::describe_certificate(&cert.cert_pem).is_err() {
-                state.logs.warn("ha", format!("skipped shared certificate '{}': it does not load", cert.name));
-                continue;
-            }
-            let existing = store.get_tls_certificate(&cert.name).map_err(|e| e.to_string())?;
-            if existing.is_some() && !synced.contains_key(&cert.name) {
-                // This node's own certificate of the same name wins.
-                state.logs.warn(
+    store: &daygle_dns_authoritative::ha_store::HaWrite<'_>,
+    config: &DaygleConfig,
+    certs: &[SharedCertificate],
+) -> daygle_dns_core::Result<BTreeSet<String>> {
+    let mut synced: BTreeMap<String, SyncedCertMeta> = store
+        .get_named_setting(ha::SYNCED_CERTS_KEY)?
+        .unwrap_or_default();
+    let mut changed = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for cert in certs {
+        let existing = store.get_tls_certificate(&cert.name)?;
+        if existing.is_some() && !synced.contains_key(&cert.name) {
+            // This node's own certificate of the same name wins.
+            state.logs.warn(
                     "ha",
                     format!(
                         "this node has its own certificate named '{}'; the primary's shared one is not copied",
                         cert.name
                     ),
                 );
-                continue;
-            }
-            seen.insert(cert.name.clone());
-            let same = existing
-                .as_ref()
-                .is_some_and(|e| e.cert_pem == cert.cert_pem && e.key_pem == cert.key_pem);
-            if !same {
-                store
-                    .put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
-                        name: cert.name.clone(),
-                        server_name: cert.server_name.clone(),
-                        cert_pem: cert.cert_pem.clone(),
-                        key_pem: cert.key_pem.clone(),
-                        created_at: cert.created_at.clone(),
-                    })
-                    .map_err(|e| e.to_string())?;
-                changed.insert(cert.name.clone());
-            }
-            synced.insert(
-                cert.name.clone(),
-                SyncedCertMeta {
-                    acme: cert.acme.clone(),
-                    synced_at: now(),
-                },
-            );
+            continue;
         }
-        // No longer shared: drop it, unless a listener here still uses it.
-        let config = state.config.load();
-        let in_use: BTreeSet<&String> = [
-            &config.dot.certificate,
-            &config.doh.certificate,
-            &config.doq.certificate,
-            &config.web.https_certificate,
-        ]
-        .into_iter()
-        .collect();
-        let gone: Vec<String> = synced.keys().filter(|n| !seen.contains(*n)).cloned().collect();
-        for name in gone {
-            if in_use.contains(&name) {
-                state.logs.warn(
-                    "ha",
-                    format!("the primary stopped sharing '{name}', which a listener here still uses; kept"),
-                );
-                continue;
-            }
-            let _ = store.delete_tls_certificate(&name);
-            synced.remove(&name);
+        seen.insert(cert.name.clone());
+        let same = existing
+            .as_ref()
+            .is_some_and(|e| e.cert_pem == cert.cert_pem && e.key_pem == cert.key_pem);
+        if !same {
+            store.put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
+                name: cert.name.clone(),
+                server_name: cert.server_name.clone(),
+                cert_pem: cert.cert_pem.clone(),
+                key_pem: cert.key_pem.clone(),
+                created_at: cert.created_at.clone(),
+            })?;
+            changed.insert(cert.name.clone());
         }
-        store
-            .put_named_setting(ha::SYNCED_CERTS_KEY, &synced)
-            .map_err(|e| e.to_string())?;
-        Ok(changed)
-    })
-    .await
-}
+        synced.insert(
+            cert.name.clone(),
+            SyncedCertMeta {
+                acme: cert.acme.clone(),
+                synced_at: now(),
+            },
+        );
+    }
+    // No longer shared: drop it, unless a listener here still uses it.
 
-async fn apply_tables(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
-    let tables: Vec<(String, Vec<SyncRow>)> = snapshot
-        .tables
-        .iter()
-        .filter(|(name, _)| snapshot.users || !USER_TABLES.contains(&name.as_str()))
-        .map(|(n, r)| (n.clone(), r.clone()))
+    let in_use: BTreeSet<&String> = [
+        &config.dot.certificate,
+        &config.doh.certificate,
+        &config.doq.certificate,
+        &config.web.https_certificate,
+    ]
+    .into_iter()
+    .collect();
+    let gone: Vec<String> = synced
+        .keys()
+        .filter(|n| !seen.contains(*n))
+        .cloned()
         .collect();
-    if tables.is_empty() {
-        return Ok(());
-    }
-    let touches_users = tables
-        .iter()
-        .any(|(n, _)| USER_TABLES.contains(&n.as_str()));
-    // Credential changes are serialized with logins (as in the users API).
-    let _credentials = if touches_users {
-        Some(state.sessions.credential_write.clone().lock_owned().await)
-    } else {
-        None
-    };
-    let st = state.clone();
-    let (changed, revoke) = run_blocking(move || -> Result<(Vec<String>, Vec<String>), String> {
-        let store = st.catalog.store();
-        let before: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
-            .list_console_users()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
-            .collect();
-        let changed = store
-            .import_sync_tables(&tables)
-            .map_err(|e| e.to_string())?;
-        let after: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
-            .list_console_users()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
-            .collect();
-        let revoke = before
-            .iter()
-            .filter(|(name, old)| after.get(*name) != Some(*old))
-            .map(|(name, _)| name.clone())
-            .collect();
-        Ok((changed, revoke))
-    })
-    .await?;
-    if !revoke.is_empty() {
-        state.sessions.invalidate_login_attempts();
-        for name in &revoke {
-            let _ = state.sessions.revoke_user(name);
-        }
-    }
-    let has = |t: &str| changed.iter().any(|c| c == t);
-    if has("dns_accounts") {
-        crate::accounts::load(state.catalog.store(), &state.accounts);
-    }
-    if has("dns_accounts") || has("blocking_groups") {
-        crate::handlers::rebuild_advanced_blocking(state);
-    }
-    if has("split_horizon_networks") || has("split_horizon_entries") {
-        let catalog = state.catalog.clone();
-        if let Err(e) = run_blocking(move || catalog.reload()).await {
+    for name in gone {
+        if in_use.contains(&name) {
             state.logs.warn(
                 "ha",
-                format!("cannot reload split horizon after a sync: {e}"),
+                format!(
+                    "the primary stopped sharing '{name}', which a listener here still uses; kept"
+                ),
             );
+            continue;
         }
+        store.delete_tls_certificate(&name)?;
+        synced.remove(&name);
     }
-    Ok(())
+    store.put_named_setting(ha::SYNCED_CERTS_KEY, &synced)?;
+
+    Ok(changed)
 }
 
-/// DHCP failover: take the primary's `[dhcp]` (this node keeps its own test
-/// ports). When the primary turns failover off, DHCP goes off here: two
-/// nodes serving the same scopes without shared leases hand out the same
-/// addresses twice.
-async fn apply_dhcp(state: &AppState, snapshot: &Snapshot) -> Result<(), String> {
-    let was = sync_state(state).dhcp_failover;
-    let _write = state.config_write.lock().await;
-    let old = (*state.config.load_full()).clone();
-    let mut new = old.clone();
-    match &snapshot.dhcp {
-        Some(dhcp) if snapshot.dhcp_failover => {
-            new.dhcp = DhcpSettings {
-                port_v4: old.dhcp.port_v4,
-                port_v6: old.dhcp.port_v6,
-                ..dhcp.clone()
-            };
-            if let Err(msg) = new.dhcp.check() {
-                return Err(format!(
-                    "the primary's DHCP settings do not validate here: {msg}"
-                ));
-            }
-        }
-        _ if was => new.dhcp.enabled = false,
-        _ => return Ok(()),
+fn write_tables(
+    store: &daygle_dns_authoritative::ha_store::HaWrite<'_>,
+    tables: BTreeMap<String, Vec<SyncRow>>,
+    users: bool,
+) -> daygle_dns_core::Result<(Vec<String>, Vec<String>)> {
+    let tables: Vec<_> = tables
+        .into_iter()
+        .filter(|(name, _)| users || !USER_TABLES.contains(&name.as_str()))
+        .collect();
+
+    if !users {
+        return Ok((store.import_sync_tables(&tables)?, Vec::new()));
     }
-    if new.dhcp == old.dhcp {
-        return Ok(());
-    }
-    let store = state.catalog.store().clone();
-    let captured = RuntimeSettings::capture(&new);
-    run_blocking(move || store.put_runtime_settings(&captured))
-        .await
-        .map_err(|e| e.to_string())?;
-    state.config.store(Arc::new(new.clone()));
-    if let Some(dhcp) = &state.dhcp {
-        // On standby first (unless this node holds the floating address),
-        // so the new scopes are not served for a moment by both nodes.
-        let holds = ha::holds_vip(state, &new.ha);
-        let standby = ha::dhcp_standby(&new.ha, snapshot.dhcp_failover, holds);
-        let (dhcp, settings) = (dhcp.clone(), new.dhcp.clone());
-        run_blocking(move || {
-            dhcp.set_standby(standby);
-            dhcp.apply(&settings);
-        })
-        .await;
-    }
-    state.logs.info(
-        "ha",
-        if snapshot.dhcp_failover {
-            "Took the primary's DHCP settings (DHCP failover)".to_string()
-        } else {
-            "DHCP failover was turned off on the primary: DHCP is off on this node now".to_string()
-        },
-    );
-    Ok(())
+    let before: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
+        .list_console_users()?
+        .into_iter()
+        .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
+        .collect();
+    let changed = store.import_sync_tables(&tables)?;
+    let after: BTreeMap<String, (String, daygle_dns_core::config::Role, bool)> = store
+        .list_console_users()?
+        .into_iter()
+        .map(|u| (u.username, (u.password_hash, u.role, u.enabled)))
+        .collect();
+    let revoke = before
+        .iter()
+        .filter(|(name, old)| after.get(*name) != Some(*old))
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    Ok((changed, revoke))
 }
 
-/// Apply the synced settings over this node's own: validate first, then
-/// persist, publish, and rebuild only what changed (listeners only if
-/// their settings changed). Returns whether anything changed.
-pub(crate) async fn apply_settings(
-    state: &AppState,
-    overlay: &RuntimeSettings,
-) -> Result<bool, String> {
-    let _write = state.config_write.lock().await;
-    let old = (*state.config.load_full()).clone();
-    let mut new = old.clone();
-    let mut overlay = overlay.clone();
-    // Whatever a snapshot says, these never come from it.
-    overlay.ha = None;
-    overlay.ai = None;
-    overlay.web = None;
-    overlay.dhcp = None;
-    overlay.updates = None;
-    overlay.logging = None;
-    overlay.apply_to(&mut new);
-    if new == old {
-        return Ok(false);
-    }
-    if let Err(e) = new.validate() {
-        let pre_existing = old.validate().err().map(|o| o.to_string()) == Some(e.to_string());
-        if !pre_existing {
-            return Err(format!("the primary's settings do not validate here: {e}"));
-        }
-    }
-    for (label, name) in [
-        ("DoT", &new.dot.certificate),
-        ("DoH", &new.doh.certificate),
-        ("DoQ", &new.doq.certificate),
-    ] {
-        if !name.is_empty()
-            && state
-                .catalog
-                .store()
-                .get_tls_certificate(name)
-                .map(|c| c.is_none())
-                .unwrap_or(true)
-        {
-            return Err(format!(
-                "the primary's {label} certificate '{name}' is not here: mark it shared on the primary"
-            ));
-        }
-    }
-    let store = state.catalog.store().clone();
-    let captured = RuntimeSettings::capture(&new);
-    run_blocking(move || store.put_runtime_settings(&captured))
-        .await
-        .map_err(|e| e.to_string())?;
-    state.config.store(Arc::new(new.clone()));
+async fn publish_settings(state: &AppState, old: &DaygleConfig, new: &DaygleConfig) {
     if let Err(e) = state.catalog.set_networks(new.all_networks()) {
         state
             .logs
@@ -1784,7 +1783,7 @@ pub(crate) async fn apply_settings(
     }
     // Policy, resolver, transfer/update gates, groups, PROXY listeners,
     // RRL/RPZ/block page (as a network change does).
-    crate::networks::apply_resolved_changes(state, &old, &new).await;
+    crate::networks::apply_resolved_changes(state, old, new).await;
     let listeners = old.dot != new.dot || old.doh != new.doh || old.doq != new.doq;
     if listeners && old.server == new.server {
         if let Some(rebuild) = &state.request_dns_rebuild {
@@ -1822,41 +1821,6 @@ pub(crate) async fn apply_settings(
     if old.accounts != new.accounts {
         crate::accounts::load(state.catalog.store(), &state.accounts);
     }
-    Ok(true)
-}
-
-async fn apply_ai(
-    state: &AppState,
-    snapshot: &Snapshot,
-    labels: Option<(String, Vec<SyncedAiResult>)>,
-) -> Result<(), String> {
-    let synced = state.ha.synced_ai.clone();
-    let origin = snapshot.node_name.clone();
-    let threats = if snapshot.ai.enforce {
-        snapshot.ai.threats.clone()
-    } else {
-        Vec::new()
-    };
-    let exemptions = snapshot.ai.exemptions.clone();
-    let store = state.catalog.store().clone();
-    run_blocking(move || {
-        let mut changes = vec![
-            (SyncedAiKind::Threat, threats.as_slice()),
-            (SyncedAiKind::Exempt, exemptions.as_slice()),
-        ];
-        if let Some((_, labels)) = &labels {
-            changes.push((SyncedAiKind::Label, labels.as_slice()));
-        }
-        store
-            .replace_synced_ai_batch(&changes)
-            .map_err(|e| e.to_string())?;
-        for (kind, results) in changes {
-            synced.set(kind, results);
-        }
-        synced.set_origin(Some(origin));
-        Ok(())
-    })
-    .await
 }
 
 /// Follow the primary's catalog zone (its zones become secondaries here),
@@ -2001,6 +1965,45 @@ pub fn initial_dhcp_standby(
     ha::dhcp_standby(&config.ha, synced.dhcp_failover, holds)
 }
 
+/// Confirm the grace period with a second failed poll. A single missed poll
+/// followed by a long sleep must not start the scanner.
+#[derive(Default)]
+pub(crate) struct ScannerOutage {
+    first: Option<std::time::Instant>,
+    duration: Duration,
+}
+
+impl ScannerOutage {
+    fn failed_poll(&mut self, now: std::time::Instant) {
+        self.duration = now.duration_since(*self.first.get_or_insert(now));
+    }
+
+    fn confirmed(&self, delay: u64) -> bool {
+        delay > 0 && self.duration.as_secs() >= delay
+    }
+}
+
+/// Release local scans only after a continuous outage with local VIP ownership.
+pub async fn run_ai_gate(state: AppState, shutdown: CancellationToken) {
+    let Some(ai) = &state.ai else { return };
+    loop {
+        {
+            let mut since = state.ha.unavailable.lock();
+            let config = state.config.load();
+            let delay = config.ha.ai_failover_delay_secs;
+            let managed = config.ha.is_backup() && delay > 0;
+            if !managed || !ha::holds_vip(&state, &config.ha) {
+                *since = Default::default();
+            }
+            ai.set_ha_standby(managed && !since.confirmed(delay));
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(DHCP_GATE) => {}
+        }
+    }
+}
+
 /// DHCP failover: serve DHCP only while this node holds the floating
 /// address.
 pub async fn run_dhcp_gate(state: AppState, shutdown: CancellationToken) {
@@ -2046,6 +2049,22 @@ async fn notify_backup(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_requires_a_confirmed_continuous_outage() {
+        let mut outage = ScannerOutage::default();
+        let start = std::time::Instant::now();
+        outage.failed_poll(start);
+        assert!(!outage.confirmed(30));
+        outage.failed_poll(start + Duration::from_secs(29));
+        assert!(!outage.confirmed(30));
+        outage.failed_poll(start + Duration::from_secs(30));
+        assert!(outage.confirmed(30));
+        assert!(!outage.confirmed(0));
+        outage = ScannerOutage::default();
+        outage.failed_poll(start + Duration::from_secs(60));
+        assert!(!outage.confirmed(30));
+    }
 
     #[test]
     fn label_pages_must_cover_one_consistent_snapshot() {

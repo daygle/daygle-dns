@@ -127,6 +127,10 @@ pub struct HaSettings {
     /// Copy console users (with password hashes, two-factor and API token
     /// hashes) to the backup, so the same logins work on both.
     pub sync_users: bool,
+    /// Backup only. Zero leaves the local scanner independent of HA.
+    pub ai_failover_delay_secs: u64,
+    /// Opt in on both nodes to stage trained models on the backup.
+    pub sync_models: bool,
     pub sync_ai: AiSyncSettings,
     /// Ask the root helper to install keepalived when it is missing.
     pub install_keepalived: bool,
@@ -151,6 +155,8 @@ impl Default for HaSettings {
             peer_url: String::new(),
             sync_interval_secs: 60,
             sync_users: true,
+            ai_failover_delay_secs: 0,
+            sync_models: false,
             sync_ai: AiSyncSettings::default(),
             install_keepalived: true,
             dhcp_failover: false,
@@ -190,6 +196,10 @@ impl HaSettings {
         let name = self.node_name.trim();
         if !name.is_empty() && !valid_node_name(name) {
             return Err("ha.node_name: use 1-63 letters, digits, '.', '_' or '-'".to_string());
+        }
+        if self.ai_failover_delay_secs != 0 && !(30..=86400).contains(&self.ai_failover_delay_secs)
+        {
+            return Err("ha.ai_failover_delay_secs must be zero or between 30 and 86400".into());
         }
         if self.sync_interval_secs < 10 || self.sync_interval_secs > 86_400 {
             return Err("ha.sync_interval_secs must be between 10 and 86400".to_string());

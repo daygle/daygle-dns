@@ -58,7 +58,7 @@ const ORDER_TIMEOUT: Duration = Duration::from_secs(180);
 /// servers before the CA is told to look.
 const CLOUDFLARE_PROPAGATION: Duration = Duration::from_secs(10);
 
-const SETTINGS_KEY: &str = "acme";
+pub(crate) const SETTINGS_KEY: &str = "acme";
 
 /// The ACME settings (Certificates page), stored in the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,20 +145,6 @@ pub fn stored_settings(
     store: &daygle_dns_authoritative::ZoneStore,
 ) -> daygle_dns_core::Result<Option<AcmeSettings>> {
     store.get_named_setting(SETTINGS_KEY)
-}
-
-/// Store ACME settings a backup received from its primary, unchecked
-/// beyond what the primary checked when they were saved there. Returns
-/// whether they changed.
-pub fn put_synced_settings(
-    store: &daygle_dns_authoritative::ZoneStore,
-    settings: &AcmeSettings,
-) -> daygle_dns_core::Result<bool> {
-    if stored_settings(store)?.as_ref() == Some(settings) {
-        return Ok(false);
-    }
-    store.put_named_setting(SETTINGS_KEY, settings)?;
-    Ok(true)
 }
 
 pub fn save_settings(state: &AppState, settings: &AcmeSettings) -> Result<(), String> {

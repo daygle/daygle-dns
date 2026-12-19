@@ -2739,45 +2739,20 @@ impl ZoneStore {
 
     pub fn get_tls_certificate(&self, name: &str) -> Result<Option<TlsCertificate>> {
         let conn = self.read_conn()?;
-        conn.query_row(
-            "SELECT name, server_name, cert_pem, key_pem, created_at
-             FROM tls_certificates WHERE name = ?1",
-            [name],
-            row_to_tls_certificate,
-        )
-        .optional()
-        .map_err(Into::into)
+        crate::ha_store::HaWrite(&conn).get_tls_certificate(name)
     }
 
     /// Insert or replace a managed TLS certificate (keyed by `name`).
     pub fn put_tls_certificate(&self, cert: &TlsCertificate) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO tls_certificates (name, server_name, cert_pem, key_pem, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(name) DO UPDATE SET
-                server_name = excluded.server_name,
-                cert_pem    = excluded.cert_pem,
-                key_pem     = excluded.key_pem,
-                created_at  = excluded.created_at",
-            params![
-                cert.name,
-                cert.server_name,
-                cert.cert_pem,
-                cert.key_pem,
-                cert.created_at
-            ],
-        )?;
-        Ok(())
+        crate::ha_store::HaWrite(&conn).put_tls_certificate(cert)
     }
 
     /// Delete a managed TLS certificate by name (and stop renewing it, if
     /// it came from an ACME CA). Returns whether one existed.
     pub fn delete_tls_certificate(&self, name: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let n = conn.execute("DELETE FROM tls_certificates WHERE name = ?1", [name])?;
-        let acme = conn.execute("DELETE FROM acme_certificates WHERE name = ?1", [name])?;
-        Ok(n > 0 || acme > 0)
+        crate::ha_store::HaWrite(&conn).delete_tls_certificate(name)
     }
 }
 
@@ -3332,16 +3307,7 @@ impl ZoneStore {
     /// List every console account ordered by username.
     pub fn list_console_users(&self) -> Result<Vec<ConsoleUser>> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
-                    time_zone, date_format, time_format,
-                    EXISTS(SELECT 1 FROM console_user_two_factor t
-                           WHERE t.username = console_users.username AND t.secret != ''),
-                    last_login_at, theme
-             FROM console_users ORDER BY username",
-        )?;
-        let rows = stmt.query_map([], row_to_console_user)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        crate::ha_store::HaWrite(&conn).list_console_users()
     }
 
     /// Number of console accounts (enabled or not). Cheaper than listing
@@ -3733,48 +3699,17 @@ impl ZoneStore {
         name: &str,
     ) -> Result<Option<T>> {
         let conn = self.lock_conn()?;
-        let text: Option<String> = conn
-            .query_row(
-                "SELECT value FROM runtime_settings WHERE name = ?1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        text.map(|text| {
-            serde_json::from_str(&text).map_err(|e| {
-                DaygleError::Config(format!("stored setting '{name}' is invalid: {e}"))
-            })
-        })
-        .transpose()
+        crate::ha_store::HaWrite(&conn).get_named_setting(name)
     }
 
     pub fn put_named_setting<T: serde::Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        if name == "runtime" {
-            return Err(DaygleError::Config(
-                "'runtime' is the settings overlay".into(),
-            ));
-        }
-        let text = serde_json::to_string(value)
-            .map_err(|e| DaygleError::Config(format!("cannot serialize setting '{name}': {e}")))?;
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO runtime_settings (name, value) VALUES (?1, ?2)
-             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-            params![name, text],
-        )?;
-        Ok(())
+        crate::ha_store::HaWrite(&conn).put_named_setting(name, value)
     }
 
     pub fn put_runtime_settings<T: serde::Serialize>(&self, settings: &T) -> Result<()> {
-        let text = serde_json::to_string(settings)
-            .map_err(|e| DaygleError::Config(format!("cannot serialize settings: {e}")))?;
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO runtime_settings (name, value) VALUES ('runtime', ?1)
-             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
-            params![text],
-        )?;
-        Ok(())
+        crate::ha_store::HaWrite(&conn).put_runtime_settings(settings)
     }
 }
 
@@ -5996,6 +5931,105 @@ fn map_unique_violation(e: rusqlite::Error) -> DaygleError {
             DaygleError::AlreadyExists("zone already exists".to_string())
         }
         other => DaygleError::Database(other.to_string()),
+    }
+}
+
+impl crate::ha_store::HaWrite<'_> {
+    pub fn get_tls_certificate(&self, name: &str) -> Result<Option<TlsCertificate>> {
+        let conn = self.0;
+        conn.query_row(
+            "SELECT name, server_name, cert_pem, key_pem, created_at
+             FROM tls_certificates WHERE name = ?1",
+            [name],
+            row_to_tls_certificate,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+    pub fn put_tls_certificate(&self, cert: &TlsCertificate) -> Result<()> {
+        let conn = self.0;
+        conn.execute(
+            "INSERT INTO tls_certificates (name, server_name, cert_pem, key_pem, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET
+                server_name = excluded.server_name,
+                cert_pem    = excluded.cert_pem,
+                key_pem     = excluded.key_pem,
+                created_at  = excluded.created_at",
+            params![
+                cert.name,
+                cert.server_name,
+                cert.cert_pem,
+                cert.key_pem,
+                cert.created_at
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn delete_tls_certificate(&self, name: &str) -> Result<bool> {
+        let conn = self.0;
+        let n = conn.execute("DELETE FROM tls_certificates WHERE name = ?1", [name])?;
+        let acme = conn.execute("DELETE FROM acme_certificates WHERE name = ?1", [name])?;
+        Ok(n > 0 || acme > 0)
+    }
+    pub fn list_console_users(&self) -> Result<Vec<ConsoleUser>> {
+        let conn = self.0;
+        let mut stmt = conn.prepare(
+            "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
+                    time_zone, date_format, time_format,
+                    EXISTS(SELECT 1 FROM console_user_two_factor t
+                           WHERE t.username = console_users.username AND t.secret != ''),
+                    last_login_at, theme
+             FROM console_users ORDER BY username",
+        )?;
+        let rows = stmt.query_map([], row_to_console_user)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    pub fn get_named_setting<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>> {
+        let conn = self.0;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT value FROM runtime_settings WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        text.map(|text| {
+            serde_json::from_str(&text).map_err(|e| {
+                DaygleError::Config(format!("stored setting '{name}' is invalid: {e}"))
+            })
+        })
+        .transpose()
+    }
+    pub fn put_named_setting<T: serde::Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        if name == "runtime" {
+            return Err(DaygleError::Config(
+                "'runtime' is the settings overlay".into(),
+            ));
+        }
+        let text = serde_json::to_string(value)
+            .map_err(|e| DaygleError::Config(format!("cannot serialize setting '{name}': {e}")))?;
+        let conn = self.0;
+        conn.execute(
+            "INSERT INTO runtime_settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![name, text],
+        )?;
+        Ok(())
+    }
+    pub fn put_runtime_settings<T: serde::Serialize>(&self, settings: &T) -> Result<()> {
+        let text = serde_json::to_string(settings)
+            .map_err(|e| DaygleError::Config(format!("cannot serialize settings: {e}")))?;
+        let conn = self.0;
+        conn.execute(
+            "INSERT INTO runtime_settings (name, value) VALUES ('runtime', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![text],
+        )?;
+        Ok(())
     }
 }
 

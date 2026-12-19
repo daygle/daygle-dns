@@ -164,9 +164,13 @@ after each change, so the backup pulls straight away.
 
 Each sync is applied live, without a restart, and recorded in the audit log
 as "Synced revision N from dns1". The HA page shows sync errors. A failed
-transfer of AI labels stops before applying the snapshot. During application,
-components commit separately, so a later failure can leave earlier changes
-in place. The next poll retries a revision that did not finish applying.
+transfer of AI labels stops before applying the snapshot. The backup commits settings,
+tables, shared certificates, ACME settings, zone extras, AI results and the
+revision in one SQLite transaction. A failure in that transaction rolls it
+back and the next poll retries. Live changes follow the commit. Listener
+changes, catalog reloads, zone transfers, DHCP lease exchange and optional
+model downloads are outside this transaction. Check the logs for errors
+if the saved revision and live behavior disagree.
 
 ### What syncs
 
@@ -243,8 +247,35 @@ scanner on the backup to block domains exempted on the primary.
 
 The equivalent startup configuration in `[ha]` is
 `sync_ai = { enabled = true, threats = true, labels = true, exemptions = true }`.
-Model files, training data, scanner settings, and Ollama stay local.
-Floating address failover does not start a scanner or move training jobs.
+Training data, scanner settings and Ollama stay local. By default the local
+scanner operates independently and model files stay on their original node.
+
+#### Optional recovery settings
+
+Under **High Availability → AI Sync → Recovery** choose either option
+independently. Save on each affected node.
+
+- **Scanner takeover delay** on the backup corresponds to
+  `ha.ai_failover_delay_secs`. Zero leaves the local AI independent. For
+  automatic standby, set 30–86400 seconds (for example 300), enable the
+  backup's local AI and autonomy, and restart if the AI engine is absent.
+  Confirm standby on the HA page. Synced decisions still apply. Scheduled
+  scans and local AI enforcement resume only after an initial sync and
+  failed connection polls spanning the delay while the backup owns the
+  floating address. Poll timing adds latency. Authentication failures
+  don't qualify. A response from the primary or loss of the address
+  returns the scanner to standby. A running scan may finish. Local
+  decisions stay local. Disabling standby restores independent operation.
+- **Stage trained models** requires `ha.sync_models = true` on both nodes.
+  After a revision check, the paired backup checks up to hourly or on
+  **Sync Now**, using the pinned HA connection. The primary's AI engine
+  must be available. Changed copies of `learned.bin` and
+  `learned-detector.bin` (up to 128 MiB each) are SHA-256 checked and
+  individually replaced in `daygle-dns.ha-models/` beside `daygle-dns.db`
+  (the directory follows the database stem). Reload the page for results.
+  A missing file, an error or disabling sync leaves the previous copy.
+  These are inactive recovery copies. Verify provenance, freshness and
+  compatibility before manual use. Takeover uses the backup's local models.
 
 Label pages must match the snapshot digest, count and expected offsets.
 The primary reuses the sorted labels for the transfer. The backup saves
@@ -336,10 +367,28 @@ See [API.md](API.md#high-availability).
 - **Both nodes hold the address** (split brain): VRRP adverts are not
   reaching the peer. Check `peer_address` on both nodes, that protocol 112
   (VRRP) is allowed between them, and that `virtual_router_id` and
-  `vrrp_password` match.
+  `vrrp_password` match. The backup warns if both nodes report ownership
+  during a successful revision poll. This requires both nodes to be upgraded.
+  Full isolation leaves no way to observe the peer. Both nodes may then
+  serve DNS or DHCP and run local AI. Isolate one owner before reconnecting
+  and check lease conflicts. Guaranteed single ownership requires external
+  fencing or a witness coupled to an enforcement mechanism.
 - **The backup cannot sync**: the HA page shows the last error. "the
   primary's certificate changed ... not publicly trusted for this address"
   means the primary's console certificate was replaced by one the backup
   cannot check (self-signed, a private CA, or a name other than the one in
   the console URL): pair again with the new fingerprint. A `403` means the
   request did not come from `peer_address`.
+
+## Reproducing the VRRP lab
+
+On a disposable Linux test machine with unprivileged user and network
+namespaces, install keepalived, iproute2, util-linux, curl and Python 3.
+Build `daygle-dns` and run `scripts/test-ha-vrrp.sh` from the repository
+root. Set `DAYGLE_BIN` to an absolute binary path for a non-default build.
+The script creates two network namespaces, uses real DNS processes and
+keepalived, and feeds `ha-check` results through a tracked health file.
+It tests DNS replies across failover and failback, reproduces dual
+ownership during isolation, then checks convergence after repair.
+It does not exercise systemd, native keepalived script execution or two
+physical machines. Verify those on your staging pair before deployment.

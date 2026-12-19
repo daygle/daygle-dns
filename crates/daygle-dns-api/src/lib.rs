@@ -102,6 +102,7 @@ pub mod cloudflare;
 pub mod devices;
 pub mod dnstap;
 pub mod ha;
+mod ha_models;
 pub mod ha_sync;
 mod handlers;
 pub use handlers::prometheus_text;
@@ -1039,6 +1040,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ha/sync/revision", get(ha_sync::get_revision))
         .route("/ha/sync/snapshot", get(ha_sync::get_snapshot))
         .route("/ha/sync/ai-labels", get(ha_sync::get_ai_labels))
+        .route("/ha/sync/models", get(ha_models::get_model))
         .route(
             "/ha/sync/dhcp-leases",
             get(ha_sync::get_dhcp_leases).post(ha_sync::post_dhcp_leases),

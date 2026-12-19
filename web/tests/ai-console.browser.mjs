@@ -36,7 +36,7 @@ const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_scor
 async function open(role = 'admin', width = 1280, overrides = {}) {
   const live = {...status, ...overrides};
   const haSettings = {
-    role: overrides.haRole || 'primary', enabled: true, sync_interval_secs: 60,
+    sync_models:false, ai_failover_delay_secs:0, role: overrides.haRole || 'primary', enabled: true, sync_interval_secs: 60,
     sync_ai: {enabled:true, threats:true, labels:true, exemptions:true},
   };
   const haStatus = () => ({
@@ -275,6 +275,16 @@ test('HA AI Sync confirms withdrawals and shows the applied selection on the bac
         assert.equal(await save.count(), 0);
         await page.getByText('In contact', {exact:true}).waitFor();
         await page.getByText(/2 threats, 5 labels, 1 exemption/).waitFor();
+        await page.getByLabel('Stage trained models on the backup').check();
+        const delay = page.getByLabel(/Scanner takeover delay/);
+        const recovery = page.getByRole('button', {name:'Save Recovery Settings'});
+        await delay.fill('10');
+        assert.equal(await recovery.isDisabled(), true);
+        await delay.fill('300');
+        await recovery.click();
+        await page.getByText('Recovery settings saved.').waitFor();
+        assert.equal(writes[0].body.ai_failover_delay_secs, 300);
+        assert.equal(writes[0].body.sync_models, true);
       }
       assert.deepEqual(errors, []);
     } finally { await page.close(); }

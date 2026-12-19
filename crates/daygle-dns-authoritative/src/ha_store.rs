@@ -208,18 +208,23 @@ fn export_rows(conn: &Connection, table: &SyncTable) -> Result<Vec<SyncRow>> {
     Ok(rows)
 }
 
-impl ZoneStore {
-    /// Every row of a synced table, without its per-node columns.
-    pub fn export_sync_table(&self, table: &str) -> Result<Vec<SyncRow>> {
-        let table = sync_table(table)
-            .ok_or_else(|| DaygleError::Config(format!("'{table}' is not a synced table")))?;
-        self.with_conn(|conn| export_rows(conn, table))
-    }
+/// Restricted view of the writer. All reads see earlier writes in the same snapshot.
+pub struct HaWrite<'a>(pub(crate) &'a Connection);
 
-    /// Make each named table hold exactly `rows` (per-node columns kept),
-    /// all in one transaction. Tables not in [`SYNC_TABLES`] are refused,
-    /// columns this database does not have are ignored. Returns the names
-    /// of the tables that changed.
+impl ZoneStore {
+    /// A single commit point for the entire HA snapshot, including its revision.
+    /// Do not call back into the parent store while holding this transaction.
+    pub fn ha_transaction<T>(&self, write: impl FnOnce(&HaWrite<'_>) -> Result<T>) -> Result<T> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let result = write(&HaWrite(&tx))?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+}
+
+impl HaWrite<'_> {
     pub fn import_sync_tables(&self, tables: &[(String, Vec<SyncRow>)]) -> Result<Vec<String>> {
         for (name, _) in tables {
             if sync_table(name).is_none() {
@@ -238,119 +243,196 @@ impl ZoneStore {
                     .map(|(_, r)| (t, r))
             })
             .collect();
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let mut changed = Vec::new();
-            // Deletes run children first, so a removed user takes its
-            // tokens and two-factor row with it before they are compared.
-            let mut current: BTreeMap<&str, Vec<SyncRow>> = BTreeMap::new();
-            for (table, _) in &ordered {
-                current.insert(table.name, export_rows(&tx, table)?);
+        let tx = self.0;
+
+        let mut changed = Vec::new();
+        // Deletes run children first, so a removed user takes its
+        // tokens and two-factor row with it before they are compared.
+        let mut current: BTreeMap<&str, Vec<SyncRow>> = BTreeMap::new();
+        for (table, _) in &ordered {
+            current.insert(table.name, export_rows(tx, table)?);
+        }
+        ordered.retain(|(table, rows)| current.get(table.name) != Some(rows));
+        for (table, rows) in ordered.iter().rev() {
+            let cols = columns(tx, table.name)?;
+            let pks: Vec<&String> = cols.iter().filter(|(_, pk)| *pk).map(|(n, _)| n).collect();
+            if pks.is_empty() {
+                tx.execute(&format!("DELETE FROM \"{}\"", table.name), [])?;
+                continue;
             }
-            ordered.retain(|(table, rows)| current.get(table.name) != Some(rows));
-            for (table, rows) in ordered.iter().rev() {
-                let cols = columns(&tx, table.name)?;
-                let pks: Vec<&String> = cols.iter().filter(|(_, pk)| *pk).map(|(n, _)| n).collect();
-                if pks.is_empty() {
-                    tx.execute(&format!("DELETE FROM \"{}\"", table.name), [])?;
+            let keep: BTreeSet<Vec<String>> = rows
+                .iter()
+                .map(|row| {
+                    pks.iter()
+                        .map(|pk| row.get(*pk).map(|v| v.to_string()).unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            let existing = export_rows(tx, table)?;
+            for row in existing {
+                let key: Vec<String> = pks
+                    .iter()
+                    .map(|pk| row.get(*pk).map(|v| v.to_string()).unwrap_or_default())
+                    .collect();
+                if keep.contains(&key) {
                     continue;
                 }
-                let keep: BTreeSet<Vec<String>> = rows
+                let clause = pks
                     .iter()
-                    .map(|row| pks.iter().map(|pk| row.get(*pk).map(|v| v.to_string()).unwrap_or_default()).collect())
-                    .collect();
-                let existing = export_rows(&tx, table)?;
-                for row in existing {
-                    let key: Vec<String> = pks
-                        .iter()
-                        .map(|pk| row.get(*pk).map(|v| v.to_string()).unwrap_or_default())
-                        .collect();
-                    if keep.contains(&key) {
-                        continue;
-                    }
-                    let clause = pks
-                        .iter()
-                        .enumerate()
-                        .map(|(i, pk)| format!("\"{pk}\" = ?{}", i + 1))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let values: Vec<SqlValue> = pks
-                        .iter()
-                        .map(|pk| to_sql(row.get(*pk).unwrap_or(&serde_json::Value::Null)))
-                        .collect::<Result<_>>()?;
-                    tx.execute(
-                        &format!("DELETE FROM \"{}\" WHERE {clause}", table.name),
-                        rusqlite::params_from_iter(values),
-                    )?;
-                }
+                    .enumerate()
+                    .map(|(i, pk)| format!("\"{pk}\" = ?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let values: Vec<SqlValue> = pks
+                    .iter()
+                    .map(|pk| to_sql(row.get(*pk).unwrap_or(&serde_json::Value::Null)))
+                    .collect::<Result<_>>()?;
+                tx.execute(
+                    &format!("DELETE FROM \"{}\" WHERE {clause}", table.name),
+                    rusqlite::params_from_iter(values),
+                )?;
             }
-            for (table, rows) in &ordered {
-                let cols = columns(&tx, table.name)?;
-                let known: BTreeSet<&str> = cols
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .filter(|n| !table.local_columns.contains(n))
+        }
+        for (table, rows) in &ordered {
+            let cols = columns(tx, table.name)?;
+            let known: BTreeSet<&str> = cols
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| !table.local_columns.contains(n))
+                .collect();
+            let pks: Vec<&str> = cols
+                .iter()
+                .filter(|(_, pk)| *pk)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            for row in rows.iter() {
+                let names: Vec<&str> = row
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| known.contains(k))
                     .collect();
-                let pks: Vec<&str> = cols
+                if names.is_empty() {
+                    continue;
+                }
+                let values: Vec<SqlValue> = names
                     .iter()
-                    .filter(|(_, pk)| *pk)
-                    .map(|(n, _)| n.as_str())
+                    .map(|n| to_sql(&row[*n]))
+                    .collect::<Result<_>>()?;
+                let col_list = names
+                    .iter()
+                    .map(|n| format!("\"{n}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders = (1..=names.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let updates: Vec<String> = names
+                    .iter()
+                    .filter(|n| !pks.contains(n))
+                    .map(|n| format!("\"{n}\" = excluded.\"{n}\""))
                     .collect();
-                for row in rows.iter() {
-                    let names: Vec<&str> = row
-                        .keys()
-                        .map(String::as_str)
-                        .filter(|k| known.contains(k))
-                        .collect();
-                    if names.is_empty() {
-                        continue;
-                    }
-                    let values: Vec<SqlValue> = names
-                        .iter()
-                        .map(|n| to_sql(&row[*n]))
-                        .collect::<Result<_>>()?;
-                    let col_list = names
-                        .iter()
-                        .map(|n| format!("\"{n}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let placeholders = (1..=names.len())
-                        .map(|i| format!("?{i}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let updates: Vec<String> = names
-                        .iter()
-                        .filter(|n| !pks.contains(n))
-                        .map(|n| format!("\"{n}\" = excluded.\"{n}\""))
-                        .collect();
-                    let conflict = if pks.is_empty() || updates.is_empty() {
-                        "DO NOTHING".to_string()
-                    } else {
-                        format!("DO UPDATE SET {}", updates.join(", "))
-                    };
-                    let target = pks
-                        .iter()
-                        .map(|p| format!("\"{p}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let sql = if pks.is_empty() {
-                        format!(
-                            "INSERT INTO \"{}\" ({col_list}) VALUES ({placeholders})",
-                            table.name
-                        )
-                    } else {
-                        format!(
+                let conflict = if pks.is_empty() || updates.is_empty() {
+                    "DO NOTHING".to_string()
+                } else {
+                    format!("DO UPDATE SET {}", updates.join(", "))
+                };
+                let target = pks
+                    .iter()
+                    .map(|p| format!("\"{p}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = if pks.is_empty() {
+                    format!(
+                        "INSERT INTO \"{}\" ({col_list}) VALUES ({placeholders})",
+                        table.name
+                    )
+                } else {
+                    format!(
                             "INSERT INTO \"{}\" ({col_list}) VALUES ({placeholders}) ON CONFLICT({target}) {conflict}",
                             table.name
                         )
-                    };
-                    tx.execute(&sql, rusqlite::params_from_iter(values))?;
-                }
-                changed.push(table.name.to_string());
+                };
+                tx.execute(&sql, rusqlite::params_from_iter(values))?;
             }
-            tx.commit()?;
-            Ok(changed)
-        })
+            changed.push(table.name.to_string());
+        }
+
+        Ok(changed)
+    }
+    pub fn replace_synced_ai_batch(
+        &self,
+        changes: &[(SyncedAiKind, &[SyncedAiResult])],
+    ) -> Result<()> {
+        let tx = self.0;
+        tx.execute(AI_RESULTS_TABLE, [])?;
+
+        for &(kind, results) in changes {
+            tx.execute("DELETE FROM ha_ai_results WHERE kind = ?1", [kind.as_str()])?;
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO ha_ai_results
+                     (kind, domain, category, expires_at, exact_host, can_block)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for r in results {
+                stmt.execute(params![
+                    kind.as_str(),
+                    r.domain,
+                    r.category,
+                    r.expires_at,
+                    i64::from(r.exact_host),
+                    i64::from(r.can_block)
+                ])?;
+            }
+        }
+
+        Ok(())
+    }
+    pub fn replace_synced_zone_extras(&self, extras: &[ZoneExtra]) -> Result<()> {
+        let tx = self.0;
+        tx.execute(ZONE_EXTRAS_TABLE, [])?;
+
+        tx.execute("DELETE FROM ha_zone_extras", [])?;
+        {
+            let mut stmt = tx.prepare("INSERT INTO ha_zone_extras (extra) VALUES (?1)")?;
+            for extra in extras {
+                let json = serde_json::to_string(extra)
+                    .map_err(|e| DaygleError::Config(format!("zone extra: {e}")))?;
+                stmt.execute([json])?;
+            }
+        }
+
+        Ok(())
+    }
+    pub fn synced_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
+        let tx = self.0;
+        tx.execute(ZONE_EXTRAS_TABLE, [])?;
+        let mut stmt = tx.prepare("SELECT extra FROM ha_zone_extras")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(extra) = serde_json::from_str::<ZoneExtra>(&row?) {
+                out.push(extra);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl ZoneStore {
+    /// Every row of a synced table, without its per-node columns.
+    pub fn export_sync_table(&self, table: &str) -> Result<Vec<SyncRow>> {
+        let table = sync_table(table)
+            .ok_or_else(|| DaygleError::Config(format!("'{table}' is not a synced table")))?;
+        self.with_conn(|conn| export_rows(conn, table))
+    }
+
+    /// Make each named table hold exactly `rows` (per-node columns kept),
+    /// all in one transaction. Tables not in [`SYNC_TABLES`] are refused,
+    /// columns this database does not have are ignored. Returns the names
+    /// of the tables that changed.
+    pub fn import_sync_tables(&self, tables: &[(String, Vec<SyncRow>)]) -> Result<Vec<String>> {
+        self.ha_transaction(|tx| tx.import_sync_tables(tables))
     }
 }
 
@@ -430,30 +512,7 @@ impl ZoneStore {
         &self,
         changes: &[(SyncedAiKind, &[SyncedAiResult])],
     ) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(AI_RESULTS_TABLE, [])?;
-            let tx = conn.unchecked_transaction()?;
-            for &(kind, results) in changes {
-                tx.execute("DELETE FROM ha_ai_results WHERE kind = ?1", [kind.as_str()])?;
-                let mut stmt = tx.prepare(
-                    "INSERT OR REPLACE INTO ha_ai_results
-                     (kind, domain, category, expires_at, exact_host, can_block)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?;
-                for r in results {
-                    stmt.execute(params![
-                        kind.as_str(),
-                        r.domain,
-                        r.category,
-                        r.expires_at,
-                        i64::from(r.exact_host),
-                        i64::from(r.can_block)
-                    ])?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        self.ha_transaction(|tx| tx.replace_synced_ai_batch(changes))
     }
 
     /// Every synced AI result, by kind (expired ones included: the reader
@@ -672,37 +731,12 @@ impl ZoneStore {
 
     /// Replace the extras synced from the primary.
     pub fn replace_synced_zone_extras(&self, extras: &[ZoneExtra]) -> Result<()> {
-        self.with_conn(|conn| {
-            conn.execute(ZONE_EXTRAS_TABLE, [])?;
-            let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM ha_zone_extras", [])?;
-            {
-                let mut stmt = tx.prepare("INSERT INTO ha_zone_extras (extra) VALUES (?1)")?;
-                for extra in extras {
-                    let json = serde_json::to_string(extra)
-                        .map_err(|e| DaygleError::Config(format!("zone extra: {e}")))?;
-                    stmt.execute([json])?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })
+        self.ha_transaction(|tx| tx.replace_synced_zone_extras(extras))
     }
 
     /// The extras synced from the primary, as stored.
     pub fn synced_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
-        self.with_conn(|conn| {
-            conn.execute(ZONE_EXTRAS_TABLE, [])?;
-            let mut stmt = conn.prepare("SELECT extra FROM ha_zone_extras")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                if let Ok(extra) = serde_json::from_str::<ZoneExtra>(&row?) {
-                    out.push(extra);
-                }
-            }
-            Ok(out)
-        })
+        self.with_conn(|conn| HaWrite(conn).synced_zone_extras())
     }
 
     /// The synced extras matched to this node's secondary zones: a record

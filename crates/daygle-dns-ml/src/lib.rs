@@ -228,6 +228,25 @@ impl PageDiscoveryReport {
 }
 
 impl AiEngine {
+    /// Pause scheduled scans and local enforcement without changing operator settings.
+    pub fn set_ha_standby(&self, paused: bool) {
+        use std::sync::atomic::Ordering;
+        self.plugin.standby.store(paused, Ordering::Release);
+        if self.scanner.standby.swap(paused, Ordering::AcqRel) != paused {
+            self.scanner.rescan_notify.notify_one();
+        }
+    }
+
+    pub fn ha_standby(&self) -> bool {
+        self.scanner
+            .standby
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn learned_detector_path(&self) -> &Path {
+        self.detector.learned_model()
+    }
+
     /// Build the engine. `authoritative_database` locates the default
     /// verdict-store path (`ai.db` beside the zone DB) when
     /// `settings.database` is empty; `query_store` is the authoritative

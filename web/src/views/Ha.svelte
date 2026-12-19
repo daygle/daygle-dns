@@ -90,6 +90,16 @@
     return run(() => api.saveHa(settings), () => 'Saved. keepalived is being configured.');
   }
 
+  async function saveRecovery() {
+    const draft = form;
+    const changes = {
+      sync_models: !!form.sync_models,
+      ai_failover_delay_secs: Number(form.ai_failover_delay_secs || 0),
+    };
+    const saved = await run(() => api.saveHa({ ...data.settings, ...changes }), () => 'Recovery settings saved.');
+    if (saved) form = { ...draft, ...changes };
+  }
+
   async function saveAi() {
     const previous = data.settings.sync_ai;
     const withdrawing = previous.enabled && ['threats', 'labels', 'exemptions'].some(
@@ -284,7 +294,22 @@
           {#if isAdmin}<button onclick={syncNow} disabled={busy}>Sync Now</button>{/if}
         </div>
       {/if}
-      <p class="muted help">Models, training data, scanner settings and Ollama stay on each node. Failover does not start a local scanner.</p>
+      <h3>Recovery</h3>
+      <label class="checkbox"><input type="checkbox" bind:checked={form.sync_models} disabled={busy || !isAdmin} /><span>Stage trained models on the backup</span></label>
+      <p class="muted help">Enable on both nodes for hourly copies. Copies remain inactive. Training data, scanner settings and Ollama stay local.</p>
+      {#if status.role === 'backup'}
+        {#if status.model_sync}<p>{status.model_sync}</p>{/if}
+        <label>Scanner takeover delay (seconds)
+          <input type="number" min="0" max="86400" bind:value={form.ai_failover_delay_secs} disabled={busy || !isAdmin} />
+        </label>
+        <p class="muted help">Zero leaves the local AI independent. Set 30–86400 (try 300) to pause local scanning and enforcement until the backup owns the address and loses contact with the primary for this long. Enable the scanner and autonomy locally first. A partition may leave both scanners running.</p>
+        {#if data.settings.ai_failover_delay_secs}
+          <p>Local AI · {status.ai_standby == null ? 'Unavailable — check scanner settings and restart' : status.ai_standby ? 'On standby' : 'Released from standby'}</p>
+        {/if}
+      {/if}
+      {#if isAdmin}
+        <button onclick={saveRecovery} disabled={busy || (status.role === 'backup' && (form.ai_failover_delay_secs == null || !Number.isInteger(form.ai_failover_delay_secs) || (form.ai_failover_delay_secs !== 0 && form.ai_failover_delay_secs < 30) || form.ai_failover_delay_secs > 86400))}>Save Recovery Settings</button>
+      {/if}
     {/if}
   </div>
 {:else if tab === 'address'}

@@ -73,6 +73,7 @@ pub struct AiBlockPlugin {
     /// (installed once the server has built them).
     groups: arc_swap::ArcSwapOption<ArcSwap<AdvancedBlocking>>,
     shadow: std::sync::OnceLock<Arc<arc_swap::ArcSwapOption<crate::shadow::ShadowPolicy>>>,
+    pub(crate) standby: std::sync::atomic::AtomicBool,
     /// Whose AI found these results, when they were copied from another
     /// node (High Availability): blocks then name it, e.g. "dns1's AI
     /// (synced)". `None` for this node's own AI.
@@ -93,6 +94,7 @@ impl AiBlockPlugin {
             settings,
             groups: arc_swap::ArcSwapOption::empty(),
             shadow: std::sync::OnceLock::new(),
+            standby: Default::default(),
             origin: ArcSwap::from_pointee(None),
         })
     }
@@ -133,7 +135,7 @@ impl PolicyPlugin for AiBlockPlugin {
         // `load()` guards are cheaper than `load_full()` Arc clones, and
         // this runs once per DNS query.
         let settings = self.settings.load();
-        if !settings.enabled {
+        if !settings.enabled || self.standby.load(std::sync::atomic::Ordering::Acquire) {
             return None; // scanner off: no verdicts to act on
         }
         let now = Utc::now().timestamp();
@@ -419,6 +421,9 @@ mod tests {
         );
         let p = plugin(AiMode::Enforce, snapshot);
 
+        p.standby.store(true, std::sync::atomic::Ordering::Release);
+        assert!(p.evaluate(&ctx("bad.example.com")).await.is_none());
+        p.standby.store(false, std::sync::atomic::Ordering::Release);
         let d = p.evaluate(&ctx("bad.example.com")).await.unwrap();
         assert_eq!(d.action, Action::Block);
         // No filtering group covers the client: the decision names none.

@@ -232,6 +232,7 @@ pub struct Scanner {
     /// never judged, and exempt like an operator exemption.
     own_hosts: ArcSwap<HashSet<String>>,
     logs: Arc<LogStore>,
+    pub(crate) standby: std::sync::atomic::AtomicBool,
     /// Wakes the scan loop for an immediate cycle (rescan API, settings
     /// changes).
     pub rescan_notify: Arc<Notify>,
@@ -310,6 +311,7 @@ impl Scanner {
             exemptions: Arc::new(ArcSwap::from_pointee(ExemptionSnapshot::new())),
             own_hosts: ArcSwap::from_pointee(HashSet::new()),
             logs,
+            standby: Default::default(),
             rescan_notify: Arc::new(Notify::new()),
             last_expiry: AtomicI64::new(0),
             publishing: std::sync::Mutex::new(()),
@@ -592,6 +594,9 @@ impl Scanner {
         since_epoch: i64,
         source: &daygle_dns_authoritative::ZoneStore,
     ) -> Result<usize> {
+        if self.standby.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         if self.scoring_staged.load(Ordering::Acquire) {
             self.alert_if_held(Utc::now().timestamp());
             return Ok(0);
@@ -3143,7 +3148,7 @@ impl Scanner {
             let started = Utc::now().timestamp();
             // Turned off in the console: the plugin stops blocking at once;
             // the scanner idles until it is turned back on.
-            if !self.settings.load().enabled {
+            if !self.settings.load().enabled || self.standby.load(Ordering::Acquire) {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
                     _ = self.rescan_notify.notified() => {}

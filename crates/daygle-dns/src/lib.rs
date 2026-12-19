@@ -691,6 +691,7 @@ pub async fn bind_with(
                 (config.served_names(), config.outbound_urls())
             })
         });
+        ai.set_ha_standby(config.ha.is_backup() && config.ha.ai_failover_delay_secs > 0);
         policy.add_plugin(ai.block_plugin());
         tokio::spawn({
             let ai = ai.clone();
@@ -1008,6 +1009,10 @@ pub async fn bind_with(
     // High Availability: the backup pulls the primary's configuration; the
     // primary tells the backup when it changed.
     tokio::spawn(daygle_dns_api::ha_sync::run(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
+    tokio::spawn(daygle_dns_api::ha_sync::run_ai_gate(
         app_state.clone(),
         shutdown.clone(),
     ));
