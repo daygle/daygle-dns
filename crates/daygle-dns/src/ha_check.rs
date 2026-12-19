@@ -2,8 +2,8 @@
 //!
 //! keepalived runs it every two seconds (`vrrp_script`); a failure lowers the
 //! node's VRRP priority so the other node takes the floating address. It
-//! reads only the config file (for the port) and, read-only, the database
-//! (for a zone to ask about): no API, no token.
+//! reads the listener configuration and, read-only, the saved floating
+//! address and local zone from the database. No API or token is needed.
 //!
 //! The question is the SOA of the first local primary zone (on a backup,
 //! of a replicated zone that has been transferred), which needs nothing
@@ -28,9 +28,17 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 /// address belongs to the peer, so the check would test the peer's server
 /// and a stopped local server could still pass and take the address over.
 pub fn target(config: &DaygleConfig) -> Result<SocketAddr, String> {
-    let floating = daygle_dns_core::ha::parse_virtual_address(&config.ha.virtual_address)
-        .ok()
-        .map(|net| net.addr());
+    let saved =
+        daygle_dns_authoritative::ha_store::health_check_inputs(&config.authoritative.database)
+            .unwrap_or_default();
+    probe_target(config, saved.virtual_address.as_deref())
+}
+
+fn probe_target(config: &DaygleConfig, saved: Option<&str>) -> Result<SocketAddr, String> {
+    let floating =
+        daygle_dns_core::ha::parse_virtual_address(saved.unwrap_or(&config.ha.virtual_address))
+            .ok()
+            .map(|net| net.addr());
     let addrs: Vec<SocketAddr> =
         daygle_dns_core::config::listen_socket_addrs(&config.server.listen, config.server.port)?
             .into_iter()
@@ -59,19 +67,32 @@ pub fn target(config: &DaygleConfig) -> Result<SocketAddr, String> {
 
 /// The question to ask: `(name, type, recursion desired)`.
 pub fn question(config: &DaygleConfig) -> (String, RecordType, bool) {
-    match daygle_dns_authoritative::ha_store::health_check_zone(&config.authoritative.database) {
-        Ok(Some(zone)) => (zone, RecordType::SOA, false),
+    probe_question(
+        daygle_dns_authoritative::ha_store::health_check_zone(&config.authoritative.database)
+            .ok()
+            .flatten(),
+    )
+}
+
+fn probe_question(zone: Option<String>) -> (String, RecordType, bool) {
+    match zone {
+        Some(zone) => (zone, RecordType::SOA, false),
         _ => (".".to_string(), RecordType::NS, true),
     }
 }
 
 /// Run one check. `Ok` carries a short description of the answer.
 pub async fn check(config: &DaygleConfig, timeout: Duration) -> Result<String, String> {
-    let addr = target(config)?;
-    let (name, rtype, recursion) = question(config);
+    let saved =
+        daygle_dns_authoritative::ha_store::health_check_inputs(&config.authoritative.database)
+            .unwrap_or_default();
+    let addr = probe_target(config, saved.virtual_address.as_deref())?;
+    let (name, rtype, recursion) = probe_question(saved.zone);
     let mut msg = Message::new(rand_id(), MessageType::Query, OpCode::Query);
     msg.metadata.recursion_desired = recursion;
-    let qname = Name::from_ascii(&name).map_err(|e| format!("{name}: {e}"))?;
+    let mut qname = Name::from_ascii(&name).map_err(|e| format!("{name}: {e}"))?;
+    // Stored zone names omit the trailing dot. Wire questions are absolute.
+    qname.set_fqdn(true);
     msg.add_query(Query::query(qname, rtype));
     let bytes = msg.to_vec().map_err(|e| e.to_string())?;
     let response = tokio::time::timeout(timeout, async {
@@ -84,14 +105,24 @@ pub async fn check(config: &DaygleConfig, timeout: Duration) -> Result<String, S
     .await
     .map_err(|_| format!("no answer from {addr} within {} ms", timeout.as_millis()))??;
     let response = Message::from_vec(&response).map_err(|e| format!("bad answer: {e}"))?;
-    if response.metadata.id != msg.metadata.id {
+    validate_answer(&msg, &response)?;
+    let rcode = response.metadata.response_code;
+    Ok(format!("{addr} answered {name} {rtype}: {rcode}"))
+}
+
+fn validate_answer(msg: &Message, response: &Message) -> Result<(), String> {
+    if response.metadata.id != msg.metadata.id
+        || response.metadata.message_type != MessageType::Response
+        || response.metadata.op_code != msg.metadata.op_code
+        || response.queries != msg.queries
+    {
         return Err("answer for another query".to_string());
     }
     let rcode = response.metadata.response_code;
     if matches!(rcode, ResponseCode::NoError | ResponseCode::NXDomain) {
-        Ok(format!("{addr} answered {name} {rtype}: {rcode}"))
+        Ok(())
     } else {
-        Err(format!("{addr} answered {name} {rtype}: {rcode}"))
+        Err(format!("DNS health check returned {rcode}"))
     }
 }
 
@@ -147,6 +178,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_check_requires_a_matching_dns_response() {
+        let mut query = Message::new(17, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(Name::root(), RecordType::NS));
+        let mut reply = query.clone();
+        assert!(validate_answer(&query, &reply).is_err());
+        reply.metadata.message_type = MessageType::Response;
+        assert!(validate_answer(&query, &reply).is_ok());
+        reply.metadata.response_code = ResponseCode::NXDomain;
+        assert!(validate_answer(&query, &reply).is_ok());
+        reply.metadata.response_code = ResponseCode::ServFail;
+        assert!(validate_answer(&query, &reply).is_err());
+        reply.metadata.response_code = ResponseCode::NoError;
+        reply.queries.clear();
+        assert!(validate_answer(&query, &reply).is_err());
+    }
+
+    #[test]
     fn wildcards_are_asked_on_loopback() {
         let mut c = DaygleConfig::default();
         c.server.listen = "0.0.0.0".into();
@@ -156,6 +204,24 @@ mod tests {
         assert_eq!(target(&c).unwrap(), "127.0.0.1:53".parse().unwrap());
         c.server.listen = "192.168.20.6".into();
         assert_eq!(target(&c).unwrap(), "192.168.20.6:53".parse().unwrap());
+    }
+
+    #[test]
+    fn saved_floating_address_overrides_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaygleConfig::default();
+        config.authoritative.database = dir.path().join("ha.db").to_string_lossy().into_owned();
+        config.server.listen = "192.168.20.5, 192.168.20.6".into();
+        config.ha.virtual_address = "192.168.20.6/24".into();
+        let store =
+            daygle_dns_authoritative::ZoneStore::open(&config.authoritative.database).unwrap();
+        store
+            .put_runtime_settings(&serde_json::json!({"ha":{"virtual_address":"192.168.20.5/24"}}))
+            .unwrap();
+        assert_eq!(
+            target(&config).unwrap().ip(),
+            Ipv4Addr::new(192, 168, 20, 6)
+        );
     }
 
     #[test]

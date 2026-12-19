@@ -54,6 +54,8 @@ Each part works on its own, but they are meant to be used together.
 | `virtual_address` | | The floating address with its prefix, e.g. `192.168.20.5/24`. |
 | `virtual_router_id` | `53` | VRRP router id, 1-255. Must match on both nodes and be unique on the LAN. |
 | `peer_address` | | The other node's own address. VRRP is unicast to it, and only it may call the sync endpoints. |
+| `peer_url` | | HTTPS console base URL. A path prefix is allowed. Omit credentials, query strings and fragments. |
+| `sync_interval_secs` | `60` | Backup polling interval, from 10 to 86400 seconds. |
 | `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. |
 | `preempt_delay_secs` | `60` | How long a recovered primary waits before taking the address back, so a flapping primary does not bounce clients. |
 | `install_keepalived` | `true` | Let the root helper install keepalived if it is missing. |
@@ -61,12 +63,15 @@ Each part works on its own, but they are meant to be used together.
 ### Health check
 
 keepalived runs `daygle-dns ha-check` every 2 seconds as the service account.
-It sends one UDP query to `127.0.0.1:<server.port>` (the configured listen
-address when it is not a wildcard): the SOA of the first primary zone in the
-database, or `. NS` with recursion when there are no local zones. Any answer
-that is not an error (`NOERROR`, `NXDOMAIN`) within 1 second passes. It reads
-only the configuration file and the database, so it works while the API is
-down. Two failures in a row (`fall 2`) take 60 off the node's priority, which
+The probe uses UDP when enabled and TCP otherwise. It prefers loopback for
+wildcard listeners and excludes the floating address saved in the console
+(or the TOML value if no override is available). It asks for the SOA of a
+local primary zone or a transferred secondary. With neither, it asks for
+`. NS` with recursion. A reply must match the query ID, opcode and question
+and return `NOERROR` or `NXDOMAIN` within 1 second. The probe works with
+the console offline.
+
+Two failures in a row (`fall 2`) take 60 off the node's priority, which
 drops a failing primary (150 - 60 = 90) below a healthy backup (100); two
 passes (`rise 2`) restore it.
 
@@ -153,13 +158,15 @@ way: when it changes, pair again.
 The primary keeps a **revision**, a number that goes up whenever the
 synced data changes (it is derived from a digest of the snapshot, so no
 write path can forget to bump it). The backup asks for the revision every
-`sync_interval_secs` (60) and pulls a snapshot only when it moved. When the
+`sync_interval_secs` (60) and normally pulls a snapshot when it changes. A forced sync or missing local AI state also triggers a pull. When the
 primary has a `peer_url` (the backup's console URL), it also sends a notify
 after each change, so the backup pulls straight away.
 
 Each sync is applied live, without a restart, and recorded in the audit log
-as "Synced revision N from dns1". A sync that fails leaves the backup as it
-was and shows the error on the HA page.
+as "Synced revision N from dns1". The HA page shows sync errors. A failed
+transfer of AI labels stops before applying the snapshot. During application,
+components commit separately, so a later failure can leave earlier changes
+in place. The next poll retries a revision that did not finish applying.
 
 ### What syncs
 
@@ -209,7 +216,8 @@ A promoted backup keeps applying them to the zones it copied.
 
 ### AI results
 
-The AI model runs on the primary only. The backup receives its results:
+The backup can use the primary's AI results even when its own AI is off.
+It receives the following data.
 
 - **Threat blocks**, only while the primary's AI is in *enforce* mode, with
   their expiry times;
@@ -217,8 +225,12 @@ The AI model runs on the primary only. The backup receives its results:
   changed, up to 500 000 entries;
 - **Exemptions** (allowed domains), which win over the synced blocks.
 
-The backup blocks with them even with its own AI turned off. The block
-reason and **Explain** say "blocked by dns1's AI (synced)". Expired entries
+Label pages must match the snapshot digest, count and expected offsets.
+The primary reuses the sorted labels for the transfer. The backup saves
+changed AI results together in one database transaction before publishing
+them to the live filters.
+
+The block reason and **Explain** say "blocked by dns1's AI (synced)". Expired entries
 stop matching on their own.
 
 ### Certificates

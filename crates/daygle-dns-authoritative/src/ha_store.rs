@@ -79,6 +79,17 @@ pub type SyncRow = BTreeMap<String, serde_json::Value>;
 /// zone that has completed a transfer. Read with a read-only connection: the health check runs every two seconds
 /// and must never write to, migrate or lock the live database.
 pub fn health_check_zone(path: &str) -> Result<Option<String>> {
+    Ok(health_check_inputs(path)?.zone)
+}
+
+#[derive(Default)]
+pub struct HealthCheckInputs {
+    pub zone: Option<String>,
+    pub virtual_address: Option<String>,
+}
+
+/// Read only the two values the probe needs, without opening a writable store.
+pub fn health_check_inputs(path: &str) -> Result<HealthCheckInputs> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -104,7 +115,15 @@ pub fn health_check_zone(path: &str) -> Result<Option<String>> {
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    Ok(name)
+    let virtual_address = conn.query_row(
+        "SELECT json_extract(value, '$.ha.virtual_address') FROM runtime_settings WHERE name = 'runtime'",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    Ok(HealthCheckInputs {
+        zone: name,
+        virtual_address,
+    })
 }
 
 fn columns(conn: &Connection, table: &str) -> Result<Vec<(String, bool)>> {
@@ -403,11 +422,19 @@ impl ZoneStore {
         kind: SyncedAiKind,
         results: &[SyncedAiResult],
     ) -> Result<()> {
+        self.replace_synced_ai_batch(&[(kind, results)])
+    }
+
+    /// Commit all changed kinds together. An omitted label set stays intact.
+    pub fn replace_synced_ai_batch(
+        &self,
+        changes: &[(SyncedAiKind, &[SyncedAiResult])],
+    ) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(AI_RESULTS_TABLE, [])?;
             let tx = conn.unchecked_transaction()?;
-            tx.execute("DELETE FROM ha_ai_results WHERE kind = ?1", [kind.as_str()])?;
-            {
+            for &(kind, results) in changes {
+                tx.execute("DELETE FROM ha_ai_results WHERE kind = ?1", [kind.as_str()])?;
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO ha_ai_results
                      (kind, domain, category, expires_at, exact_host, can_block)
@@ -1010,6 +1037,22 @@ mod tests {
             .unwrap();
         let all = store.synced_ai_results().unwrap();
         assert_eq!(all[&SyncedAiKind::Threat], vec![r("c.test")]);
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_labels BEFORE INSERT ON ha_ai_results
+                WHEN NEW.kind = 'label' BEGIN SELECT RAISE(ABORT, 'failed label'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store
+            .replace_synced_ai_batch(&[
+                (SyncedAiKind::Threat, &[r("new.test")]),
+                (SyncedAiKind::Label, &[r("label.test")]),
+            ])
+            .is_err());
+        assert_eq!(store.synced_ai_results().unwrap(), all);
         store.clear_synced_ai_results().unwrap();
         assert!(store.synced_ai_results().unwrap().is_empty());
     }

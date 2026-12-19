@@ -172,6 +172,32 @@ fn request(overrides: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn a_save_during_the_read_survives_cleanup() {
+    let host = Host::new(Some(OK_KEEPALIVED));
+    write_exec(
+        &host.bin.join("head"),
+        &format!(
+            "#!/bin/sh\n/usr/bin/head \"$@\"\nprintf 'action=disable\\n' > '{}/request'\n",
+            host.ha.display()
+        ),
+    );
+    assert!(host.run(&request(&[])), "{:?}", host.last_error());
+    assert_eq!(
+        fs::read_to_string(host.ha.join("request")).unwrap(),
+        "action=disable\n"
+    );
+}
+
+#[test]
+fn an_oversized_request_cannot_apply_a_truncated_prefix() {
+    let host = Host::new(Some(OK_KEEPALIVED));
+    let oversized = request(&[]) + &"\n".repeat(4096) + "action=disable\n";
+    assert!(!host.run(&oversized));
+    assert!(host.last_error().unwrap().contains("too large"));
+    assert!(host.conf().is_none());
+}
+
+#[test]
 fn a_valid_request_installs_the_configuration() {
     let host = Host::new(Some(OK_KEEPALIVED));
     assert!(host.run(&request(&[])), "{:?}", host.last_error());
