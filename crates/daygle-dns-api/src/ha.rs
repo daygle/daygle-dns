@@ -80,6 +80,10 @@ pub struct HaRuntime {
     pub(crate) changed: tokio::sync::Notify,
     /// One multi-page label transfer, shared only by requests for its digest.
     pub(crate) label_transfer: parking_lot::Mutex<Option<Arc<crate::ha_sync::LabelTransfer>>>,
+    pub(crate) collision: parking_lot::Mutex<Option<std::time::Instant>>,
+    pub(crate) unavailable: parking_lot::Mutex<crate::ha_sync::ScannerOutage>,
+    pub(crate) model_job: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+    pub(crate) models: parking_lot::Mutex<String>,
     /// Serializes revision bumps.
     pub(crate) revision_lock: tokio::sync::Mutex<()>,
     /// Serializes syncs, pairing and role changes. Take before config_write.
@@ -99,6 +103,10 @@ impl Default for HaRuntime {
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
             label_transfer: parking_lot::Mutex::new(None),
+            collision: Default::default(),
+            unavailable: Default::default(),
+            model_job: Default::default(),
+            models: Default::default(),
             revision_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             last_error: parking_lot::Mutex::new(String::new()),
@@ -551,6 +559,16 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     };
     let (threats, labels, exemptions) = state.ha.synced_ai.counts();
     let mut warnings = warnings(&config);
+    let split_brain = ha.is_backup()
+        && holds
+        && state
+            .ha
+            .collision
+            .lock()
+            .is_some_and(|at| at.elapsed().as_secs() <= 2 * ha.sync_interval_secs + 60);
+    if split_brain {
+        warnings.push("Both nodes reported holding the floating address at the last successful poll. Check VRRP connectivity and isolate one owner.".into());
+    }
     if ha.is_backup() && sync.primary_dhcp_enabled && config.dhcp.enabled && !sync.dhcp_failover {
         warnings.push(
             "DHCP is enabled on both nodes and they do not share leases: turn on DHCP failover on the primary's High Availability page, or turn DHCP off on one of them."
@@ -637,6 +655,9 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
             },
             "standby": state.dhcp.as_ref().and_then(|d| d.standby()),
         },
+        "split_brain": split_brain,
+        "ai_standby": state.ai.as_ref().map(|ai| ai.ha_standby()),
+        "model_sync": state.ha.models.lock().clone(),
         "warnings": warnings,
     })
 }
@@ -756,10 +777,12 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
         return Err(map_err(e));
     }
     state.config.store(Arc::new(config));
-    // Changing only the AI export should not reload VRRP.
-    let ai_only = old.ha.sync_ai != settings.sync_ai
+    // Changing only AI settings should not reload VRRP.
+    let ai_only = old.ha != settings
         && settings
             == HaSettings {
+                sync_models: settings.sync_models,
+                ai_failover_delay_secs: settings.ai_failover_delay_secs,
                 sync_ai: settings.sync_ai,
                 ..old.ha.clone()
             };
@@ -790,6 +813,12 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
             state.config.store(Arc::new(old));
             return Err(error_response(StatusCode::BAD_REQUEST, e));
         }
+    }
+    *state.ha.unavailable.lock() = Default::default();
+    *state.ha.collision.lock() = None;
+    state.ha.models.lock().clear();
+    if let Some(ai) = &state.ai {
+        ai.set_ha_standby(settings.is_backup() && settings.ai_failover_delay_secs > 0);
     }
     if !settings.is_backup() {
         // Not (or no longer) a backup: nothing synced blocks here.

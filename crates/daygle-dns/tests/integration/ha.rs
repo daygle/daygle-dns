@@ -160,6 +160,23 @@ async fn backup_follows_the_primary() {
     let pair = pair().await;
     let client = client();
 
+    pair.primary.set_holds_virtual_address(Some(true));
+    pair.backup.set_holds_virtual_address(Some(true));
+    pair.sync().await;
+    let status_url = format!("{}/ha/status", pair.backup_http);
+    assert_eq!(send(client.get(&status_url)).await.1["split_brain"], true);
+    pair.primary.set_holds_virtual_address(Some(false));
+    pair.sync().await;
+    assert_eq!(send(client.get(&status_url)).await.1["split_brain"], false);
+
+    let db = rusqlite::Connection::open(pair._dirs.1.path().join("daygle-dns.db")).unwrap();
+    let store = pair.backup.catalog.store().clone();
+    let before = store.get_runtime_settings::<Value>().unwrap();
+    let rows_before = store.export_sync_table("device_names").unwrap();
+    db.execute_batch("CREATE TRIGGER fail_ha BEFORE UPDATE ON runtime_settings
+        WHEN NEW.name = 'ha_sync_state' AND json_extract(NEW.value,'$.revision') != json_extract(OLD.value,'$.revision')
+        BEGIN SELECT RAISE(ABORT,'forced HA rollback'); END;").unwrap();
+
     // Change a synced setting and a synced table on the primary.
     let (status, body) = send(
         client
@@ -175,6 +192,18 @@ async fn backup_follows_the_primary() {
     )
     .await;
     assert!(status == 200 || status == 204, "{status} {body}");
+    let (status, body) = send(client.post(format!("{}/ha/sync/now", pair.backup_http))).await;
+    assert_eq!(status, 502, "{body}");
+    assert_ne!(
+        config(&pair.backup_http).await["display"]["time_zone"],
+        "Europe/London"
+    );
+    assert_eq!(before, store.get_runtime_settings::<Value>().unwrap());
+    assert_eq!(
+        rows_before,
+        store.export_sync_table("device_names").unwrap()
+    );
+    db.execute_batch("DROP TRIGGER fail_ha").unwrap();
     let synced = pair.sync().await;
     assert_eq!(synced["applied"], json!(true));
 
@@ -1495,6 +1524,39 @@ async fn primary_selects_ai_results_and_backup_removes_withdrawn_data() {
         }
     }
     assert_eq!(config(&pair.backup_http).await["ai"]["enabled"], false);
+    shutdown(pair.primary).await;
+    shutdown(pair.backup).await;
+}
+
+#[tokio::test]
+async fn trained_models_require_both_nodes_and_stay_inactive() {
+    let pair = pair_with(|cfg| cfg.ai.enabled = true).await;
+    let client = client();
+    let url = format!("{}/api/ha/sync/models?name=learned.bin", pair.primary_https);
+    assert_eq!(send(client.get(&url)).await.0, 401);
+    assert_eq!(send(client.get(&url).bearer_auth(&pair.token)).await.0, 404);
+    let path = pair._dirs.0.path().join("learned.bin");
+    std::fs::write(&path, b"archive test").unwrap();
+    let staged = pair._dirs.1.path().join("daygle-dns.ha-models/learned.bin");
+    for node in [&pair.primary_http, &pair.backup_http] {
+        let settings_url = format!("{node}/ha");
+        let mut form = send(client.get(&settings_url)).await.1["settings"].clone();
+        form["sync_models"] = json!(true);
+        let (code, body) = send(client.put(&settings_url).json(&form)).await;
+        assert_eq!(code, 200, "{body}");
+        pair.sync().await;
+        if node == &pair.primary_http {
+            assert!(!staged.exists());
+        }
+    }
+    for _ in 0..100 {
+        if staged.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read(staged).unwrap(), b"archive test");
+    assert!(!pair._dirs.1.path().join("learned.bin").exists());
     shutdown(pair.primary).await;
     shutdown(pair.backup).await;
 }

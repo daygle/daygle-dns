@@ -951,6 +951,11 @@ preempt_delay_secs = 60
 # peer_url = "https://192.168.20.6:8443"
 # How often a backup asks the primary for its revision (10-86400).
 sync_interval_secs = 60
+# Backup only. Zero keeps AI independent. Set 30–86400 to hold an enabled
+# local scanner in standby until confirmed outage with floating IP ownership.
+ai_failover_delay_secs = 0
+# Enable on both nodes to stage inactive trained model copies on the backup.
+sync_models = false
 # Also copy console users, two-factor and API tokens to the backup.
 sync_users = true
 # Primary only. Withdrawn results are removed on the next successful sync.

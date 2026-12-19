@@ -7,6 +7,7 @@ license.workspace = true
 description = "REST API for configuration, zones, logs and metrics, plus the embedded GUI"
 
 [dependencies]
+tempfile.workspace = true
 daygle-dns-core = { path = "../daygle-dns-core" }
 daygle-dns-ml = { path = "../daygle-dns-ml", default-features = false }
 daygle-dns-authoritative = { path = "../daygle-dns-authoritative" }
@@ -52,7 +53,6 @@ default = ["verifier-onnx"]
 verifier-onnx = ["daygle-dns-ml/verifier-onnx"]
 
 [dev-dependencies]
-tempfile.workspace = true
 # HA: certificates for the pinned verifier's tests.
 rcgen.workspace = true
 # Fault injection in the AI tests: a SQLite trigger on the engine database.
