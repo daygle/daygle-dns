@@ -216,14 +216,35 @@ A promoted backup keeps applying them to the zones it copied.
 
 ### AI results
 
-The backup can use the primary's AI results even when its own AI is off.
-It receives the following data.
+On the primary, open **High Availability → AI Sync**. Leave **Sync AI
+results to the backup** and all three result types selected for consistent
+filtering. These are also the defaults for existing installations.
+Select **Save AI Sync** after changing a selection.
+
+On the backup, the same tab shows the last applied selection, the primary's
+scanner mode and model backend, stored counts, and the time of last contact.
+Use **Sync Now** to pull immediately or **Reload** to refresh the display.
+Contact is marked overdue after two polling intervals plus one minute.
+A deselected result type is cleared on the next successful sync, including
+from the backup's database. A disconnected backup keeps its previous
+results until they expire or sync resumes. Other HA data still syncs.
+
+The backup can enforce the following results even with its own scanner off.
 
 - **Threat blocks**, only while the primary's AI is in *enforce* mode, with
   their expiry times;
 - **Category labels**, paged (`/api/ha/sync/ai-labels`) and only when they
   changed, up to 500 000 entries;
-- **Exemptions** (allowed domains), which win over the synced blocks.
+- **Exemptions** (explicit allow rules), which win over the synced blocks.
+
+Marking a detection as **Not a Threat** withdraws the corresponding block.
+It does not create an allow rule. Disabling exemption sync can cause a local
+scanner on the backup to block domains exempted on the primary.
+
+The equivalent startup configuration in `[ha]` is
+`sync_ai = { enabled = true, threats = true, labels = true, exemptions = true }`.
+Model files, training data, scanner settings, and Ollama stay local.
+Floating address failover does not start a scanner or move training jobs.
 
 Label pages must match the snapshot digest, count and expected offsets.
 The primary reuses the sorted labels for the transfer. The backup saves

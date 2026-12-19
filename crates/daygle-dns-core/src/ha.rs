@@ -61,6 +61,33 @@ impl HaRole {
     }
 }
 
+/// Primary-side selection. Older configurations shared every AI result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiSyncSettings {
+    pub enabled: bool,
+    pub threats: bool,
+    pub labels: bool,
+    pub exemptions: bool,
+}
+
+impl Default for AiSyncSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threats: true,
+            labels: true,
+            exemptions: true,
+        }
+    }
+}
+
+impl AiSyncSettings {
+    pub fn shares_labels(self) -> bool {
+        self.enabled && self.labels
+    }
+}
+
 /// The `[ha]` section. Per node: stored in the database, edited on the High
 /// Availability page, and **never** synced to the other node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -100,6 +127,7 @@ pub struct HaSettings {
     /// Copy console users (with password hashes, two-factor and API token
     /// hashes) to the backup, so the same logins work on both.
     pub sync_users: bool,
+    pub sync_ai: AiSyncSettings,
     /// Ask the root helper to install keepalived when it is missing.
     pub install_keepalived: bool,
     /// Primary: DHCP failover. The DHCP settings and leases are copied to
@@ -123,6 +151,7 @@ impl Default for HaSettings {
             peer_url: String::new(),
             sync_interval_secs: 60,
             sync_users: true,
+            sync_ai: AiSyncSettings::default(),
             install_keepalived: true,
             dhcp_failover: false,
         }

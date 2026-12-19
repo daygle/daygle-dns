@@ -17,6 +17,7 @@
   const TABS = [
     { id: 'status', label: 'Status', tagline: 'Which node holds the floating address, and how the sync is doing.' },
     { id: 'address', label: 'Floating Address', tagline: 'The address clients use, kept by whichever node is healthy (keepalived).' },
+    { id: 'ai', label: 'AI Sync', tagline: 'Choose which AI decisions the primary shares and check what the backup received.' },
     { id: 'pairing', label: 'Pairing', tagline: 'Connect the backup to the primary so it copies the primary\'s settings.' },
   ];
   let tab = $state('status');
@@ -24,6 +25,14 @@
 
   let data = $state(null);
   let form = $state(null);
+  let ai = $state(null);
+  const source = $derived(status?.ai_source);
+  const syncHealth = $derived.by(() => {
+    if (status?.sync_error || status?.sync?.last_error) return 'Sync failed';
+    if (!status?.sync?.last_contact) return 'Waiting for first sync';
+    const elapsed = Date.now() / 1000 - status.sync.last_contact;
+    return elapsed > 2 * data.settings.sync_interval_secs + 60 ? 'Contact overdue' : 'In contact';
+  });
   let error = $state(null);
   let notice = $state(null);
   let busy = $state(false);
@@ -44,6 +53,7 @@
     try {
       data = await api.ha();
       form = { ...data.settings };
+      ai = data.settings.sync_ai ? { ...data.settings.sync_ai } : null;
       if (!pair.url) pair.url = form.peer_url || '';
     } catch (e) {
       error = formatApiError(e);
@@ -78,6 +88,20 @@
       sync_interval_secs: Number(form.sync_interval_secs),
     };
     return run(() => api.saveHa(settings), () => 'Saved. keepalived is being configured.');
+  }
+
+  async function saveAi() {
+    const previous = data.settings.sync_ai;
+    const withdrawing = previous.enabled && ['threats', 'labels', 'exemptions'].some(
+      key => previous[key] && (!ai.enabled || !ai[key]),
+    );
+    if (withdrawing && !confirm('The next successful sync will remove deselected AI results from the backup. Continue?')) return;
+    const draft = form;
+    const saved = await run(
+      () => api.saveHa({ ...data.settings, sync_ai: { ...ai } }),
+      () => 'AI sync settings saved. The backup will apply them on its next successful sync.',
+    );
+    if (saved) form = { ...draft, sync_ai: saved.settings.sync_ai };
   }
 
   async function createToken() {
@@ -210,6 +234,57 @@
           {/if}
         </div>
       {/if}
+    {/if}
+  </div>
+{:else if tab === 'ai'}
+  <div class="card">
+    <h3 style="margin: 0 0 12px">AI Synchronisation</h3>
+    {#if !status.enabled}
+      <p class="muted">Enable High Availability under Floating Address to configure AI sync.</p>
+    {:else}
+      <div class="status-grid ai-grid">
+        <span class="muted">Primary scanner</span>
+        <span>{!source ? 'Unknown' : !source.backend ? 'Off' : source.enforce ? 'Enforce' : 'Train'}</span>
+        <span class="muted">Primary model</span>
+        <span>{source?.backend || 'Unavailable'}</span>
+        {#if status.role === 'backup'}
+          <span class="muted">Sync health</span>
+          <span>{syncHealth}</span>
+          <span class="muted">Last contact</span><span>{ago(status.sync?.last_contact)}</span>
+          <span class="muted">Last applied</span><span>{ago(status.sync?.synced_at)}</span>
+          <span class="muted">Stored results</span>
+          <span>{count(status.synced_ai.threats, 'threat')}, {count(status.synced_ai.labels, 'label')}, {count(status.synced_ai.exemptions, 'exemption')}</span>
+        {/if}
+      </div>
+      {#if status.role === 'primary' && ai}
+        <label class="checkbox"><input type="checkbox" bind:checked={ai.enabled} disabled={busy || !isAdmin} /><span>Sync AI results to the backup</span></label>
+        {#each [['threats', 'Active threat blocks and expiry times'], ['labels', 'Category labels for filtering groups'], ['exemptions', 'Operator exemptions (allow rules)']] as option}
+          <label class="checkbox"><input type="checkbox" bind:checked={ai[option[0]]} disabled={busy || !isAdmin || !ai.enabled} /><span>{option[1]}</span></label>
+        {/each}
+        {#if ai.enabled && !ai.exemptions}
+          <p class="warn-text">The backup will lose synced allow rules. Its local AI may block domains you exempted here.</p>
+        {/if}
+        <p class="muted help">Keep all three selected for consistent filtering. Only Enforce mode shares active threat blocks. Turning off a selection removes those results on the next successful sync.</p>
+        {#if isAdmin}
+          <button onclick={saveAi} disabled={busy || (ai.enabled && !ai.threats && !ai.labels && !ai.exemptions) || JSON.stringify(ai) === JSON.stringify(data.settings.sync_ai)}>Save AI Sync</button>
+          {#if ai.enabled && !ai.threats && !ai.labels && !ai.exemptions}
+            <p class="warn-text">Select a result type or turn off AI sync.</p>
+          {/if}
+        {/if}
+      {:else if status.role === 'backup'}
+        {#if source}
+          <p>Last applied selection · {source.selection.enabled ? [source.selection.threats && 'Threat blocks', source.selection.labels && 'Category labels', source.selection.exemptions && 'Exemptions'].filter(Boolean).join(', ') || 'None' : 'Sync off'}</p>
+        {:else}
+          <p class="muted">The primary has not reported its AI selection yet. Older versions share all result types.</p>
+        {/if}
+        <p class="muted help">Change these settings on the primary. The backup enforces synced results even with its scanner off. Expired entries stop matching automatically.</p>
+        {#if status.sync_error || status.sync?.last_error}<p class="err-text">{status.sync_error || status.sync.last_error}</p>{/if}
+        <div class="row actions">
+          <button class="secondary" onclick={load} disabled={busy}>Reload</button>
+          {#if isAdmin}<button onclick={syncNow} disabled={busy}>Sync Now</button>{/if}
+        </div>
+      {/if}
+      <p class="muted help">Models, training data, scanner settings and Ollama stay on each node. Failover does not start a local scanner.</p>
     {/if}
   </div>
 {:else if tab === 'address'}
@@ -387,6 +462,7 @@
   .checkbox span { color: var(--text); }
   .actions { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
   .status-grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin-bottom: 6px; }
+  .ai-grid { grid-template-columns: max-content minmax(0, 1fr); overflow-wrap: anywhere; }
   .err-text { color: var(--danger); }
   .warn-text { color: var(--warn); }
   .mono { font-family: ui-monospace, "Cascadia Code", monospace; font-size: 0.82rem; white-space: pre-wrap; }
