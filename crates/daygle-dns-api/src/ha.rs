@@ -424,7 +424,14 @@ fn warnings(config: &DaygleConfig) -> Vec<String> {
             }
         }
     }
-    if ha.vrrp_password.len() > daygle_dns_core::ha::VRRP_PASSWORD_MAX {
+    let ipv6 = daygle_dns_core::ha::parse_virtual_address(&ha.virtual_address)
+        .is_ok_and(|vip| vip.addr().is_ipv6());
+    if ipv6 && !ha.vrrp_password.is_empty() {
+        out.push(
+            "An IPv6 floating address uses VRRP version 3, which has no authentication: keepalived ignores the VRRP password. Restrict VRRP (protocol 112) to the two nodes with a firewall instead."
+                .to_string(),
+        );
+    } else if ha.vrrp_password.len() > daygle_dns_core::ha::VRRP_PASSWORD_MAX {
         out.push(format!(
             "keepalived uses only the first {} characters of the VRRP password.",
             daygle_dns_core::ha::VRRP_PASSWORD_MAX
@@ -1409,5 +1416,25 @@ mod tests {
         // HA off: always serves.
         ha.enabled = false;
         assert_eq!(dhcp_standby(&ha, true, false), None);
+    }
+
+    #[test]
+    fn an_ipv6_floating_address_warns_that_the_vrrp_password_is_ignored() {
+        let mut config = DaygleConfig::default();
+        config.server.listen = "::".to_string();
+        config.ha = HaSettings {
+            enabled: true,
+            virtual_address: "2001:db8::5/64".to_string(),
+            peer_address: "2001:db8::7".to_string(),
+            peer_url: "https://dns2.example.net:8443".to_string(),
+            ..HaSettings::default()
+        };
+        let ignored = |w: &Vec<String>| w.iter().any(|w| w.contains("no authentication"));
+        assert!(!ignored(&warnings(&config)));
+        config.ha.vrrp_password = "secret".to_string();
+        assert!(ignored(&warnings(&config)));
+        config.ha.virtual_address = "192.0.2.5/24".to_string();
+        config.ha.peer_address = "192.0.2.7".to_string();
+        assert!(!ignored(&warnings(&config)));
     }
 }

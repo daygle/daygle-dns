@@ -56,7 +56,7 @@ Each part works on its own, but they are meant to be used together.
 | `peer_address` | | The other node's own address. VRRP is unicast to it, and only it may call the sync endpoints. |
 | `peer_url` | | HTTPS console base URL. A path prefix is allowed. Omit credentials, query strings and fragments. |
 | `sync_interval_secs` | `60` | Backup polling interval, from 10 to 86400 seconds. |
-| `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. |
+| `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. An IPv6 floating address uses VRRP version 3, which has no authentication, so keepalived ignores the password (the console warns); restrict protocol 112 to the two nodes with a firewall instead. |
 | `preempt_delay_secs` | `60` | How long a recovered primary waits before taking the address back, so a flapping primary does not bounce clients. |
 | `install_keepalived` | `true` | Let the root helper install keepalived if it is missing. |
 
