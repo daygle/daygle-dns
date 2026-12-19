@@ -217,12 +217,13 @@
   const ALERT_DEFAULTS = {
     enabled: false, webhook_url: '', smtp_server: '', smtp_port: 587, smtp_security: 'starttls',
     smtp_username: '', smtp_password: '', email_from: '', email_to: [],
-    blocklist_failures: true, zone_transfer_failures: true, certificate_expiry: true,
+    blocklist_failures: true, zone_transfer_failures: true, high_availability: true, certificate_expiry: true,
     dnssec: true, update_available: true, update_failure: true, ai_blocks: false,
     ai_model: true,
   };
   const ALERT_EVENTS = [
     ['blocklist_failures', 'A blocklist cannot be downloaded'],
+    ['high_availability', 'Both HA nodes claim the floating address or the backup cannot apply a runtime change'],
     ['zone_transfer_failures', 'A secondary zone cannot be refreshed from its primary'],
     ['certificate_expiry', 'A certificate expires within 14 days, or cannot be renewed'],
     ['dnssec', 'DNSSEC: a key rollover needs a new DS record, signing fails, or the root keys change or cannot be checked'],

@@ -848,7 +848,8 @@ pub fn prometheus_text(
 /// format, for scraping (authorize with a read-only API token).
 pub async fn metrics_prometheus(State(state): State<AppState>) -> Response {
     run_blocking(move || {
-        let text = prometheus_text(&state.catalog, &state.metrics, state.started_at);
+        let mut text = prometheus_text(&state.catalog, &state.metrics, state.started_at);
+        state.ha.append_metrics(&mut text, &state.config.load().ha);
         (
             [(
                 header::CONTENT_TYPE,

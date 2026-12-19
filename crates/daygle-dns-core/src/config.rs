@@ -545,6 +545,8 @@ pub struct AlertSettings {
     pub blocklist_failures: bool,
     /// A secondary zone cannot be refreshed from its primary.
     pub zone_transfer_failures: bool,
+    /// Dual address ownership or failed HA runtime changes.
+    pub high_availability: bool,
     /// A console-managed certificate expires within 14 days, or its
     /// automatic renewal failed.
     pub certificate_expiry: bool,
@@ -583,6 +585,7 @@ impl Default for AlertSettings {
             email_to: Vec::new(),
             blocklist_failures: true,
             zone_transfer_failures: true,
+            high_availability: true,
             certificate_expiry: true,
             dnssec: true,
             update_available: true,
@@ -605,6 +608,7 @@ impl AlertSettings {
         match kind {
             K::BlocklistFailure => self.blocklist_failures,
             K::ZoneTransferFailure => self.zone_transfer_failures,
+            K::HighAvailability => self.high_availability,
             K::CertificateExpiry => self.certificate_expiry,
             K::Dnssec => self.dnssec,
             K::UpdateAvailable => self.update_available,

@@ -615,6 +615,8 @@ impl AuthorityCatalog {
             &mut signed_zones,
         )?;
         drop(signed_zones);
+        // Finish every fallible read before replacing any live index.
+        let split_horizon = Arc::new(build_split_horizon(&self.store, &self.networks.load())?);
         self.catalog.store(Arc::new(built.catalog));
         self.transfer_sets.store(Arc::new(built.transfer_sets));
         self.oversized.store(Arc::new(built.oversized));
@@ -624,7 +626,6 @@ impl AuthorityCatalog {
         if built.catalog_zone_changed {
             self.catalog_zone_changed.notify_waiters();
         }
-        let split_horizon = Arc::new(build_split_horizon(&self.store, &self.networks.load())?);
         self.split_horizon.store(split_horizon);
 
         let mut serials = self.serials.lock().unwrap_or_else(|e| e.into_inner());
@@ -2414,6 +2415,35 @@ mod tests {
         let lower: LowerName = "example.com.".parse().unwrap();
         assert!(catalog.contains(&lower));
         assert!(!catalog.contains(&"other.com.".parse().unwrap()));
+    }
+
+    #[test]
+    fn failed_split_horizon_read_keeps_the_serving_catalog() {
+        let catalog = catalog();
+        let store = catalog.store();
+        let zone = store.find_zone_by_name("example.com").unwrap().unwrap();
+        store.set_zone_enabled(&zone.id, false).unwrap();
+        let rename = |from: &str, to: &str| {
+            store
+                .with_conn(|db| {
+                    db.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let previous = catalog.transfer_sets.load_full();
+        let previous_index = catalog.split_horizon();
+        rename("split_horizon_entries", "unavailable_entries");
+        let lower: LowerName = "example.com.".parse().unwrap();
+        assert!(catalog.reload().is_err());
+        assert!(catalog.contains(&lower));
+        // Unsigned transfers read committed rows directly. Check the live
+        // indexes here, including the cached signed transfer sets.
+        assert!(Arc::ptr_eq(&previous, &catalog.transfer_sets.load_full()));
+        assert!(Arc::ptr_eq(&previous_index, &catalog.split_horizon()));
+        rename("unavailable_entries", "split_horizon_entries");
+        catalog.reload().unwrap();
+        assert!(!catalog.contains(&lower));
     }
 
     #[test]

@@ -71,6 +71,10 @@ pub(crate) struct SyncedCertMeta {
 
 /// HA state shared by the API and the background tasks.
 pub struct HaRuntime {
+    /// The supervisor reports binding and fallback errors through this hook.
+    pub rebuild: std::sync::OnceLock<Rebuild>,
+    pub(crate) pending: parking_lot::Mutex<crate::ha_sync::Pending>,
+    pub(crate) runtime_error: parking_lot::Mutex<String>,
     /// AI results copied from the primary (applied by their own plugin).
     pub synced_ai: Arc<daygle_dns_ml::synced::SyncedAi>,
     /// Backup: poll the primary now.
@@ -96,9 +100,18 @@ pub struct HaRuntime {
     pub holds_override: parking_lot::Mutex<Option<bool>>,
 }
 
+pub type Rebuild = Box<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 impl Default for HaRuntime {
     fn default() -> Self {
         Self {
+            rebuild: Default::default(),
+            pending: Default::default(),
+            runtime_error: Default::default(),
             synced_ai: Arc::new(daygle_dns_ml::synced::SyncedAi::new()),
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::Notify::new(),
@@ -116,6 +129,38 @@ impl Default for HaRuntime {
 }
 
 impl HaRuntime {
+    /// Independent scrapers must use each node's own address. These gauges
+    /// reveal no peer names, addresses or credentials.
+    pub fn append_metrics(&self, text: &mut String, settings: &HaSettings) {
+        use std::fmt::Write;
+        for (name, help, value) in [
+            (
+                "ha_enabled",
+                "High availability enabled on this node.",
+                settings.enabled,
+            ),
+            (
+                "ha_vip_owner",
+                "This node holds its configured floating address.",
+                self.owns_address(settings),
+            ),
+            (
+                "ha_runtime_pending",
+                "Committed HA settings have pending runtime changes.",
+                !self.runtime_error.lock().is_empty(),
+            ),
+        ] {
+            let _ = writeln!(text, "# HELP daygle_dns_{name} {help}");
+            let _ = writeln!(text, "# TYPE daygle_dns_{name} gauge");
+            let _ = writeln!(text, "daygle_dns_{name} {}", u8::from(value));
+        }
+    }
+
+    fn owns_address(&self, settings: &HaSettings) -> bool {
+        settings.enabled
+            && (*self.holds_override.lock()).unwrap_or_else(|| holds_virtual_address(settings))
+    }
+
     /// Load the AI results an earlier sync stored, so a backup restarted
     /// while the primary is down keeps blocking what it blocked.
     pub fn load(&self, store: &daygle_dns_authoritative::ZoneStore, config: &DaygleConfig) {
@@ -248,11 +293,7 @@ pub(crate) fn holds_virtual_address(settings: &HaSettings) -> bool {
 
 /// Whether this node has the floating address now (HA on).
 pub(crate) fn holds_vip(state: &AppState, settings: &HaSettings) -> bool {
-    if !settings.enabled {
-        return false;
-    }
-    let forced = *state.ha.holds_override.lock();
-    forced.unwrap_or_else(|| holds_virtual_address(settings))
+    state.ha.owns_address(settings)
 }
 
 /// DHCP failover: why this node must not serve DHCP now, or `None`.
@@ -559,6 +600,10 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     };
     let (threats, labels, exemptions) = state.ha.synced_ai.counts();
     let mut warnings = warnings(&config);
+    let runtime_error = state.ha.runtime_error.lock().clone();
+    if !runtime_error.is_empty() {
+        warnings.push(runtime_error.clone());
+    }
     let split_brain = ha.is_backup()
         && holds
         && state
@@ -638,6 +683,7 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
         },
         "revision": revision,
         "sync": sync,
+        "runtime_error": runtime_error,
         "sync_error": state.ha.last_error.lock().clone(),
         "ai_source": if ha.is_primary() {
             Some(crate::ha_sync::AiSource::current(state, ha.sync_ai))
@@ -816,6 +862,7 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
     }
     *state.ha.unavailable.lock() = Default::default();
     *state.ha.collision.lock() = None;
+    daygle_dns_core::alerts::resolve("ha:dual-owner");
     state.ha.models.lock().clear();
     if let Some(ai) = &state.ai {
         ai.set_ha_standby(settings.is_backup() && settings.ai_failover_delay_secs > 0);
@@ -1033,6 +1080,7 @@ pub async fn sync_now(State(state): State<AppState>) -> Response {
         Ok(outcome) => Json(serde_json::json!({
             "revision": outcome.revision,
             "applied": outcome.applied,
+            "runtime_error": state.ha.runtime_error.lock().clone(),
             "primary": outcome.primary_node,
         }))
         .into_response(),

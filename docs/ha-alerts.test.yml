@@ -1,0 +1,28 @@
+rule_files: [ha-alerts.yml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'daygle_dns_ha_vip_owner{instance="first",ha_pair="office"}'
+        values: '1 1 1 1 0 0 0 0'
+      - series: 'daygle_dns_ha_vip_owner{instance="second",ha_pair="office"}'
+        values: '0 1 1 1 0 0 0 1'
+      - series: 'up{instance="first",ha_pair="office"}'
+        values: '1+0x9'
+      - series: 'up{instance="second",ha_pair="office"}'
+        values: '0+0x9'
+      - series: 'daygle_dns_ha_runtime_pending{instance="first",ha_pair="office"}'
+        values: '1+0x9'
+    promql_expr_test:
+      - expr: count(ALERTS{alertstate="firing",alertname="DaygleDnsHaOwnerConflict"})
+        eval_time: 45s
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: count(ALERTS{alertstate="firing",alertname="DaygleDnsHaNoOwner"})
+        eval_time: 90s
+        exp_samples: [{labels: '{}', value: 1}]
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 105s
+        exp_samples: []
+      - expr: count(ALERTS{alertstate="firing",alertname=~"DaygleDnsHaObservationIncomplete|DaygleDnsHaRuntimePending"})
+        eval_time: 2m
+        exp_samples: [{labels: '{}', value: 2}]

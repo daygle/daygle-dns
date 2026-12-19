@@ -479,6 +479,8 @@ pub async fn get_revision(State(state): State<AppState>) -> Response {
 
 #[derive(Deserialize)]
 pub struct SnapshotRequest {
+    #[serde(default)]
+    ha_alerts: bool,
     /// Digest already loaded by the backup. Absent on older clients.
     labels_digest: Option<String>,
 }
@@ -507,6 +509,14 @@ pub async fn get_snapshot(
                     items,
                     created: std::time::Instant::now(),
                 }));
+            }
+            // Older nodes reject unknown fields inside AlertSettings.
+            if !request.ha_alerts {
+                let mut value = serde_json::json!(snapshot);
+                if let Some(alerts) = value["settings"]["alerts"].as_object_mut() {
+                    alerts.remove("high_availability");
+                }
+                return Json(value).into_response();
             }
             Json(snapshot).into_response()
         }
@@ -1081,7 +1091,12 @@ pub(crate) async fn sync_locked(
     force: bool,
     _guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SyncOutcome, String> {
+    // Applying a new snapshot also retries pending work. Otherwise retry
+    // locally even if the peer is offline or its revision is unchanged.
     let result = sync_inner(state, force).await;
+    if !result.as_ref().is_ok_and(|o| o.applied) {
+        retry_pending(state).await;
+    }
     let mut sync = sync_state(state);
     sync.last_attempt = now();
     match &result {
@@ -1161,8 +1176,14 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
                     "Both nodes report holding the floating address".to_string(),
                 );
             }
+            daygle_dns_core::alerts::raise(daygle_dns_core::alerts::AlertKind::HighAvailability,
+                "ha:dual-owner", "Both HA nodes report owning the floating address",
+                format!("The backup and primary both report {}. Check VRRP connectivity and isolate one owner.",config.ha.virtual_address));
             *collision = Some(std::time::Instant::now());
         } else {
+            if revision["holds_virtual_address"].is_boolean() {
+                daygle_dns_core::alerts::resolve("ha:dual-owner");
+            }
             *collision = None;
         }
     }
@@ -1224,7 +1245,7 @@ async fn sync_inner(state: &AppState, force: bool) -> Result<SyncOutcome, String
     };
     let value = get_json(
         &client,
-        &format!("{base}/api/ha/sync/snapshot?labels_digest={known}"),
+        &format!("{base}/api/ha/sync/snapshot?labels_digest={known}&ha_alerts=true"),
         &secrets.peer_token,
     )
     .await?;
@@ -1597,7 +1618,7 @@ pub async fn apply_snapshot(
     drop(_credentials);
     if settings_changed {
         state.config.store(Arc::new(new.clone()));
-        publish_settings(state, &old, &new).await;
+        publish_settings(state, &old, &new);
     }
     if old.dhcp != new.dhcp {
         if let Some(dhcp) = &state.dhcp {
@@ -1613,27 +1634,15 @@ pub async fn apply_snapshot(
             .await;
         }
     }
-    if extras_changed || has("split_horizon_networks") || has("split_horizon_entries") {
-        let catalog = state.catalog.clone();
-        if let Err(e) = run_blocking(move || catalog.reload()).await {
-            state.logs.warn(
-                "ha",
-                format!("snapshot committed but zone reload failed: {e}"),
-            );
-        }
-    }
-    if [
+    let reload = extras_changed || has("split_horizon_networks") || has("split_horizon_entries");
+    let rebind = [
         &new.dot.certificate,
         &new.doh.certificate,
         &new.doq.certificate,
     ]
     .iter()
-    .any(|name| changed_certs.contains(*name))
-    {
-        if let Some(rebuild) = &state.request_dns_rebuild {
-            rebuild();
-        }
-    }
+    .any(|name| changed_certs.contains(*name));
+    reconcile(state, &old, &new, reload, rebind).await;
     let message = format!(
         "Synced revision {} from {}",
         snapshot.revision, snapshot.node_name
@@ -1775,40 +1784,118 @@ fn write_tables(
     Ok((changed, revoke))
 }
 
-async fn publish_settings(state: &AppState, old: &DaygleConfig, new: &DaygleConfig) {
-    if let Err(e) = state.catalog.set_networks(new.all_networks()) {
-        state
-            .logs
-            .warn("ha", format!("cannot apply synced networks: {e}"));
+/// Runtime work is serialized by config_write. Retain only the failed
+/// operations, never stale snapshots, keys or settings. Startup builds all
+/// components from the committed configuration.
+#[derive(Clone, Default)]
+pub(crate) struct Pending {
+    pub(crate) policy: bool,
+    pub(crate) resolver: bool,
+    pub(crate) listeners: bool,
+    pub(crate) errors: Vec<String>,
+    networks: bool,
+    catalog: bool,
+    ixfr: bool,
+}
+
+async fn retry_pending(state: &AppState) {
+    if state.ha.runtime_error.lock().is_empty() {
+        return;
     }
-    // Policy, resolver, transfer/update gates, groups, PROXY listeners,
-    // RRL/RPZ/block page (as a network change does).
-    crate::networks::apply_resolved_changes(state, old, new).await;
-    let listeners = old.dot != new.dot || old.doh != new.doh || old.doq != new.doq;
-    if listeners && old.server == new.server {
-        if let Some(rebuild) = &state.request_dns_rebuild {
+    let _write = state.config_write.lock().await;
+    let current = state.config.load_full();
+    reconcile(state, &current, &current, false, false).await;
+}
+
+async fn reconcile(
+    state: &AppState,
+    old: &DaygleConfig,
+    new: &DaygleConfig,
+    reload: bool,
+    rebind: bool,
+) {
+    let mut work = state.ha.pending.lock().clone();
+    let changed = old != new;
+    if changed || work.networks {
+        work.networks = false;
+        if let Err(e) = state.catalog.set_networks(new.all_networks()) {
+            work.networks = true;
+            work.errors.push(format!("Network index failed ({e})"));
+        }
+    }
+    if changed || work.policy || work.resolver {
+        crate::networks::apply_resolved_changes(state, old, new, &mut work).await;
+    }
+    work.catalog |= reload;
+    work.ixfr |= old.authoritative.ixfr_journal_depth != new.authoritative.ixfr_journal_depth
+        || old.authoritative.ixfr_max_records != new.authoritative.ixfr_max_records;
+    if work.catalog || work.ixfr || old.authoritative != new.authoritative {
+        let catalog = state.catalog.clone();
+        let auth = new.authoritative.clone();
+        work = run_blocking(move || {
+            work.catalog |= catalog.update_dnssec_settings(&auth);
+            if work.catalog {
+                match catalog.reload() {
+                    Ok(()) => work.catalog = false,
+                    Err(e) => work.errors.push(format!("Zone reload failed ({e})")),
+                }
+            }
+            if work.ixfr {
+                match catalog.update_ixfr_settings(auth.ixfr_journal_depth, auth.ixfr_max_records) {
+                    Ok(()) => work.ixfr = false,
+                    Err(e) => work.errors.push(format!("IXFR update failed ({e})")),
+                }
+            }
+            work
+        })
+        .await;
+    }
+    work.listeners |= rebind || old.dot != new.dot || old.doh != new.doh || old.doq != new.doq;
+    if work.listeners {
+        work.listeners = false;
+        if let Some(rebuild) = state.ha.rebuild.get() {
+            if let Err(e) = rebuild().await {
+                work.listeners = true;
+                work.errors.push(e);
+            }
+        } else if let Some(rebuild) = &state.request_dns_rebuild {
             rebuild();
         }
     }
+    let mut error = state.ha.runtime_error.lock();
+    if work.errors.is_empty() {
+        if !error.is_empty() {
+            state
+                .logs
+                .info("ha", "Pending runtime changes applied".to_string());
+            daygle_dns_core::alerts::resolve("ha:runtime");
+            error.clear();
+        }
+    } else {
+        let message = format!(
+            "Snapshot saved. Runtime changes pending retry on the next poll. {}",
+            work.errors.join(". ")
+        );
+        if *error != message {
+            state.logs.warn("ha", message.clone());
+        }
+        daygle_dns_core::alerts::raise(
+            daygle_dns_core::alerts::AlertKind::HighAvailability,
+            "ha:runtime",
+            "HA runtime changes pending",
+            &message,
+        );
+        *error = message;
+        work.errors.clear();
+    }
+    *state.ha.pending.lock() = work;
+}
+
+fn publish_settings(state: &AppState, old: &DaygleConfig, new: &DaygleConfig) {
     daygle_dns_core::schedule::set_time_zone(&new.display.time_zone);
     state
         .local_root
         .set_settings(new.recursive.local_root_in_effect());
-    let auth = new.authoritative.clone();
-    let ixfr = old.authoritative.ixfr_journal_depth != auth.ixfr_journal_depth
-        || old.authoritative.ixfr_max_records != auth.ixfr_max_records;
-    let apply_state = state.clone();
-    run_blocking(move || {
-        if apply_state.catalog.update_dnssec_settings(&auth) {
-            let _ = apply_state.catalog.reload();
-        }
-        if ixfr {
-            let _ = apply_state
-                .catalog
-                .update_ixfr_settings(auth.ixfr_journal_depth, auth.ixfr_max_records);
-        }
-    })
-    .await;
     if old.policy.blocklist_sources != new.policy.blocklist_sources {
         if let Some(manager) = &state.blocklist_sources {
             // Each node downloads the lists itself, on the synced schedule.
@@ -1919,13 +2006,15 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
             _ = tokio::time::sleep(wait) => {}
         }
         let config = state.config.load_full();
-        if config.ha.is_backup() {
-            if !ha::secrets(&state).peer_token.is_empty() {
-                if let Err(e) = sync_once(&state, false).await {
-                    tracing::warn!("HA sync from the primary failed: {e}");
-                }
+        if config.ha.is_backup() && !ha::secrets(&state).peer_token.is_empty() {
+            if let Err(e) = sync_once(&state, false).await {
+                tracing::warn!("HA sync from the primary failed: {e}");
             }
-        } else if config.ha.is_primary() {
+        } else {
+            // Promotion or unpairing does not discard unfinished local work.
+            retry_pending(&state).await;
+        }
+        if config.ha.is_primary() {
             // Discard abandoned transfers even if the backup never reconnects.
             state
                 .ha

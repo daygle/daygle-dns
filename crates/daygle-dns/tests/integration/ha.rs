@@ -52,13 +52,22 @@ async fn pair() -> Pair {
 /// A pair whose primary starts from `tweak`ed settings (the backup always
 /// starts from the defaults).
 async fn pair_with(tweak: impl FnOnce(&mut daygle_dns_core::config::DaygleConfig)) -> Pair {
+    pair_with_backup(tweak, |_| {}).await
+}
+
+async fn pair_with_backup(
+    tweak: impl FnOnce(&mut daygle_dns_core::config::DaygleConfig),
+    backup_settings: impl FnOnce(&mut daygle_dns_core::config::DaygleConfig),
+) -> Pair {
     let client = client();
     let pdir = tempfile::tempdir().unwrap();
     let bdir = tempfile::tempdir().unwrap();
     let mut primary_config = base_config(&pdir.path().join("daygle-dns.db"));
     tweak(&mut primary_config);
     let primary = spawn(primary_config).await;
-    let backup = spawn(base_config(&bdir.path().join("daygle-dns.db"))).await;
+    let mut backup_config = base_config(&bdir.path().join("daygle-dns.db"));
+    backup_settings(&mut backup_config);
+    let backup = spawn(backup_config).await;
     let primary_http = format!("http://{}/api", primary.api_addr);
     let backup_http = format!("http://{}/api", backup.api_addr);
 
@@ -165,6 +174,17 @@ async fn backup_follows_the_primary() {
     pair.sync().await;
     let status_url = format!("{}/ha/status", pair.backup_http);
     assert_eq!(send(client.get(&status_url)).await.1["split_brain"], true);
+    for url in [&pair.primary_http, &pair.backup_http] {
+        let text = client
+            .get(format!("{url}/metrics/prometheus"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(text.lines().any(|line| line == "daygle_dns_ha_vip_owner 1"));
+    }
     pair.primary.set_holds_virtual_address(Some(false));
     pair.sync().await;
     assert_eq!(send(client.get(&status_url)).await.1["split_brain"], false);
@@ -765,7 +785,9 @@ async fn synced_ai_threats_stop_blocking_when_they_expire() {
 /// console certificate is never touched.
 #[tokio::test]
 async fn backup_dot_serves_the_renewed_shared_certificate() {
-    let pair = pair().await;
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let pair = pair_with_backup(|_| {}, |config| config.dot.port = port).await;
     let client = client();
     // The backup's own console over HTTPS, with its own certificate.
     let (status, body) = send(
@@ -809,7 +831,20 @@ async fn backup_dot_serves_the_renewed_shared_certificate() {
     })))
     .await;
     assert_eq!(status, 200, "{body}");
-    pair.sync().await;
+    let failed = pair.sync().await;
+    let error = failed["runtime_error"].as_str().unwrap();
+    assert!(error.contains("previous listeners restored"), "{failed}");
+    assert!(pair.backup.addrs().dot.is_none());
+    let status_url = format!("{}/ha/status", pair.backup_http);
+    assert_eq!(
+        send(client.get(&status_url)).await.1["runtime_error"],
+        error
+    );
+    drop(busy);
+    let recovered = pair.sync().await;
+    assert_eq!(failed["revision"], recovered["revision"]);
+    assert_eq!(recovered["runtime_error"], "");
+    assert_eq!(pair.backup.addrs().dot.unwrap().port(), port);
     assert_eq!(
         config(&pair.backup_http).await["dot"]["certificate"],
         json!("service")
