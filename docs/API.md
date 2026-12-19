@@ -3157,6 +3157,11 @@ and starts after a restart.
 marks a certificate to copy to the backup. `POST
 /api/ha/certificates/{name}/localize` (backup) makes a synced certificate the
 backup's own. `POST /api/ha/promote` (backup) makes the backup the primary.
+It also takes over the zones copied through the old primary's catalog zone
+and answers with them: `zones_adopted` (unsigned copies, now this node's own
+zones) and `zones_signed` (signed copies, kept read-only as the old primary
+signed them). If the zones cannot be taken over it answers `500` and the
+node stays the backup, so the request can be repeated.
 
 On a backup, writes to synced data (`PUT /api/config` with a synced
 section, accounts, networks, split horizon, blocking groups, device names,

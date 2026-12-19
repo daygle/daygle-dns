@@ -149,7 +149,17 @@
 
   async function promote() {
     confirmPromote = false;
-    await run(() => api.haPromote(), () => 'This node is now the primary.');
+    await run(
+      () => api.haPromote(),
+      (r) => {
+        const adopted = r.zones_adopted ?? [];
+        const signed = r.zones_signed ?? [];
+        let text = 'This node is now the primary.';
+        if (adopted.length) text += ` It took over ${count(adopted.length, 'zone')} copied from the old primary: ${adopted.join(', ')}.`;
+        if (signed.length) text += ` Signed ${signed.length === 1 ? 'zone' : 'zones'} ${signed.join(', ')} stay read-only as the old primary signed them: see the warning below.`;
+        return text;
+      },
+    );
   }
 
   // keepalived reports MASTER, BACKUP or FAULT; show them as words.
@@ -470,7 +480,8 @@
     <p>
       Do this only when the primary is gone for good. This node stops
       copying from it, keeps its settings, and takes over the shared
-      certificates (renewing them itself).
+      certificates (renewing them itself) and the zones it copied
+      (signed zones stay as the old primary signed them).
     </p>
     <div class="row" style="justify-content: flex-end">
       <button class="secondary" onclick={() => (confirmPromote = false)}>Cancel</button>

@@ -1180,6 +1180,164 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
     shutdown(pair.backup).await;
 }
 
+/// A promoted backup takes over the zones it copied through the primary's
+/// catalog zone: an unsigned copy becomes its own zone, editable and with
+/// the primary's weights and aliases; a signed copy keeps serving as the
+/// primary signed it, flagged on the HA page. Neither is deleted when the
+/// old primary's catalog is no longer followed.
+#[tokio::test]
+async fn a_promoted_backup_takes_over_the_copied_zones() {
+    use daygle_dns_authoritative::model::{RecordInput, ZoneInput};
+    let pair = pair_with(|cfg| {
+        cfg.authoritative.axfr_enabled = true;
+        cfg.authoritative.catalog_zone = "catalog.ha.test".to_string();
+        cfg.authoritative.dnssec_enabled = true;
+    })
+    .await;
+    let client = client();
+    let store = pair.primary.catalog.store();
+    let zone = |name: &str| {
+        let zone = store
+            .create_zone(&ZoneInput {
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut records = Vec::new();
+        for content in ["192.0.2.1", "192.0.2.2"] {
+            records.push(
+                store
+                    .upsert_record(
+                        &zone.id,
+                        &RecordInput {
+                            name: "web".to_string(),
+                            rtype: "A".to_string(),
+                            content: content.to_string(),
+                            ttl: 30,
+                            priority: 0,
+                            disabled: false,
+                        },
+                    )
+                    .unwrap(),
+            );
+        }
+        (zone, records)
+    };
+    let (plain, records) = zone("plain.test");
+    store.set_record_weight(&records[0].id, 5).unwrap();
+    store
+        .set_zone_aliases(&plain.id, &["plain-alias.test".to_string()])
+        .unwrap();
+    let (signed, _) = zone("signed.test");
+    let (status, body) =
+        send(client.post(format!("{}/zones/{}/sign", pair.primary_http, signed.id))).await;
+    assert!(status == 200 || status == 204, "{status} {body}");
+    pair.primary.catalog.reload().unwrap();
+
+    // The backup follows the primary's catalog zone.
+    let master = pair.primary.tcp_addr.unwrap().to_string();
+    let (status, body) = send(client.put(format!("{}/config", pair.backup_http)).json(&json!({
+        "authoritative": { "catalog_consumers": [
+            { "name": "catalog.ha.test", "masters": [master], "refresh_secs": 1, "enabled": true }
+        ] },
+    })))
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pair.sync().await;
+    wait_for_addresses(&pair.backup, "web.plain.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(&pair.backup, "web.plain-alias.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(
+        &pair.backup,
+        "web.signed.test.",
+        &["192.0.2.1", "192.0.2.2"],
+    )
+    .await;
+    let udp = pair.backup.addrs().udp.unwrap();
+    let dnskey = |answer: &hickory_proto::op::Message| {
+        answer
+            .answers
+            .iter()
+            .any(|r| r.record_type() == hickory_proto::rr::RecordType::DNSKEY)
+    };
+    for _ in 0..100 {
+        if dnskey(&udp_query(udp, "signed.test.", hickory_proto::rr::RecordType::DNSKEY).await) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // The primary is gone for good.
+    shutdown(pair.primary).await;
+    let (status, body) = send(client.post(format!("{}/ha/promote", pair.backup_http))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["zones_adopted"], json!(["plain.test"]));
+    assert_eq!(body["zones_signed"], json!(["signed.test"]));
+
+    // The old primary's catalog is no longer followed, and nothing was
+    // deleted: both zones still answer as before.
+    let cfg = config(&pair.backup_http).await;
+    assert_eq!(
+        cfg["authoritative"]["catalog_consumers"],
+        json!([]),
+        "{cfg}"
+    );
+    wait_for_addresses(&pair.backup, "web.plain.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(&pair.backup, "web.plain-alias.test.", &["192.0.2.1"]).await;
+    wait_for_addresses(
+        &pair.backup,
+        "web.signed.test.",
+        &["192.0.2.1", "192.0.2.2"],
+    )
+    .await;
+    assert!(dnskey(
+        &udp_query(udp, "signed.test.", hickory_proto::rr::RecordType::DNSKEY).await
+    ));
+
+    let (_, zones) = send(client.get(format!("{}/zones", pair.backup_http))).await;
+    let find = |name: &str| {
+        zones
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|z| z["name"] == json!(name))
+            .unwrap_or_else(|| panic!("{name} is gone: {zones}"))
+            .clone()
+    };
+    let plain = find("plain.test");
+    assert_ne!(plain["zone_type"], json!("secondary"), "{plain}");
+    assert!(plain["catalog"].is_null(), "{plain}");
+    assert_eq!(find("signed.test")["zone_type"], json!("secondary"));
+
+    // The adopted zone is this node's own: it can be edited.
+    let (status, body) = send(
+        client
+            .put(format!(
+                "{}/zones/{}/records",
+                pair.backup_http,
+                plain["id"].as_str().unwrap()
+            ))
+            .json(&json!({
+                "name": "new", "rtype": "A", "content": "192.0.2.9", "ttl": 30,
+            })),
+    )
+    .await;
+    assert!(status == 200 || status == 201, "{status} {body}");
+    wait_for_addresses(&pair.backup, "new.plain.test.", &["192.0.2.9"]).await;
+
+    // The HA page says what to do with the signed copy.
+    let (_, status) = send(client.get(format!("{}/ha/status", pair.backup_http))).await;
+    assert!(
+        status["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("signed.test")),
+        "{status}"
+    );
+
+    shutdown(pair.backup).await;
+}
+
 /// One DHCPv4 exchange for `mac` through a loopback "relay" (a client on
 /// loopback cannot be broadcast to).
 async fn dhcp_v4(
