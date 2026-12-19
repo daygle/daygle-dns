@@ -1539,7 +1539,7 @@ pub(crate) fn encode_transfer(records: &[Record]) -> Result<Vec<u8>> {
 }
 
 /// Decode records stored by [`encode_transfer`].
-fn decode_transfer(mut wire: &[u8]) -> Result<Vec<Record>> {
+pub(crate) fn decode_transfer(mut wire: &[u8]) -> Result<Vec<Record>> {
     let corrupt = || DaygleError::Internal("stored transfer is truncated".to_string());
     let mut records = Vec::new();
     while !wire.is_empty() {

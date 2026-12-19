@@ -56,7 +56,7 @@ Each part works on its own, but they are meant to be used together.
 | `peer_address` | | The other node's own address. VRRP is unicast to it, and only it may call the sync endpoints. |
 | `peer_url` | | HTTPS console base URL. A path prefix is allowed. Omit credentials, query strings and fragments. |
 | `sync_interval_secs` | `60` | Backup polling interval, from 10 to 86400 seconds. |
-| `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. |
+| `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. An IPv6 floating address uses VRRP version 3, which has no authentication, so keepalived ignores the password (the console warns); restrict protocol 112 to the two nodes with a firewall instead. |
 | `preempt_delay_secs` | `60` | How long a recovered primary waits before taking the address back, so a flapping primary does not bounce clients. |
 | `install_keepalived` | `true` | Let the root helper install keepalived if it is missing. |
 
@@ -261,7 +261,7 @@ They are matched to the backup's copy by owner name, type and content, so
 the backup's own zones, and any zone it hosts itself under the same name,
 are never touched. As on the primary, weights and failover apply only to
 unsigned zones: a signed zone is served exactly as the primary signed it.
-A promoted backup keeps applying them to the zones it copied.
+A promoted backup makes them its own along with the unsigned zones it takes over (see Promoting the backup).
 
 ### AI results
 
@@ -396,8 +396,22 @@ If the primary is gone for good, **Promote to primary** on the backup: it
 stops pulling, the synced certificates become its own (with their ACME
 settings and the primary's Let's Encrypt settings, so it renews them), the synced AI results are dropped, and the
 sync token is forgotten. Its settings stay as they were synced, DHCP
-failover included. Set up a new
-backup by pairing it with the promoted node.
+failover included.
+
+It also takes over the zones it copied through the old primary's catalog
+zone, and stops following that catalog (which deletes none of them):
+
+- An **unsigned** zone becomes the node's own zone, with the primary's
+  weights, failover priorities, health checks and aliases. It can be
+  edited, and it is published to a new backup.
+- A **signed** zone keeps answering exactly as the old primary signed it,
+  read-only. The node has no keys to sign it again, so its signatures
+  expire, and the HA page warns until it is dealt with. For each one:
+  export the zone, delete it, import the exported file, sign it, and give
+  the parent zone the new DS record.
+
+Set up a new backup by pairing it with the promoted node, after
+**Set up zone replication** on the promoted node.
 
 ## API
 

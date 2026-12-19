@@ -424,7 +424,14 @@ fn warnings(config: &DaygleConfig) -> Vec<String> {
             }
         }
     }
-    if ha.vrrp_password.len() > daygle_dns_core::ha::VRRP_PASSWORD_MAX {
+    let ipv6 = daygle_dns_core::ha::parse_virtual_address(&ha.virtual_address)
+        .is_ok_and(|vip| vip.addr().is_ipv6());
+    if ipv6 && !ha.vrrp_password.is_empty() {
+        out.push(
+            "An IPv6 floating address uses VRRP version 3, which has no authentication: keepalived ignores the VRRP password. Restrict VRRP (protocol 112) to the two nodes with a firewall instead."
+                .to_string(),
+        );
+    } else if ha.vrrp_password.len() > daygle_dns_core::ha::VRRP_PASSWORD_MAX {
         out.push(format!(
             "keepalived uses only the first {} characters of the VRRP password.",
             daygle_dns_core::ha::VRRP_PASSWORD_MAX
@@ -650,6 +657,13 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     }
     if ha.is_backup() {
         warnings.extend(crate::ha_sync::certificate_warnings(state, &sync));
+    }
+    if ha.is_primary() {
+        if let Ok(signed) = state.catalog.store().orphaned_secondaries() {
+            if !signed.is_empty() {
+                warnings.push(signed_copies_warning(&signed));
+            }
+        }
     }
     let node = ha.display_name();
     let badge = if !ha.enabled {
@@ -1108,6 +1122,17 @@ pub async fn promote(State(state): State<AppState>) -> Response {
         ha.sync_ai = source.selection;
     }
     let primary = sync.primary_node;
+    // The zones first: if taking them over fails, the node is still a
+    // backup and promoting again retries.
+    let zones = match take_over_zones(&state, config.ha.peer_ip()).await {
+        Ok(zones) => zones,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("not promoted: the zones copied from the old primary could not be taken over ({e}). Try again."),
+            )
+        }
+    };
     if let Err(response) = save_ha(&state, ha).await {
         return response;
     }
@@ -1161,10 +1186,115 @@ pub async fn promote(State(state): State<AppState>) -> Response {
                     status: 200,
                 },
             );
-            Json(serde_json::json!({ "role": "primary", "acme_enabled": acme })).into_response()
+            if !zones.adopted.is_empty() {
+                state.logs.info(
+                    "ha",
+                    format!(
+                        "took over {} zone(s) copied from {}: {}",
+                        zones.adopted.len(),
+                        if primary.is_empty() {
+                            "the old primary"
+                        } else {
+                            &primary
+                        },
+                        zones.adopted.join(", ")
+                    ),
+                );
+            }
+            if !zones.signed.is_empty() {
+                state.logs.warn("ha", signed_copies_warning(&zones.signed));
+            }
+            Json(serde_json::json!({
+                "role": "primary",
+                "acme_enabled": acme,
+                "zones_adopted": zones.adopted,
+                "zones_signed": zones.signed,
+            }))
+            .into_response()
         }
         Err(e) => map_err(e),
     }
+}
+
+/// The warning for signed zones a promoted backup kept as the old primary
+/// signed them.
+fn signed_copies_warning(zones: &[String]) -> String {
+    format!(
+        "Signed zone(s) {} were copied from the old primary and are served exactly as it signed them, read-only. This node has no keys to sign them again, so their signatures will expire. For each one: export the zone, delete it, import the exported file, sign it, and give the parent zone the new DS record.",
+        zones.join(", ")
+    )
+}
+
+/// The address of a catalog master (`IP`, `IP:port` or `[IPv6]:port`).
+fn master_ip(master: &str) -> Option<IpAddr> {
+    let master = master.trim();
+    master
+        .parse()
+        .ok()
+        .or_else(|| master.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// A promoted backup takes over the zones it copied from `old_primary`
+/// through its catalog zone: unsigned copies become its own (editable, and
+/// published to a new backup), signed copies are kept as served. The
+/// catalog is then no longer followed, which deletes none of them.
+async fn take_over_zones(
+    state: &AppState,
+    old_primary: Option<IpAddr>,
+) -> Result<daygle_dns_authoritative::ha_store::AdoptedZones, String> {
+    let mut zones = daygle_dns_authoritative::ha_store::AdoptedZones::default();
+    let Some(old_primary) = old_primary else {
+        return Ok(zones);
+    };
+    let _write = state.config_write.lock().await;
+    let old = (*state.config.load_full()).clone();
+    let (followed, kept): (Vec<_>, Vec<_>) = old
+        .authoritative
+        .catalog_consumers
+        .iter()
+        .cloned()
+        .partition(|c| {
+            c.masters.iter().any(|m| {
+                master_ip(m).map(|ip| ip.to_canonical()) == Some(old_primary.to_canonical())
+            })
+        });
+    if followed.is_empty() {
+        return Ok(zones);
+    }
+    let store = state.catalog.store().clone();
+    let names: Vec<String> = followed.iter().map(|c| c.name.clone()).collect();
+    zones = run_blocking(move || {
+        let mut all = daygle_dns_authoritative::ha_store::AdoptedZones::default();
+        for name in &names {
+            let adopted = store.adopt_catalog_zones(name)?;
+            all.adopted.extend(adopted.adopted);
+            all.signed.extend(adopted.signed);
+        }
+        Ok::<_, daygle_dns_core::DaygleError>(all)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(refresher) = &state.secondary_refresher {
+        for name in zones.adopted.iter().chain(&zones.signed) {
+            refresher.remove_zone(name);
+        }
+    }
+    for name in zones.adopted.iter().chain(&zones.signed) {
+        daygle_dns_core::alerts::resolve(&format!("secondary:{name}"));
+    }
+    let mut config = old.clone();
+    config.authoritative.catalog_consumers = kept;
+    let store = state.catalog.store().clone();
+    let overlay = RuntimeSettings::capture(&config);
+    run_blocking(move || store.put_runtime_settings(&overlay))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.config.store(Arc::new(config));
+    let catalog = state.catalog.clone();
+    run_blocking(move || catalog.reload())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(zones)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1409,5 +1539,25 @@ mod tests {
         // HA off: always serves.
         ha.enabled = false;
         assert_eq!(dhcp_standby(&ha, true, false), None);
+    }
+
+    #[test]
+    fn an_ipv6_floating_address_warns_that_the_vrrp_password_is_ignored() {
+        let mut config = DaygleConfig::default();
+        config.server.listen = "::".to_string();
+        config.ha = HaSettings {
+            enabled: true,
+            virtual_address: "2001:db8::5/64".to_string(),
+            peer_address: "2001:db8::7".to_string(),
+            peer_url: "https://dns2.example.net:8443".to_string(),
+            ..HaSettings::default()
+        };
+        let ignored = |w: &Vec<String>| w.iter().any(|w| w.contains("no authentication"));
+        assert!(!ignored(&warnings(&config)));
+        config.ha.vrrp_password = "secret".to_string();
+        assert!(ignored(&warnings(&config)));
+        config.ha.virtual_address = "192.0.2.5/24".to_string();
+        config.ha.peer_address = "192.0.2.7".to_string();
+        assert!(!ignored(&warnings(&config)));
     }
 }

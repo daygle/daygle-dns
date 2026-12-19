@@ -855,6 +855,128 @@ impl ZoneStore {
         checks.extend(self.served_zone_extras()?.checks);
         Ok(checks)
     }
+    /// A promoted backup takes over the zones a consumed catalog copied from
+    /// the old primary. An unsigned copy becomes this node's own zone, with
+    /// the weights, failover priorities, health checks and aliases synced for
+    /// it, so it can be edited and published to a new backup. A signed copy
+    /// is kept as transferred (this node has no keys to sign it again), but
+    /// refreshes from no one. Either way the zone leaves the catalog, so
+    /// dropping the catalog does not delete it. One transaction.
+    pub fn adopt_catalog_zones(&self, catalog: &str) -> Result<AdoptedZones> {
+        let catalog = crate::store::normalize_fqdn(catalog);
+        // Matched while the zones are still secondaries.
+        let extras = self.served_zone_extras()?;
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let members: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT z.id, z.name FROM catalog_members m
+                     JOIN zones z ON z.id = m.zone_id
+                     JOIN secondary_zones s ON s.zone_id = z.id
+                     WHERE lower(rtrim(m.catalog, '.')) = ?1
+                     ORDER BY z.name",
+                )?;
+                let rows = stmt.query_map([&catalog], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            let mut adopted = AdoptedZones::default();
+            for (zone_id, name) in members {
+                let wire: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT records FROM zone_transfers WHERE zone_id = ?1",
+                        [&zone_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let signed = match &wire {
+                    Some(wire) => crate::catalog::decode_transfer(wire)?.iter().any(|r| {
+                        matches!(
+                            r.record_type(),
+                            hickory_proto::rr::RecordType::DNSKEY
+                                | hickory_proto::rr::RecordType::RRSIG
+                        )
+                    }),
+                    None => false,
+                };
+                tx.execute("DELETE FROM catalog_members WHERE zone_id = ?1", [&zone_id])?;
+                if signed {
+                    tx.execute(
+                        "UPDATE secondary_zones SET masters = '[]' WHERE zone_id = ?1",
+                        [&zone_id],
+                    )?;
+                    adopted.signed.push(name);
+                    continue;
+                }
+                for (record_id, weight) in &extras.weights {
+                    tx.execute(
+                        "INSERT INTO record_weights (record_id, weight)
+                         SELECT id, ?2 FROM records WHERE id = ?1 AND zone_id = ?3
+                         ON CONFLICT(record_id) DO UPDATE SET weight = excluded.weight",
+                        params![record_id, weight, zone_id],
+                    )?;
+                }
+                for (record_id, priority) in &extras.priorities {
+                    tx.execute(
+                        "UPDATE records SET priority = ?2 WHERE id = ?1 AND zone_id = ?3",
+                        params![record_id, priority, zone_id],
+                    )?;
+                }
+                for (check, record) in &extras.checks {
+                    if record.zone_id != zone_id {
+                        continue;
+                    }
+                    tx.execute(
+                        "INSERT INTO health_checks (record_id, kind, port, path, host, interval_secs)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(record_id) DO UPDATE SET kind = excluded.kind,
+                            port = excluded.port, path = excluded.path,
+                            host = excluded.host, interval_secs = excluded.interval_secs",
+                        params![
+                            check.record_id,
+                            check.kind,
+                            check.port,
+                            check.path,
+                            check.host,
+                            check.interval_secs
+                        ],
+                    )?;
+                }
+                for alias in extras.aliases.iter().filter(|a| a.zone_id == zone_id) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO zone_aliases (name, zone_id, created_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![alias.name, zone_id, chrono::Utc::now().to_rfc3339()],
+                    )?;
+                }
+                tx.execute("DELETE FROM zone_transfers WHERE zone_id = ?1", [&zone_id])?;
+                tx.execute("DELETE FROM secondary_zones WHERE zone_id = ?1", [&zone_id])?;
+                adopted.adopted.push(name);
+            }
+            tx.commit()?;
+            Ok(adopted)
+        })
+    }
+
+    /// Secondary zones that refresh from no one: signed copies a promoted
+    /// backup kept as the old primary signed them.
+    pub fn orphaned_secondaries(&self) -> Result<Vec<String>> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT z.name FROM secondary_zones s JOIN zones z ON z.id = s.zone_id
+             WHERE s.masters = '[]' ORDER BY z.name",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+/// What [`ZoneStore::adopt_catalog_zones`] did, by zone name.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct AdoptedZones {
+    /// Now this node's own zones.
+    pub adopted: Vec<String>,
+    /// Kept as signed by the old primary; read-only, refreshed by no one.
+    pub signed: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1149,5 +1271,143 @@ mod tests {
             })
             .unwrap();
         assert_eq!(health_check_zone(path).unwrap().as_deref(), Some("z.test"));
+    }
+
+    #[test]
+    fn a_promoted_backup_adopts_unsigned_copies_and_keeps_signed_ones() {
+        use crate::model::{RecordInput, ZoneInput};
+        use hickory_proto::rr::{rdata::A, Name, RData, Record};
+        let dir = tempfile::tempdir().unwrap();
+        let store = ZoneStore::open(&dir.path().join("b.db").to_string_lossy()).unwrap();
+        let catalog = "catalog.ha.invalid";
+        let copy = |name: &str, signed: bool| {
+            let zone = store
+                .create_zone(&ZoneInput {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .set_secondary(&zone.id, &["192.0.2.53".to_string()], 60)
+                .unwrap();
+            store
+                .add_catalog_member(&zone.id, "Catalog.HA.invalid.")
+                .unwrap();
+            let record = store
+                .upsert_record(
+                    &zone.id,
+                    &RecordInput {
+                        name: "www".to_string(),
+                        rtype: "A".to_string(),
+                        content: "192.0.2.1".to_string(),
+                        ttl: 60,
+                        priority: 0,
+                        disabled: false,
+                    },
+                )
+                .unwrap();
+            let origin = Name::from_ascii(format!("{name}.")).unwrap();
+            let mut wire = vec![Record::from_rdata(
+                origin.prepend_label("www").unwrap(),
+                60,
+                RData::A(A::new(192, 0, 2, 1)),
+            )];
+            if signed {
+                let (algorithm, der) = crate::catalog::generate_signing_key("ED25519").unwrap();
+                wire.push(
+                    crate::catalog::build_dnskey_record(&origin, algorithm, &der, 60).unwrap(),
+                );
+            }
+            store
+                .set_transfer_data(&zone.id, &crate::catalog::encode_transfer(&wire).unwrap())
+                .unwrap();
+            store.touch_secondary(&zone.id).unwrap();
+            (zone, record)
+        };
+        let (plain, plain_www) = copy("ex.test", false);
+        let (signed, _) = copy("signed.test", true);
+        // Another catalog's copy is left alone.
+        let other = store
+            .create_zone(&ZoneInput {
+                name: "other.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_secondary(&other.id, &["192.0.2.99".to_string()], 60)
+            .unwrap();
+        store
+            .add_catalog_member(&other.id, "elsewhere.test")
+            .unwrap();
+        let extra = |zone: &str, kind: &str, name: &str| ZoneExtra {
+            zone: zone.to_string(),
+            kind: kind.to_string(),
+            name: name.to_string(),
+            rtype: if kind == "record" {
+                "A".into()
+            } else {
+                String::new()
+            },
+            content: if kind == "record" {
+                "192.0.2.1".into()
+            } else {
+                String::new()
+            },
+            priority: if kind == "record" { 5 } else { 0 },
+            weight: if kind == "record" { 7 } else { 0 },
+            check: (kind == "record").then(|| ZoneExtraCheck {
+                kind: "tcp".into(),
+                port: 80,
+                path: String::new(),
+                host: String::new(),
+                interval_secs: 10,
+            }),
+        };
+        store
+            .replace_synced_zone_extras(&[
+                extra("ex.test", "alias", "alias.test"),
+                extra("ex.test", "record", "www.ex.test"),
+                extra("signed.test", "record", "www.signed.test"),
+            ])
+            .unwrap();
+
+        let adopted = store.adopt_catalog_zones(catalog).unwrap();
+        assert_eq!(adopted.adopted, vec!["ex.test".to_string()]);
+        assert_eq!(adopted.signed, vec!["signed.test".to_string()]);
+
+        // The unsigned copy is this node's own zone, extras included.
+        assert!(!store.is_secondary_zone(&plain.id).unwrap());
+        assert!(store.transfer_data(&plain.id).unwrap().is_none());
+        assert_eq!(
+            store.list_record_weights().unwrap().get(&plain_www.id),
+            Some(&7)
+        );
+        let checks = store.list_health_checks().unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].0.record_id, plain_www.id);
+        assert_eq!(checks[0].1.priority, 5);
+        let aliases = store.list_zone_aliases().unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(
+            (aliases[0].name.as_str(), aliases[0].zone_id.as_str()),
+            ("alias.test", plain.id.as_str())
+        );
+        // Its extras now go to a new backup with the snapshot.
+        assert_eq!(store.export_zone_extras().unwrap().len(), 2);
+
+        // The signed copy is still served as transferred, from no master,
+        // and keeps the synced extras.
+        assert!(store.is_secondary_zone(&signed.id).unwrap());
+        assert!(store.transfer_data(&signed.id).unwrap().is_some());
+        assert_eq!(
+            store.orphaned_secondaries().unwrap(),
+            vec!["signed.test".to_string()]
+        );
+        assert_eq!(store.served_zone_extras().unwrap().weights.len(), 1);
+
+        // Neither belongs to the catalog any more; the other catalog's does.
+        let members = store.catalog_members().unwrap();
+        assert_eq!(members.len(), 1);
+        assert!(members.contains_key(&other.id));
     }
 }
