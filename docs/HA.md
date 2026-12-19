@@ -169,8 +169,53 @@ tables, shared certificates, ACME settings, zone extras, AI results and the
 revision in one SQLite transaction. A failure in that transaction rolls it
 back and the next poll retries. Live changes follow the commit. Listener
 changes, catalog reloads, zone transfers, DHCP lease exchange and optional
-model downloads are outside this transaction. Check the logs for errors
-if the saved revision and live behavior disagree.
+model downloads are outside this transaction.
+
+### Runtime recovery
+
+The backup waits for the DNS supervisor to finish rebinding. If binding
+fails it attempts to restore the previous listeners. A failed catalog build
+keeps the serving indexes. A failed policy or resolver build keeps the
+previous engine. These operations recover independently. The saved
+revision stays committed and other successful changes remain active.
+
+Check **High Availability** for pending runtime changes. Fix the reported
+cause (for example a port already in use), then choose **Sync Now** or wait
+for the next poll. The backup retries failed listener, catalog, network,
+policy, resolver and IXFR changes using the latest local settings, even
+when the revision is unchanged or the primary cannot be contacted.
+A listener retry can briefly interrupt service. A failed restore can leave
+the node without working listeners. Verify DNS after recovery. Restarting
+loads the saved configuration, so resolve binding conflicts before restarting.
+Zone transfers, external lease exchanges and model downloads remain separate.
+
+### Alerts and independent monitoring
+
+Under **Settings → Notifications**, enable alerts and configure a webhook
+or email. The High Availability event covers observed dual ownership and
+pending runtime changes. Queuing an alert suppresses repeats of that
+event for six hours while it persists. Recovery re-arms the alert.
+
+For an independent view, scrape both fixed management addresses from a
+third host with a separate network path. Use the [Prometheus setup](API.md)
+with HTTPS and read-only credentials. Add a unique shared label to the
+two targets of each pair, for example
+
+```yaml
+static_configs:
+  - targets: ["dns1.example.com:5443", "dns2.example.com:5443"]
+    labels:
+      ha_pair: office
+```
+
+Run `promtool test rules docs/ha-alerts.test.yml` from the repository root.
+Load [ha-alerts.yml](ha-alerts.yml) through Prometheus `rule_files`. A
+15-second scrape and evaluation interval works with the example delays.
+Keep both targets configured. The rules cannot detect a pair removed from
+discovery altogether. Confirm both nodes are configured for the same VIP.
+This monitor can report dual ownership during a peer partition if both
+management paths still work. It has no authority to force an election or
+shut down a node. Never infer that a missing target is safely fenced.
 
 ### What syncs
 
@@ -382,6 +427,7 @@ See [API.md](API.md#high-availability).
 
 ## Reproducing the VRRP lab
 
+CI runs the lab on one Linux runner after the workspace tests.
 On a disposable Linux test machine with unprivileged user and network
 namespaces, install keepalived, iproute2, util-linux, curl and Python 3.
 Build `daygle-dns` and run `scripts/test-ha-vrrp.sh` from the repository

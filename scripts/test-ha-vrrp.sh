@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Two real DNS and VRRP processes in disposable Linux network namespaces.
-# Never change a host interface. Requires unprivileged user namespaces.
+# Never change a host interface. CI can start as root in a private network.
 set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     export DAYGLE_BIN=${DAYGLE_BIN:-"$PWD/target/debug/daygle-dns"}
     export HA_PARENT_NS
     HA_PARENT_NS=$(readlink /proc/self/ns/net)
+    if (( EUID == 0 )); then
+        exec unshare --net bash "$0" --inside
+    fi
     exec unshare --user --map-root-user --net bash "$0" --inside
 fi
 [[ $(readlink /proc/self/ns/net) != "${HA_PARENT_NS:?}" && $(id -u) == 0 ]]
@@ -15,6 +18,9 @@ cd "$work"
 cleanup() {
     for pid in $(jobs -pr); do kill "$pid" 2>/dev/null || true; done
     wait || true
+    if [[ -e 1.log && -e 2.log && ! -f passed ]]; then
+        tail -n 25 1.log 2.log >&2
+    fi
 }
 trap cleanup EXIT
 unshare --net sleep 180 &
@@ -141,3 +147,4 @@ expect 1 recovery
 sleep 4
 probe
 [[ $(owners) == 1 ]]
+touch passed

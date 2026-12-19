@@ -28,6 +28,7 @@
   let ai = $state(null);
   const source = $derived(status?.ai_source);
   const syncHealth = $derived.by(() => {
+    if (status?.runtime_error) return 'Runtime change pending';
     if (status?.sync_error || status?.sync?.last_error) return 'Sync failed';
     if (!status?.sync?.last_contact) return 'Waiting for first sync';
     const elapsed = Date.now() / 1000 - status.sync.last_contact;
@@ -128,13 +129,13 @@
   async function doPair() {
     const result = await run(
       () => api.haPair(pair.url.trim(), pair.token.trim(), pair.fingerprint.trim()),
-      (r) => `Paired with ${r.primary || 'the primary'}: revision ${r.revision} applied.`,
+      (r) => r.status?.runtime_error || `Paired with ${r.primary || 'the primary'}: revision ${r.revision} applied.`,
     );
     if (result) pair = { url: pair.url, token: '', fingerprint: '' };
   }
 
   function syncNow() {
-    return run(() => api.haSyncNow(), (r) => (r.applied ? `Revision ${r.revision} applied.` : `Already at revision ${r.revision}.`));
+    return run(() => api.haSyncNow(), (r) => r.runtime_error || (r.applied ? `Revision ${r.revision} applied.` : `Already at revision ${r.revision}.`));
   }
 
   function setupZones() {

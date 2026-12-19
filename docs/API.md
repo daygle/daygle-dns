@@ -339,6 +339,10 @@ scrape_configs:
       - targets: ["dns.example.com:5380"]
 ```
 
+The HA gauges `daygle_dns_ha_enabled`, `daygle_dns_ha_vip_owner` and
+`daygle_dns_ha_runtime_pending` report 1 or 0 for the local node. Scrape
+each peer separately. See [HA monitoring](HA.md#alerts-and-independent-monitoring).
+
 ### Host statistics
 
 ```

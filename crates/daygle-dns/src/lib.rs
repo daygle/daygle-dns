@@ -911,6 +911,20 @@ pub async fn bind_with(
     // REST API and web console, over HTTP and/or HTTPS (Settings ->
     // General); the listeners are bound once the router exists below.
     // The API can request a DNS listener rebuild after settings changes.
+    let ha_tx = reload_tx.clone();
+    let _ = ha.rebuild.set(Box::new(move || {
+        let tx = ha_tx.clone();
+        Box::pin(async move {
+            let (ack, result) = oneshot::channel();
+            tx.send(ReloadCommand::Rebuild { ack: Some(ack) })
+                .await
+                .map_err(|_| "DNS supervisor stopped")?;
+            result
+                .await
+                .map_err(|_| "DNS supervisor dropped the reload acknowledgement")?
+                .map_err(|e| e.to_string())
+        })
+    }));
     let rebuild_tx = reload_tx.clone();
     let request_dns_rebuild: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = rebuild_tx.try_send(ReloadCommand::Rebuild { ack: None });
@@ -945,7 +959,12 @@ pub async fn bind_with(
         shared.config.clone(),
         {
             let (catalog, metrics) = (catalog.clone(), metrics.clone());
-            Arc::new(move || daygle_dns_api::prometheus_text(&catalog, &metrics, started_at))
+            let (ha, config) = (ha.clone(), shared.config.clone());
+            Arc::new(move || {
+                let mut text = daygle_dns_api::prometheus_text(&catalog, &metrics, started_at);
+                ha.append_metrics(&mut text, &config.load().ha);
+                text
+            })
         },
         logs.clone(),
         shutdown.clone(),

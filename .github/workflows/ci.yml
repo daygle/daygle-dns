@@ -229,6 +229,14 @@ jobs:
           RUST_TEST_THREADS: "8"
         run: cargo test --locked --workspace
 
+      # Keepalived needs NET_ADMIN. The lab creates a private network
+      # namespace before creating either interface or starting a daemon.
+      - name: Exercise VRRP failover, isolation and recovery
+        timeout-minutes: 4
+        run: |
+          test -x target/debug/daygle-dns
+          sudo bash scripts/test-ha-vrrp.sh
+
   # The Rust tests hold the OpenAPI path table against the router, but they
   # cannot tell a valid OpenAPI document from an invalid one. Build the
   # server, fetch the document it actually serves and check it against the

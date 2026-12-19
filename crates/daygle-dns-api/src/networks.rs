@@ -219,7 +219,17 @@ pub(crate) async fn apply(
     let networks = config.all_networks();
     state.config.store(Arc::new(config));
     state.catalog.set_networks(networks)?;
-    apply_resolved_changes(state, old, &state.config.load_full()).await;
+    let new = state.config.load_full();
+    let mut pending = crate::ha_sync::Pending::default();
+    apply_resolved_changes(state, old, &new, &mut pending).await;
+    for error in pending.errors {
+        state.logs.warn("api", error);
+    }
+    if pending.listeners {
+        if let Some(rebuild) = &state.request_dns_rebuild {
+            rebuild();
+        }
+    }
     Ok(())
 }
 
@@ -230,6 +240,7 @@ pub(crate) async fn apply_resolved_changes(
     state: &AppState,
     old: &DaygleConfig,
     new: &DaygleConfig,
+    pending: &mut crate::ha_sync::Pending,
 ) {
     let old_r = old.with_networks_resolved();
     let new_r = new.with_networks_resolved();
@@ -237,29 +248,32 @@ pub(crate) async fn apply_resolved_changes(
     if let Some(apply) = &state.apply_runtime {
         apply(new);
     }
-    if old_r.policy != new_r.policy {
+    if std::mem::take(&mut pending.policy) || old_r.policy != new_r.policy {
         match daygle_dns_policy::build_engine(&new_r.policy) {
             // Keep the remote and DoT-scoped blocklists; the source
             // refresher owns them.
             Ok(engine) => daygle_dns_policy::publish_rebuilt(&state.policy, engine),
-            Err(e) => state.logs.warn(
-                "api",
-                format!(
-                    "policy rebuild after a network change failed, keeping the previous one: {e}"
-                ),
-            ),
+            Err(e) => {
+                pending.policy = true;
+                pending.errors.push(format!(
+                    "Policy rebuild failed, keeping the previous policy ({e})"
+                ));
+            }
         }
     }
-    if old_r.recursive != new_r.recursive
+    if std::mem::take(&mut pending.resolver)
+        || old_r.recursive != new_r.recursive
         || old_r.authoritative.stub_zones != new_r.authoritative.stub_zones
     {
         if new_r.recursive.enabled {
             match crate::handlers::build_resolver(state, &new_r).await {
                 Ok(resolver) => state.resolver.store(Some(Arc::new(resolver))),
-                Err(e) => state.logs.warn(
-                    "api",
-                    format!("recursive resolver rebuild after a network change failed, keeping the previous one: {e}"),
-                ),
+                Err(e) => {
+                    pending.resolver = true;
+                    pending.errors.push(format!(
+                        "Resolver rebuild failed, keeping the previous resolver ({e})"
+                    ));
+                }
             }
         } else {
             state.resolver.store(None);
@@ -280,11 +294,7 @@ pub(crate) async fn apply_resolved_changes(
     }
     // Advanced Blocking groups can name networks too.
     rebuild_advanced_blocking(state);
-    if old_r.server != new_r.server {
-        if let Some(rebuild) = &state.request_dns_rebuild {
-            rebuild();
-        }
-    }
+    pending.listeners |= old_r.server != new_r.server;
 }
 
 #[cfg(test)]

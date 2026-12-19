@@ -19,6 +19,7 @@ use serde::Serialize;
 pub enum AlertKind {
     BlocklistFailure,
     ZoneTransferFailure,
+    HighAvailability,
     CertificateExpiry,
     Dnssec,
     UpdateAvailable,
@@ -37,7 +38,10 @@ impl AlertKind {
     fn repeat_after(self) -> Duration {
         const HOUR: u64 = 3600;
         Duration::from_secs(match self {
-            Self::BlocklistFailure | Self::ZoneTransferFailure | Self::Dnssec => 6 * HOUR,
+            Self::HighAvailability
+            | Self::BlocklistFailure
+            | Self::ZoneTransferFailure
+            | Self::Dnssec => 6 * HOUR,
             Self::CertificateExpiry => 24 * HOUR,
             // Keyed by version/run: one alert per release or failed run.
             Self::UpdateAvailable | Self::UpdateFailure => u64::MAX / 4,

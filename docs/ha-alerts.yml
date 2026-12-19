@@ -1,0 +1,39 @@
+# Assign the same nonempty ha_pair target label to both fixed management
+# addresses. Use a separate scrape target per node, never the floating IP.
+groups:
+  - name: daygle-dns-ha
+    rules:
+      - alert: DaygleDnsHaObservationIncomplete
+        expr: |
+          (sum by (ha_pair) (up{ha_pair!=""}) != 2)
+          or (count by (ha_pair) (up{ha_pair!=""}) != 2)
+          or (count by (ha_pair) (up{ha_pair!=""})
+              unless sum by (ha_pair) (daygle_dns_ha_enabled{ha_pair!=""}) == 2)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Cannot confirm both members of {{ $labels.ha_pair }}'
+      - alert: DaygleDnsHaOwnerConflict
+        expr: sum by (ha_pair) (daygle_dns_ha_vip_owner{ha_pair!=""}) > 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Multiple nodes claim the floating address for {{ $labels.ha_pair }}'
+      - alert: DaygleDnsHaNoOwner
+        expr: |
+          (sum by (ha_pair) (daygle_dns_ha_vip_owner{ha_pair!=""}) == 0)
+          and (count by (ha_pair) (daygle_dns_ha_vip_owner{ha_pair!=""}) == 2)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Neither member of {{ $labels.ha_pair }} owns the floating address'
+      - alert: DaygleDnsHaRuntimePending
+        expr: daygle_dns_ha_runtime_pending{ha_pair!=""} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'HA runtime changes are pending on {{ $labels.instance }}'
