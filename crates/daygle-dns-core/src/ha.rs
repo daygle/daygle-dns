@@ -14,6 +14,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+pub mod witness;
+
 /// The first line of every keepalived configuration Daygle writes. The root
 /// helper only ever replaces or removes a `/etc/keepalived/keepalived.conf`
 /// that starts with it, so a hand-written configuration is never touched.
@@ -138,6 +140,15 @@ pub struct HaSettings {
     /// the backup, and each node serves DHCP only while it holds the
     /// floating address, so exactly one of them answers.
     pub dhcp_failover: bool,
+    /// The witness (`daygle-dns witness` on a third host), `IP` or
+    /// `IP:port`; empty for none. With one, a node holds the floating
+    /// address only while it reaches its peer or holds the witness's lease,
+    /// so a partition cannot leave both nodes holding it. The same on both
+    /// nodes.
+    pub witness_address: String,
+    /// The secret shared by both nodes and the witness (at least 16
+    /// characters).
+    pub witness_secret: String,
 }
 
 impl Default for HaSettings {
@@ -160,6 +171,8 @@ impl Default for HaSettings {
             sync_ai: AiSyncSettings::default(),
             install_keepalived: true,
             dhcp_failover: false,
+            witness_address: String::new(),
+            witness_secret: String::new(),
         }
     }
 }
@@ -188,6 +201,16 @@ impl HaSettings {
     /// The peer's address, parsed.
     pub fn peer_ip(&self) -> Option<IpAddr> {
         self.peer_address.trim().parse().ok()
+    }
+
+    /// The witness's address, when one is configured (and valid).
+    pub fn witness_addr(&self) -> Option<std::net::SocketAddr> {
+        parse_witness_address(&self.witness_address).ok().flatten()
+    }
+
+    /// Whether this node is gated by a witness.
+    pub fn uses_witness(&self) -> bool {
+        self.enabled && self.witness_addr().is_some()
     }
 
     /// Check the settings. A disabled section is only checked for what it
@@ -234,6 +257,14 @@ impl HaSettings {
         let url = self.peer_url.trim();
         if !url.is_empty() {
             check_peer_url(url)?;
+        }
+        if parse_witness_address(&self.witness_address)?.is_some()
+            && !witness::valid_secret(&self.witness_secret)
+        {
+            return Err(format!(
+                "ha.witness_secret: with a witness, give the shared secret: at least {} characters, no spaces",
+                witness::SECRET_MIN
+            ));
         }
         if !self.enabled {
             return Ok(());
@@ -282,6 +313,30 @@ pub fn check_peer_url(url: &str) -> Result<(), String> {
         return Err("ha.peer_url must not carry credentials".to_string());
     }
     Ok(())
+}
+
+/// The witness's address: `None` when empty, else `IP` (port
+/// [`witness::DEFAULT_PORT`]), `IP:port` or `[IPv6]:port`.
+pub fn parse_witness_address(text: &str) -> Result<Option<std::net::SocketAddr>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let addr = text
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .or_else(|| {
+            text.parse::<IpAddr>()
+                .ok()
+                .map(|ip| std::net::SocketAddr::new(ip, witness::DEFAULT_PORT))
+        })
+        .ok_or_else(|| format!("ha.witness_address: '{text}' is not an IP address or IP:port"))?;
+    if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+        return Err(format!(
+            "ha.witness_address: '{text}' cannot be the witness"
+        ));
+    }
+    Ok(Some(addr))
 }
 
 /// A floating address with its prefix: `192.168.20.5/24`.
@@ -360,6 +415,8 @@ pub struct KeepalivedParams {
     /// At most [`VRRP_PASSWORD_MAX`] characters (truncated here).
     pub vrrp_password: String,
     pub preempt_delay_secs: u32,
+    /// Gate the address on the witness (see [`witness`]).
+    pub witness: bool,
 }
 
 impl KeepalivedParams {
@@ -399,6 +456,7 @@ impl KeepalivedParams {
                 .take(VRRP_PASSWORD_MAX)
                 .collect(),
             preempt_delay_secs: settings.preempt_delay_secs,
+            witness: settings.witness_addr().is_some(),
         })
     }
 
@@ -406,7 +464,7 @@ impl KeepalivedParams {
     /// values already validated (the helper validates them again).
     pub fn request_file(&self, install_keepalived: bool) -> String {
         format!(
-            "action=apply\ninstall={}\ninterface={}\nvirtual_address={}\nvirtual_router_id={}\npriority={}\npeer_address={}\nvrrp_password={}\npreempt_delay={}\n",
+            "action=apply\ninstall={}\ninterface={}\nvirtual_address={}\nvirtual_router_id={}\npriority={}\npeer_address={}\nvrrp_password={}\npreempt_delay={}\nwitness={}\n",
             u8::from(install_keepalived),
             self.interface,
             self.virtual_address,
@@ -415,6 +473,7 @@ impl KeepalivedParams {
             self.peer_address,
             self.vrrp_password,
             self.preempt_delay_secs,
+            u8::from(self.witness),
         )
     }
 
@@ -431,6 +490,13 @@ impl KeepalivedParams {
         out.push_str(&format!(
             "vrrp_script daygle_dns_check {{\n    script \"{check_command}\"\n    interval 2\n    timeout 2\n    fall 2\n    rise 2\n    weight {HEALTH_CHECK_WEIGHT}\n}}\n\n"
         ));
+        if self.witness {
+            // No weight: while it fails the instance is in FAULT, which
+            // releases the address whatever the peer does.
+            out.push_str(&format!(
+                "vrrp_script daygle_dns_witness {{\n    script \"{check_command} --witness\"\n    interval 1\n    timeout 1\n    fall 1\n    rise 1\n}}\n\n"
+            ));
+        }
         out.push_str("vrrp_instance DAYGLE_DNS {\n");
         // Both nodes start as BACKUP and the priorities decide: only then
         // does keepalived honour preempt_delay when the primary returns.
@@ -457,7 +523,11 @@ impl KeepalivedParams {
             "    virtual_ipaddress {{\n        {} dev {}\n    }}\n",
             self.virtual_address, self.interface
         ));
-        out.push_str("    track_script {\n        daygle_dns_check\n    }\n");
+        out.push_str("    track_script {\n        daygle_dns_check\n");
+        if self.witness {
+            out.push_str("        daygle_dns_witness\n");
+        }
+        out.push_str("    }\n");
         out.push_str(&format!("    notify \"{notify_script}\"\n"));
         out.push_str("}\n");
         out

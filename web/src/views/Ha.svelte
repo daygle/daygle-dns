@@ -229,6 +229,17 @@
           <span class="muted">Synced AI Results</span>
           <span>{count(status.synced_ai.threats, 'threat')}, {count(status.synced_ai.labels, 'label')}, {count(status.synced_ai.exemptions, 'exemption')}</span>
         {/if}
+        {#if status.witness}
+          <span class="muted">Witness</span>
+          <span>
+            <span class="pill" class:ok={status.witness.reachable} class:bad={!status.witness.reachable}>
+              {status.witness.reachable ? 'Answering' : 'Not Answering'}
+            </span>
+            {status.witness.lease ? 'This node holds the lease' : status.witness.holder ? `Lease held by ${status.witness.holder}` : 'Lease free'}
+            ·
+            {status.witness.allowed ? 'May hold the address' : 'Kept from the address (FAULT)'}
+          </span>
+        {/if}
         {#if status.dhcp?.failover}
           <span class="muted">DHCP</span>
           <span>{status.dhcp.standby ? 'Standby (the other node serves)' : 'Serving'}</span>
@@ -371,6 +382,22 @@
       <label class="checkbox"><input type="checkbox" bind:checked={form.sync_users} disabled={!isAdmin} /><span>Also copy console users, two-factor and API tokens</span></label>
     {/if}
     <label class="checkbox"><input type="checkbox" bind:checked={form.install_keepalived} disabled={!isAdmin} /><span>Install keepalived if it is missing</span></label>
+    <h3>Witness (optional)</h3>
+    <div class="grid2">
+      <label>Witness Address
+        <input bind:value={form.witness_address} placeholder="192.168.30.9:5399" spellcheck="false" disabled={!isAdmin} />
+      </label>
+      <label>Witness Secret
+        <input type="password" bind:value={form.witness_secret} autocomplete="new-password" disabled={!isAdmin} />
+      </label>
+    </div>
+    <p class="muted help">
+      A third host running <code>daygle-dns witness</code> stops both nodes
+      holding the floating address when they cannot see each other: a node
+      keeps it only while it reaches the other node or holds the witness's
+      lease. Use the same address and secret (16 characters or more) on both
+      nodes. Failover after a node dies takes about 10 seconds instead of 4.
+    </p>
     <p class="muted help">
       Use the same floating address, virtual router ID and password on both
       nodes. The DNS listeners must accept queries on the floating address:

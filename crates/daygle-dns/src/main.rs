@@ -11,6 +11,7 @@
 //! - `backup` - write a backup of the database to a file
 //! - `restore` - stage a backup to replace the database on the next start
 //! - `ha-check` - exit 0 only if this node answers DNS (keepalived's health check)
+//! - `witness` - run an HA witness for one or more pairs, on a third host
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -106,6 +107,27 @@ enum Command {
         /// Print the outcome.
         #[arg(long, short)]
         verbose: bool,
+        /// Check instead whether this node may hold the floating address
+        /// under the HA witness: it reaches its peer or holds the
+        /// witness's lease. keepalived puts the node in FAULT (releasing
+        /// the address) while this fails.
+        #[arg(long)]
+        witness: bool,
+    },
+    /// Run an HA witness: the third party that decides which node of a pair
+    /// may hold the floating address when the two cannot see each other.
+    /// Run it on a host other than the two nodes, ideally on its own
+    /// network path to each. It keeps no files and needs no configuration
+    /// file; one witness can serve several pairs that share its secret.
+    Witness {
+        /// The address and UDP port to listen on.
+        #[arg(long, default_value = "0.0.0.0:5399")]
+        listen: std::net::SocketAddr,
+        /// A file holding the shared secret (the same as `witness_secret`
+        /// on both nodes). Else the `DAYGLE_DNS_WITNESS_SECRET` environment
+        /// variable.
+        #[arg(long)]
+        secret_file: Option<std::path::PathBuf>,
     },
 }
 
@@ -129,15 +151,96 @@ fn print_backup_info(info: &daygle_dns_authoritative::backup::BackupInfo) {
     );
 }
 
+/// `daygle-dns witness`: serve until stopped.
+fn run_witness(listen: std::net::SocketAddr, secret_file: Option<&std::path::Path>) -> ! {
+    let secret = match secret_file {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("daygle-dns witness: cannot read {}: {e}", path.display());
+            std::process::exit(2);
+        }),
+        None => std::env::var("DAYGLE_DNS_WITNESS_SECRET").unwrap_or_default(),
+    };
+    let secret = secret.trim().to_string();
+    if !daygle_dns_core::ha::witness::valid_secret(&secret) {
+        eprintln!(
+            "daygle-dns witness: give the shared secret (--secret-file or DAYGLE_DNS_WITNESS_SECRET): at least {} characters, no spaces",
+            daygle_dns_core::ha::witness::SECRET_MIN
+        );
+        std::process::exit(2);
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .try_init();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("daygle-dns witness: {e}");
+            std::process::exit(2);
+        });
+    runtime.block_on(async move {
+        let socket = tokio::net::UdpSocket::bind(listen)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("daygle-dns witness: cannot listen on {listen}: {e}");
+                std::process::exit(2);
+            });
+        info!("HA witness listening on {listen} (UDP)");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            stop.cancel();
+        });
+        #[cfg(unix)]
+        {
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                if let Ok(mut term) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    term.recv().await;
+                    stop.cancel();
+                }
+            });
+        }
+        daygle_dns_api::ha_witness::serve(socket, secret, shutdown).await;
+    });
+    std::process::exit(0);
+}
+
 fn main() {
     let args = Args::parse();
+
+    if let Some(Command::Witness {
+        listen,
+        secret_file,
+    }) = &args.command
+    {
+        run_witness(*listen, secret_file.as_deref());
+    }
 
     if let Some(Command::HaCheck {
         timeout_ms,
         verbose,
+        witness,
     }) = &args.command
     {
         let config = load_config_or_exit(&args.config);
+        if *witness {
+            match daygle_dns_api::ha_witness::gate(&config) {
+                Ok(why) => {
+                    if *verbose {
+                        println!("ok: {why}");
+                    }
+                    std::process::exit(0);
+                }
+                Err(why) => {
+                    eprintln!("daygle-dns ha-check --witness failed: {why}");
+                    std::process::exit(1);
+                }
+            }
+        }
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

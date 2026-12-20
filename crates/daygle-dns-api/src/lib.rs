@@ -104,6 +104,7 @@ pub mod dnstap;
 pub mod ha;
 mod ha_models;
 pub mod ha_sync;
+pub mod ha_witness;
 mod handlers;
 pub use handlers::prometheus_text;
 pub mod host_stats;

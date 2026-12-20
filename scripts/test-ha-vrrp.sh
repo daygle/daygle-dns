@@ -36,7 +36,12 @@ ip addr add 192.0.2.1/24 dev dns1
 remote ip addr add 192.0.2.2/24 dev dns2
 ip link set dns1 up
 remote ip link set dns2 up
+export DAYGLE_DNS_WITNESS_SECRET=lab-witness-shared-secret
 for n in 1 2; do
+    # Each node's HA directory is beside its database.
+    mkdir -p "$work/node$n/ha"
+    role=primary
+    if [[ $n == 2 ]]; then role=backup; fi
     cat >"$n.toml" <<CONFIG
 [server]
 listen = "0.0.0.0"
@@ -44,20 +49,36 @@ port = 5300
 [recursive]
 enabled = false
 [authoritative]
-database = "$work/$n.db"
+database = "$work/node$n/$n.db"
 [api]
 enabled = true
 auth_required = false
 listen = "127.0.0.1"
 port = 5380
+[ha]
+enabled = true
+role = "$role"
+node_name = "dns$n"
+interface = "dns$n"
+virtual_address = "192.0.2.5/24"
+peer_address = "192.0.2.$((3-n))"
+peer_url = "https://192.0.2.$((3-n)):8443"
+witness_address = "192.0.2.1:5399"
+witness_secret = "$DAYGLE_DNS_WITNESS_SECRET"
 CONFIG
     # An unprivileged user namespace denies setgroups, which keepalived
     # calls before running scripts. Feed the real probe through track_file.
     echo 0 >"$n.health"
+    # The witness gate, as track_file with no weight: non-zero means FAULT.
+    echo 0 >"$n.witness"
     cat >"$n.conf" <<CONFIG
 track_file health {
     file $work/$n.health
     weight 1
+}
+track_file witness {
+    file $work/$n.witness
+    weight 0
 }
 vrrp_instance DAYGLE_DNS {
     state BACKUP
@@ -74,6 +95,7 @@ vrrp_instance DAYGLE_DNS {
     }
     track_file {
         health
+        witness
     }
 }
 CONFIG
@@ -98,6 +120,18 @@ CONFIG
                 if (( failures == 2 )); then echo -60 >"$n.health"; fi
             fi
             sleep 2
+        done
+    ) &
+    # The witness gate, once the lab turns the witness on.
+    (
+        while true; do
+            if [[ ! -e witness-on ]] || "${run[@]}" "$DAYGLE_BIN" ha-check --config "$n.toml" --witness 2>/dev/null; then
+                state=0
+            else
+                state=1
+            fi
+            if [[ $(cat "$n.witness") != "$state" ]]; then echo "$state" >"$n.witness"; fi
+            sleep 1
         done
     ) &
     "${run[@]}" keepalived -n -P -l -f "$work/$n.conf" -p "$work/$n.pid" -r "$work/$n.vrrp" >"$n.log" 2>&1 &
@@ -147,4 +181,56 @@ expect 1 recovery
 sleep 4
 probe
 [[ $(owners) == 1 ]]
+
+# With a witness, the same partition leaves the address on one node only.
+"$DAYGLE_BIN" witness --listen 192.0.2.1:5399 >witness.log 2>&1 &
+witness=$!
+touch witness-on
+# A witness that just started grants nothing until earlier leases lapsed.
+sleep 9
+expect 1 witness
+stays() {
+    for _ in {1..12}; do
+        sleep 1
+        if [[ $(owners) != "$1" ]]; then
+            echo "$2 failed, VIP on $(owners)" >&2
+            tail -n 25 1.log 2.log
+            exit 1
+        fi
+    done
+    echo "$2: VIP stays on ${1:-neither}"
+}
+partition() {
+    ip neigh replace 192.0.2.2 lladdr 02:00:00:00:00:ff nud permanent dev dns1
+    remote ip neigh replace 192.0.2.1 lladdr 02:00:00:00:00:ff nud permanent dev dns2
+}
+heal() {
+    ip neigh del 192.0.2.2 dev dns1
+    remote ip neigh del 192.0.2.1 dev dns2
+}
+partition
+stays 1 "partition with witness"
+probe
+heal
+expect 1 "recovery with witness"
+probe
+# Node 1's server stops answering DNS while it keeps running: it gives the
+# lease up, so the backup, which no longer hears it, can take over.
+iptables -I INPUT -p udp --dport 5300 -j DROP
+expect 2 "primary DNS down with witness"
+probe
+iptables -D INPUT -p udp --dport 5300 -j DROP
+expect 1 "primary DNS back with witness"
+sleep 4
+probe
+# The witness gone as well: neither node may keep the address.
+kill "$witness"
+wait "$witness" || true
+partition
+expect "" "partition without the witness"
+stays "" "partition without the witness"
+heal
+expect 1 "recovery without the witness"
+sleep 4
+probe
 touch passed

@@ -167,6 +167,14 @@ fn redacted_config_json(
             "vrrp_password".to_string(),
             serde_json::json!(if set { REDACTED } else { "" }),
         );
+        let set = ha
+            .get("witness_secret")
+            .and_then(|p| p.as_str())
+            .is_some_and(|p| !p.is_empty());
+        ha.insert(
+            "witness_secret".to_string(),
+            serde_json::json!(if set { REDACTED } else { "" }),
+        );
     }
     if let Some(policy) = value.get_mut("policy").and_then(|a| a.as_object_mut()) {
         let set = policy
