@@ -139,6 +139,7 @@ the address straight away.
 | The witness is down; the nodes see each other | Nothing changes. The HA page warns, and an alert is raised after 30 seconds. |
 | The witness is down **and** the nodes cannot see each other | Neither node holds the address. This is deliberate: there is no safe way to choose one. |
 | A node dies | The other takes over once the dead node's lease lapses: about 10 seconds, instead of about 4 without a witness. |
+| A node's DNS server stops answering but the node stays up | It gives the lease up (after two failed health checks, about a second), so the other node, which no longer hears it, takes the lease and the address. |
 
 Run the witness on a host other than the two nodes, ideally with its own
 network path to each (another rack, room or site):
@@ -176,12 +177,17 @@ it to the witness.
 Then set **Witness Address** and **Witness Secret** on both nodes' High
 Availability pages. Saving renders a second keepalived check,
 `daygle-dns ha-check --witness`, which fails while the node may not hold
-the address. Requirements:
+the address. It reads a small status file the server keeps in the HA
+directory; a file from an earlier boot, or one the server stopped
+updating, fails the check. Requirements:
 
 - Both nodes use the same DNS port (`server.port`), and each node's DNS
   server answers queries from the other node's own address (any answer
   counts, `REFUSED` included).
 - UDP 5399 is open from both nodes to the witness.
+- Each node's peer address names the other node. The witness tells the
+  two nodes apart by name and peer address together, so two nodes with the
+  same name (a cloned host, say) are still two nodes to it.
 - The HA page shows the witness, who holds the lease, and whether this
   node may hold the address. The Prometheus gauges
   `daygle_dns_ha_witness_reachable` and `daygle_dns_ha_witness_lease`

@@ -684,6 +684,9 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     }
     let witness = state.ha.witness.lock().clone();
     if let Some(w) = &witness {
+        if !w.local {
+            warnings.push("This node's DNS health check is failing, so it does not ask the witness for the lease: if it is cut off from its peer it will not hold the floating address.".to_string());
+        }
         if !w.reachable {
             warnings.push(format!(
                 "The witness at {} does not answer ({}). While the two nodes reach each other nothing changes; if they are also cut off from each other, neither will hold the floating address.",

@@ -3105,9 +3105,11 @@ to keep it), publishes it live and stages keepalived for the root helper:
 `witness_secret` turn on the witness; see [HA.md](HA.md#witness). The
 secret, like the VRRP password, is sent back redacted: send it back
 unchanged to keep it. `GET /api/ha/status` then has a `witness` object:
-`reachable`, `holder` (the node holding the lease), `lease` (this node
-holds it), `peer` (the peer answered recently) and `allowed` (this node may
-hold the floating address), or `null` without a witness.
+`reachable`, `holder` (the name of the node holding the lease), `lease`
+(this node holds it), `peer` (the peer answered recently), `local` (this
+node's own DNS health check passes; a node that fails it gives the lease
+up), `allowed` (this node may hold the floating address) and `error`, or
+`null` without a witness.
 
 `dhcp_failover` (primary) copies the DHCP settings and leases to the backup
 and lets only the node holding the floating address serve DHCP; see

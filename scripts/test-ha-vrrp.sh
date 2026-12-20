@@ -214,6 +214,15 @@ probe
 heal
 expect 1 "recovery with witness"
 probe
+# Node 1's server stops answering DNS while it keeps running: it gives the
+# lease up, so the backup, which no longer hears it, can take over.
+iptables -I INPUT -p udp --dport 5300 -j DROP
+expect 2 "primary DNS down with witness"
+probe
+iptables -D INPUT -p udp --dport 5300 -j DROP
+expect 1 "primary DNS back with witness"
+sleep 4
+probe
 # The witness gone as well: neither node may keep the address.
 kill "$witness"
 wait "$witness" || true

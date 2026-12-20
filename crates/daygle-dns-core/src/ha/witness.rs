@@ -290,6 +290,15 @@ pub fn boot_secs() -> Option<f64> {
         .ok()
 }
 
+/// This boot's identity (`/proc/sys/kernel/random/boot_id`). Boot seconds
+/// start again at each boot, so the status file names the boot it was
+/// written in and a file from an earlier boot is never read as current.
+pub fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
+}
+
 /// What the node's witness client last knew, as boot seconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GateState {
@@ -300,25 +309,34 @@ pub struct GateState {
 }
 
 impl GateState {
-    /// The status file's text.
-    pub fn to_file(self) -> String {
-        format!("{:.3} {:.3}\n", self.lease_until, self.peer_seen)
+    /// The status file's text, for the boot `boot`.
+    pub fn to_file(self, boot: &str) -> String {
+        format!("{boot} {:.3} {:.3}\n", self.lease_until, self.peer_seen)
     }
 
-    pub fn parse(text: &str) -> Option<Self> {
+    /// Reads a status file written in the boot `boot`; `None` for a file
+    /// from another boot or one that cannot be read.
+    pub fn parse(text: &str, boot: &str) -> Option<Self> {
         let mut parts = text.split_whitespace();
-        let lease_until = parts.next()?.parse().ok()?;
-        let peer_seen = parts.next()?.parse().ok()?;
-        Some(Self {
+        if parts.next()? != boot {
+            return None;
+        }
+        let lease_until: f64 = parts.next()?.parse().ok()?;
+        let peer_seen: f64 = parts.next()?.parse().ok()?;
+        (lease_until.is_finite() && peer_seen.is_finite()).then_some(Self {
             lease_until,
             peer_seen,
         })
     }
 
     /// Whether this node may hold the floating address at `now`: it holds
-    /// the lease, or its peer answered recently.
+    /// the lease, or its peer answered recently. A time later than any the
+    /// client can write (a lease beyond its length, an answer in the
+    /// future) allows nothing.
     pub fn allows(self, now: f64) -> Result<&'static str, &'static str> {
-        if self.lease_until > now {
+        if self.lease_until > now + LEASE_SECS as f64 || self.peer_seen > now {
+            Err("the witness status file holds times later than now")
+        } else if self.lease_until > now {
             Ok("this node holds the witness lease")
         } else if now - self.peer_seen < PEER_FRESH_SECS && self.peer_seen > 0.0 {
             Ok("the peer answers")
@@ -461,9 +479,22 @@ mod tests {
         assert!(gate(100.5, 0.0).allows(100.0).is_ok());
         assert!(gate(99.0, 99.0).allows(100.0).is_ok());
         assert!(gate(99.0, 100.0 - PEER_FRESH_SECS).allows(100.0).is_err());
+        // Times later than the client could write allow nothing: a lease
+        // beyond its length, or an answer from the future.
+        assert!(gate(100.0 + LEASE_SECS as f64 + 1.0, 0.0)
+            .allows(100.0)
+            .is_err());
+        assert!(gate(0.0, 150.0).allows(100.0).is_err());
         let state = gate(12.5, 7.25);
-        assert_eq!(GateState::parse(&state.to_file()), Some(state));
-        assert_eq!(GateState::parse("junk"), None);
+        assert_eq!(
+            GateState::parse(&state.to_file("boot-a"), "boot-a"),
+            Some(state)
+        );
+        // A file from an earlier boot is not read: its times count from
+        // that boot's start.
+        assert_eq!(GateState::parse(&state.to_file("boot-a"), "boot-b"), None);
+        assert_eq!(GateState::parse("junk", "boot-a"), None);
+        assert_eq!(GateState::parse("boot-a NaN 1", "boot-a"), None);
     }
 
     #[test]

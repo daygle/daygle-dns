@@ -6,19 +6,27 @@
 //!
 //! 1. asks its peer's DNS server a question (any answer means the peer is
 //!    there);
-//! 2. asks the witness for the lease while it holds the floating address or
+//! 2. runs its own DNS health check (the one `daygle-dns ha-check` runs);
+//! 3. asks the witness for the lease while it holds the floating address or
 //!    has not heard from its peer for [`PEER_ASK_SECS`], and gives the lease
-//!    up otherwise;
-//! 3. writes what it knows to `<ha dir>/witness`, which keepalived's
+//!    up otherwise. A node whose own DNS fails [`LOCAL_FAILURES`] checks in a
+//!    row gives the lease up too, so a healthy peer can take it and the
+//!    floating address;
+//! 4. writes what it knows to `<ha dir>/witness`, which keepalived's
 //!    `daygle-dns ha-check --witness` reads to decide whether this node may
 //!    hold the address.
 //!
 //! If this server stops, the file goes stale and the check fails, so a node
 //! whose server is gone cannot keep the address on an old lease.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use daygle_dns_core::config::DaygleConfig;
 
 use daygle_dns_core::ha::witness::{
     self, Action, GateState, Request, Response, WitnessState, LEASE_SECS, NODE_MARGIN_SECS,
@@ -37,6 +45,46 @@ const TICK: Duration = Duration::from_millis(500);
 const ASK_TIMEOUT: Duration = Duration::from_millis(400);
 /// How long the witness may be out of reach before an alert.
 const ALERT_AFTER: Duration = Duration::from_secs(30);
+
+/// How many local DNS checks in a row must fail before a node gives up the
+/// lease: one lost answer is not a failure of the server.
+pub const LOCAL_FAILURES: u32 = 2;
+
+/// The node's own DNS health check: whether this server answers.
+pub type LocalHealth =
+    Arc<dyn Fn(Arc<DaygleConfig>) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// The identity a node gives the witness: `name/peer`. Two nodes may share
+/// a name (a cloned host name, the same `node_name`), so it also names the
+/// peer address: each node's peer is the other node, so the two differ.
+/// The name keeps only the characters the witness accepts and is cut short
+/// to leave room for the address.
+fn identity(name: &str, peer: std::net::IpAddr) -> String {
+    let peer = peer.to_string();
+    let room = 64 - 1 - peer.len();
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(room)
+        .collect();
+    let name = if name.is_empty() {
+        "node".to_string()
+    } else {
+        name
+    };
+    format!("{name}/{peer}")
+}
+
+/// The node name in an identity from [`identity`].
+fn identity_name(identity: &str) -> &str {
+    identity.rsplit_once('/').map_or(identity, |(name, _)| name)
+}
 
 /// The name of the status file in the HA directory.
 pub const STATUS_FILE: &str = "witness";
@@ -168,6 +216,9 @@ pub struct WitnessStatus {
     pub peer: bool,
     /// Whether this node may hold the floating address now.
     pub allowed: bool,
+    /// This node's own DNS health check passes (a node that fails it gives
+    /// the lease up).
+    pub local: bool,
     /// The last problem reaching the witness.
     pub error: String,
 }
@@ -181,19 +232,23 @@ fn group(settings: &daygle_dns_core::ha::HaSettings) -> Option<String> {
 }
 
 fn write_status(dir: &Path, gate: GateState) {
+    let Some(boot) = witness::boot_id() else {
+        return;
+    };
     if !dir.is_dir() {
         return;
     }
     let path = dir.join(STATUS_FILE);
     let tmp = dir.join(".witness.tmp");
-    if std::fs::write(&tmp, gate.to_file()).is_ok() {
+    if std::fs::write(&tmp, gate.to_file(&boot)).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
 }
 
 /// A node: keep the witness status file current while HA uses a witness.
-pub async fn run(state: AppState, shutdown: CancellationToken) {
+pub async fn run(state: AppState, shutdown: CancellationToken, local_health: LocalHealth) {
     let mut gate = GateState::default();
+    let mut local_failures = 0u32;
     let mut unreachable_since: Option<Instant> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -213,41 +268,54 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 daygle_dns_core::alerts::resolve("ha:witness");
             }
             gate = GateState::default();
+            local_failures = 0;
             unreachable_since = None;
             continue;
         };
         let Some(now) = witness::boot_secs() else {
             continue;
         };
-        let node = ha.display_name();
+        let node = identity(&ha.display_name(), peer);
         let holds = crate::ha::holds_vip(&state, ha);
         let peer_addr = SocketAddr::new(peer, config.server.port);
         // Whether the lease is needed is decided on what was known before
         // this tick's answers, so both questions go out together.
-        let need = holds || now - gate.peer_seen >= PEER_ASK_SECS;
+        let local_ok = local_failures < LOCAL_FAILURES;
+        let need = local_ok && (holds || now - gate.peer_seen >= PEER_ASK_SECS);
+        if !local_ok {
+            // This node's server does not answer: it claims no lease, so
+            // the address goes to the peer, which does.
+            gate.lease_until = 0.0;
+        }
         let action = if need {
             Action::Acquire
         } else {
             Action::Release
         };
         let sent = now;
-        let (peer_ok, answer) = tokio::join!(
+        let (peer_ok, answer, local) = tokio::join!(
             peer_answers(peer_addr),
-            ask(addr, &ha.witness_secret, &group, &node, action)
+            ask(addr, &ha.witness_secret, &group, &node, action),
+            local_health(config.clone())
         );
+        local_failures = if local {
+            0
+        } else {
+            local_failures.saturating_add(1)
+        };
         if peer_ok {
             gate.peer_seen = witness::boot_secs().unwrap_or(now);
         }
         let mut status = state.ha.witness.lock().clone().unwrap_or_default();
         match answer {
             Ok(response) => {
-                gate.lease_until = if response.granted {
+                gate.lease_until = if response.granted && need {
                     sent + (LEASE_SECS - NODE_MARGIN_SECS) as f64
                 } else {
                     0.0
                 };
                 status.reachable = true;
-                status.holder = response.holder;
+                status.holder = response.holder.map(|h| identity_name(&h).to_string());
                 status.error.clear();
                 if unreachable_since.take().is_some() {
                     daygle_dns_core::alerts::resolve("ha:witness");
@@ -277,6 +345,7 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
         status.lease = gate.lease_until > after;
         status.peer = after - gate.peer_seen < witness::PEER_FRESH_SECS && gate.peer_seen > 0.0;
         status.allowed = gate.allows(after).is_ok();
+        status.local = local_failures < LOCAL_FAILURES;
         *state.ha.witness.lock() = Some(status);
     }
 }
@@ -291,7 +360,9 @@ pub fn gate(config: &daygle_dns_core::config::DaygleConfig) -> Result<&'static s
             path.display()
         )
     })?;
-    let gate = GateState::parse(&text).ok_or("the witness status file is unreadable")?;
+    let boot = witness::boot_id().ok_or("cannot read this boot's identity")?;
+    let gate = GateState::parse(&text, &boot)
+        .ok_or("the witness status file is unreadable or from an earlier boot")?;
     let now = witness::boot_secs().ok_or("cannot read the time since boot")?;
     gate.allows(now).map_err(str::to_string)
 }
@@ -331,5 +402,41 @@ mod tests {
         // Nothing listening: no answer.
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         assert!(!peer_answers(silent.local_addr().unwrap()).await);
+    }
+
+    #[test]
+    fn two_nodes_with_one_name_are_still_two_identities() {
+        let a = identity("dns", "192.0.2.2".parse().unwrap());
+        let b = identity("dns", "192.0.2.1".parse().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(identity_name(&a), "dns");
+        assert_eq!(identity_name("old-style"), "old-style");
+        // Any name and address make an identity the witness accepts.
+        let long = identity(
+            &"name with spaces (and more) ".repeat(4),
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+        );
+        for node in [&a, &long, &identity("", "192.0.2.1".parse().unwrap())] {
+            let req = Request {
+                group: "192.0.2.5/24".into(),
+                node: node.clone(),
+                action: Action::Acquire,
+                ts: 1000,
+                nonce: witness::nonce(),
+            };
+            let wire = witness::seal_request(SECRET, &req);
+            assert_eq!(witness::open_request(SECRET, &wire).unwrap(), req, "{node}");
+        }
+        // The witness grants the lease to one of them only.
+        let mut w = WitnessState::new(Instant::now() - Duration::from_secs(60));
+        let ask = |node: &str| Request {
+            group: "192.0.2.5/24".into(),
+            node: node.into(),
+            action: Action::Acquire,
+            ts: 1000,
+            nonce: witness::nonce(),
+        };
+        assert!(w.handle(&ask(&a), Instant::now(), 1000).unwrap().granted);
+        assert!(!w.handle(&ask(&b), Instant::now(), 1000).unwrap().granted);
     }
 }

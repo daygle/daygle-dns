@@ -1032,9 +1032,18 @@ pub async fn bind_with(
         shutdown.clone(),
     ));
     // HA witness: keep the status file keepalived's witness check reads.
+    // A node whose own DNS fails its health check gives the lease up.
+    let local_health: daygle_dns_api::ha_witness::LocalHealth = std::sync::Arc::new(|config| {
+        Box::pin(async move {
+            ha_check::check(&config, std::time::Duration::from_millis(400))
+                .await
+                .is_ok()
+        })
+    });
     tokio::spawn(daygle_dns_api::ha_witness::run(
         app_state.clone(),
         shutdown.clone(),
+        local_health,
     ));
     tokio::spawn(daygle_dns_api::ha_sync::run_ai_gate(
         app_state.clone(),
