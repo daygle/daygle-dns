@@ -94,6 +94,8 @@ pub struct HaRuntime {
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     /// Backup: the last sync's outcome, kept in memory too.
     pub(crate) last_error: parking_lot::Mutex<String>,
+    /// What this node last knew about the witness (`None`: no witness).
+    pub(crate) witness: parking_lot::Mutex<Option<crate::ha_witness::WitnessStatus>>,
     /// Tests: whether this node holds the floating address, in place of
     /// looking at the interfaces.
     #[doc(hidden)]
@@ -123,6 +125,7 @@ impl Default for HaRuntime {
             revision_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             last_error: parking_lot::Mutex::new(String::new()),
+            witness: parking_lot::Mutex::new(None),
             holds_override: parking_lot::Mutex::new(None),
         }
     }
@@ -133,6 +136,14 @@ impl HaRuntime {
     /// reveal no peer names, addresses or credentials.
     pub fn append_metrics(&self, text: &mut String, settings: &HaSettings) {
         use std::fmt::Write;
+        // Each lock is taken and dropped here: temporaries in the loop's
+        // array would otherwise live for the whole loop.
+        let runtime_pending = !self.runtime_error.lock().is_empty();
+        let (witness_reachable, witness_lease) = self
+            .witness
+            .lock()
+            .as_ref()
+            .map_or((false, false), |w| (w.reachable, w.lease));
         for (name, help, value) in [
             (
                 "ha_enabled",
@@ -147,7 +158,17 @@ impl HaRuntime {
             (
                 "ha_runtime_pending",
                 "Committed HA settings have pending runtime changes.",
-                !self.runtime_error.lock().is_empty(),
+                runtime_pending,
+            ),
+            (
+                "ha_witness_reachable",
+                "The HA witness answered this node's last request (0 without a witness).",
+                witness_reachable,
+            ),
+            (
+                "ha_witness_lease",
+                "This node holds the HA witness's lease.",
+                witness_lease,
             ),
         ] {
             let _ = writeln!(text, "# HELP daygle_dns_{name} {help}");
@@ -452,6 +473,9 @@ fn settings_view(settings: &HaSettings) -> serde_json::Value {
     if !settings.vrrp_password.is_empty() {
         value["vrrp_password"] = serde_json::json!(crate::handlers::REDACTED_VALUE);
     }
+    if !settings.witness_secret.is_empty() {
+        value["witness_secret"] = serde_json::json!(crate::handlers::REDACTED_VALUE);
+    }
     value
 }
 
@@ -658,6 +682,20 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
     if ha.is_backup() {
         warnings.extend(crate::ha_sync::certificate_warnings(state, &sync));
     }
+    let witness = state.ha.witness.lock().clone();
+    if let Some(w) = &witness {
+        if !w.reachable {
+            warnings.push(format!(
+                "The witness at {} does not answer ({}). While the two nodes reach each other nothing changes; if they are also cut off from each other, neither will hold the floating address.",
+                ha.witness_address, w.error
+            ));
+        }
+        if !w.allowed {
+            warnings.push("The witness check is failing: this node reaches neither its peer nor the witness's lease, so keepalived keeps it from holding the floating address (FAULT).".to_string());
+        }
+    } else if ha.uses_witness() {
+        warnings.push("A witness is configured but this node has not asked it yet.".to_string());
+    }
     if ha.is_primary() {
         if let Ok(signed) = state.catalog.store().orphaned_secondaries() {
             if !signed.is_empty() {
@@ -716,6 +754,7 @@ pub(crate) async fn status_json(state: &AppState) -> serde_json::Value {
             "standby": state.dhcp.as_ref().and_then(|d| d.standby()),
         },
         "split_brain": split_brain,
+        "witness": witness,
         "ai_standby": state.ai.as_ref().map(|ai| ai.ha_standby()),
         "model_sync": state.ha.models.lock().clone(),
         "warnings": warnings,
@@ -815,6 +854,10 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
     if settings.vrrp_password == crate::handlers::REDACTED_VALUE {
         settings.vrrp_password = old.ha.vrrp_password.clone();
     }
+    if settings.witness_secret == crate::handlers::REDACTED_VALUE {
+        settings.witness_secret = old.ha.witness_secret.clone();
+    }
+    settings.witness_address = settings.witness_address.trim().to_string();
     settings.node_name = settings.node_name.trim().to_string();
     settings.interface = settings.interface.trim().to_string();
     settings.virtual_address = settings.virtual_address.trim().to_string();

@@ -59,6 +59,8 @@ Each part works on its own, but they are meant to be used together.
 | `vrrp_password` | | Optional VRRP authentication. keepalived only uses the first 8 characters; the console warns when it is longer. An IPv6 floating address uses VRRP version 3, which has no authentication, so keepalived ignores the password (the console warns); restrict protocol 112 to the two nodes with a firewall instead. |
 | `preempt_delay_secs` | `60` | How long a recovered primary waits before taking the address back, so a flapping primary does not bounce clients. |
 | `install_keepalived` | `true` | Let the root helper install keepalived if it is missing. |
+| `witness_address` | | Optional [witness](#witness): `IP` or `IP:port` (port 5399 by default). The same on both nodes. |
+| `witness_secret` | | The secret shared by both nodes and the witness, at least 16 characters. |
 
 ### Health check
 
@@ -115,6 +117,75 @@ keepalived records each VRRP state change through
 `/usr/local/lib/daygle-dns/ha-notify.sh`, which writes `MASTER`, `BACKUP` or
 `FAULT` and a timestamp to `$DATA_DIR/ha/state`. The dashboard badge reads
 it: "Primary · Holding 192.168.20.5".
+
+### Witness
+
+Two nodes alone cannot tell "the other node died" from "I cannot reach the
+other node". VRRP assumes the first, so a network split leaves both nodes
+holding the floating address. A **witness** on a third host settles it.
+
+With a witness, a node may keep or take the floating address only while
+**either** it reaches the other node (it asks the other node's DNS server
+every half second) **or** it holds the witness's **lease**, which only one
+node holds at a time. The node holding the address keeps the lease renewed.
+A node that has neither is put into keepalived's FAULT state, which releases
+the address straight away.
+
+| Situation | Result |
+|---|---|
+| Both nodes and the witness reach each other | Normal VRRP: the primary holds the address. |
+| The nodes cannot see each other; both reach the witness | Only the lease holder (normally the node that already had the address) keeps it. The other goes to FAULT. |
+| One node is cut off from everything | It goes to FAULT. The other node takes the lease and the address. |
+| The witness is down; the nodes see each other | Nothing changes. The HA page warns, and an alert is raised after 30 seconds. |
+| The witness is down **and** the nodes cannot see each other | Neither node holds the address. This is deliberate: there is no safe way to choose one. |
+| A node dies | The other takes over once the dead node's lease lapses: about 10 seconds, instead of about 4 without a witness. |
+
+Run the witness on a host other than the two nodes, ideally with its own
+network path to each (another rack, room or site):
+
+```
+DAYGLE_DNS_WITNESS_SECRET=... daygle-dns witness --listen 0.0.0.0:5399
+# or: daygle-dns witness --listen 0.0.0.0:5399 --secret-file /etc/daygle-dns/witness.key
+```
+
+It uses UDP port 5399, keeps no files, and can serve several pairs that
+share its secret. Requests and answers are signed with the shared secret
+and cannot be replayed. After a restart, the witness grants no lease for
+7 seconds, so it cannot grant a lease that it forgot it had already
+granted. A systemd unit for it:
+
+```ini
+[Unit]
+Description=Daygle DNS HA witness
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+LoadCredential=witness.key:/etc/daygle-dns/witness.key
+ExecStart=/usr/local/bin/daygle-dns witness --listen 0.0.0.0:5399 --secret-file ${CREDENTIALS_DIRECTORY}/witness.key
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Keep `/etc/daygle-dns/witness.key` readable by root only; systemd hands
+it to the witness.
+
+Then set **Witness Address** and **Witness Secret** on both nodes' High
+Availability pages. Saving renders a second keepalived check,
+`daygle-dns ha-check --witness`, which fails while the node may not hold
+the address. Requirements:
+
+- Both nodes use the same DNS port (`server.port`), and each node's DNS
+  server answers queries from the other node's own address (any answer
+  counts, `REFUSED` included).
+- UDP 5399 is open from both nodes to the witness.
+- The HA page shows the witness, who holds the lease, and whether this
+  node may hold the address. The Prometheus gauges
+  `daygle_dns_ha_witness_reachable` and `daygle_dns_ha_witness_lease`
+  report the same.
 
 ### Listening on the floating address
 
@@ -424,14 +495,19 @@ See [API.md](API.md#high-availability).
 - **keepalived errors** are shown on the HA page from `last-error`; the full
   log is `journalctl -u daygle-dns-ha -u keepalived`.
 - **Both nodes hold the address** (split brain): VRRP adverts are not
-  reaching the peer. Check `peer_address` on both nodes, that protocol 112
+  reaching the peer. A [witness](#witness) prevents this. Check `peer_address` on both nodes, that protocol 112
   (VRRP) is allowed between them, and that `virtual_router_id` and
   `vrrp_password` match. The backup warns if both nodes report ownership
   during a successful revision poll. This requires both nodes to be upgraded.
-  Full isolation leaves no way to observe the peer. Both nodes may then
-  serve DNS or DHCP and run local AI. Isolate one owner before reconnecting
-  and check lease conflicts. Guaranteed single ownership requires external
-  fencing or a witness coupled to an enforcement mechanism.
+  Without a witness, full isolation leaves no way to observe the peer.
+  Both nodes may then serve DNS or DHCP and run local AI. Isolate one
+  owner before reconnecting and check lease conflicts. Configure a
+  [witness](#witness) so that only one node holds the address.
+- **"The witness check is failing"** on the HA page: the node reaches
+  neither its peer's DNS server nor the witness's lease. Check that the DNS
+  port is the same on both nodes, that each answers the other, and that
+  UDP 5399 reaches the witness. `daygle-dns ha-check --witness --verbose`
+  says why.
 - **The backup cannot sync**: the HA page shows the last error. "the
   primary's certificate changed ... not publicly trusted for this address"
   means the primary's console certificate was replaced by one the backup
@@ -449,6 +525,8 @@ root. Set `DAYGLE_BIN` to an absolute binary path for a non-default build.
 The script creates two network namespaces, uses real DNS processes and
 keepalived, and feeds `ha-check` results through a tracked health file.
 It tests DNS replies across failover and failback, reproduces dual
-ownership during isolation, then checks convergence after repair.
+ownership during isolation, then checks convergence after repair. It
+then starts a witness and checks that the same split leaves the address on
+one node only, and that with the witness also gone neither node keeps it.
 It does not exercise systemd, native keepalived script execution or two
 physical machines. Verify those on your staging pair before deployment.

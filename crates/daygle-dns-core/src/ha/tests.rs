@@ -169,3 +169,49 @@ fn existing_ha_settings_continue_to_share_all_ai_results() {
     assert!(!partial.sync_ai.shares_labels());
     assert!(partial.sync_ai.labels);
 }
+
+#[test]
+fn a_witness_needs_an_address_and_a_shared_secret() {
+    let mut s = HaSettings {
+        enabled: true,
+        virtual_address: "192.168.20.5/24".into(),
+        peer_address: "192.168.20.7".into(),
+        ..Default::default()
+    };
+    assert!(!s.uses_witness());
+    s.witness_address = "192.168.30.9".into();
+    assert!(s.check().unwrap_err().contains("witness_secret"));
+    s.witness_secret = "short".into();
+    assert!(s.check().is_err());
+    s.witness_secret = "a-shared-witness-secret".into();
+    s.check().unwrap();
+    assert!(s.uses_witness());
+    assert_eq!(
+        s.witness_addr(),
+        Some(
+            format!("192.168.30.9:{}", witness::DEFAULT_PORT)
+                .parse()
+                .unwrap()
+        )
+    );
+    s.witness_address = "[fd00::9]:6000".into();
+    assert_eq!(s.witness_addr(), Some("[fd00::9]:6000".parse().unwrap()));
+    for bad in ["witness.example", "0.0.0.0", "192.168.30.9:0", "224.0.0.1"] {
+        s.witness_address = bad.into();
+        assert!(s.check().is_err(), "{bad}");
+    }
+    // Off when HA is off.
+    s.witness_address = "192.168.30.9".into();
+    s.enabled = false;
+    assert!(!s.uses_witness());
+    // The rendering gates on it only when one is set.
+    s.enabled = true;
+    let params = KeepalivedParams::from_settings(&s, Some("eth0")).unwrap();
+    let conf = params.render("/bin/check", "/bin/notify", "daygle-dns");
+    assert!(conf.contains("script \"/bin/check --witness\""), "{conf}");
+    s.witness_address.clear();
+    let params = KeepalivedParams::from_settings(&s, Some("eth0")).unwrap();
+    assert!(!params
+        .render("/bin/check", "/bin/notify", "daygle-dns")
+        .contains("witness"));
+}

@@ -1,0 +1,335 @@
+//! The HA witness over the network: the witness's own loop
+//! (`daygle-dns witness`) and each node's client.
+//!
+//! The rules are in [`daygle_dns_core::ha::witness`]. Every half second a
+//! node that uses a witness:
+//!
+//! 1. asks its peer's DNS server a question (any answer means the peer is
+//!    there);
+//! 2. asks the witness for the lease while it holds the floating address or
+//!    has not heard from its peer for [`PEER_ASK_SECS`], and gives the lease
+//!    up otherwise;
+//! 3. writes what it knows to `<ha dir>/witness`, which keepalived's
+//!    `daygle-dns ha-check --witness` reads to decide whether this node may
+//!    hold the address.
+//!
+//! If this server stops, the file goes stale and the check fails, so a node
+//! whose server is gone cannot keep the address on an old lease.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use daygle_dns_core::ha::witness::{
+    self, Action, GateState, Request, Response, WitnessState, LEASE_SECS, NODE_MARGIN_SECS,
+    PEER_ASK_SECS,
+};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RecordType};
+use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
+
+use crate::AppState;
+
+/// How often a node checks its peer and the witness.
+const TICK: Duration = Duration::from_millis(500);
+/// How long one question to the peer or the witness may take.
+const ASK_TIMEOUT: Duration = Duration::from_millis(400);
+/// How long the witness may be out of reach before an alert.
+const ALERT_AFTER: Duration = Duration::from_secs(30);
+
+/// The name of the status file in the HA directory.
+pub const STATUS_FILE: &str = "witness";
+
+/// The witness: answer lease requests on `socket` until `shutdown`.
+pub async fn serve(socket: UdpSocket, secret: String, shutdown: CancellationToken) {
+    let mut state = WitnessState::new(Instant::now());
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let (len, from) = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            received = socket.recv_from(&mut buf) => match received {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("witness: receive failed: {e}");
+                    continue;
+                }
+            },
+        };
+        let request = match witness::open_request(&secret, &buf[..len]) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("witness: ignored a datagram from {from}: {e}");
+                continue;
+            }
+        };
+        let unix_now = chrono::Utc::now().timestamp();
+        let Some(response) = state.handle(&request, Instant::now(), unix_now) else {
+            tracing::debug!("witness: ignored a stale or repeated request from {from}");
+            continue;
+        };
+        if response.granted {
+            tracing::debug!(group = %request.group, node = %request.node, "lease granted");
+        }
+        if let Err(e) = socket
+            .send_to(&witness::seal_response(&secret, &response), from)
+            .await
+        {
+            tracing::debug!("witness: cannot answer {from}: {e}");
+        }
+    }
+}
+
+/// Ask the witness at `addr` once.
+pub async fn ask(
+    addr: SocketAddr,
+    secret: &str,
+    group: &str,
+    node: &str,
+    action: Action,
+) -> Result<Response, String> {
+    let request = Request {
+        group: group.to_string(),
+        node: node.to_string(),
+        action,
+        ts: chrono::Utc::now().timestamp(),
+        nonce: witness::nonce(),
+    };
+    let socket = bound_for(addr).await?;
+    socket.connect(addr).await.map_err(|e| e.to_string())?;
+    socket
+        .send(&witness::seal_request(secret, &request))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 2048];
+    let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+    loop {
+        let len = tokio::time::timeout_at(deadline, socket.recv(&mut buf))
+            .await
+            .map_err(|_| format!("no answer from the witness at {addr}"))?
+            .map_err(|e| format!("the witness at {addr}: {e}"))?;
+        // Anything that is not the answer to this request is ignored.
+        if let Ok(response) = witness::open_response(secret, &buf[..len], &request.nonce) {
+            return Ok(response);
+        }
+    }
+}
+
+async fn bound_for(addr: SocketAddr) -> Result<UdpSocket, String> {
+    let any: SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0".parse().expect("literal")
+    } else {
+        "[::]:0".parse().expect("literal")
+    };
+    UdpSocket::bind(any).await.map_err(|e| e.to_string())
+}
+
+/// Whether the peer's DNS server at `addr` answers (any answer to this
+/// question: the peer is there).
+pub async fn peer_answers(addr: SocketAddr) -> bool {
+    let id: u16 = rand::random();
+    let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
+    msg.add_query(Query::query(Name::root(), RecordType::SOA));
+    let Ok(bytes) = msg.to_vec() else {
+        return false;
+    };
+    let Ok(socket) = bound_for(addr).await else {
+        return false;
+    };
+    if socket.connect(addr).await.is_err() || socket.send(&bytes).await.is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 4096];
+    let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
+            Ok(Ok(len)) => {
+                if Message::from_vec(&buf[..len]).is_ok_and(|reply| {
+                    reply.metadata.id == id && reply.metadata.message_type == MessageType::Response
+                }) {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// What the HA page shows about the witness.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct WitnessStatus {
+    /// The witness answered the last request.
+    pub reachable: bool,
+    /// Who holds the lease, as the witness last said.
+    pub holder: Option<String>,
+    /// This node holds the lease now.
+    pub lease: bool,
+    /// The peer answered recently.
+    pub peer: bool,
+    /// Whether this node may hold the floating address now.
+    pub allowed: bool,
+    /// The last problem reaching the witness.
+    pub error: String,
+}
+
+/// The pair's name at the witness: the floating address, the same on both
+/// nodes.
+fn group(settings: &daygle_dns_core::ha::HaSettings) -> Option<String> {
+    daygle_dns_core::ha::parse_virtual_address(&settings.virtual_address)
+        .ok()
+        .map(|net| net.to_string())
+}
+
+fn write_status(dir: &Path, gate: GateState) {
+    if !dir.is_dir() {
+        return;
+    }
+    let path = dir.join(STATUS_FILE);
+    let tmp = dir.join(".witness.tmp");
+    if std::fs::write(&tmp, gate.to_file()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// A node: keep the witness status file current while HA uses a witness.
+pub async fn run(state: AppState, shutdown: CancellationToken) {
+    let mut gate = GateState::default();
+    let mut unreachable_since: Option<Instant> = None;
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        let config = state.config.load_full();
+        let ha = &config.ha;
+        let dir = crate::ha::ha_dir(&config);
+        let (Some(addr), Some(group), Some(peer), true) =
+            (ha.witness_addr(), group(ha), ha.peer_ip(), ha.enabled)
+        else {
+            if state.ha.witness.lock().take().is_some() {
+                let _ = std::fs::remove_file(dir.join(STATUS_FILE));
+                daygle_dns_core::alerts::resolve("ha:witness");
+            }
+            gate = GateState::default();
+            unreachable_since = None;
+            continue;
+        };
+        let Some(now) = witness::boot_secs() else {
+            continue;
+        };
+        let node = ha.display_name();
+        let holds = crate::ha::holds_vip(&state, ha);
+        let peer_addr = SocketAddr::new(peer, config.server.port);
+        // Whether the lease is needed is decided on what was known before
+        // this tick's answers, so both questions go out together.
+        let need = holds || now - gate.peer_seen >= PEER_ASK_SECS;
+        let action = if need {
+            Action::Acquire
+        } else {
+            Action::Release
+        };
+        let sent = now;
+        let (peer_ok, answer) = tokio::join!(
+            peer_answers(peer_addr),
+            ask(addr, &ha.witness_secret, &group, &node, action)
+        );
+        if peer_ok {
+            gate.peer_seen = witness::boot_secs().unwrap_or(now);
+        }
+        let mut status = state.ha.witness.lock().clone().unwrap_or_default();
+        match answer {
+            Ok(response) => {
+                gate.lease_until = if response.granted {
+                    sent + (LEASE_SECS - NODE_MARGIN_SECS) as f64
+                } else {
+                    0.0
+                };
+                status.reachable = true;
+                status.holder = response.holder;
+                status.error.clear();
+                if unreachable_since.take().is_some() {
+                    daygle_dns_core::alerts::resolve("ha:witness");
+                }
+            }
+            Err(e) => {
+                // An unanswered request changes nothing: a lease this node
+                // holds runs out on its own.
+                status.reachable = false;
+                status.error = e;
+                let since = *unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= ALERT_AFTER {
+                    daygle_dns_core::alerts::raise(
+                        daygle_dns_core::alerts::AlertKind::HighAvailability,
+                        "ha:witness",
+                        "The HA witness does not answer",
+                        format!(
+                            "{node} has had no answer from the witness at {addr} for over {} seconds. While the two nodes reach each other nothing changes, but if they are also cut off from each other neither will hold the floating address.",
+                            ALERT_AFTER.as_secs()
+                        ),
+                    );
+                }
+            }
+        }
+        write_status(&dir, gate);
+        let after = witness::boot_secs().unwrap_or(now);
+        status.lease = gate.lease_until > after;
+        status.peer = after - gate.peer_seen < witness::PEER_FRESH_SECS && gate.peer_seen > 0.0;
+        status.allowed = gate.allows(after).is_ok();
+        *state.ha.witness.lock() = Some(status);
+    }
+}
+
+/// `daygle-dns ha-check --witness`: whether this node may hold the floating
+/// address, from the status file the server keeps.
+pub fn gate(config: &daygle_dns_core::config::DaygleConfig) -> Result<&'static str, String> {
+    let path = crate::ha::ha_dir(config).join(STATUS_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "no witness status at {} ({e}): is the server running?",
+            path.display()
+        )
+    })?;
+    let gate = GateState::parse(&text).ok_or("the witness status file is unreadable")?;
+    let now = witness::boot_secs().ok_or("cannot read the time since boot")?;
+    gate.allows(now).map_err(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "a-shared-secret-of-some-length";
+
+    #[tokio::test]
+    async fn a_node_asks_the_witness_over_udp() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        tokio::spawn(serve(socket, SECRET.to_string(), shutdown.clone()));
+        // Just started: it grants nothing yet, but it answers.
+        let r = ask(addr, SECRET, "192.0.2.5/24", "dns1", Action::Acquire)
+            .await
+            .unwrap();
+        assert!(!r.granted);
+        // A wrong secret gets no answer at all.
+        assert!(ask(
+            addr,
+            "not-the-shared-secret!",
+            "192.0.2.5/24",
+            "dns1",
+            Action::Acquire
+        )
+        .await
+        .is_err());
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn the_peer_probe_needs_a_dns_answer() {
+        // Nothing listening: no answer.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(!peer_answers(silent.local_addr().unwrap()).await);
+    }
+}

@@ -339,8 +339,9 @@ scrape_configs:
       - targets: ["dns.example.com:5380"]
 ```
 
-The HA gauges `daygle_dns_ha_enabled`, `daygle_dns_ha_vip_owner` and
-`daygle_dns_ha_runtime_pending` report 1 or 0 for the local node. Scrape
+The HA gauges `daygle_dns_ha_enabled`, `daygle_dns_ha_vip_owner`,
+`daygle_dns_ha_runtime_pending`, `daygle_dns_ha_witness_reachable` and
+`daygle_dns_ha_witness_lease` report 1 or 0 for the local node. Scrape
 each peer separately. See [HA monitoring](HA.md#alerts-and-independent-monitoring).
 
 ### Host statistics
@@ -3096,8 +3097,17 @@ to keep it), publishes it live and stages keepalived for the root helper:
   "virtual_router_id": 53, "peer_address": "192.168.20.7",
   "vrrp_password": "s3cret", "preempt_delay_secs": 60,
   "peer_url": "", "sync_interval_secs": 60, "sync_users": true,
-  "install_keepalived": true, "dhcp_failover": false }
+  "install_keepalived": true, "dhcp_failover": false,
+  "witness_address": "", "witness_secret": "" }
 ```
+
+`witness_address` (`IP` or `IP:port`, port 5399 by default) and
+`witness_secret` turn on the witness; see [HA.md](HA.md#witness). The
+secret, like the VRRP password, is sent back redacted: send it back
+unchanged to keep it. `GET /api/ha/status` then has a `witness` object:
+`reachable`, `holder` (the node holding the lease), `lease` (this node
+holds it), `peer` (the peer answered recently) and `allowed` (this node may
+hold the floating address), or `null` without a witness.
 
 `dhcp_failover` (primary) copies the DHCP settings and leases to the backup
 and lets only the node holding the floating address serve DHCP; see

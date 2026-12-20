@@ -1031,6 +1031,11 @@ pub async fn bind_with(
         app_state.clone(),
         shutdown.clone(),
     ));
+    // HA witness: keep the status file keepalived's witness check reads.
+    tokio::spawn(daygle_dns_api::ha_witness::run(
+        app_state.clone(),
+        shutdown.clone(),
+    ));
     tokio::spawn(daygle_dns_api::ha_sync::run_ai_gate(
         app_state.clone(),
         shutdown.clone(),

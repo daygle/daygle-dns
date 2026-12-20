@@ -161,6 +161,7 @@ fn request(overrides: &[(&str, &str)]) -> String {
         ("peer_address", "192.168.20.7"),
         ("vrrp_password", "s3cret-p"),
         ("preempt_delay", "60"),
+        ("witness", "0"),
     ];
     for (key, value) in overrides {
         match fields.iter_mut().find(|(k, _)| k == key) {
@@ -247,6 +248,53 @@ fn the_rendering_matches_the_consoles_preview() {
         &current_user(),
     );
     assert_eq!(host.conf().unwrap(), preview);
+}
+
+#[test]
+fn a_witness_puts_the_instance_in_fault_while_its_check_fails() {
+    let host = Host::new(Some(OK_KEEPALIVED));
+    assert!(
+        host.run(&request(&[("witness", "1")])),
+        "{:?}",
+        host.last_error()
+    );
+    let conf = host.conf().unwrap();
+    assert!(conf.contains(
+        "vrrp_script daygle_dns_witness {\n    script \"/usr/local/bin/daygle-dns ha-check --config /etc/daygle-dns/daygle-dns.toml --witness\"\n    interval 1\n    timeout 1\n    fall 1\n    rise 1\n}"
+    ), "{conf}");
+    assert!(conf
+        .contains("track_script {\n        daygle_dns_check\n        daygle_dns_witness\n    }"));
+    // The console's preview is the same file.
+    let settings = daygle_dns_core::ha::HaSettings {
+        enabled: true,
+        interface: "eth0".into(),
+        virtual_address: "192.168.20.5/24".into(),
+        peer_address: "192.168.20.7".into(),
+        vrrp_password: "s3cret-p".into(),
+        witness_address: "192.168.20.9".into(),
+        witness_secret: "a-shared-witness-secret".into(),
+        ..Default::default()
+    };
+    let params = daygle_dns_core::ha::KeepalivedParams::from_settings(&settings, None).unwrap();
+    assert!(params.request_file(true).contains("witness=1\n"));
+    let preview = params.render(
+        "/usr/local/bin/daygle-dns ha-check --config /etc/daygle-dns/daygle-dns.toml",
+        "/usr/local/lib/daygle-dns/ha-notify.sh",
+        &current_user(),
+    );
+    assert_eq!(conf, preview);
+    // Without the field (an older console), no witness.
+    let host = Host::new(Some(OK_KEEPALIVED));
+    let without: String = request(&[])
+        .lines()
+        .filter(|l| !l.starts_with("witness="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(host.run(&without), "{:?}", host.last_error());
+    assert!(!host.conf().unwrap().contains("daygle_dns_witness"));
+    let host = Host::new(Some(OK_KEEPALIVED));
+    assert!(!host.run(&request(&[("witness", "yes")])));
+    assert!(host.last_error().unwrap().contains("witness"));
 }
 
 #[test]
@@ -383,6 +431,16 @@ fn real_keepalived_accepts_the_rendering() {
         host.last_error()
     );
     assert!(host.conf().unwrap().starts_with(HEADER));
+
+    let Some(host) = Host::with_real_keepalived() else {
+        return;
+    };
+    assert!(
+        host.run(&request(&[("interface", iface.as_str()), ("witness", "1")])),
+        "{:?}",
+        host.last_error()
+    );
+    assert!(host.conf().unwrap().contains("daygle_dns_witness"));
 
     let Some(host) = Host::with_real_keepalived() else {
         return;

@@ -24,6 +24,7 @@
 #                           peer_address=192.168.20.7
 #                           vrrp_password=up-to-8
 #                           preempt_delay=60
+#                           witness=0|1   (optional, 0 when absent)
 #   <ha>/keepalived.conf.staged
 #                         the console's rendering, for people to read. It is
 #                         NEVER installed: this script validates every field
@@ -122,6 +123,7 @@ PRIORITY=""
 PEER=""
 PASS=""
 PREEMPT=""
+WITNESS="0"
 SEEN=" "
 
 while IFS= read -r line || [ -n "$line" ]; do
@@ -141,6 +143,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     peer_address) PEER=$value ;;
     vrrp_password) PASS=$value ;;
     preempt_delay) PREEMPT=$value ;;
+    witness) WITNESS=$value ;;
     *) fail "Refused the HA request: unknown field." ;;
   esac
 done <"$PRIV/request"
@@ -200,6 +203,7 @@ validate_apply() {
   case "$PASS" in *[!A-Za-z0-9._+=@%!-]*) fail "Refused the HA request: bad VRRP password." ;; esac
   [ "${#PASS}" -le 8 ] || fail "Refused the HA request: the VRRP password is longer than 8 characters."
   is_uint "$PREEMPT" 1000 || fail "Refused the HA request: preempt_delay must be 0-1000."
+  case "$WITNESS" in 0 | 1) ;; *) fail "Refused the HA request: witness must be 0 or 1." ;; esac
 }
 
 # --- actions ----------------------------------------------------------------
@@ -222,6 +226,12 @@ render() {
   printf 'global_defs {\n    enable_script_security\n    script_user %s\n}\n\n' "$SERVICE_USER"
   printf 'vrrp_script daygle_dns_check {\n    script "%s ha-check --config %s"\n' "$exe_word" "$config_word"
   printf '    interval 2\n    timeout 2\n    fall 2\n    rise 2\n    weight -60\n}\n\n'
+  if [ "$WITNESS" = "1" ]; then
+    # No weight: while it fails the instance is in FAULT and releases the
+    # address, whatever the peer does.
+    printf 'vrrp_script daygle_dns_witness {\n    script "%s ha-check --config %s --witness"\n' "$exe_word" "$config_word"
+    printf '    interval 1\n    timeout 1\n    fall 1\n    rise 1\n}\n\n'
+  fi
   printf 'vrrp_instance DAYGLE_DNS {\n    state BACKUP\n'
   printf '    interface %s\n    virtual_router_id %s\n    priority %s\n' "$IFACE" "$VRID" "$PRIORITY"
   printf '    advert_int 1\n    preempt_delay %s\n' "$PREEMPT"
@@ -230,7 +240,11 @@ render() {
     printf '    authentication {\n        auth_type PASS\n        auth_pass %s\n    }\n' "$PASS"
   fi
   printf '    virtual_ipaddress {\n        %s dev %s\n    }\n' "$VIP" "$IFACE"
-  printf '    track_script {\n        daygle_dns_check\n    }\n'
+  printf '    track_script {\n        daygle_dns_check\n'
+  if [ "$WITNESS" = "1" ]; then
+    printf '        daygle_dns_witness\n'
+  fi
+  printf '    }\n'
   printf '    notify "%s"\n}\n' "$NOTIFY_SCRIPT"
 }
 
