@@ -66,7 +66,8 @@ and verdict TTL.
   checkout fraud checks (`forter.com`), payment gateways, eSIM
   provisioning, AWS WAF's bot check, SafeSearch enforcement names, browser
   sign-in and security lists, device management and parental controls,
-  and NAS, firewall and antivirus updates. Their labels are still shown, and
+  NAS, firewall and antivirus updates, and Amazon Route 53's name servers
+  (`ns-….awsdns-NN.com`/`.net`/`.org`/`.co.uk`). Their labels are still shown, and
   a label you set by hand on one of them still blocks. Threat blocks are
   unaffected.
   Some services the model misreads carry a built-in label instead, which
