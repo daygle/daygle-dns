@@ -238,7 +238,29 @@ const SERVICE_LABELS: &[&str] = &["ocsp", "crl"];
 /// Whether `domain` is infrastructure a category block must not cut off.
 pub fn is_infrastructure(domain: &str) -> bool {
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    has_service_label(&domain) || SUFFIXES.iter().any(|suffix| under(&domain, suffix))
+    has_service_label(&domain)
+        || is_route53_name_server(&domain)
+        || SUFFIXES.iter().any(|suffix| under(&domain, suffix))
+}
+
+/// Whether `domain` (lowercased) is one of Amazon Route 53's name servers
+/// (`ns-1110.awsdns-10.org`, `ns-1843.awsdns-38.co.uk`): Amazon's
+/// `awsdns-00` to `awsdns-63` domains under .com, .net, .org and .co.uk,
+/// read as "DNS bypass" or "dynamic DNS". Only that set: anyone could
+/// register `awsdns-123456789.com`, which must not escape category blocks.
+fn is_route53_name_server(domain: &str) -> bool {
+    ["com", "net", "org", "co.uk"].iter().any(|tld| {
+        domain
+            .strip_suffix(tld)
+            .and_then(|head| head.strip_suffix('.'))
+            .map(|head| head.rsplit('.').next().unwrap_or(head))
+            .and_then(|label| label.strip_prefix("awsdns-"))
+            .is_some_and(|n| {
+                n.len() == 2
+                    && n.chars().all(|c| c.is_ascii_digit())
+                    && n.parse::<u8>().is_ok_and(|n| n <= 63)
+            })
+    })
 }
 
 /// Whether `domain` (lowercased) starts with a certificate service label.
@@ -339,8 +361,25 @@ mod tests {
             "public.settings.family.microsoft.com",
             "auth.services.adobe.com",
             "status.rapidssl.com",
+            "ns-1110.awsdns-10.org",
+            "ns-1843.awsdns-38.co.uk",
+            "ns-106.awsdns-13.com",
+            "ns-512.awsdns-00.net",
+            "awsdns-10.org",
         ] {
             assert!(is_infrastructure(name), "{name}");
+        }
+        for name in [
+            "awsdns-10.example",
+            "notawsdns-10.org",
+            "awsdns-x1.org",
+            "awsdns-.com",
+            "awsdns-64.com",
+            "awsdns-1.com",
+            "awsdns-123456789.com",
+            "ns-1.awsdns-123456789.com",
+        ] {
+            assert!(!is_infrastructure(name), "{name}");
         }
         for name in ["sstats.adobe.com", "telemetry.mozilla.org", "microsoft.com"] {
             assert!(!is_infrastructure(name), "{name}");
