@@ -244,9 +244,10 @@ pub fn is_infrastructure(domain: &str) -> bool {
 }
 
 /// Whether `domain` (lowercased) is one of Amazon Route 53's name servers
-/// (`ns-1110.awsdns-10.org`, `ns-1843.awsdns-38.co.uk`): numbered
-/// `awsdns-NN` domains under .com, .net, .org and .co.uk, read as "DNS
-/// bypass" or "dynamic DNS".
+/// (`ns-1110.awsdns-10.org`, `ns-1843.awsdns-38.co.uk`): Amazon's
+/// `awsdns-00` to `awsdns-63` domains under .com, .net, .org and .co.uk,
+/// read as "DNS bypass" or "dynamic DNS". Only that set: anyone could
+/// register `awsdns-123456789.com`, which must not escape category blocks.
 fn is_route53_name_server(domain: &str) -> bool {
     ["com", "net", "org", "co.uk"].iter().any(|tld| {
         domain
@@ -254,7 +255,11 @@ fn is_route53_name_server(domain: &str) -> bool {
             .and_then(|head| head.strip_suffix('.'))
             .map(|head| head.rsplit('.').next().unwrap_or(head))
             .and_then(|label| label.strip_prefix("awsdns-"))
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .is_some_and(|n| {
+                n.len() == 2
+                    && n.chars().all(|c| c.is_ascii_digit())
+                    && n.parse::<u8>().is_ok_and(|n| n <= 63)
+            })
     })
 }
 
@@ -369,6 +374,10 @@ mod tests {
             "notawsdns-10.org",
             "awsdns-x1.org",
             "awsdns-.com",
+            "awsdns-64.com",
+            "awsdns-1.com",
+            "awsdns-123456789.com",
+            "ns-1.awsdns-123456789.com",
         ] {
             assert!(!is_infrastructure(name), "{name}");
         }
