@@ -2588,17 +2588,13 @@ mod tests {
     ) {
         let accepted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = accepted.clone();
-        let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(failures));
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app = axum::Router::new().route(
             "/",
             axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                let (seen, left) = (seen.clone(), left.clone());
+                let (seen, posts) = (seen.clone(), posts.clone());
                 async move {
-                    use std::sync::atomic::Ordering::SeqCst;
-                    if left
-                        .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                    {
+                    if posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < failures {
                         return axum::http::StatusCode::BAD_GATEWAY;
                     }
                     seen.lock().unwrap().push(body);
