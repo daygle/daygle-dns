@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
-  import { conflictOf, withChanges } from '../savedForms.js';
+  import { REDACTED, conflictOf, versionsIn, withChanges, withVersions, withoutVersions } from '../savedForms.js';
 
   let loaded = $state(false);
   let cnameInspection = $state(true);
@@ -19,8 +19,6 @@
   let error = $state(null);
   let notice = $state(null);
 
-  const REDACTED = '[redacted]'; // what a stored key reads back as
-
   // The sections with a Save of their own: how each is read from the settings
   // and shown in the form.
   const SECTIONS = {
@@ -29,13 +27,11 @@
       show: (v) => { cnameInspection = v.cname_inspection; },
     },
     safeBrowsing: {
-      // With its version, which tells that a stored key was replaced.
-      read: ({ policy, secret_versions: versions }) => ({
-        safe_browsing_key: policy?.safe_browsing_key
-          ? REDACTED + (versions?.['policy.safe_browsing_key'] || '')
-          : '',
-      }),
-      show: ({ safe_browsing_key: key }) => { safeBrowsingKey = withoutVersion(key); },
+      read: (config) => withVersions(
+        { safe_browsing_key: config.policy?.safe_browsing_key || '' },
+        versionsIn(config, 'policy'),
+      ),
+      show: (v) => { safeBrowsingKey = withoutVersions(v).safe_browsing_key; },
     },
     safeSearch: {
       read: ({ policy }) => ({
@@ -69,7 +65,6 @@
       },
     },
   };
-  const withoutVersion = (key) => (key.startsWith(REDACTED) ? REDACTED : key);
   const shown = {}; // each section as last read from the settings
 
   function show(name, cfg) {
@@ -175,7 +170,7 @@
       const saved = await saveSection(
         'safeBrowsing',
         { safe_browsing_key: typed === REDACTED ? shown.safeBrowsing.safe_browsing_key : typed },
-        ({ safe_browsing_key: key }) => ({ policy: { safe_browsing_key: withoutVersion(key) } }),
+        (policy) => ({ policy: withoutVersions(policy) }),
       );
       notice = saved.safe_browsing_key
         ? 'Safe Browsing key saved. The lists download in the background.'

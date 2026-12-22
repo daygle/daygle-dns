@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { changedFields, conflictOf, rebase, settingsConflict, withChanges, withSettingsChanges } from './savedForms.js';
+import {
+  changedFields, conflictOf, rebase, settingsConflict, versionsIn, withChanges, withSettingsChanges, withVersions, withoutVersions,
+} from './savedForms.js';
 
 test('only the fields a form changed are saved', () => {
   const loaded = { enabled: false, zone: '', scopes: [] };
@@ -171,4 +173,41 @@ test('a form with a conflict keeps its own value for the next save', () => {
   const second = rebase(p, now, first.saved, now);
   assert.equal(second.conflict, null);
   assert.deepEqual(changedFields(second.saved.s, second.next.s), { on: 2 });
+});
+
+test('a stored secret that was replaced is told by its version', () => {
+  const stored = { user: 'a', password: '[redacted]' };
+  const one = withVersions(stored, { password: '1' });
+  assert.deepEqual(withoutVersions(one), stored);
+  assert.deepEqual(withVersions(stored, undefined), stored);
+  assert.match(conflictOf(withVersions(stored, { password: '2' }), one, { ...one, password: 'mine' }).message, /: password\. /);
+  assert.deepEqual(versionsIn({ secret_versions: { 'ha.a': '1', 'alerts.b': '2' } }, 'ha'), { a: '1' });
+  assert.deepEqual(versionsIn({}, 'ha'), {});
+});
+
+test('a form does not send its mail server a password that was replaced meanwhile', () => {
+  const config = (version, server = 'old') => ({
+    ...settings(),
+    alerts: { ...settings().alerts, smtp_server: server, smtp_password: '[redacted]' },
+    secret_versions: { 'alerts.smtp_password': version },
+  });
+  const edited = (change) => {
+    let form = settings();
+    const fill = ({ secret_versions: _, ...sections }) => { form = JSON.parse(JSON.stringify(sections)); };
+    fill(config('1'));
+    const loaded = JSON.parse(JSON.stringify(form));
+    Object.assign(form.alerts, change);
+    const read = () => form;
+    const result = rebase({ read, fill, merge: withSettingsChanges, conflictIn: settingsConflict }, config('1'), loaded, config('2'));
+    return { ...result, form };
+  };
+  const server = edited({ smtp_server: 'new' });
+  assert.match(server.conflict.message, /: alerts smtp password\. /);
+  assert.equal(server.form.alerts.smtp_password, '[redacted]');
+  assert.match(edited({ smtp_password: 'mine' }).conflict.message, /: alerts smtp password\. /);
+  // A change to something else keeps the new password, whichever it is.
+  const other = edited({ on: false });
+  assert.equal(other.conflict, null);
+  assert.deepEqual(changedFields(other.saved, other.next), { alerts: { ...other.saved.alerts, on: false } });
+  assert.equal(other.next.alerts.smtp_password, '[redacted]');
 });

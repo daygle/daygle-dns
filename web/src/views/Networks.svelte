@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { conflictOf, withChanges } from '../savedForms.js';
 
   // Named networks (LAN, VPN, IoT...) that settings taking client networks
@@ -90,10 +91,11 @@
     error = null;
     notice = null;
     try {
-      await api.deleteNetwork(network.name);
+      await api.deleteNetwork(network.name, asShown('network', network));
       notice = `Network "${network.name}" deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -133,12 +135,12 @@
               </span></td>
               <td><span class="stack-label">Addresses</span><span class="stack-value">
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
-                  {#each n.cidrs as c (c)}<span class="pill">{c}</span>{/each}
+                  {#each n.cidrs as c}<span class="pill">{c}</span>{/each}
                 </div>
               </span></td>
               <td class="muted small"><span class="stack-label">Used By</span><span class="stack-value">
                 {#if n.used_by.length}
-                  {#each n.used_by as u (u)}<div>{u}</div>{/each}
+                  {#each n.used_by as u}<div>{u}</div>{/each}
                 {:else}
                   Not Used
                 {/if}

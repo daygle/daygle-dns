@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown, sameNeighbour } from '../shownItems.js';
   import { conflictOf, keepTogether, withChanges } from '../savedForms.js';
   import { duration } from '../aiLabels.js';
   import { formatDateTime } from '../datetime.svelte.js';
@@ -153,10 +154,11 @@
     if (!confirm(`Delete this entry for ${entry.domain}?`)) return;
     clearMessages();
     try {
-      await api.deleteSplitHorizonEntry(entry.id);
+      await api.deleteSplitHorizonEntry(entry.id, asShown('entry', entry));
       notice = `Entry for ${entry.domain} deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -164,9 +166,14 @@
   async function moveEntry(entry, direction) {
     clearMessages();
     try {
-      await api.moveSplitHorizonEntry(entry.id, direction);
+      const sameDomain = (list) => list.filter((e) => e.domain === entry.domain);
+      const shown = sameDomain(entries);
+      await api.moveSplitHorizonEntry(entry.id, direction, (now) => {
+        sameNeighbour(shown, sameDomain(now), entry.id, direction);
+      });
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -239,7 +246,7 @@
                     <span class="muted">All Clients</span>
                   {:else}
                     <div class="row" style="gap: 6px">
-                      {#each entry.networks as n (n)}
+                      {#each entry.networks as n}
                         <span class="pill">{n}</span>
                       {/each}
                     </div>

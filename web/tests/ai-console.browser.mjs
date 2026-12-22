@@ -70,7 +70,10 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
     }
     if (method !== 'GET') writes.push({path,method,body:route.request().postDataJSON()});
     const custom = overrides.routes?.[path];
-    if (custom) data = custom(method, route.request().postDataJSON());
+    if (custom) {
+      data = custom(method, method === 'GET' ? null : route.request().postDataJSON(), route.request().headers());
+      if (data?.refused) { code = data.refused; data = {error:data.error}; }
+    }
     else switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
       case '/ha/status': data = haStatus(); break;
@@ -542,8 +545,12 @@ test('a zone keeps what was changed elsewhere, and sends only what was changed',
 test('a filtering group keeps what was changed elsewhere, and a new one replaces none', async () => {
   let group = {id:'g', name:'Kids', enabled:true, clients:['10.0.0.1','10.0.0.2'], allow:['ok.test'], block:[], allow_regex:[],
     block_regex:[], blocklists:[], response:{kind:'nx_domain'}, ai_mode:null, schedule:[], sections:{rules:'add'}, position:0};
-  const {page, writes, errors} = await open('admin', 1280, {routes:{
-    '/policy/blocking':(method, body) => method === 'POST' ? (group = {...group, ...body}) : [group],
+  const {page, errors} = await open('admin', 1280, {routes:{
+    '/policy/blocking':(method, body, headers) => {
+      if (method !== 'POST') return [group];
+      if (headers['if-none-match'] === '*') return {refused:412, error:"a filtering group named 'mine' already exists"};
+      return (group = {...group, ...body});
+    },
     '/policy/blocking/g':() => group,
   }});
   try {
@@ -568,13 +575,143 @@ test('a filtering group keeps what was changed elsewhere, and a new one replaces
     await dialog.waitFor({state:'detached'});
     assert.equal(group.name, 'Mine');
 
-    // Another group under a name that is taken would overwrite that one.
-    const before = writes.length;
+    // The server is asked not to overwrite another group of that name.
     await page.getByRole('button',{name:/^Add .*Group/}).click();
     await dialog.getByLabel(/^Name/).fill('mine');
     await save.click();
-    await dialog.getByText(/already a group named "mine"/).waitFor();
-    assert.equal(writes.length, before);
+    await dialog.getByText(/A filtering group named 'mine' already exists/).waitFor();
+    assert.equal(group.name, 'Mine');
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('an item changed or moved elsewhere is shown again before it is deleted or moved', async () => {
+  const group = (id, name) => ({id, name, enabled:true, clients:[], allow:[], block:[], allow_regex:[], block_regex:[],
+    blocklists:[], response:{kind:'nx_domain'}, ai_mode:null, schedule:[], sections:null, position:0});
+  let groups = [group('a','Kids'), group('b','Guests'), group('c','Office')];
+  const routes = {
+    '/policy/blocking':() => groups,
+    '/policy/blocking/b':(method) => {
+      const found = groups.find(g => g.id === 'b') || {refused:404, error:'filtering group not found'};
+      if (method === 'DELETE') groups = groups.filter(g => g.id !== 'b');
+      return found;
+    },
+    '/policy/blocking/c/move':() => (groups = [groups[0], groups[2], groups[1]]),
+  };
+  const {page, writes, errors} = await open('admin', 1280, {routes});
+  page.on('dialog', d => d.accept());
+  try {
+    await page.getByRole('button',{name:'Clients',exact:true}).first().click();
+    await page.getByText('Filtering Groups',{exact:true}).first().click();
+    const button = (name) => page.getByRole('button',{name, exact:true});
+    await button('Move Office up').waitFor();
+    // Shown after Guests, and by now after Kids.
+    groups = [groups[1], groups[0], groups[2]];
+    await button('Move Office up').click();
+    await page.getByText(/The order was changed elsewhere .* nothing was moved/).waitFor();
+    assert.equal(await button('Move Guests up').isDisabled(), true);
+    assert.equal(writes.length, 0);
+    await button('Move Office up').click();
+    await page.locator('tbody tr').nth(1).getByText('Office').waitFor();
+    assert.equal(await page.getByText(/The order was changed elsewhere/).count(), 0);
+    assert.deepEqual(writes.splice(0), [{path:'/policy/blocking/c/move', method:'POST', body:{direction:'up'}}]);
+
+    groups = groups.map(g => (g.id === 'b' ? {...g, name:'Visitors'} : g));
+    await button('Delete Guests').click();
+    await page.getByText(/The group was changed elsewhere in the meantime \(name\)/).waitFor();
+    assert.equal(writes.length, 0);
+    await button('Delete Visitors').click();
+    await page.getByText('Group "Visitors" deleted.').waitFor();
+    assert.equal(writes.length, 1);
+
+    // One that is gone already goes from the list too.
+    groups = [group('b','Visitors'), ...groups];
+    await button('Status').click();
+    await button('Clients').first().click();
+    await page.getByText('Filtering Groups',{exact:true}).first().click();
+    await button('Delete Visitors').waitFor();
+    groups = groups.slice(1);
+    await button('Delete Visitors').click();
+    await page.getByText('Filtering group not found').waitFor();
+    assert.equal(await button('Delete Visitors').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('networks are listed when a text in their row repeats', async () => {
+  const network = {name:'LAN', cidrs:['10.0.0.0/24','10.0.0.0/24'], description:'', builtin:false, used_by:['Split horizon: a','Split horizon: a']};
+  const {page, errors} = await open('admin', 1280, {routes:{'/networks':() => ({networks:[network]})}});
+  try {
+    await page.getByRole('button',{name:'Clients',exact:true}).first().click();
+    await page.getByRole('tab',{name:'Networks',exact:true}).click();
+    await page.getByRole('cell',{name:'LAN',exact:true}).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a password reset does not follow one made elsewhere unnoticed', async () => {
+  const other = {username:'other', password_hash:'[redacted]', role:'admin', enabled:true, first_name:'', last_name:'',
+    email:'', created_at:'2026-12-01T00:00:00Z', two_factor:true, last_login_at:null, preferences:{}};
+  let refuse = true;
+  const change = () => { if (!refuse) return other; refuse = false; return {refused:412, error:'the account was changed'}; };
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/users':() => [{...other, username:'operator'}, other],
+    '/users/other':(method) => (method === 'PATCH' ? change() : other),
+    '/users/other/two-factor':() => { const done = change(); if (!done.refused) other.two_factor = false; return done; },
+  }});
+  page.on('dialog', d => d.accept());
+  try {
+    await page.getByRole('button', {name:'Users', exact:true}).click();
+    await page.locator('tr', {hasText:'other'}).getByRole('button', {name:/Edit/}).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Email').fill('typed@example.com');
+    const reset = dialog.getByRole('button', {name:'Reset Password'});
+    await dialog.getByLabel('New password').fill('correct horse');
+    other.first_name = 'Theirs';
+    await reset.click();
+    await dialog.getByText(/This account was changed elsewhere since you opened it.*Nothing was done/).waitFor();
+    // What was typed is still there, next to what changed.
+    assert.equal(await dialog.getByLabel('Email').inputValue(), 'typed@example.com');
+    assert.equal(await dialog.getByLabel('First Name').inputValue(), 'Theirs');
+    await reset.click();
+    await dialog.getByText(/^Password reset\./).waitFor();
+    assert.equal(writes.length, 2);
+
+    refuse = true;
+    const off = dialog.getByRole('button', {name:'Reset Two-Factor Login'});
+    await off.click();
+    await dialog.getByText(/This account was changed elsewhere/).waitFor();
+    await off.click();
+    await dialog.getByText(/^Two-factor login turned off/).waitFor();
+    assert.equal(await off.count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a new peer secret set elsewhere is pointed out with the witness it belongs to', async () => {
+  const settings = {role:'primary', enabled:true, sync_interval_secs:60, sync_ai:{enabled:true, threats:true, labels:true, exemptions:true},
+    sync_models:false, ai_failover_delay_secs:0, node_name:'dns1', interface:'eth0', virtual_address:'192.0.2.5/24',
+    virtual_router_id:51, peer_address:'192.0.2.7', preempt_delay_secs:60, vrrp_password:'[redacted]', peer_url:'',
+    witness_address:'192.0.2.9', witness_secret:'[redacted]'};
+  const secret_versions = {vrrp_password:'1', witness_secret:'1'};
+  const {page, writes, errors} = await open('admin', 1280, {routes:{'/ha':(method, body) => {
+    if (method === 'PUT') Object.assign(settings, body);
+    return {settings, secret_versions, status:{role:'primary', enabled:true, warnings:[], peer:{}, sync:{}, node_name:'dns1'}};
+  }}});
+  try {
+    await page.getByRole('button', {name:'High Availability', exact:true}).first().click();
+    await page.getByRole('tab', {name:'Floating Address'}).click();
+    const save = page.getByRole('button', {name:'Save', exact:true});
+    await page.getByLabel(/^Witness Address/).fill('192.0.2.10');
+    secret_versions.witness_secret = '2';
+    await save.click();
+    await page.getByText(/Changed elsewhere too since you opened this page: witness secret\./).waitFor();
+    assert.equal(writes.length, 0);
+    assert.equal(await page.getByLabel(/^Witness Secret/).inputValue(), '[redacted]');
+    await save.click();
+    await page.getByText(/keepalived is being configured/).waitFor();
+    assert.deepEqual([writes[0].body.witness_address, writes[0].body.witness_secret], ['192.0.2.10', '[redacted]']);
+    assert.equal(writes[0].body.vrrp_password, '[redacted]');
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });

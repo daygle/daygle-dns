@@ -92,14 +92,14 @@
 
   function setSwitch(key, value) {
     const [on, off] = SWITCHES[key];
-    return saveSwitch(() => api.updateSettings({ ai: { [key]: value } }), { [key]: value }, value ? on : off);
+    return saveSwitch(() => api.changeAiSwitch(key, value), { [key]: value }, value ? on : off);
   }
 
   function setVerifier(value) {
     // The verifier's file and the threat channel change on the server, so
     // the page reloads what it reports instead of guessing.
     return saveSwitch(
-      () => api.updateSettings({ ai: { verifier_enabled: value } }),
+      () => api.changeAiSwitch('verifier_enabled', value),
       { verifier_enabled: value },
       value
         ? 'The verifier now double-checks every threat.'

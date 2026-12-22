@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { reverseZoneName } from '../reverseZone.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { duration } from '../aiLabels.js';
@@ -540,13 +541,19 @@
     if (!confirm(`Delete zone ${zone.name} and all its records? Export it first if you may need it again.`)) return;
     clearMessages();
     try {
-      await api.deleteZone(zone.id);
+      const names = (list) => [...list].sort();
+      const check = asShown('zone', { ...zone, aliases: names(aliases[zone.id] || []) });
+      await api.deleteZone(zone.id, (now) => check({ ...now, aliases: names(now.aliases.map((a) => a.name)) }));
       notice = `Zone ${zone.name} deleted.`;
       await loadZones();
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }
+
+  // Signing goes by how the zone is shown to be signed.
+  const signedAs = ({ dnssec, nsec3 }) => asShown('zone', { dnssec, nsec3 });
 
   async function toggleSign(zone) {
     // Unsigning while the parent zone still publishes a DS record makes the
@@ -562,15 +569,16 @@
     clearMessages();
     try {
       if (zone.dnssec) {
-        await api.unsignZone(zone.id);
+        await api.unsignZone(zone.id, signedAs(zone));
         notice = `${zone.name} is no longer signed.`;
       } else {
-        await api.signZone(zone.id);
+        await api.signZone(zone.id, signedAs(zone));
         notice = `${zone.name} is now signed. Publish its DS record at the parent zone to complete the chain of trust.`;
       }
       await loadZones();
       dsZone = zone.dnssec ? null : zones.find((z) => z.id === zone.id && z.ds?.length) || null;
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }
@@ -579,12 +587,13 @@
   async function toggleNsec3(zone) {
     clearMessages();
     try {
-      await api.signZone(zone.id, { nsec3: !zone.nsec3 });
+      await api.signZone(zone.id, signedAs(zone), { nsec3: !zone.nsec3 });
       notice = zone.nsec3
         ? `${zone.name} now proves missing names with NSEC.`
         : `${zone.name} now proves missing names with NSEC3 (hashed names, so the zone cannot be listed by walking it).`;
       await loadZones();
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }

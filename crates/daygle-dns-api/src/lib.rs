@@ -871,7 +871,10 @@ pub fn router(state: AppState) -> Router {
             "/certificates",
             get(handlers::list_certificates).post(handlers::create_certificate),
         )
-        .route("/certificates/{name}", delete(handlers::delete_certificate))
+        .route(
+            "/certificates/{name}",
+            get(handlers::get_certificate).delete(handlers::delete_certificate),
+        )
         .route(
             "/certificates/acme",
             post(handlers::request_acme_certificate),
@@ -1010,7 +1013,7 @@ pub fn router(state: AppState) -> Router {
         .route("/dhcp", get(handlers::dhcp_status))
         .route(
             "/dhcp/leases/{address}",
-            delete(handlers::delete_dhcp_lease),
+            get(handlers::get_dhcp_lease).delete(handlers::delete_dhcp_lease),
         )
         .route(
             "/policy/blocking",

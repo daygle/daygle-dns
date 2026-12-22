@@ -11,7 +11,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
   import { refreshHa } from '../ha.svelte.js';
-  import { conflictOf, keepTogether, withChanges } from '../savedForms.js';
+  import { conflictOf, keepTogether, withChanges, withVersions, withoutVersions } from '../savedForms.js';
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
@@ -28,7 +28,10 @@
   // The settings as edited. The Floating Address tab and the AI tab's two
   // parts each save their own fields of it.
   let form = $state(null);
-  let base = {}; // the settings the form was filled in from
+  // The settings the form was filled in from, with the versions of the
+  // secrets in them.
+  let base = {};
+  let versions = {};
   const ai = $derived(form?.sync_ai);
   const RECOVERY_FIELDS = ['sync_models', 'ai_failover_delay_secs'];
   const AI_FIELDS = ['sync_ai'];
@@ -64,9 +67,12 @@
     error = null;
     try {
       const next = await api.ha();
-      if (!conflictOf(next.settings, base, edits, ...('role' in edits ? TIED : []))) {
-        form = withChanges(structuredClone(next.settings), base, edits);
-        base = next.settings;
+      const saved = withVersions(next.settings, next.secret_versions);
+      const mine = withVersions(edits, versions);
+      if (!conflictOf(saved, base, mine, ...('role' in edits ? TIED : []))) {
+        form = withoutVersions(withChanges(structuredClone(saved), base, mine));
+        base = saved;
+        versions = next.secret_versions;
       }
       data = next;
       if (!pair.url) pair.url = form.peer_url || '';
@@ -105,12 +111,14 @@
     const only = (settings) => Object.fromEntries(names.map((k) => [k, settings[k]]));
     let mine = fields;
     return run(() => api.changeHa((now) => {
-      const edited = { ...form, ...mine };
-      const conflict = conflictOf(now.settings, base, edited, ...TIED);
-      const merged = keepTogether(withChanges(now.settings, base, edited), base, edited, ...TIED);
+      const saved = withVersions(now.settings, now.secret_versions);
+      const edited = withVersions({ ...form, ...mine }, versions);
+      const conflict = conflictOf(saved, base, edited, ...TIED);
+      const merged = withoutVersions(keepTogether(withChanges(saved, base, edited), base, edited, ...TIED));
       form = merged;
       mine = only(merged);
-      base = now.settings;
+      base = saved;
+      versions = now.secret_versions;
       data = now;
       if (conflict) throw conflict;
       return { ...now.settings, ...mine };
@@ -281,7 +289,7 @@
       {#if status.sync_error}
         <p class="err-text">Sync: {status.sync_error}</p>
       {/if}
-      {#each status.warnings as w (w)}
+      {#each status.warnings as w}
         <p class="warn-text">{w}</p>
       {/each}
       {#if isAdmin}

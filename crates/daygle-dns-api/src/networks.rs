@@ -18,7 +18,8 @@ use serde::Deserialize;
 use crate::handlers::{error_response, map_err, rebuild_advanced_blocking, validate_config_update};
 use crate::{version, AppState};
 
-/// Where the network `name` is used: config settings and stored ones.
+/// Where the network `name` is used: config settings and stored ones, each
+/// once (a domain may have several split-horizon entries for a network).
 fn users(
     state: &AppState,
     config: &DaygleConfig,
@@ -26,6 +27,8 @@ fn users(
 ) -> daygle_dns_core::error::Result<Vec<String>> {
     let mut users = config.network_users(name);
     users.extend(state.catalog.store().network_users(name)?);
+    let mut seen = std::collections::HashSet::new();
+    users.retain(|user| seen.insert(user.clone()));
     Ok(users)
 }
 
@@ -192,7 +195,11 @@ fn rename_conflict(config: &DaygleConfig, original: &str, name: &str) -> Option<
 
 /// `DELETE /api/networks/{name}`: remove a network nothing uses (`409`
 /// with `used_by` otherwise).
-pub async fn delete_network(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+pub async fn delete_network(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let _config_write = state.config_write.lock().await;
     let old = state.config.load_full();
     let Some(index) = old
@@ -202,6 +209,9 @@ pub async fn delete_network(State(state): State<AppState>, Path(name): Path<Stri
     else {
         return error_response(StatusCode::NOT_FOUND, format!("no network named '{name}'"));
     };
+    if let Err(response) = version::check(&headers, &old.networks[index]) {
+        return response;
+    }
     // Not known is not unused: a failed check refuses the delete.
     let used_by = match users(&state, &old, &old.networks[index].name) {
         Ok(used_by) => used_by,

@@ -9,6 +9,7 @@
   import { withItem, withoutItem } from '../savedLists.js';
   import { reveal } from '../reveal.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
@@ -278,10 +279,12 @@
     error = null;
     notice = null;
     try {
-      await api.deleteDhcpLease(lease.address);
+      const { scope, client_id, hw_address } = lease;
+      await api.deleteDhcpLease(lease.address, asShown('lease', { scope, client_id, hw_address }));
       notice = `Lease on ${lease.address} removed.`;
       await loadStatus();
     } catch (e) {
+      await loadStatus();
       error = formatApiError(e);
     }
   }

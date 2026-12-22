@@ -2,6 +2,7 @@
   import Modal from '../Modal.svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { duration } from '../aiLabels.js';
   import { defaultReverseZone, reverseRecordName } from '../reverseZone.js';
@@ -431,10 +432,13 @@
     notice = null;
     error = null;
     try {
-      const result = await api.deleteRecord(selected.id, record.id, address ? 'update_ptr=true' : '');
+      const result = await api.deleteRecord(
+        selected.id, record.id, asShown('record', record), address ? 'update_ptr=true' : '',
+      );
       notice = `${record.rtype} record for "${relativeName(record.name)}" deleted.${reverseNotice(result?.reverse)}`;
       await loadRecords(selected.id);
     } catch (e) {
+      await loadRecords(selected.id);
       error = formatApiError(e);
     }
   }

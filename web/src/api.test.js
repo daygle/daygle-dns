@@ -98,6 +98,79 @@ test('each request for a record needs the version the one before it left', async
   ]);
 });
 
+// Each of these goes by the item as it is now, and does nothing when that is
+// not what was shown.
+for (const [name, args, read, method, path, body, rest = []] of [
+  ['deleteZone', ['z/1'], '/zones/z%2F1', 'DELETE', '/zones/z%2F1'],
+  ['signZone', ['z1'], '/zones/z1', 'POST', '/zones/z1/sign', { nsec3: true }, [{ nsec3: true }]],
+  ['unsignZone', ['z1'], '/zones/z1', 'POST', '/zones/z1/unsign'],
+  ['deleteRecord', ['z1', 'r1'], '/zones/z1/records/r1', 'DELETE', '/zones/z1/records/r1?update_ptr=true', undefined, ['update_ptr=true']],
+  ['deleteBlockingGroup', ['g1'], '/policy/blocking/g1', 'DELETE', '/policy/blocking/g1'],
+  ['moveBlockingGroup', ['g1', 'up'], '/policy/blocking', 'POST', '/policy/blocking/g1/move', { direction: 'up' }],
+  ['deleteNetwork', ['My LAN'], '/networks/My%20LAN', 'DELETE', '/networks/My%20LAN'],
+  ['deleteSplitHorizonEntry', ['e1'], '/split-horizon/entries/e1', 'DELETE', '/split-horizon/entries/e1'],
+  ['moveSplitHorizonEntry', ['e1', 'down'], '/split-horizon', 'POST', '/split-horizon/entries/e1/move', { direction: 'down' }],
+  ['deleteAccount', ['a1'], '/accounts/a1', 'DELETE', '/accounts/a1'],
+  ['newAccountClientId', ['a1'], '/accounts/a1', 'POST', '/accounts/a1/new-id', {}],
+  ['deleteUser', ['sam'], '/users/sam', 'DELETE', '/users/sam'],
+  ['deleteCertificate', ['web'], '/certificates/web', 'DELETE', '/certificates/web'],
+  ['replaceCertificate', [{ name: 'web' }], '/certificates/web', 'POST', '/certificates', { name: 'web' }],
+  ['deleteDhcpLease', ['fd00::1'], '/dhcp/leases/fd00%3A%3A1', 'DELETE', '/dhcp/leases/fd00%3A%3A1'],
+]) {
+  test(`${name} is for the item as it was shown`, async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push([init.method, url, init.headers['If-Match'], init.body && JSON.parse(init.body)]);
+      return new Response('{"name":"n","entries":[]}', { status: 200, headers: { ETag: '"5"' } });
+    };
+    const get = ['GET', `/api${read}`, undefined, undefined];
+    const seen = [];
+    await api[name](...args, (now) => seen.push(now), ...rest);
+    assert.equal(seen.length, 1);
+    assert.deepEqual(calls.splice(0), [get, [method, `/api${path}`, '"5"', body]]);
+    await assert.rejects(api[name](...args, () => { throw new Error('no'); }, ...rest), /^Error: no$/);
+    assert.deepEqual(calls, [get]);
+  });
+}
+
+test('a refused action looks at the item again', async () => {
+  let n = 1;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    if (init.method === 'GET') return new Response(JSON.stringify({ n }), { status: 200, headers: { ETag: `"${n}"` } });
+    n += 1;
+    return new Response('{}', { status: 412 });
+  };
+  const only = (now) => { seen.push(now.n); if (now.n > 1) throw new Error('changed'); };
+  await assert.rejects(api.deleteZone('z1', only), /^Error: changed$/);
+  assert.deepEqual(seen, [1, 2]);
+});
+
+test('a password reset is for the account as it was read, and is not repeated', async () => {
+  const calls = [];
+  let status = 200;
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, init.headers['If-Match']]);
+    return new Response('{"username":"sam"}', { status, headers: { ETag: `"${calls.length}"` } });
+  };
+  let seen = await api.user('sam');
+  seen = await api.resetUserPassword(seen, 'secret');
+  status = 412;
+  await assert.rejects(api.resetUserTwoFactor(seen), { status: 412 });
+  assert.deepEqual(calls, [['GET', undefined], ['PATCH', '"1"'], ['DELETE', '"2"']]);
+});
+
+test('new groups and certificates never replace one of the same name', async () => {
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push([url, init.headers['If-None-Match']]);
+    return new Response('{}', { status: 200 });
+  };
+  await api.addBlockingGroup({ name: 'a' });
+  await api.createCertificate({ name: 'a' });
+  assert.deepEqual(sent, [['/api/policy/blocking', '*'], ['/api/certificates', '*']]);
+});
+
 // Each of these dialogs reads the one item it changes and saves it with the
 // version it read.
 for (const [name, args, read, method, path, change, body] of [

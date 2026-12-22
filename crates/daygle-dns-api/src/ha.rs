@@ -827,8 +827,18 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         .into_iter()
         .map(|(name, ip)| serde_json::json!({ "name": name, "address": ip.to_string() }))
         .collect();
+    // The page is not for read-only accounts, so these need no hiding.
+    let secret_versions: serde_json::Map<String, serde_json::Value> =
+        crate::handlers::secret_versions(&config)
+            .ok()
+            .and_then(|versions| versions.as_object().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, version)| Some((name.strip_prefix("ha.")?.to_string(), version)))
+            .collect();
     let response = Json(serde_json::json!({
         "settings": settings_view(&settings),
+        "secret_versions": secret_versions,
         "node_name": settings.display_name(),
         "detected_interface": default_interface(),
         "interfaces": interfaces,

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daygle_dns_authoritative::catalog::AuthorityCatalog;
+use daygle_dns_authoritative::store::Check;
 use daygle_dns_core::dhcp::{DhcpLease, DhcpSettings};
+use daygle_dns_core::error::{DaygleError, Result};
 use daygle_dns_core::logs::LogStore;
 #[cfg(target_os = "linux")]
 use dhcproto::{Decodable, Encodable};
@@ -345,10 +347,21 @@ impl DhcpService {
         self.state.lock().leases.all().cloned().collect()
     }
 
-    /// Forget the lease on `address` and remove its DNS names. The device
-    /// asks again when it next renews.
-    pub fn delete_lease(&self, address: &IpAddr) -> Result<bool, String> {
-        let removed = self.state.lock().leases.remove(address);
+    pub fn lease(&self, address: &IpAddr) -> Option<DhcpLease> {
+        self.state.lock().leases.get(address).cloned()
+    }
+
+    /// Forget the lease on `address`, if it passes `check`, and remove its
+    /// DNS names. The device asks again when it next renews. Returns whether
+    /// there was one.
+    pub fn delete_lease(&self, address: &IpAddr, check: Check<'_, DhcpLease>) -> Result<bool> {
+        let removed = {
+            let mut state = self.state.lock();
+            if state.leases.get(address).is_some_and(|now| !check(now)) {
+                return Err(DaygleError::Changed("the lease".to_string()));
+            }
+            state.leases.remove(address)
+        };
         let Some(mut lease) = removed else {
             return Ok(false);
         };
@@ -356,9 +369,7 @@ impl DhcpService {
         if ddns::unregister(store, &mut lease) {
             self.reload_zones();
         }
-        store
-            .delete_dhcp_lease(address)
-            .map_err(|e| e.to_string())?;
+        store.delete_dhcp_lease(address)?;
         // The removal is written out; nothing is left for the worker.
         self.state.lock().leases.forget_change(address);
         Ok(true)

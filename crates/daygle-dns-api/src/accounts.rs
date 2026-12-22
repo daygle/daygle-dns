@@ -180,17 +180,22 @@ pub async fn update(
 
 /// `POST /api/accounts/{id}/new-id` - a new random client ID (the old one
 /// stops working, e.g. after it leaked).
-pub async fn new_client_id(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+pub async fn new_client_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     run_blocking(move || {
         let store = state.catalog.store();
-        match store.rotate_dns_account_client_id(&id) {
+        let check = version::guard(&headers, account_version);
+        match store.rotate_dns_account_client_id(&id, &check) {
             Ok(account) => {
                 load(store, &state.accounts);
                 state.logs.info(
                     "accounts",
                     format!("DNS account '{}' given a new client ID", account.name),
                 );
-                Json(view(&state, account)).into_response()
+                tagged_view(&state, account)
             }
             Err(e) => map_err(e),
         }
@@ -199,9 +204,14 @@ pub async fn new_client_id(State(state): State<AppState>, Path(id): Path<String>
 }
 
 /// `DELETE /api/accounts/{id}`
-pub async fn delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    run_blocking(
-        move || match state.catalog.store().delete_dns_account(&id) {
+pub async fn delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    run_blocking(move || {
+        let check = version::guard(&headers, account_version);
+        match state.catalog.store().delete_dns_account(&id, &check) {
             Ok(true) => {
                 reload(&state);
                 state
@@ -211,7 +221,7 @@ pub async fn delete(State(state): State<AppState>, Path(id): Path<String>) -> Re
             }
             Ok(false) => error_response(StatusCode::NOT_FOUND, "no such account"),
             Err(e) => map_err(e),
-        },
-    )
+        }
+    })
     .await
 }

@@ -754,7 +754,7 @@ impl ZoneStore {
         .map_err(Into::into)
     }
 
-    /// A zone with its aliases.
+    /// A zone with its aliases and how it is signed.
     pub fn zone_state(&self, id: &str) -> Result<Option<ZoneState>> {
         let conn = self.read_conn()?;
         zone_state_in(&conn, id)
@@ -865,8 +865,16 @@ impl ZoneStore {
     }
 
     pub fn delete_zone(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn.execute("DELETE FROM zones WHERE id = ?1", [id])?;
+        self.delete_zone_if(id, &any)
+    }
+
+    /// [`Self::delete_zone`], if the zone passes `check`.
+    pub fn delete_zone_if(&self, id: &str, check: Check<'_, ZoneState>) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(zone_state_in(&tx, id)?, "the zone", check)?;
+        let changed = tx.execute("DELETE FROM zones WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -1311,9 +1319,13 @@ impl ZoneStore {
     }
 
     /// Delete a blocking group by id. Returns whether a row was removed.
-    pub fn delete_blocking_group(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        Ok(conn.execute("DELETE FROM blocking_groups WHERE id = ?1", [id])? > 0)
+    pub fn delete_blocking_group(&self, id: &str, check: Check<'_, BlockingGroup>) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(blocking_group_in(&tx, id)?, "the filtering group", check)?;
+        let changed = tx.execute("DELETE FROM blocking_groups WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     // ---- Records ---------------------------------------------------------
@@ -1475,16 +1487,17 @@ impl ZoneStore {
     /// so callers no longer need a separate [`Self::bump_serial`]. The zone's
     /// last-modified timestamp is updated at the same time.
     pub fn delete_record(&self, id: &str) -> Result<bool> {
+        self.delete_record_if(id, &any)
+    }
+
+    /// [`Self::delete_record`], if the record passes `check`.
+    pub fn delete_record_if(&self, id: &str, check: Check<'_, RecordState>) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let zone_id: Option<String> = tx
-            .query_row("SELECT zone_id FROM records WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(zone_id) = zone_id else {
+        let Some(state) = checked_record(&tx, id, check)? else {
             return Ok(false);
         };
+        let zone_id = state.record.zone_id;
         let before = journal_snapshot(&tx, &zone_id)?;
         tx.execute("DELETE FROM records WHERE id = ?1", [id])?;
         bump_serial_in(&tx, &zone_id)?;
@@ -1850,8 +1863,14 @@ impl ZoneStore {
 
     /// Move a blocking group one place up (`-1`) or down (`1`) in the
     /// evaluation order. Returns false when the group does not exist; moving
-    /// past either end is a no-op.
-    pub fn move_blocking_group(&self, id: &str, delta: i64) -> Result<bool> {
+    /// past either end is a no-op. `check` is asked about the order: the
+    /// groups' ids, without the Default group.
+    pub fn move_blocking_group(
+        &self,
+        id: &str,
+        delta: i64,
+        check: Check<'_, Vec<String>>,
+    ) -> Result<bool> {
         // Read and renumber in one transaction, so two moves at once cannot
         // interleave and write positions from a stale order.
         let mut conn = self.lock_conn()?;
@@ -1864,6 +1883,9 @@ impl ZoneStore {
             let rows = stmt.query_map([DEFAULT_GROUP_ID], |r| r.get(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
+        if !check(&ids) {
+            return Err(DaygleError::Changed("the order of the groups".to_string()));
+        }
         if id == DEFAULT_GROUP_ID {
             return conn_exists_default(&tx);
         }
@@ -2004,9 +2026,16 @@ impl ZoneStore {
     }
 
     /// Delete a split-horizon entry by id.
-    pub fn delete_split_horizon_entry(&self, id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn.execute("DELETE FROM split_horizon_entries WHERE id = ?1", [id])?;
+    pub fn delete_split_horizon_entry(
+        &self,
+        id: &str,
+        check: Check<'_, SplitHorizonEntry>,
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(split_horizon_entry_in(&tx, id)?, "the entry", check)?;
+        let changed = tx.execute("DELETE FROM split_horizon_entries WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -2032,7 +2061,8 @@ impl ZoneStore {
     }
 
     /// Move a split-horizon entry one position up or down within the ordering
-    /// of its domain, renumbering that domain's entries.
+    /// of its domain, renumbering that domain's entries. `check` is asked
+    /// about the order: every entry's id, as they are listed.
     ///
     /// The caller must reload the catalog afterwards for the change to take
     /// effect. Entries of other domains are never affected.
@@ -2040,9 +2070,19 @@ impl ZoneStore {
         &self,
         id: &str,
         direction: MoveDirection,
+        check: Check<'_, Vec<String>>,
     ) -> Result<MoveResult> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
+        let order = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM split_horizon_entries ORDER BY domain, position, id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<std::result::Result<Vec<String>, _>>()?
+        };
+        if !check(&order) {
+            return Err(DaygleError::Changed("the order of the entries".to_string()));
+        }
         let domain: Option<String> = tx
             .query_row(
                 "SELECT domain FROM split_horizon_entries WHERE id = ?1",
@@ -2377,25 +2417,36 @@ impl ZoneStore {
     /// existence.
     pub fn zone_nsec3(&self, zone_id: &str) -> Result<bool> {
         let conn = self.read_conn()?;
-        let nsec3: Option<bool> = conn
-            .query_row(
-                "SELECT nsec3 FROM zone_dnssec WHERE zone_id = ?1",
-                [zone_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(nsec3.unwrap_or(false))
+        zone_nsec3_in(&conn, zone_id)
     }
 
-    /// Choose NSEC3 (`true`) or NSEC for a zone's denial of existence.
-    pub fn set_zone_nsec3(&self, zone_id: &str, nsec3: bool) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO zone_dnssec (zone_id, nsec3) VALUES (?1, ?2)
-             ON CONFLICT(zone_id) DO UPDATE SET nsec3 = excluded.nsec3",
-            rusqlite::params![zone_id, nsec3],
-        )?;
-        Ok(())
+    /// Sign a zone: choose NSEC3 (`Some(true)`) or NSEC (`Some(false)`) for
+    /// denial of existence, or neither, and store the key `new_key` makes if
+    /// it has none yet. Returns whether it stored one.
+    pub fn sign_zone(
+        &self,
+        zone_id: &str,
+        nsec3: Option<bool>,
+        new_key: impl FnOnce() -> Result<(u8, Vec<u8>)>,
+        check: Check<'_, ZoneState>,
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let zone = checked(zone_state_in(&tx, zone_id)?, "the zone", check)?
+            .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
+        if let Some(nsec3) = nsec3 {
+            tx.execute(
+                "INSERT INTO zone_dnssec (zone_id, nsec3) VALUES (?1, ?2)
+                 ON CONFLICT(zone_id) DO UPDATE SET nsec3 = excluded.nsec3",
+                params![zone_id, nsec3],
+            )?;
+        }
+        if !zone.dnssec {
+            let (algorithm, key_der) = new_key()?;
+            store_signing_key_in(&tx, zone_id, algorithm, &key_der, Utc::now())?;
+        }
+        tx.commit()?;
+        Ok(!zone.dnssec)
     }
 
     /// List every stored signing key for a zone (active and retired), oldest
@@ -2429,20 +2480,8 @@ impl ZoneStore {
         key_der: &[u8],
         created_at: chrono::DateTime<Utc>,
     ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO dnssec_keys (id, zone_id, algorithm, key_der, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
-            params![
-                id,
-                zone_id,
-                algorithm as i64,
-                key_der,
-                created_at.to_rfc3339()
-            ],
-        )?;
-        Ok(id)
+        store_signing_key_in(&conn, zone_id, algorithm, key_der, created_at)
     }
 
     /// Move a key between states (`active` <-> `retired`), recording when
@@ -2504,9 +2543,12 @@ impl ZoneStore {
     }
 
     /// Delete every signing key for a zone (used by "unsign zone").
-    pub fn delete_signing_key(&self, zone_id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn.execute("DELETE FROM dnssec_keys WHERE zone_id = ?1", [zone_id])?;
+    pub fn delete_signing_key(&self, zone_id: &str, check: Check<'_, ZoneState>) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(zone_state_in(&tx, zone_id)?, "the zone", check)?;
+        let changed = tx.execute("DELETE FROM dnssec_keys WHERE zone_id = ?1", [zone_id])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -2583,7 +2625,42 @@ fn checked_record(
     checked(record_state_in(conn, id)?, "the record", check)
 }
 
-/// A zone with its aliases.
+/// Store a new, active signing key; returns its id.
+fn store_signing_key_in(
+    conn: &Connection,
+    zone_id: &str,
+    algorithm: u8,
+    key_der: &[u8],
+    created_at: chrono::DateTime<Utc>,
+) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO dnssec_keys (id, zone_id, algorithm, key_der, state, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+        params![
+            id,
+            zone_id,
+            algorithm as i64,
+            key_der,
+            created_at.to_rfc3339()
+        ],
+    )?;
+    Ok(id)
+}
+
+/// Whether a zone is to be signed with NSEC3 rather than NSEC.
+fn zone_nsec3_in(conn: &Connection, zone_id: &str) -> Result<bool> {
+    let nsec3: Option<bool> = conn
+        .query_row(
+            "SELECT nsec3 FROM zone_dnssec WHERE zone_id = ?1",
+            [zone_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(nsec3.unwrap_or(false))
+}
+
+/// A zone with its aliases and how it is signed.
 fn zone_state_in(conn: &Connection, id: &str) -> Result<Option<ZoneState>> {
     let zone = conn
         .query_row(
@@ -2601,7 +2678,19 @@ fn zone_state_in(conn: &Connection, id: &str) -> Result<Option<ZoneState>> {
     let aliases = stmt
         .query_map([id], row_to_zone_alias)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(Some(ZoneState { zone, aliases }))
+    let mut stmt =
+        conn.prepare("SELECT id, state FROM dnssec_keys WHERE zone_id = ?1 ORDER BY id")?;
+    let keys = stmt
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let dnssec = !keys.is_empty();
+    Ok(Some(ZoneState {
+        zone,
+        aliases,
+        dnssec,
+        nsec3: dnssec && zone_nsec3_in(conn, id)?,
+        keys,
+    }))
 }
 
 /// A record with its weight and health check, which only A and AAAA records
@@ -2930,6 +3019,21 @@ pub struct TlsCertificate {
     pub created_at: String,
 }
 
+/// A certificate, its ACME settings, or both: one that was requested is not
+/// issued yet, and one that was uploaded is not renewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateState {
+    pub cert: Option<TlsCertificate>,
+    pub acme: Option<AcmeCertificate>,
+}
+
+fn certificate_state_in(conn: &Connection, name: &str) -> Result<Option<CertificateState>> {
+    let cert = crate::ha_store::HaWrite(conn).get_tls_certificate(name)?;
+    let acme = acme_certificate_in(conn, name)?;
+    let there = cert.is_some() || acme.is_some();
+    Ok(there.then_some(CertificateState { cert, acme }))
+}
+
 fn row_to_tls_certificate(row: &rusqlite::Row<'_>) -> rusqlite::Result<TlsCertificate> {
     Ok(TlsCertificate {
         name: row.get(0)?,
@@ -2965,11 +3069,40 @@ impl ZoneStore {
         crate::ha_store::HaWrite(&conn).put_tls_certificate(cert)
     }
 
+    /// [`Self::put_tls_certificate`], unless `refuse` gives an error for what
+    /// the name stands for now.
+    pub fn put_tls_certificate_if(
+        &self,
+        cert: &TlsCertificate,
+        refuse: impl FnOnce(Option<&CertificateState>) -> Result<()>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        refuse(certificate_state_in(&tx, &cert.name)?.as_ref())?;
+        crate::ha_store::HaWrite(&tx).put_tls_certificate(cert)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Delete a managed TLS certificate by name (and stop renewing it, if
     /// it came from an ACME CA). Returns whether one existed.
-    pub fn delete_tls_certificate(&self, name: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        crate::ha_store::HaWrite(&conn).delete_tls_certificate(name)
+    pub fn delete_tls_certificate(
+        &self,
+        name: &str,
+        check: Check<'_, CertificateState>,
+    ) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(certificate_state_in(&tx, name)?, "the certificate", check)?;
+        let deleted = crate::ha_store::HaWrite(&tx).delete_tls_certificate(name)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// A certificate with how it is renewed.
+    pub fn certificate_state(&self, name: &str) -> Result<Option<CertificateState>> {
+        let conn = self.read_conn()?;
+        certificate_state_in(&conn, name)
     }
 }
 
@@ -3002,6 +3135,37 @@ fn row_to_acme_certificate(row: &rusqlite::Row<'_>) -> rusqlite::Result<AcmeCert
     })
 }
 
+fn put_acme_certificate_in(conn: &Connection, cert: &AcmeCertificate) -> Result<()> {
+    conn.execute(
+        "INSERT INTO acme_certificates (name, domains, challenge, status, last_error, last_attempt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(name) DO UPDATE SET
+            domains = excluded.domains, challenge = excluded.challenge,
+            status = excluded.status, last_error = excluded.last_error,
+            last_attempt = excluded.last_attempt",
+        params![
+            cert.name,
+            serde_json::to_string(&cert.domains).expect("strings serialize"),
+            cert.challenge,
+            cert.status,
+            cert.last_error,
+            cert.last_attempt
+        ],
+    )?;
+    Ok(())
+}
+
+fn acme_certificate_in(conn: &Connection, name: &str) -> Result<Option<AcmeCertificate>> {
+    conn.query_row(
+        "SELECT name, domains, challenge, status, last_error, last_attempt
+         FROM acme_certificates WHERE name = ?1",
+        [name],
+        row_to_acme_certificate,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 impl ZoneStore {
     pub fn list_acme_certificates(&self) -> Result<Vec<AcmeCertificate>> {
         let conn = self.read_conn()?;
@@ -3015,36 +3179,26 @@ impl ZoneStore {
 
     pub fn get_acme_certificate(&self, name: &str) -> Result<Option<AcmeCertificate>> {
         let conn = self.read_conn()?;
-        conn.query_row(
-            "SELECT name, domains, challenge, status, last_error, last_attempt
-             FROM acme_certificates WHERE name = ?1",
-            [name],
-            row_to_acme_certificate,
-        )
-        .optional()
-        .map_err(Into::into)
+        acme_certificate_in(&conn, name)
     }
 
     /// Insert or replace an ACME certificate's settings and state.
     pub fn put_acme_certificate(&self, cert: &AcmeCertificate) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO acme_certificates (name, domains, challenge, status, last_error, last_attempt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(name) DO UPDATE SET
-                domains = excluded.domains, challenge = excluded.challenge,
-                status = excluded.status, last_error = excluded.last_error,
-                last_attempt = excluded.last_attempt",
-            params![
-                cert.name,
-                serde_json::to_string(&cert.domains).expect("strings serialize"),
-                cert.challenge,
-                cert.status,
-                cert.last_error,
-                cert.last_attempt
-            ],
-        )?;
-        Ok(())
+        put_acme_certificate_in(&conn, cert)
+    }
+
+    /// [`Self::put_acme_certificate`], if there is no certificate of that
+    /// name yet. Returns whether it was added.
+    pub fn add_acme_certificate(&self, cert: &AcmeCertificate) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if certificate_state_in(&tx, &cert.name)?.is_some() {
+            return Ok(false);
+        }
+        put_acme_certificate_in(&tx, cert)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Record the outcome of an issue or renewal attempt.
@@ -7055,8 +7209,8 @@ mod tests {
         // Groups added after it still list before it, and moving cannot
         // take it out of last place.
         let later = s.upsert_blocking_group(&input(None, "Later")).unwrap();
-        assert!(s.move_blocking_group(&later.id, 1).unwrap());
-        assert!(s.move_blocking_group(DEFAULT_GROUP_ID, -1).unwrap());
+        assert!(s.move_blocking_group(&later.id, 1, &any).unwrap());
+        assert!(s.move_blocking_group(DEFAULT_GROUP_ID, -1, &any).unwrap());
         let ids: Vec<String> = s
             .list_blocking_groups()
             .unwrap()
@@ -7148,9 +7302,9 @@ mod tests {
             s.get_blocking_group(&created.id).unwrap().unwrap().id,
             created.id
         );
-        assert!(s.delete_blocking_group(&created.id).unwrap());
+        assert!(s.delete_blocking_group(&created.id, &any).unwrap());
         assert!(s.list_blocking_groups().unwrap().is_empty());
-        assert!(!s.delete_blocking_group(&created.id).unwrap());
+        assert!(!s.delete_blocking_group(&created.id, &any).unwrap());
     }
 
     /// A database written before the per-group override kept "AI blocking
@@ -7299,8 +7453,8 @@ mod tests {
             .unwrap();
 
         // Reorder: B moves above Kids; moving past the top is a no-op.
-        assert!(s.move_blocking_group(&b.id, -1).unwrap());
-        assert!(s.move_blocking_group(&b.id, -1).unwrap());
+        assert!(s.move_blocking_group(&b.id, -1, &any).unwrap());
+        assert!(s.move_blocking_group(&b.id, -1, &any).unwrap());
         let names: Vec<String> = s
             .list_blocking_groups()
             .unwrap()
@@ -7308,7 +7462,7 @@ mod tests {
             .map(|g| g.name)
             .collect();
         assert_eq!(names, vec!["B", "Kids"]);
-        assert!(!s.move_blocking_group("nope", 1).unwrap());
+        assert!(!s.move_blocking_group("nope", 1, &any).unwrap());
     }
 
     /// A combined account change is all or nothing: demoting the last admin
@@ -8323,7 +8477,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        assert!(s.delete_split_horizon_entry(&a.id).unwrap());
+        assert!(s.delete_split_horizon_entry(&a.id, &any).unwrap());
         assert_eq!(s.list_split_horizon_entries().unwrap().len(), 1);
     }
 
@@ -8461,7 +8615,7 @@ mod tests {
 
         // Move the middle entry up: b,a,c.
         assert_eq!(
-            s.move_split_horizon_entry(&b.id, MoveDirection::Up)
+            s.move_split_horizon_entry(&b.id, MoveDirection::Up, &any)
                 .unwrap(),
             MoveResult::Moved
         );
@@ -8473,12 +8627,12 @@ mod tests {
 
         // Edges report AtBoundary without changing anything.
         assert_eq!(
-            s.move_split_horizon_entry(&b.id, MoveDirection::Up)
+            s.move_split_horizon_entry(&b.id, MoveDirection::Up, &any)
                 .unwrap(),
             MoveResult::AtBoundary
         );
         assert_eq!(
-            s.move_split_horizon_entry(&c.id, MoveDirection::Down)
+            s.move_split_horizon_entry(&c.id, MoveDirection::Down, &any)
                 .unwrap(),
             MoveResult::AtBoundary
         );
@@ -8487,7 +8641,7 @@ mod tests {
 
         // Move the last entry up: b,c,a.
         assert_eq!(
-            s.move_split_horizon_entry(&c.id, MoveDirection::Up)
+            s.move_split_horizon_entry(&c.id, MoveDirection::Up, &any)
                 .unwrap(),
             MoveResult::Moved
         );
@@ -8495,7 +8649,7 @@ mod tests {
 
         // Unknown ids are reported as NotFound.
         assert_eq!(
-            s.move_split_horizon_entry("nope", MoveDirection::Up)
+            s.move_split_horizon_entry("nope", MoveDirection::Up, &any)
                 .unwrap(),
             MoveResult::NotFound
         );
@@ -8533,7 +8687,7 @@ mod tests {
         };
         let mut expected = order();
         assert_eq!(
-            s.move_split_horizon_entry(&expected[1], MoveDirection::Up)
+            s.move_split_horizon_entry(&expected[1], MoveDirection::Up, &any)
                 .unwrap(),
             MoveResult::Moved
         );
@@ -8589,7 +8743,7 @@ mod tests {
         assert_eq!(keys[0].id, k1);
 
         // Deleting every key for the zone ("unsign").
-        assert!(s.delete_signing_key(&zone.id).unwrap());
+        assert!(s.delete_signing_key(&zone.id, &any).unwrap());
         assert!(s.list_signing_keys(&zone.id).unwrap().is_empty());
     }
 
@@ -8674,8 +8828,8 @@ mod tests {
         );
         assert_eq!(s.list_tls_certificates().unwrap().len(), 1);
 
-        assert!(s.delete_tls_certificate("lan").unwrap());
-        assert!(!s.delete_tls_certificate("lan").unwrap());
+        assert!(s.delete_tls_certificate("lan", &any).unwrap());
+        assert!(!s.delete_tls_certificate("lan", &any).unwrap());
         assert!(s.list_tls_certificates().unwrap().is_empty());
     }
 

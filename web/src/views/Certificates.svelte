@@ -3,11 +3,12 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { ha, acmeReadOnly } from '../ha.svelte.js';
-  import { changedFields, conflictOf, keepTogether, withChanges } from '../savedForms.js';
+  import { changedFields, conflictOf, keepTogether, withChanges, withVersions, withoutVersions } from '../savedForms.js';
 
   let certs = $state([]);
   let loading = $state(true);
@@ -24,7 +25,9 @@
   // ACME (Let's Encrypt) settings, and its dialog (null when closed).
   let acme = $state(null);
   let acmeForm = $state(null);
-  let acmeLoaded = null; // what the dialog was filled in from
+  // What the dialog was filled in from, with the version of the stored token.
+  let acmeLoaded = null;
+  let acmeVersions = null;
   let acmeError = $state(null);
 
   const me = getStoredUser();
@@ -142,7 +145,8 @@
   function openAcme() {
     acmeError = null;
     acmeForm = acmeFormOf(acme?.settings || {});
-    acmeLoaded = acmePayload(acmeForm);
+    acmeVersions = acme?.secret_versions;
+    acmeLoaded = withVersions(acmePayload(acmeForm), acmeVersions);
   }
 
   function acmePayload(f) {
@@ -166,13 +170,16 @@
     try {
       // The API replaces all the settings: put what was changed here on top
       // of the ones saved now. The terms are those of the CA shown.
-      acme = await api.changeAcmeSettings(({ settings }) => {
-        const saved = acmePayload(acmeFormOf(settings));
-        const edited = acmePayload(acmeForm);
+      acme = await api.changeAcmeSettings(({ settings, secret_versions: versions }) => {
+        const saved = withVersions(acmePayload(acmeFormOf(settings)), versions);
+        const edited = withVersions(acmePayload(acmeForm), acmeVersions);
         const conflict = conflictOf(saved, acmeLoaded, edited, OF_CA);
-        const next = keepTogether(withChanges(saved, acmeLoaded, edited), acmeLoaded, edited, OF_CA);
+        const next = withoutVersions(
+          keepTogether(withChanges(saved, acmeLoaded, edited), acmeLoaded, edited, OF_CA),
+        );
         acmeForm = acmeFormOf(next);
         acmeLoaded = saved;
+        acmeVersions = versions;
         if (conflict) throw conflict;
         return next;
       });
@@ -211,15 +218,21 @@
     formError = null;
     form = {
       replacing: null, mode: 'self', name: '', serverName: '', addresses: '', certPem: '', keyPem: '',
-      domains: '', challenge: 'http', email: acme?.settings?.email || '', emailShown: acme?.settings?.email || '', agree: !!acme?.settings?.agree_terms,
+      domains: '', challenge: 'http', email: acme?.settings?.email || '', shown: requestSettings(acme), agree: !!acme?.settings?.agree_terms,
       cloudflareToken: '',
     };
+  }
+
+  // The ACME settings that the request form can change.
+  function requestSettings(from) {
+    const { email = '', cloudflare_api_token = '' } = from?.settings || {};
+    return withVersions({ email, cloudflare_api_token }, from?.secret_versions);
   }
 
   function openReplace(cert) {
     notice = warning = null;
     formError = null;
-    form = { replacing: cert.name, mode: 'upload', name: cert.name, serverName: '', addresses: '', certPem: '', keyPem: '' };
+    form = { replacing: cert.name, replaced: cert, mode: 'upload', name: cert.name, serverName: '', addresses: '', certPem: '', keyPem: '' };
   }
 
   function closeForm() {
@@ -276,7 +289,9 @@
       const payload = form.mode === 'self'
         ? { name, server_name: form.serverName.trim(), addresses: (form.addresses || '').split(/[\s,]+/).filter(Boolean) }
         : { name, cert_pem: form.certPem.trim() + '\n', key_pem: form.keyPem.trim() + '\n' };
-      const saved = await api.createCertificate(payload);
+      const saved = form.replacing
+        ? await api.replaceCertificate(payload, asShown('certificate', form.replaced))
+        : await api.createCertificate(payload);
       const used = saved?.in_use?.length ? ` The ${listJoin(saved.in_use)} listener${saved.in_use.length === 1 ? ' uses' : 's use'} it now.` : '';
       notice = form.replacing
         ? `Certificate '${name}' replaced.${used}`
@@ -288,6 +303,8 @@
       form = null;
       await load();
     } catch (err) {
+      await load();
+      if (form.replacing) form.replaced = certs.find((c) => c.name === form.replacing) || form.replaced;
       formError = formatApiError(err);
     } finally {
       busy = false;
@@ -309,8 +326,8 @@
     busy = true;
     try {
       const shownCa = acme.directory_url;
-      const saved = await api.changeAcmeSettings((now) => {
-        acme = now;
+      const saved = await api.changeAcmeSettings((fresh) => {
+        acme = fresh;
         if (acme.directory_url !== shownCa) {
           form.agree = !!acme.settings.agree_terms;
           throw new Error(`The certificate authority was changed to ${caName()} (${acme.directory_url}) since this page was opened. Check its terms of service and try again.`);
@@ -318,12 +335,14 @@
         if (form.challenge === 'cloudflare' && !token && !acme.settings.cloudflare_api_token) {
           throw new Error('Enter a Cloudflare API token with DNS edit rights for the zone.');
         }
-        const settings = {
-          ...acme.settings,
-          agree_terms: true,
-          ...(email && email !== form.emailShown ? { email } : {}),
-          ...(token ? { cloudflare_api_token: token } : {}),
-        };
+        // Left blank, both stay as they are.
+        const [now, shown] = [requestSettings(acme), form.shown];
+        const mine = { email: email || shown.email, cloudflare_api_token: token || shown.cloudflare_api_token };
+        const conflict = conflictOf(now, shown, mine);
+        const next = withoutVersions(withChanges(now, shown, mine));
+        form.shown = now;
+        if (conflict) throw conflict;
+        const settings = { ...acme.settings, agree_terms: true, ...next };
         return Object.keys(changedFields(acme.settings, settings)).length > 0 ? settings : null;
       });
       if (saved) acme = saved;
@@ -343,10 +362,11 @@
     busy = true;
     notice = warning = error = null;
     try {
-      await api.deleteCertificate(cert.name);
+      await api.deleteCertificate(cert.name, asShown('certificate', cert));
       notice = `Certificate '${cert.name}' deleted.`;
       await load();
     } catch (err) {
+      await load();
       error = formatApiError(err);
     } finally {
       busy = false;
@@ -463,7 +483,7 @@
             <tr>
               <td><span class="stack-label">Name</span><strong>{cert.name}</strong></td>
               <td><span class="stack-label">For</span><span class="stack-value">
-                {#each covers(cert) as n (n)}<div><code>{n}</code></div>{:else}<span class="muted">-</span>{/each}
+                {#each covers(cert) as n}<div><code>{n}</code></div>{:else}<span class="muted">-</span>{/each}
               </span></td>
               <td><span class="stack-label">Issued By</span><span class="stack-value">
                 {#if cert.self_signed}

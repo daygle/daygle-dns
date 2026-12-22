@@ -27,9 +27,9 @@ use tracing::{info, warn};
 
 use crate::auto_ptr::AutoPtrIndex;
 use crate::model::Record as DbRecord;
-use crate::model::SigningKeyRecord;
+use crate::model::{SigningKeyRecord, ZoneState};
 use crate::split_horizon::SplitHorizonIndex;
-use crate::store::ZoneStore;
+use crate::store::{Check, ZoneStore};
 use daygle_dns_core::config::AuthoritativeSettings;
 use daygle_dns_core::error::{DaygleError, Result};
 
@@ -802,14 +802,19 @@ impl AuthorityCatalog {
     /// Generate (if necessary) a DNSSEC signing key for `zone_id`, sign the
     /// zone, and reload the catalog.
     pub fn sign_zone(&self, zone_id: &str) -> Result<()> {
-        self.sign_zone_with(zone_id, None)
+        self.sign_zone_with(zone_id, None, &crate::store::any)
     }
 
     /// [`sign_zone`](Self::sign_zone), also choosing NSEC3 (`Some(true)`)
     /// or NSEC (`Some(false)`) for denial of existence; `None` keeps the
     /// zone's current choice (NSEC for a zone never signed before). Signing
     /// an already-signed zone again just switches the proof.
-    pub fn sign_zone_with(&self, zone_id: &str, nsec3: Option<bool>) -> Result<()> {
+    pub fn sign_zone_with(
+        &self,
+        zone_id: &str,
+        nsec3: Option<bool>,
+        check: Check<'_, ZoneState>,
+    ) -> Result<()> {
         if self
             .store
             .list_records(zone_id)?
@@ -828,20 +833,16 @@ impl AuthorityCatalog {
                 "DNSSEC signing is turned off (authoritative.dnssec_enabled = false)".to_string(),
             ));
         }
-        if let Some(nsec3) = nsec3 {
-            self.store.set_zone_nsec3(zone_id, nsec3)?;
-        }
-        if self.store.list_signing_keys(zone_id)?.is_empty() {
-            let (algorithm, der) = generate_signing_key(&self.settings.load().dnssec_algorithm)?;
-            self.store.store_signing_key(zone_id, algorithm, &der)?;
+        let new_key = || generate_signing_key(&self.settings.load().dnssec_algorithm);
+        if self.store.sign_zone(zone_id, nsec3, new_key, check)? {
             info!("generated DNSSEC signing key for zone {zone_id}");
         }
         self.reload()
     }
 
     /// Remove the signing key for a zone and reload.
-    pub fn unsign_zone(&self, zone_id: &str) -> Result<()> {
-        self.store.delete_signing_key(zone_id)?;
+    pub fn unsign_zone(&self, zone_id: &str, check: Check<'_, ZoneState>) -> Result<()> {
+        self.store.delete_signing_key(zone_id, check)?;
         self.reload()
     }
 
@@ -2428,7 +2429,7 @@ mod tests {
         assert!(signed_at(&catalog).elapsed() < Duration::from_secs(60));
 
         // Unsigned: nothing kept.
-        catalog.unsign_zone(&zone.id).unwrap();
+        catalog.unsign_zone(&zone.id, &crate::store::any).unwrap();
         assert!(catalog.signed_zones.lock().unwrap().is_empty());
     }
 

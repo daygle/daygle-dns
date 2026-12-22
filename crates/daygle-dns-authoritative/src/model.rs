@@ -264,6 +264,12 @@ pub struct ZoneState {
     #[serde(flatten)]
     pub zone: Zone,
     pub aliases: Vec<ZoneAlias>,
+    /// Whether it is signed, and if so with NSEC3 rather than NSEC.
+    pub dnssec: bool,
+    pub nsec3: bool,
+    /// The ids of its signing keys, each with the key's state.
+    #[serde(skip)]
+    pub keys: Vec<(String, String)>,
 }
 
 /// A change to a primary zone's SOA; what is `None` stays as it is.
@@ -421,10 +427,13 @@ fn default_split_horizon_ttl() -> u32 {
 
 /// Direction to move a split-horizon entry within its domain's ordering.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum MoveDirection {
     /// Move earlier (higher precedence).
+    #[serde(alias = "Up")]
     Up,
     /// Move later (lower precedence).
+    #[serde(alias = "Down")]
     Down,
 }
 

@@ -243,7 +243,11 @@ async fn reorder_changes_which_view_wins() {
     // Move the internal view to the front of its domain and reload.
     assert_eq!(
         store
-            .move_split_horizon_entry(&internal.id, MoveDirection::Up)
+            .move_split_horizon_entry(
+                &internal.id,
+                MoveDirection::Up,
+                &daygle_dns_authoritative::store::any
+            )
             .unwrap(),
         MoveResult::Moved
     );
@@ -256,7 +260,11 @@ async fn reorder_changes_which_view_wins() {
     // behaviour: the catch-all answers first again.
     assert_eq!(
         store
-            .move_split_horizon_entry(&public.id, MoveDirection::Up)
+            .move_split_horizon_entry(
+                &public.id,
+                MoveDirection::Up,
+                &daygle_dns_authoritative::store::any
+            )
             .unwrap(),
         MoveResult::Moved
     );

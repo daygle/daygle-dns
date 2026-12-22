@@ -148,7 +148,7 @@
 
   function setSwitch(key, value) {
     const [on, off] = SWITCHES[key];
-    return saveSwitch(() => api.updateSettings({ ai: { [key]: value } }), { [key]: value }, value ? on : off);
+    return saveSwitch(() => api.changeAiSwitch(key, value), { [key]: value }, value ? on : off);
   }
 
   function setPageRule(value) {

@@ -531,32 +531,43 @@ the new version. `If-Match` is optional: without it the save always goes
 ahead. Versions do not outlive a restart of the server.
 
 Items that are not part of those settings have a version of their own. Read
-one item, then send its `ETag` with any of its saves:
+one item, then send its `ETag` with whatever changes or deletes it:
 
-| Read | Saves |
+| Read | Changes that take its `ETag` |
 |---|---|
-| `GET /api/zones/{id}` | `PUT /api/zones/{id}/soa`, `/enabled` and `/aliases` |
-| `GET /api/zones/{id}/records/{rid}` | `PUT` of the record, its `/disabled`, `/weight` and `/health`; `DELETE .../health` |
-| `GET /api/policy/blocking/{id}` | `POST /api/policy/blocking` with that `id` |
-| `GET /api/networks/{name}` | `POST /api/networks` with that `original_name` |
-| `GET /api/split-horizon/entries/{id}` | `PUT` of the entry |
-| `GET /api/accounts/{id}` | `PUT` of the DNS account |
+| `GET /api/zones/{id}` | `PUT /api/zones/{id}/soa`, `/enabled` and `/aliases`; `POST .../sign` and `/unsign`; `DELETE` |
+| `GET /api/zones/{id}/records/{rid}` | `PUT` of the record, its `/disabled`, `/weight` and `/health`; `DELETE` of the record or its `/health` |
+| `GET /api/policy/blocking/{id}` | `POST /api/policy/blocking` with that `id`; `DELETE` |
+| `GET /api/policy/blocking` | `POST /api/policy/blocking/{id}/move` |
+| `GET /api/networks/{name}` | `POST /api/networks` with that `original_name`; `DELETE` |
+| `GET /api/split-horizon/entries/{id}` | `PUT` and `DELETE` of the entry |
+| `GET /api/split-horizon` | `POST /api/split-horizon/entries/{id}/move` |
+| `GET /api/accounts/{id}` | `PUT` and `DELETE` of the DNS account; `POST .../new-id` |
 | `GET /api/devices/name?address=&mac=` | `PUT /api/devices/name` |
-| `GET /api/users/{username}` | `PATCH` of the console account |
+| `GET /api/users/{username}` | `PATCH` and `DELETE` of the console account; `DELETE .../two-factor` |
+| `GET /api/certificates/{name}` | `POST /api/certificates` with that `name`; `DELETE` |
+| `GET /api/dhcp/leases/{address}` | `DELETE` |
+| `GET /api/backup/restore` | `POST` and `DELETE` |
 | `GET /api/auth/preferences` | `PUT /api/auth/preferences` |
 | `GET /api/auth/columns` | `PUT /api/auth/columns` |
 
 Only what a save would undo makes a new version. Being used does not (a
 record's or an entry's `last_used_at`, an account's `last_seen_at`, a user's
-last login), nor does moving a group or an entry, nor the serial of a zone
-when one of its records changes.
+last login), nor does renewing a lease, moving a group or an entry, or
+changing one of a zone's records: a zone can be deleted with the version from
+before such a change. The two lists have the version of their order only.
+
+`POST /api/policy/blocking` and `POST /api/certificates` with
+`If-None-Match: *` only add a group or a certificate: they answer `412` when
+there is one with the same name, instead of replacing it.
 
 A secret reads back as `[redacted]` whichever it is, so `GET /api/config` also
 has `secret_versions`: a version of each one that is set, by `section.field`
 (`policy.safe_browsing_key`, `alerts.smtp_password`, `alerts.webhook_url`,
 `log_export.authorization`, `telemetry.headers`, `ha.vrrp_password`,
-`ha.witness_secret`). A new version means that the secret was replaced. They
-are left out for read-only accounts, are not accepted by `PUT`, and do not
+`ha.witness_secret`). `GET /api/ha` and `GET /api/acme` have them too, by
+field (`vrrp_password`, `witness_secret`, `cloudflare_api_token`). A new
+version means that the secret was replaced. They are left out for read-only accounts, are not accepted by `PUT`, and do not
 outlive a restart either.
 
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
@@ -1448,6 +1459,7 @@ normal resolution, so an entry holding only a TXT never swallows A queries.
 
 ```
 GET    /api/certificates
+GET    /api/certificates/{name}
 POST   /api/certificates
 DELETE /api/certificates/{name}
 ```
@@ -3017,6 +3029,7 @@ The scheduled report shows devices as
 
 ```
 GET    /api/dhcp
+GET    /api/dhcp/leases/{address}
 DELETE /api/dhcp/leases/{address}
 ```
 

@@ -7,6 +7,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import { deviceName, loadDeviceNames } from '../devices.svelte.js';
   import { titleCase } from '../aiLabels.js';
+  import { asShown, sameNeighbour } from '../shownItems.js';
   import { DEFAULT_ID, SECTIONS, bodyOf, formOf, groupMode, onTopOf } from '../groupForm.js';
 
   let groups = $state([]);
@@ -340,7 +341,7 @@
     error = null;
     try {
       if (edit.id) await changeGroup();
-      else await addGroup(name);
+      else await api.addBlockingGroup(bodyOf(edit));
       const added = !edit.id;
       const wasDefault = edit.isDefault;
       edit = null;
@@ -355,13 +356,6 @@
     } finally {
       saving = false;
     }
-  }
-
-  // Saving a new group under a name that is taken would replace that group.
-  async function addGroup(name) {
-    const taken = (await api.blockingGroups()).some((g) => g.name.trim().toLowerCase() === name.toLowerCase());
-    if (taken) throw new Error(`There is already a group named "${name}": choose another name.`);
-    await api.saveBlockingGroup(bodyOf(edit));
   }
 
   // Keep what was changed elsewhere since the dialog was opened.
@@ -380,10 +374,11 @@
     notice = null;
     error = null;
     try {
-      await api.deleteBlockingGroup(group.id);
+      await api.deleteBlockingGroup(group.id, asShown('group', group));
       notice = `Group "${group.name}" deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -392,8 +387,12 @@
     notice = null;
     error = null;
     try {
-      groups = await api.moveBlockingGroup(group.id, direction);
+      const shown = otherGroups;
+      groups = await api.moveBlockingGroup(group.id, direction, (now) => {
+        sameNeighbour(shown, now.filter((g) => g.id !== DEFAULT_ID), group.id, direction);
+      });
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }

@@ -117,6 +117,32 @@ export function withSettingsChanges(saved, loaded, form) {
   return next;
 }
 
+// A stored secret reads back as this, whichever it is. The settings come with
+// a version of each one (`secret_versions`), so that a form can tell that it
+// was replaced: secrets are compared with their version, and shown and saved
+// without it.
+export const REDACTED = '[redacted]';
+
+export function withVersions(fields, versions) {
+  return Object.fromEntries(Object.entries(fields)
+    .map(([k, v]) => [k, v === REDACTED ? REDACTED + (versions?.[k] || '') : v]));
+}
+
+export function withoutVersions(fields) {
+  return Object.fromEntries(Object.entries(fields)
+    .map(([k, v]) => [k, typeof v === 'string' && v.startsWith(REDACTED) ? REDACTED : v]));
+}
+
+// The versions of the secrets in one section of the settings, by field.
+export function versionsIn(config, section) {
+  return Object.fromEntries(Object.entries(config.secret_versions || {})
+    .filter(([name]) => name.startsWith(`${section}.`))
+    .map(([name, version]) => [name.slice(section.length + 1), version]));
+}
+
+const bySection = (sections, change) => Object.fromEntries(Object.entries(sections)
+  .map(([name, fields]) => [name, change(fields, name)]));
+
 // The fields (or sections) of `edited` that differ from `saved`.
 export function changedFields(saved, edited) {
   return Object.fromEntries(Object.entries(edited).filter(([k, v]) => !same(v, saved[k])));
@@ -131,11 +157,15 @@ export function rebase({ read, fill, merge = withChanges, conflictIn = conflictO
   const mine = plain(read());
   const sections = Object.keys(mine);
   // Nothing changed elsewhere: leave the form just as it was typed.
-  if (sections.every((s) => same(config[s], loadedConfig[s]))) return { saved: loaded, next: mine, conflict: null };
+  const unchanged = (s) => same(config[s], loadedConfig[s]) && same(versionsIn(config, s), versionsIn(loadedConfig, s));
+  if (sections.every(unchanged)) return { saved: loaded, next: mine, conflict: null };
   fill(config);
   const saved = plain(read());
-  const next = merge(saved, loaded, mine);
-  const conflict = conflictIn(saved, loaded, mine);
+  const versionsOf = (from) => (fields, s) => withVersions(fields, versionsIn(from, s));
+  const [theirs, was, edited] = [[saved, config], [loaded, loadedConfig], [mine, loadedConfig]]
+    .map(([content, from]) => bySection(content, versionsOf(from)));
+  const next = bySection(merge(theirs, was, edited), withoutVersions);
+  const conflict = conflictIn(theirs, was, edited);
   fill({ ...config, ...Object.fromEntries(sections.map((s) => [s, { ...config[s], ...next[s] }])) });
   return { saved, next, conflict };
 }

@@ -70,6 +70,25 @@ async function onTop(read, write, change) {
   }
 }
 
+// Do something at once, such as deleting an item: `check` gets what is at
+// `path` as it is now, and throws to leave it be. The server refuses when it
+// is changed after that.
+function ifAsShown(path, check, act) {
+  return onTop(() => request('GET', path), (_, opts) => act(opts), (now) => {
+    check(now);
+    return {};
+  });
+}
+
+const deleteAsShown = (path, check, query = '') => ifAsShown(
+  path,
+  check,
+  (opts) => request('DELETE', `${path}${query ? `?${query}` : ''}`, undefined, opts),
+);
+
+// Only add an item: the server refuses to replace one of the same name.
+const ONLY_NEW = { headers: { 'If-None-Match': '*' } };
+
 let onUnauthorized = null;
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
@@ -194,8 +213,6 @@ export const api = {
   twoFactorEnable: (code) => request('POST', '/auth/two-factor/enable', { code }),
   twoFactorRecoveryCodes: (password) => request('POST', '/auth/two-factor/recovery-codes', { password }),
   twoFactorDisable: (password) => request('POST', '/auth/two-factor/disable', { password }),
-  resetUserTwoFactor: (username) =>
-    request('DELETE', `/users/${encodeURIComponent(username)}/two-factor`),
   logout: async () => {
     try {
       await request('POST', '/auth/logout', {}, { noLoginRedirect: true });
@@ -224,17 +241,28 @@ export const api = {
     request('POST', '/auth/password', { current_password: currentPassword, new_password: newPassword }),
   users: () => request('GET', '/users'),
   createUser: (payload) => request('POST', '/users', payload),
-  updateUser: (username, payload) => request('PATCH', `/users/${encodeURIComponent(username)}`, payload),
+  user: (username) => request('GET', `/users/${encodeURIComponent(username)}`),
+  // For the account as last read (`seen`): refused (412) when it was changed
+  // since, its password and its two-factor login included.
+  resetUserPassword: (seen, password) =>
+    request('PATCH', `/users/${encodeURIComponent(seen.username)}`, { password }, ifStill(seen)),
+  resetUserTwoFactor: (seen) =>
+    request('DELETE', `/users/${encodeURIComponent(seen.username)}/two-factor`, undefined, ifStill(seen)),
   // `change` gets the account as it is now and returns the fields to change.
   changeUser: (username, change) => {
     const path = `/users/${encodeURIComponent(username)}`;
     return onTop(() => request('GET', path), (body, opts) => request('PATCH', path, body, opts), change);
   },
-  deleteUser: (username) => request('DELETE', `/users/${encodeURIComponent(username)}`),
+  deleteUser: (username, check) => deleteAsShown(`/users/${encodeURIComponent(username)}`, check),
   // Console-managed TLS certificates (create self-signed or upload PEM pairs).
   certificates: () => request('GET', '/certificates'),
-  createCertificate: (payload) => request('POST', '/certificates', payload),
-  deleteCertificate: (name) => request('DELETE', `/certificates/${encodeURIComponent(name)}`),
+  createCertificate: (payload) => request('POST', '/certificates', payload, ONLY_NEW),
+  replaceCertificate: (payload, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(payload.name)}`,
+    check,
+    (opts) => request('POST', '/certificates', payload, opts),
+  ),
+  deleteCertificate: (name, check) => deleteAsShown(`/certificates/${encodeURIComponent(name)}`, check),
   // First-run setup: whether the one-time admin account still needs creating.
   setupStatus: () => request('GET', '/auth/setup', undefined, { noLoginRedirect: true }),
   setup: (username, password, firstName, lastName, email) =>
@@ -262,10 +290,10 @@ export const api = {
   stats: (window) => request('GET', `/stats?window=${window || '1h'}`),
   config: () => request('GET', '/config'),
   configDefaults: () => request('GET', '/config/defaults'),
-  // Only for a setting of its own, such as a switch: anything worked out
-  // from the settings as they were goes through `changeSettings`.
-  updateSettings: (body) => request('PUT', '/config', body),
+  // `change` gets the settings as saved now and returns the sections to save.
   changeSettings: (change) => onTop(api.config, (body, opts) => request('PUT', '/config', body, opts), change),
+  // Turn a switch among the AI settings: nothing to save when it is already so.
+  changeAiSwitch: (key, value) => api.changeSettings(({ ai }) => (ai[key] === value ? null : { ai: { [key]: value } })),
   logs: (n) => request('GET', `/logs?limit=${n || 200}`),
   // Searchable per-query history (SQLite-backed). `qs` is a raw query string.
   queryLogs: (qs) => request('GET', `/querylogs?${qs}`),
@@ -273,7 +301,7 @@ export const api = {
   zones: () => request('GET', '/zones'),
   zoneDefaults: () => request('GET', '/zones/defaults'),
   createZone: (body) => request('POST', '/zones', body),
-  deleteZone: (id) => request('DELETE', `/zones/${encodeURIComponent(id)}`),
+  deleteZone: (id, check) => deleteAsShown(`/zones/${encodeURIComponent(id)}`, check),
   // `change` gets the zone as it is now, with its `aliases`, and returns the
   // requests to send for it (see `inTurn`).
   changeZone: (id, change) => {
@@ -290,8 +318,8 @@ export const api = {
     const base = `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`;
     return onTop(() => request('GET', base), inTurn(base), change);
   },
-  deleteRecord: (zoneId, recordId, query = '') =>
-    request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${recordId}${query ? `?${query}` : ''}`),
+  deleteRecord: (zoneId, recordId, check, query = '') =>
+    deleteAsShown(`/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`, check, query),
   setRecordDisabled: (zoneId, recordId, disabled, query = '') =>
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/disabled${query ? `?${query}` : ''}`, { disabled }),
   healthChecks: () => request('GET', '/health-checks'),
@@ -302,15 +330,22 @@ export const api = {
   downloadBackup: (queryLogs) =>
     request('GET', `/backup${queryLogs ? '?query_logs=true' : ''}`, undefined, { blob: true }),
   pendingRestore: () => request('GET', '/backup/restore'),
-  stageRestore: (file) => request('POST', '/backup/restore', file, { raw: true }),
-  cancelRestore: () => request('DELETE', '/backup/restore'),
+  // Both only while the staged restore is the one last read (`seen`).
+  stageRestore: (file, seen) => request('POST', '/backup/restore', file, { raw: true, ...ifStill(seen) }),
+  cancelRestore: (seen) => request('DELETE', '/backup/restore', undefined, ifStill(seen)),
   acmeSettings: () => request('GET', '/acme'),
   changeAcmeSettings: (change) => onTop(api.acmeSettings, (body, opts) => request('PUT', '/acme', body, opts), change),
   requestAcmeCertificate: (body) => request('POST', '/certificates/acme', body),
   renewCertificate: (name) => request('POST', `/certificates/${encodeURIComponent(name)}/renew`),
   exportZone: (zoneId) => request('GET', `/zones/${encodeURIComponent(zoneId)}/export`, undefined, { text: true }),
-  signZone: (zoneId, body) => request('POST', `/zones/${encodeURIComponent(zoneId)}/sign`, body),
-  unsignZone: (zoneId) => request('POST', `/zones/${encodeURIComponent(zoneId)}/unsign`),
+  signZone: (zoneId, check, body) => {
+    const path = `/zones/${encodeURIComponent(zoneId)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/sign`, body, opts));
+  },
+  unsignZone: (zoneId, check) => {
+    const path = `/zones/${encodeURIComponent(zoneId)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/unsign`, undefined, opts));
+  },
   cache: () => request('GET', '/cache'),
   clearCache: () => request('POST', '/cache/clear'),
   flushCacheName: (name, type) => request('POST', '/cache/flush', type ? { name, type } : { name }),
@@ -342,14 +377,19 @@ export const api = {
   updateDismiss: () => request('POST', '/update/dismiss'),
   updatePreflight: () => request('GET', '/update/preflight'),
   blockingGroups: () => request('GET', '/policy/blocking'),
-  saveBlockingGroup: (body) => request('POST', '/policy/blocking', body),
+  addBlockingGroup: (body) => request('POST', '/policy/blocking', body, ONLY_NEW),
   changeBlockingGroup: (id, change) => onTop(
     () => request('GET', `/policy/blocking/${encodeURIComponent(id)}`),
     (body, opts) => request('POST', '/policy/blocking', body, opts),
     change,
   ),
-  deleteBlockingGroup: (id) => request('DELETE', `/policy/blocking/${encodeURIComponent(id)}`),
-  moveBlockingGroup: (id, direction) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }),
+  deleteBlockingGroup: (id, check) => deleteAsShown(`/policy/blocking/${encodeURIComponent(id)}`, check),
+  // `check` gets the groups in their order now.
+  moveBlockingGroup: (id, direction, check) => ifAsShown(
+    '/policy/blocking',
+    check,
+    (opts) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }, opts),
+  ),
   allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
   testAlert: (alerts) => request('POST', '/alerts/test', { alerts }),
   logExportStatus: () => request('GET', '/log-export'),
@@ -394,9 +434,12 @@ export const api = {
     const path = `/accounts/${encodeURIComponent(id)}`;
     return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
   },
-  newAccountClientId: (id) => request('POST', `/accounts/${encodeURIComponent(id)}/new-id`, {}),
-  deleteAccount: (id) => request('DELETE', `/accounts/${encodeURIComponent(id)}`),
-  deleteDhcpLease: (address) => request('DELETE', `/dhcp/leases/${encodeURIComponent(address)}`),
+  newAccountClientId: (id, check) => {
+    const path = `/accounts/${encodeURIComponent(id)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/new-id`, {}, opts));
+  },
+  deleteAccount: (id, check) => deleteAsShown(`/accounts/${encodeURIComponent(id)}`, check),
+  deleteDhcpLease: (address, check) => deleteAsShown(`/dhcp/leases/${encodeURIComponent(address)}`, check),
   blockableServices: () => request('GET', '/policy/services'),
   securityCategories: () => request('GET', '/policy/security'),
   report: (hours, client) =>
@@ -415,17 +458,20 @@ export const api = {
     (body, opts) => request('POST', '/networks', { original_name: name, ...body }, opts),
     change,
   ),
-  deleteNetwork: (name) => request('DELETE', `/networks/${encodeURIComponent(name)}`),
+  deleteNetwork: (name, check) => deleteAsShown(`/networks/${encodeURIComponent(name)}`, check),
   splitHorizon: () => request('GET', '/split-horizon'),
   createSplitHorizonEntry: (body) => request('POST', '/split-horizon/entries', body),
   changeSplitHorizonEntry: (id, change) => {
     const path = `/split-horizon/entries/${encodeURIComponent(id)}`;
     return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
   },
-  deleteSplitHorizonEntry: (id) =>
-    request('DELETE', `/split-horizon/entries/${encodeURIComponent(id)}`),
-  moveSplitHorizonEntry: (id, direction) =>
-    request('POST', `/split-horizon/entries/${encodeURIComponent(id)}/move`, { direction }),
+  deleteSplitHorizonEntry: (id, check) => deleteAsShown(`/split-horizon/entries/${encodeURIComponent(id)}`, check),
+  // `check` gets the entries in their order now.
+  moveSplitHorizonEntry: (id, direction, check) => ifAsShown(
+    '/split-horizon',
+    ({ entries }) => check(entries),
+    (opts) => request('POST', `/split-horizon/entries/${encodeURIComponent(id)}/move`, { direction }, opts),
+  ),
   // ---- AI subsystem (404 = the [ai] section is disabled) ----
   aiStatus: () => request('GET', '/ai/status'),
   aiVerdicts: (qs) => request('GET', `/ai/verdicts${qs ? `?${qs}` : ''}`),

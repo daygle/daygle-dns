@@ -3,6 +3,7 @@
   import IconButton from '../IconButton.svelte';
   import NetworkPicker from '../NetworkPicker.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
   import { conflictOf, withChanges } from '../savedForms.js';
@@ -84,6 +85,7 @@
       if (done) notice = done;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       busy = false;
@@ -136,12 +138,12 @@
 
   function newId(account) {
     if (!confirm(`Give '${account.name}' a new client ID? Its devices stop being recognised until they are set up with the new host name.`)) return;
-    run(() => api.newAccountClientId(account.id), `'${account.name}' has a new client ID.`);
+    run(() => api.newAccountClientId(account.id, asShown('account', account)), `'${account.name}' has a new client ID.`);
   }
 
   function remove(account) {
     if (!confirm(`Delete the DNS account '${account.name}'? Its devices are no longer recognised, and filtering groups stop naming it.`)) return;
-    run(() => api.deleteAccount(account.id));
+    run(() => api.deleteAccount(account.id, asShown('account', account)));
   }
 
   const dohUrl = (a) =>

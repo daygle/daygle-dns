@@ -76,6 +76,13 @@ pub(crate) fn matches(headers: &HeaderMap, current: &impl Serialize) -> bool {
         .any(|tag| tag == "*" || tag == version)
 }
 
+/// Whether `If-None-Match: *` asks only to add an item, not to replace one.
+pub(crate) fn only_new(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes().trim_ascii() == b"*")
+}
+
 /// [`matches`] for the store, which asks once it holds the lock: `version`
 /// gives what the version of an item is made of.
 pub(crate) fn guard<'a, T, V: Serialize>(

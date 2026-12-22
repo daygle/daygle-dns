@@ -279,6 +279,7 @@ pub async fn issue_claimed(state: &AppState, name: &str) -> Result<(), String> {
 }
 
 async fn issue_locked(state: &AppState, name: &str) -> Result<(), String> {
+    use daygle_dns_core::error::DaygleError;
     let store = state.catalog.store();
     let cert = store
         .get_acme_certificate(name)
@@ -310,25 +311,36 @@ async fn issue_locked(state: &AppState, name: &str) -> Result<(), String> {
     challenges.clean_up(state).await;
     let (cert_pem, key_pem) = finished?;
 
-    crate::handlers::install_certificate(
-        state,
-        TlsCertificate {
-            name: name.to_string(),
-            // A name devices can connect to (DDR advertises it): the first
-            // that is not a wildcard, when there is one.
-            server_name: cert
-                .domains
-                .iter()
-                .find(|d| !d.starts_with("*."))
-                .unwrap_or(&cert.domains[0])
-                .clone(),
-            cert_pem,
-            key_pem,
-            created_at: chrono::Utc::now().to_rfc3339(),
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())
+    let issued = TlsCertificate {
+        name: name.to_string(),
+        // A name devices can connect to (DDR advertises it): the first
+        // that is not a wildcard, when there is one.
+        server_name: cert
+            .domains
+            .iter()
+            .find(|d| !d.starts_with("*."))
+            .unwrap_or(&cert.domains[0])
+            .clone(),
+        cert_pem,
+        key_pem,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store
+        .put_tls_certificate_if(&issued, |now| {
+            // Deleted while the CA was at work: it stays deleted.
+            match now.and_then(|now| now.acme.as_ref()) {
+                Some(acme) if acme.domains == cert.domains => Ok(()),
+                _ => Err(DaygleError::Changed(name.to_string())),
+            }
+        })
+        .map_err(|e| match e {
+            DaygleError::Changed(_) => {
+                "it was deleted, or requested again, in the meantime".to_string()
+            }
+            e => e.to_string(),
+        })?;
+    crate::handlers::certificate_stored(state, name).await;
+    Ok(())
 }
 
 /// Challenge answers put in place for one order, removed afterwards.
