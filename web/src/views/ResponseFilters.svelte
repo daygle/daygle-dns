@@ -19,9 +19,24 @@
   let error = $state(null);
   let notice = $state(null);
 
-  // The sections with several settings and a Save of their own: how each is
-  // read from the settings and shown in the form.
+  const REDACTED = '[redacted]'; // what a stored key reads back as
+
+  // The sections with a Save of their own: how each is read from the settings
+  // and shown in the form.
   const SECTIONS = {
+    cname: {
+      read: ({ policy }) => ({ cname_inspection: policy?.cname_inspection !== false }),
+      show: (v) => { cnameInspection = v.cname_inspection; },
+    },
+    safeBrowsing: {
+      // With its version, which tells that a stored key was replaced.
+      read: ({ policy, secret_versions: versions }) => ({
+        safe_browsing_key: policy?.safe_browsing_key
+          ? REDACTED + (versions?.['policy.safe_browsing_key'] || '')
+          : '',
+      }),
+      show: ({ safe_browsing_key: key }) => { safeBrowsingKey = withoutVersion(key); },
+    },
     safeSearch: {
       read: ({ policy }) => ({
         safe_search: !!policy?.safe_search,
@@ -54,6 +69,7 @@
       },
     },
   };
+  const withoutVersion = (key) => (key.startsWith(REDACTED) ? REDACTED : key);
   const shown = {}; // each section as last read from the settings
 
   function show(name, cfg) {
@@ -82,9 +98,6 @@
     error = null;
     try {
       const cfg = await api.config();
-      cnameInspection = cfg?.policy?.cname_inspection !== false;
-      // '[redacted]' when a key is stored: saving it back keeps that key.
-      safeBrowsingKey = cfg?.policy?.safe_browsing_key || '';
       for (const name of Object.keys(SECTIONS)) show(name, cfg);
       loaded = true;
     } catch (e) {
@@ -105,8 +118,8 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({ policy: { cname_inspection: cnameInspection } });
-      notice = `CNAME inspection ${cnameInspection ? 'on' : 'off'}.`;
+      const saved = await saveSection('cname', { cname_inspection: cnameInspection }, (policy) => ({ policy }));
+      notice = `CNAME inspection ${saved.cname_inspection ? 'on' : 'off'}.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -158,11 +171,15 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({ policy: { safe_browsing_key: safeBrowsingKey.trim() } });
-      notice = safeBrowsingKey.trim()
+      const typed = safeBrowsingKey.trim();
+      const saved = await saveSection(
+        'safeBrowsing',
+        { safe_browsing_key: typed === REDACTED ? shown.safeBrowsing.safe_browsing_key : typed },
+        ({ safe_browsing_key: key }) => ({ policy: { safe_browsing_key: withoutVersion(key) } }),
+      );
+      notice = saved.safe_browsing_key
         ? 'Safe Browsing key saved. The lists download in the background.'
         : 'Safe Browsing key removed.';
-      safeBrowsingKey = (await api.config())?.policy?.safe_browsing_key || '';
     } catch (e) {
       error = formatApiError(e);
     } finally {

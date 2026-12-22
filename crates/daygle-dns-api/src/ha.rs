@@ -1459,13 +1459,14 @@ pub async fn set_certificate_shared(
             if store.get_tls_certificate(&name)?.is_none() {
                 return Ok(false);
             }
-            let mut shared = shared_certificates(&state);
-            if input.shared {
-                shared.insert(name);
-            } else {
-                shared.remove(&name);
-            }
-            store.put_named_setting(SHARED_CERTS_KEY, &shared)?;
+            store.update_named_setting(SHARED_CERTS_KEY, |shared: &mut BTreeSet<String>| {
+                if input.shared {
+                    shared.insert(name);
+                } else {
+                    shared.remove(&name);
+                }
+                Ok(())
+            })?;
             Ok(true)
         }
     })

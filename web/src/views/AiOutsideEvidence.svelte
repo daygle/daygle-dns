@@ -42,14 +42,18 @@
     requests.invalidate(); // An older refresh must not overwrite this switch's result.
     notice = null;
     error = null;
+    // Shown at once: a switch left as it was clicked would not follow when it
+    // is put back after a failure.
+    const before = status;
+    status = { ...status, ...apply };
     try {
       await api.updateSettings(body);
       if (destroyed) return;
-      if (apply) status = { ...status, ...apply };
       notice = message;
       await load({ duringSwitch: true });
     } catch (e) {
       error = formatApiError(e);
+      status = before;
       await load({ duringSwitch: true });
     } finally {
       switching = false;

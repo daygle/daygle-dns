@@ -116,19 +116,23 @@
 
   // Save one switch, say what it now does, and put the page back the way
   // the server has it if the save fails.
-  async function saveSwitch(body, apply, message) {
+  async function saveSwitch(save, apply, message) {
     if (switching) return;
     switching = true;
     notice = null;
     error = null;
+    // Shown at once: a switch left as it was clicked would not follow when it
+    // is put back after a failure.
+    const before = status;
+    status = { ...status, ...apply };
     try {
-      await api.updateSettings(body);
-      if (apply) status = { ...status, ...apply };
+      await save();
       notice = message;
-      if (!apply) await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      const failed = formatApiError(e);
+      status = before;
       await load(true);
+      error = failed;
     } finally {
       switching = false;
     }
@@ -144,12 +148,20 @@
 
   function setSwitch(key, value) {
     const [on, off] = SWITCHES[key];
-    return saveSwitch({ ai: { [key]: value } }, { [key]: value }, value ? on : off);
+    return saveSwitch(() => api.updateSettings({ ai: { [key]: value } }), { [key]: value }, value ? on : off);
   }
 
   function setPageRule(value) {
+    const shown = status.page_rule || 'corroborate';
     return saveSwitch(
-      { ai: { page_rule: value } },
+      () => api.changeSettings(({ ai }) => {
+        // Two switches flipped at once agree; two rules chosen may not.
+        if (ai.page_rule !== shown && ai.page_rule !== value) {
+          throw new Error('The reading rule was changed elsewhere in the meantime and is shown here now. '
+            + 'Choose yours again to use it instead.');
+        }
+        return { ai: { page_rule: value } };
+      }),
       { page_rule: value },
       value === 'decide'
         ? 'Reading rule: Decide. Pages can raise or lower confidence (sites can fool this).'

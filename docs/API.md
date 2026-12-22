@@ -544,11 +544,20 @@ one item, then send its `ETag` with any of its saves:
 | `GET /api/devices/name?address=&mac=` | `PUT /api/devices/name` |
 | `GET /api/users/{username}` | `PATCH` of the console account |
 | `GET /api/auth/preferences` | `PUT /api/auth/preferences` |
+| `GET /api/auth/columns` | `PUT /api/auth/columns` |
 
 Only what a save would undo makes a new version. Being used does not (a
 record's or an entry's `last_used_at`, an account's `last_seen_at`, a user's
 last login), nor does moving a group or an entry, nor the serial of a zone
 when one of its records changes.
+
+A secret reads back as `[redacted]` whichever it is, so `GET /api/config` also
+has `secret_versions`: a version of each one that is set, by `section.field`
+(`policy.safe_browsing_key`, `alerts.smtp_password`, `alerts.webhook_url`,
+`log_export.authorization`, `telemetry.headers`, `ha.vrrp_password`,
+`ha.witness_secret`). A new version means that the secret was replaced. They
+are left out for read-only accounts, are not accepted by `PUT`, and do not
+outlive a restart either.
 
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's

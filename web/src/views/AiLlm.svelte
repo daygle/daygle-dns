@@ -215,12 +215,26 @@
     notice = null;
     error = null;
     try {
-      await api.updateSettings({ ai: { llm_model: model } });
+      await api.changeSettings(async () => {
+        const now = await api.aiLlm();
+        // The models listed here are the ones on the server at that address.
+        if (normUrl(now.url) !== normUrl(llm.url)) {
+          throw new Error('The Ollama address was changed elsewhere in the meantime. '
+            + 'The models below are now the ones on that server: choose one of them.');
+        }
+        if (now.model !== llm.model && now.model !== model) {
+          throw new Error(`The language model was changed to ${now.model} elsewhere in the meantime. `
+            + `Press Use again to use ${model} instead.`);
+        }
+        return { ai: { llm_model: model } };
+      });
       form.model = model;
       notice = 'Language model selected.';
       await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      const failed = formatApiError(e);
+      await load(true);
+      error = failed;
     } finally {
       busy = false;
     }

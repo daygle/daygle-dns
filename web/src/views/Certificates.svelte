@@ -49,7 +49,9 @@
         : `${cert.name} is no longer shared. The backup keeps its copy until it is replaced there.`;
       await load();
     } catch (e) {
-      error = formatApiError(e);
+      const failed = formatApiError(e);
+      await load(); // It may be gone.
+      error = failed;
     } finally {
       busy = false;
     }

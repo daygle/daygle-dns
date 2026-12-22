@@ -107,13 +107,14 @@ for (const [name, args, read, method, path, change, body] of [
   ['changeAccount', ['a1'], '/accounts/a1', 'PUT', '/accounts/a1', (a) => ({ name: a.name }), { name: 'n' }],
   ['changeDeviceName', ['fd00::1', ''], '/devices/name?address=fd00%3A%3A1&mac=', 'PUT', '/devices/name', (now) => `${now}2`, { address: 'fd00::1', mac: '', name: 'n2' }],
   ['changePreferences', [], '/auth/preferences', 'PUT', '/auth/preferences', (p) => ({ ...p, theme: 'dark' }), { time_zone: 'UTC', theme: 'dark' }],
+  ['changeColumns', ['zones'], '/auth/columns', 'PUT', '/auth/columns', (hidden) => [...hidden, 'b'], { table: 'zones', hidden: ['a', 'b'] }],
   ['changeZone', ['z1'], '/zones/z1', 'PUT', '/zones/z1/soa', (z) => [{ path: '/soa', body: { retry: z.id } }], { retry: 7 }],
 ]) {
   test(`${name} saves over the version it read`, async () => {
     const calls = [];
     globalThis.fetch = async (url, init) => {
       calls.push([init.method, url, init.headers['If-Match'], init.body && JSON.parse(init.body)]);
-      const answer = { id: 7, name: 'n', preferences: { time_zone: 'UTC' } };
+      const answer = { id: 7, name: 'n', preferences: { time_zone: 'UTC' }, columns: { zones: ['a'] } };
       return new Response(JSON.stringify(answer), { status: 200, headers: { ETag: '"5"' } });
     };
     await api[name](...args, change);

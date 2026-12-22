@@ -579,6 +579,127 @@ test('a filtering group keeps what was changed elsewhere, and a new one replaces
   } finally { await page.close(); }
 });
 
+test('single settings are saved over what they were chosen from', async () => {
+  const policy = {cname_inspection:true, safe_browsing_key:'[redacted]'};
+  let key = 1;
+  let columns = {};
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/config':(method, body) => {
+      if (method === 'PUT') Object.assign(policy, body.policy);
+      return {policy, secret_versions:{'policy.safe_browsing_key':`v${key}`}};
+    },
+    '/auth/columns':(method, body) => { if (method === 'PUT') columns = {...columns, [body.table]:body.hidden}; return {columns}; },
+    '/zones':() => [],
+  }});
+  const last = path => savesTo(writes, path).at(-1);
+  // A column is shown or hidden at once, and saved after that.
+  const columnsSaved = async hidden => {
+    for (let n = 0; n < 50 && last('/auth/columns')?.hidden.join() !== hidden.join(); n += 1) await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(last('/auth/columns'), {table:'zones', hidden});
+  };
+  const error = text => page.getByText(text).waitFor();
+  try {
+    await page.getByRole('button',{name:'Filtering',exact:true}).first().click();
+    await page.getByRole('tab',{name:'Response Filters'}).click();
+    const card = title => page.locator('.card',{has:page.getByRole('heading',{name:title,exact:true})});
+    const save = title => card(title).getByRole('button',{name:'Save'}).click();
+    await card('CNAME Inspection').waitFor();
+    // Turned off elsewhere, and not touched here.
+    policy.cname_inspection = false;
+    await save('CNAME Inspection');
+    await error('CNAME inspection off.');
+    assert.deepEqual(last('/config'), {policy:{cname_inspection:false}});
+
+    // A stored key replaced by another reads back the same.
+    const saves = writes.length;
+    await card('Google Safe Browsing').getByLabel('API Key').fill('mine');
+    key = 2;
+    await save('Google Safe Browsing');
+    await error(/Changed elsewhere too since you opened this page: safe browsing key\./);
+    assert.equal(writes.length, saves);
+    await save('Google Safe Browsing');
+    await error(/Safe Browsing key saved/);
+    assert.deepEqual(last('/config'), {policy:{safe_browsing_key:'mine'}});
+    policy.safe_browsing_key = '[redacted]';
+
+    // A column hidden in another tab stays hidden.
+    await page.getByRole('button',{name:'Zones',exact:true}).first().click();
+    await page.getByRole('button',{name:/^Columns/}).click();
+    columns = {zones:['type'], devices:['mac']};
+    await page.getByLabel('DNSSEC',{exact:true}).click();
+    await page.getByRole('button',{name:/^Columns ?\(4\/6\)/}).waitFor();
+    await columnsSaved(['type', 'dnssec']);
+    await page.getByRole('button',{name:'Show All'}).click();
+    await page.getByRole('button',{name:'Columns',exact:true}).waitFor();
+    await columnsSaved([]);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('AI choices are saved over what they were chosen from', async () => {
+  let updates = {check_enabled:true, auto_refresh_models:false};
+  let ai = {page_rule:'corroborate', fetch_pages:true};
+  let fail = false;
+  const llm = {enabled:true, url:'http://one:11434', model:'a', candidates_per_scan:6, timeout_secs:60, release_after_scan:true,
+    reachable:true, version:'1', models:['a','b','c'].map(name => ({name, size:1})), model_present:true, service:{}};
+  const {page, writes, errors} = await open('admin', 1280, {llm, routes:{
+    '/config':(method, body) => {
+      if (method === 'PUT') { ai = {...ai, ...body.ai}; updates = body.updates || updates; llm.model = body.ai?.llm_model || llm.model; }
+      return {ai, updates};
+    },
+    '/ai/status':() => ({...status, ...ai, auto_refresh_models:updates.auto_refresh_models}),
+  }});
+  await page.route('**/api/config', route => (fail && route.request().method() === 'PUT'
+    ? route.fulfill({status:500, json:{error:'disk full'}}) : route.fallback()));
+  const saved = () => savesTo(writes, '/config');
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    // Another rule was chosen elsewhere: it is shown, and chosen again wins.
+    const rule = page.getByLabel('Reading rule');
+    await rule.waitFor();
+    ai.page_rule = 'evidence';
+    await rule.selectOption('decide');
+    await page.getByText(/reading rule was changed elsewhere/).waitFor();
+    assert.equal(await rule.inputValue(), 'evidence');
+    assert.deepEqual(saved(), []);
+    await rule.selectOption('decide');
+    await page.getByText(/Reading rule: Decide/).waitFor();
+    assert.deepEqual(saved(), [{ai:{page_rule:'decide'}}]);
+    // A switch that could not be saved shows what is still in force.
+    fail = true;
+    const pages = page.getByRole('checkbox',{name:'Read Pages'});
+    await pages.click();
+    await page.getByText(/disk full/i).waitFor();
+    assert.equal(await pages.isChecked(), true);
+    fail = false;
+
+    await page.getByRole('tab',{name:'Engineering',exact:true}).click();
+    await page.getByRole('tab',{name:'Primary Models'}).click();
+    // The update settings are replaced as a whole: this switch must not
+    // undo another one of them.
+    const ship = page.getByRole('checkbox',{name:'Install New Shipped Models'});
+    await ship.waitFor();
+    updates.check_enabled = false;
+    await ship.check();
+    await page.getByText(/New shipped models will install automatically/).waitFor();
+    assert.deepEqual(saved().at(-1), {updates:{check_enabled:false, auto_refresh_models:true}});
+    await page.getByRole('tab',{name:'Ollama (Optional)'}).click();
+    const use = name => page.getByRole('button',{name:`Use ${name}`,exact:true}).click();
+    await page.getByRole('button',{name:'Use b'}).waitFor();
+    llm.model = 'c';
+    await use('b');
+    await page.getByText(/language model was changed to c elsewhere/).waitFor();
+    llm.url = 'http://two:11434';
+    await use('b');
+    await page.getByText(/Ollama address was changed elsewhere/).waitFor();
+    assert.equal(saved().length, 2);
+    await use('b');
+    await page.getByText('Language model selected.').waitFor();
+    assert.deepEqual(saved().at(-1), {ai:{llm_model:'b'}});
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
 test('ACME settings are saved over the current ones', async () => {
   const {page, acme, writes, errors} = await open();
   try {

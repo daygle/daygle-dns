@@ -554,7 +554,7 @@ async fn other_items_are_not_saved_over_newer_ones() {
     }
 }
 
-/// A user's own preferences, which viewers save too; and a DNS account is as
+/// A user's own preferences and columns, which viewers save too; and a DNS account is as
 /// private as the list of them.
 #[tokio::test]
 async fn preferences_are_not_saved_over_newer_ones() {
@@ -582,6 +582,81 @@ async fn preferences_are_not_saved_over_newer_ones() {
     let body = json!({ "time_zone": "UTC", "theme": "dark" });
     refuses_old_versions(&api, path, &[(Method::PUT, path.to_string(), body)]).await;
     assert_eq!(api.read(path).await.0["preferences"]["theme"], "dark");
+
+    // The columns they hid too, whichever table was changed since.
+    let hide = |table: &str| json!({ "table": table, "hidden": ["took"] });
+    let path = "/auth/columns";
+    let saves = [
+        (Method::PUT, path.to_string(), hide("query-log")),
+        (Method::PUT, path.to_string(), hide("devices")),
+    ];
+    let current = refuses_old_versions(&api, path, &saves).await;
+    let both = api.put(path, &hide("devices"), Some(&current)).await;
+    let both: Value = both.json().await.unwrap();
+    assert_eq!(both["columns"].as_object().unwrap().len(), 2);
     let hidden = api.send(Method::GET, "/accounts/x", &json!({}), None).await;
     assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
+}
+
+/// Which certificates are shared is one list, saved an entry at a time:
+/// entries saved at the same moment all count.
+#[tokio::test(flavor = "multi_thread")]
+async fn certificates_shared_at_the_same_moment_all_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let store = server.catalog.store();
+    let mut saves = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let name = format!("cert{n}");
+        store
+            .put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
+                name: name.clone(),
+                server_name: "a.test".to_string(),
+                cert_pem: String::new(),
+                key_pem: String::new(),
+                created_at: String::new(),
+            })
+            .unwrap();
+        let api = api.clone();
+        saves.spawn(async move {
+            let path = format!("/ha/certificates/{name}/shared");
+            let shared = json!({ "shared": true });
+            api.put(&path, &shared, None).await.status()
+        });
+    }
+    assert!(saves.join_all().await.iter().all(|s| s.is_success()));
+    let shared: Vec<String> = store
+        .get_named_setting("ha_shared_certificates")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.len(), 8, "{shared:?}");
+}
+
+/// A stored secret reads back the same whichever it is; its version tells
+/// that it was replaced.
+#[tokio::test]
+async fn a_replaced_secret_can_be_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let key = |key: &str| json!({ "policy": { "safe_browsing_key": key } });
+    let name = "policy.safe_browsing_key";
+    let (config, _) = api.read("/config").await;
+    assert_eq!(config["secret_versions"], json!({}));
+
+    let mut versions = Vec::new();
+    for secret in ["one", "two", "[redacted]"] {
+        let saved = api.put("/config", &key(secret), None).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let (config, _) = api.read("/config").await;
+        assert_eq!(config["policy"]["safe_browsing_key"], "[redacted]");
+        versions.push(
+            config["secret_versions"][name]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_ne!(versions[0], versions[1]);
+    assert_eq!(versions[1], versions[2], "the stored key was kept");
+    drop(server);
 }

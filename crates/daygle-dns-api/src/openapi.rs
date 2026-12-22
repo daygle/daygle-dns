@@ -1253,6 +1253,17 @@ fn settings_schemas() -> Value {
             "items": { "type": "object" }
         }),
     );
+    config.insert(
+        "secret_versions".to_string(),
+        json!({
+            "type": "object",
+            "description": "A version of each secret that is set and reads back as \
+                `[redacted]`, by `section.field`: a new one means that it was replaced. \
+                Not for read-only accounts.",
+            "readOnly": true,
+            "additionalProperties": { "type": "string" }
+        }),
+    );
     let mut update = sections(true);
     update.insert(
         "networks".to_string(),
@@ -6661,6 +6672,7 @@ const VERSIONED: &[Versioned] = &[
         &[("post", "/policy/blocking", true)],
     ),
     ("/auth/preferences", &[("put", "/auth/preferences", true)]),
+    ("/auth/columns", &[("put", "/auth/columns", true)]),
     (
         "/split-horizon/entries/{id}",
         &[("put", "/split-horizon/entries/{id}", true)],

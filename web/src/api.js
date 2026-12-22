@@ -213,7 +213,12 @@ export const api = {
   ),
   savePreferences: (prefs) => request('PUT', '/auth/preferences', prefs),
   columns: () => request('GET', '/auth/columns'),
-  saveColumns: (table, hidden) => request('PUT', '/auth/columns', { table, hidden }),
+  // `change` gets the columns of `table` hidden now and returns those to hide.
+  changeColumns: (table, change) => onTop(
+    api.columns,
+    (hidden, opts) => request('PUT', '/auth/columns', { table, hidden }, opts),
+    ({ columns }) => change(columns[table] || []),
+  ),
   // Self-service password rotation (keeps the current session, signs out others).
   changePassword: (currentPassword, newPassword) =>
     request('POST', '/auth/password', { current_password: currentPassword, new_password: newPassword }),

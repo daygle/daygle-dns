@@ -1,6 +1,6 @@
 //! Versions of the settings, DNS records, console accounts and other items
-//! with a dialog of their own, so that a client which read one, worked on it and saves it again does not undo a
-//! change made in between.
+//! saved on their own, so that a client which read one, worked on it and saves
+//! it again does not undo a change made in between.
 //!
 //! They are answered with an `ETag`. A save that sends it back as `If-Match`
 //! is refused with `412` when what it replaces is no longer that.
@@ -21,18 +21,22 @@ use sha2::{Digest, Sha256};
 /// password. The key is made at startup, so a restart changes every version;
 /// that only makes a client read the settings again.
 fn version_of(settings: &impl Serialize) -> Result<String, serde_json::Error> {
+    Ok(format!("\"{}\"", of(settings)?))
+}
+
+/// The version of `value` as plain text.
+pub(crate) fn of(value: &impl Serialize) -> Result<String, serde_json::Error> {
     static KEY: OnceLock<String> = OnceLock::new();
     // Through a `Value`: its maps are ordered, so equal settings always
     // serialize alike.
-    let json = serde_json::to_vec(&serde_json::to_value(settings)?)?;
+    let json = serde_json::to_vec(&serde_json::to_value(value)?)?;
     let mut hash = Sha256::new();
     hash.update(KEY.get_or_init(crate::random_hex::<32>));
     hash.update(json);
-    let hex: String = hash.finalize()[..16]
+    Ok(hash.finalize()[..16]
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok(format!("\"{hex}\""))
+        .collect())
 }
 
 /// Mark `response` as carrying this version of `settings`.

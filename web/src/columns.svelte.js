@@ -12,11 +12,12 @@ export const hiddenColumns = $state({ map: {} });
 let loadedFor = null;
 let pending = null;
 
+// What this browser keeps, or null when it keeps nothing.
 function readLocal() {
   try {
-    return JSON.parse(localStorage.getItem(LOCAL_KEY) || '{}') || {};
+    return JSON.parse(localStorage.getItem(LOCAL_KEY));
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -27,7 +28,7 @@ export function loadColumns() {
   loadedFor = who;
   pending = (async () => {
     if (!who) {
-      hiddenColumns.map = readLocal();
+      hiddenColumns.map = readLocal() || {};
       return;
     }
     try {
@@ -44,23 +45,51 @@ export function isHidden(table, column) {
   return (hiddenColumns.map[table] || []).includes(column);
 }
 
-/** Hide exactly `hidden` in `table` (empty: show every column). */
-export async function setHidden(table, hidden) {
-  const map = { ...hiddenColumns.map };
-  if (hidden.length) map[table] = hidden;
-  else delete map[table];
-  hiddenColumns.map = map;
-  if (getStoredUser()) {
+/** Show the column again when it is hidden in `table`, else hide it. */
+export function toggleColumn(table, column) {
+  const hide = !isHidden(table, column);
+  return change(table, (hidden) => (hide ? [...new Set([...hidden, column])] : hidden.filter((c) => c !== column)));
+}
+
+/** Show every column of `table`. */
+export function showAllColumns(table) {
+  return change(table, () => []);
+}
+
+function changed(map, table, edit) {
+  const { [table]: hidden = [], ...others } = map;
+  const next = edit(hidden);
+  return next.length ? { ...others, [table]: next } : others;
+}
+
+// One save at a time, so that an earlier answer never undoes a later click.
+let saving = Promise.resolve();
+let waiting = 0;
+
+// Shown at once, and saved on top of what was chosen in another tab or
+// browser since this page was loaded.
+function change(table, edit) {
+  const who = getStoredUser()?.username || '';
+  if (!who) {
+    hiddenColumns.map = changed(readLocal() || hiddenColumns.map, table, edit);
     try {
-      await api.saveColumns(table, hidden);
-    } catch {
-      // Not saved: the choice still holds until the page is reloaded.
-    }
-  } else {
-    try {
-      localStorage.setItem(LOCAL_KEY, JSON.stringify(map));
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(hiddenColumns.map));
     } catch {
       // Storage unavailable: the choice lasts for this page.
     }
+    return saving;
   }
+  hiddenColumns.map = changed(hiddenColumns.map, table, edit);
+  waiting += 1;
+  saving = saving.then(async () => {
+    try {
+      const { columns } = await api.changeColumns(table, edit);
+      if (waiting === 1 && loadedFor === who) hiddenColumns.map = columns;
+    } catch {
+      // Not saved: the choice still holds until the page is reloaded.
+    } finally {
+      waiting -= 1;
+    }
+  });
+  return saving;
 }

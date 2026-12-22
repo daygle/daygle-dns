@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { hiddenColumns, isHidden, loadColumns, setHidden } from './columns.svelte.js';
+  import { hiddenColumns, isHidden, loadColumns, showAllColumns, toggleColumn } from './columns.svelte.js';
 
   // A "Columns" menu for a data table: tick the columns to show. `table`
   // names the table (the choice is remembered per table); `columns` are
@@ -15,11 +15,6 @@
   onMount(() => {
     loadColumns();
   });
-
-  function toggle(key) {
-    const next = isHidden(table, key) ? hidden.filter((k) => k !== key) : [...hidden, key];
-    setHidden(table, next);
-  }
 
   function onWindowClick(e) {
     if (open && root && !root.contains(e.target)) open = false;
@@ -51,13 +46,13 @@
             type="checkbox"
             checked={c.locked || !isHidden(table, c.key)}
             disabled={c.locked}
-            onchange={() => toggle(c.key)}
+            onchange={() => toggleColumn(table, c.key)}
           />
           <span>{c.label}</span>
         </label>
       {/each}
       <div class="foot">
-        <button type="button" class="link" onclick={() => setHidden(table, [])} disabled={!hidden.length}>Show All</button>
+        <button type="button" class="link" onclick={() => showAllColumns(table)} disabled={!hidden.length}>Show All</button>
       </div>
     </div>
   {/if}

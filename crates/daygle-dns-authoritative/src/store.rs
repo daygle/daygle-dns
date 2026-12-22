@@ -3841,6 +3841,24 @@ impl ZoneStore {
         crate::ha_store::HaWrite(&conn).put_named_setting(name, value)
     }
 
+    /// Change a stored setting (its default when it was never stored) and
+    /// return it, in one transaction, so that changes made at the same time
+    /// all count. Nothing is stored when `change` fails.
+    pub fn update_named_setting<T: serde::Serialize + serde::de::DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T) -> Result<()>,
+    ) -> Result<T> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let settings = crate::ha_store::HaWrite(&tx);
+        let mut value: T = settings.get_named_setting(name)?.unwrap_or_default();
+        change(&mut value)?;
+        settings.put_named_setting(name, &value)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Persist the DB-backed runtime settings, replacing any previous value.
     pub fn put_runtime_settings<T: serde::Serialize>(&self, settings: &T) -> Result<()> {
         let conn = self.lock_conn()?;

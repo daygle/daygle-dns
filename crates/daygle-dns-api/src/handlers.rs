@@ -101,6 +101,34 @@ fn log_safe(value: &str) -> String {
     out
 }
 
+/// The secrets kept in one settings field each, by section and field.
+const SECRETS: [(&str, &str); 7] = [
+    ("alerts", "smtp_password"),
+    ("alerts", "webhook_url"),
+    ("log_export", "authorization"),
+    ("telemetry", "headers"),
+    ("ha", "vrrp_password"),
+    ("ha", "witness_secret"),
+    ("policy", "safe_browsing_key"),
+];
+
+/// A version of each of the [`SECRETS`] that is set, by `section.field`: all
+/// `[redacted]`, they would look the same after one was replaced.
+fn secret_versions(
+    config: &daygle_dns_core::config::DaygleConfig,
+) -> std::result::Result<serde_json::Value, serde_json::Error> {
+    let value = serde_json::to_value(config)?;
+    let mut versions = serde_json::Map::new();
+    for (section, field) in SECRETS {
+        let secret = value[section][field].as_str().unwrap_or_default();
+        if !secret.is_empty() {
+            let version = version::of(&(section, field, secret))?;
+            versions.insert(format!("{section}.{field}"), version.into());
+        }
+    }
+    Ok(versions.into())
+}
+
 /// Serialize a configuration for the browser with secrets removed: password
 /// hashes, the static API token, TSIG shared secrets, the SMTP password, the
 /// alert webhook URL, the log export authorization, the Safe Browsing API key
@@ -122,71 +150,11 @@ fn redacted_config_json(
             key.insert("secret".to_string(), serde_json::json!("[redacted]"));
         }
     }
-    if let Some(alerts) = value.get_mut("alerts").and_then(|a| a.as_object_mut()) {
-        let set = alerts
-            .get("smtp_password")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        alerts.insert(
-            "smtp_password".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
-        let webhook = alerts
-            .get("webhook_url")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        alerts.insert(
-            "webhook_url".to_string(),
-            serde_json::json!(if webhook { REDACTED } else { "" }),
-        );
-    }
-    if let Some(export) = value.get_mut("log_export").and_then(|a| a.as_object_mut()) {
-        let set = export
-            .get("authorization")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        export.insert(
-            "authorization".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
-    }
-    if let Some(telemetry) = value.get_mut("telemetry").and_then(|a| a.as_object_mut()) {
-        let set = telemetry
-            .get("headers")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.trim().is_empty());
-        telemetry.insert(
-            "headers".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
-    }
-    if let Some(ha) = value.get_mut("ha").and_then(|a| a.as_object_mut()) {
-        let set = ha
-            .get("vrrp_password")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        ha.insert(
-            "vrrp_password".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
-        let set = ha
-            .get("witness_secret")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        ha.insert(
-            "witness_secret".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
-    }
-    if let Some(policy) = value.get_mut("policy").and_then(|a| a.as_object_mut()) {
-        let set = policy
-            .get("safe_browsing_key")
-            .and_then(|p| p.as_str())
-            .is_some_and(|p| !p.is_empty());
-        policy.insert(
-            "safe_browsing_key".to_string(),
-            serde_json::json!(if set { REDACTED } else { "" }),
-        );
+    for (section, field) in SECRETS {
+        if let Some(secret) = value.get_mut(section).and_then(|s| s.get_mut(field)) {
+            let set = secret.as_str().is_some_and(|s| !s.is_empty());
+            *secret = serde_json::json!(if set { REDACTED } else { "" });
+        }
     }
     if let Some(api) = value.get_mut("api").and_then(|a| a.as_object_mut()) {
         let token = api.get("api_token").and_then(|t| t.as_str()).unwrap_or("");
@@ -721,12 +689,16 @@ enum ConfigView {
 }
 
 fn config_response(config: &daygle_dns_core::config::DaygleConfig, view: ConfigView) -> Response {
-    match redacted_config_json(config) {
-        Ok(mut value) => {
+    let json = redacted_config_json(config).and_then(|value| Ok((value, secret_versions(config)?)));
+    match json {
+        Ok((mut value, versions)) => {
             // Collector URLs may include credentials in their path or query.
             if matches!(view, ConfigView::ReadOnly) {
                 value["log_export"]["url"] = serde_json::json!("");
                 value["telemetry"]["endpoint"] = serde_json::json!("");
+            }
+            if !matches!(view, ConfigView::ReadOnly) {
+                value["secret_versions"] = versions;
             }
             if !matches!(view, ConfigView::Admin) {
                 value["api"]["users"] = serde_json::json!([]);
@@ -7767,16 +7739,21 @@ pub async fn auth_columns(
         let Some(session) = state.sessions.verify(&token) else {
             return error_response(StatusCode::UNAUTHORIZED, "not authenticated");
         };
-        let columns: HiddenColumns = state
+        match state
             .catalog
             .store()
-            .get_named_setting(&columns_key(&session.username))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        Json(serde_json::json!({ "columns": columns })).into_response()
+            .get_named_setting::<HiddenColumns>(&columns_key(&session.username))
+        {
+            Ok(columns) => columns_response(&columns.unwrap_or_default()),
+            Err(e) => map_err(e),
+        }
     })
     .await
+}
+
+fn columns_response(columns: &HiddenColumns) -> Response {
+    let body = serde_json::json!({ "columns": columns });
+    version::tagged(Json(body).into_response(), columns)
 }
 
 /// `PUT /api/auth/columns` - the signed-in user hides columns of one table
@@ -7797,28 +7774,34 @@ pub async fn auth_set_columns(
         {
             return error_response(StatusCode::BAD_REQUEST, "invalid table or column name");
         }
-        let store = state.catalog.store();
-        let key = columns_key(&session.username);
-        let mut columns: HiddenColumns = store
-            .get_named_setting(&key)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        if input.hidden.is_empty() {
-            columns.remove(&input.table);
-        } else {
-            if columns.len() >= 100 && !columns.contains_key(&input.table) {
-                return error_response(StatusCode::BAD_REQUEST, "too many tables");
-            }
-            let mut hidden = input.hidden;
-            hidden.sort();
-            hidden.dedup();
-            columns.insert(input.table, hidden);
+        let mut hidden = input.hidden;
+        hidden.sort();
+        hidden.dedup();
+        let saved = state.catalog.store().update_named_setting(
+            &columns_key(&session.username),
+            |columns: &mut HiddenColumns| {
+                if !version::matches(&headers, columns) {
+                    return Err(daygle_dns_core::error::DaygleError::Changed(
+                        "the hidden columns".to_string(),
+                    ));
+                }
+                if hidden.is_empty() {
+                    columns.remove(&input.table);
+                } else {
+                    if columns.len() >= 100 && !columns.contains_key(&input.table) {
+                        return Err(daygle_dns_core::error::DaygleError::Config(
+                            "too many tables".to_string(),
+                        ));
+                    }
+                    columns.insert(input.table, hidden);
+                }
+                Ok(())
+            },
+        );
+        match saved {
+            Ok(columns) => columns_response(&columns),
+            Err(e) => map_err(e),
         }
-        if let Err(e) = store.put_named_setting(&key, &columns) {
-            return map_err(e);
-        }
-        Json(serde_json::json!({ "columns": columns })).into_response()
     })
     .await
 }
