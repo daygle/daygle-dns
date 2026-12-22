@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{Timelike, Utc};
 use hickory_proto::rr::{RData, RecordType};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -497,9 +497,13 @@ fn open_writer(path: &str) -> Result<Connection> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     restrict_permissions(Path::new(path))?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Every transaction here writes. One that only took the write lock at
+    // its first write, after a read, would fail at once instead of waiting
+    // while another connection writes.
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
     enable_wal(&conn)?;
     Ok(conn)
 }
@@ -9120,5 +9124,57 @@ mod tests {
         let file = s.export_zone_file(&zone.id).unwrap();
         assert_eq!(file.matches(" SOA ").count(), 1, "{file}");
         assert!(!file.contains("4000000000"));
+    }
+
+    /// A change made while another program writes to the database file waits
+    /// for it, also when it first reads what it is about to change.
+    #[test]
+    fn changes_wait_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zones.db");
+        let s = ZoneStore::open(path.to_str().unwrap()).unwrap();
+        let zone = zone_in(&s, "busy.test");
+        let account = s.create_dns_account(&account_input("Phone")).unwrap();
+
+        type Change<'a> = Box<dyn Fn() -> Result<()> + 'a>;
+        let changes: [(&str, Change<'_>); 4] = [
+            (
+                "device name",
+                Box::new(|| s.set_device_name("192.0.2.1", "192.0.2.1", "tv", &any)),
+            ),
+            (
+                "zone state",
+                Box::new(|| s.set_zone_enabled(&zone.id, false, &any).map(drop)),
+            ),
+            (
+                "filtering group",
+                Box::new(|| {
+                    let group = BlockingGroup::unsaved_default().to_input();
+                    s.upsert_blocking_group(&group).map(drop)
+                }),
+            ),
+            (
+                "account",
+                Box::new(|| {
+                    s.update_dns_account(&account.id, &account_input("Tablet"), &any)
+                        .map(drop)
+                }),
+            ),
+        ];
+        for (what, change) in changes {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    other.execute_batch("ROLLBACK").unwrap();
+                });
+                change().unwrap_or_else(|e| panic!("{what}: {e}"));
+            });
+        }
+    }
+
+    fn account_input(name: &str) -> crate::accounts::DnsAccountInput {
+        serde_json::from_value(serde_json::json!({ "name": name })).unwrap()
     }
 }
