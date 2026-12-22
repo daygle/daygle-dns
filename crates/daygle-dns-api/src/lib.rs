@@ -133,7 +133,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use daygle_dns_authoritative::AuthorityCatalog;
 use daygle_dns_authoritative::SecondaryRefresher;
@@ -856,7 +856,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/users/{username}",
-            patch(handlers::update_user).delete(handlers::delete_user),
+            get(handlers::get_user)
+                .patch(handlers::update_user)
+                .delete(handlers::delete_user),
         )
         .route(
             "/users/{username}/two-factor",
@@ -911,7 +913,9 @@ pub fn router(state: AppState) -> Router {
         .route("/zones/{id}/export", get(handlers::export_zone))
         .route(
             "/zones/{id}/records/{rid}",
-            put(handlers::replace_record).delete(handlers::delete_record),
+            get(handlers::get_record)
+                .put(handlers::replace_record)
+                .delete(handlers::delete_record),
         )
         .route("/zones/{id}/sign", post(handlers::sign_zone))
         .route("/zones/{id}/unsign", post(handlers::unsign_zone))
@@ -1244,20 +1248,21 @@ async fn security_headers(mut response: Response) -> Response {
 /// get them. Matched on both the full and nested path forms.
 fn is_privileged_read(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
-    matches!(
-        path,
-        "/policy/blocklist/sources/validate"
-            | "/update/preflight"
-            | "/accounts"
-            | "/users"
-            | "/host-stats"
-            | "/backup"
-            | "/backup/restore"
-            | "/audit"
-            | "/ai/llm"
-            | "/ha"
-            | "/ha/status"
-    )
+    path.starts_with("/users/")
+        || matches!(
+            path,
+            "/policy/blocklist/sources/validate"
+                | "/update/preflight"
+                | "/accounts"
+                | "/users"
+                | "/host-stats"
+                | "/backup"
+                | "/backup/restore"
+                | "/audit"
+                | "/ai/llm"
+                | "/ha"
+                | "/ha/status"
+        )
 }
 
 /// Authorization for API calls.

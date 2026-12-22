@@ -162,7 +162,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/users", &[("get", "List users"), ("post", "Create user")]),
     (
         "/users/{username}",
-        &[("patch", "Update user"), ("delete", "Delete user")],
+        &[
+            ("get", "Get user"),
+            ("patch", "Update user"),
+            ("delete", "Delete user"),
+        ],
     ),
     (
         "/users/{username}/two-factor",
@@ -217,7 +221,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/zones/{id}/export", &[("get", "Export zone")]),
     (
         "/zones/{id}/records/{rid}",
-        &[("put", "Replace record"), ("delete", "Delete record")],
+        &[
+            ("get", "Get record"),
+            ("put", "Replace record"),
+            ("delete", "Delete record"),
+        ],
     ),
     ("/zones/{id}/sign", &[("post", "Sign zone")]),
     ("/zones/{id}/unsign", &[("post", "Unsign zone")]),
@@ -1101,6 +1109,28 @@ fn record_schemas() -> Value {
                 }
             }
         },
+        "RecordState": {
+            "description": "A record with its load-balancing weight and health check.",
+            "allOf": [
+                { "$ref": "#/components/schemas/Record" },
+                {
+                    "type": "object",
+                    "required": ["weight", "health_check"],
+                    "properties": {
+                        "weight": {
+                            "type": "integer",
+                            "description": "0 when the record is not load-balanced."
+                        },
+                        "health_check": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/HealthCheck" },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        },
         "RecordWithReverse": {
             "description": "The saved record, plus what happened to its PTR record when \
                 `update_ptr=true` was given (the `reverse` member is absent otherwise).",
@@ -1429,6 +1459,12 @@ fn records_operation(path: &str, method: &str) -> Option<Value> {
                 "200": json_response("The record as stored.", schema_ref("RecordWithReverse")),
                 "400": { "$ref": "#/components/responses/BadRequest" },
                 "409": secondary
+            }
+        })),
+        ("get", "/zones/{id}/records/{rid}") => Some(json!({
+            "responses": {
+                "200": json_response("The record.", schema_ref("RecordState")),
+                "404": not_found
             }
         })),
         ("put", "/zones/{id}/records/{rid}") => Some(json!({
@@ -2208,6 +2244,18 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
                 "400": { "$ref": "#/components/responses/BadRequest" },
                 "409": json!({
                     "description": "The username already exists.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
+        ("get", "/users/{username}") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "The account, with password material redacted.",
+                    schema_ref("ConsoleUser"),
+                ),
+                "404": json!({
+                    "description": "No such account.",
                     "content": { "application/json": { "schema": schema_ref("Error") } }
                 })
             }
@@ -6464,52 +6512,67 @@ fn path_parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The settings whose saves can be made conditional on their version (see
-/// `version`): where each is read, and where it is saved.
-const VERSIONED: &[(&str, &[&str])] = &[
-    ("/config", &["/config", "/policy/blocklist/sources"]),
-    ("/ha", &["/ha"]),
-    ("/acme", &["/acme"]),
+/// What can be saved on condition that it is still what was read (see
+/// `version`): where it is read, and the saves, with whether they answer with
+/// the new version.
+type Versioned = (&'static str, &'static [(&'static str, &'static str, bool)]);
+const VERSIONED: &[Versioned] = &[
+    (
+        "/config",
+        &[
+            ("put", "/config", true),
+            ("put", "/policy/blocklist/sources", false),
+        ],
+    ),
+    ("/ha", &[("put", "/ha", true)]),
+    ("/acme", &[("put", "/acme", true)]),
+    ("/users/{username}", &[("patch", "/users/{username}", true)]),
+    (
+        "/zones/{id}/records/{rid}",
+        &[
+            ("put", "/zones/{id}/records/{rid}", true),
+            ("put", "/zones/{id}/records/{rid}/disabled", true),
+            ("put", "/zones/{id}/records/{rid}/weight", true),
+            ("put", "/zones/{id}/records/{rid}/health", true),
+            ("delete", "/zones/{id}/records/{rid}/health", false),
+        ],
+    ),
 ];
 
-/// Describe the `ETag` of versioned settings on `op`, or the `If-Match` a
-/// save of them takes.
+/// Describe on `op` the `ETag` it answers with and the `If-Match` it takes.
 fn describe_version(op: &mut Value, path: &str, method: &str) {
-    let tag = json!({
-        "ETag": {
-            "description": "The version of these settings, for the `If-Match` of a save.",
-            "schema": { "type": "string" }
-        }
+    let save = VERSIONED.iter().find_map(|(read, saves)| {
+        let (_, _, tagged) = saves.iter().find(|(m, p, _)| (*m, *p) == (method, path))?;
+        Some((read, *tagged))
     });
-    let saved = VERSIONED.iter().find(|(_, saves)| saves.contains(&path));
-    match (method, saved) {
-        ("get", Some((read, _))) if *read == path => {
-            op["responses"]["200"]["headers"] = tag;
-        }
-        ("put", Some((read, _))) => {
-            if *read == path {
-                op["responses"]["200"]["headers"] = tag;
-            }
-            op["responses"]["412"] = json!({
-                "description": "The settings were changed since the version in `If-Match` \
-                    was read; nothing was saved.",
-                "content": { "application/json": { "schema": schema_ref("Error") } }
-            });
-            let mut parameters = op["parameters"].as_array().cloned().unwrap_or_default();
-            parameters.push(json!({
-                "name": "If-Match",
-                "in": "header",
-                "required": false,
-                "description": format!(
-                    "Save only if the settings are still the ones read: the `ETag` of \
-                        `GET /api{read}`."
-                ),
+    let read = method == "get" && VERSIONED.iter().any(|(read, _)| *read == path);
+    if read || save.is_some_and(|(_, tagged)| tagged) {
+        op["responses"]["200"]["headers"] = json!({
+            "ETag": {
+                "description": "The version of what is returned, for the `If-Match` of a save.",
                 "schema": { "type": "string" }
-            }));
-            op["parameters"] = Value::Array(parameters);
-        }
-        _ => {}
+            }
+        });
     }
+    let Some((read, _)) = save else {
+        return;
+    };
+    op["responses"]["412"] = json!({
+        "description": "What this changes is no longer the version in `If-Match`; \
+            nothing was saved.",
+        "content": { "application/json": { "schema": schema_ref("Error") } }
+    });
+    let mut parameters = op["parameters"].as_array().cloned().unwrap_or_default();
+    parameters.push(json!({
+        "name": "If-Match",
+        "in": "header",
+        "required": false,
+        "description": format!(
+            "Save only if nothing changed since it was read: the `ETag` of `GET /api{read}`."
+        ),
+        "schema": { "type": "string" }
+    }));
+    op["parameters"] = Value::Array(parameters);
 }
 
 /// One operation object: tag, summary, parameters, security and responses.
@@ -6872,6 +6935,22 @@ mod tests {
             assert_eq!(put["parameters"][0]["name"], "If-Match", "{path}");
         }
         assert!(document["paths"]["/config"]["post"]["responses"]["412"].is_null());
+
+        let record = "/zones/{id}/records/{rid}";
+        for (path, method, tagged) in [
+            ("/users/{username}".to_string(), "patch", true),
+            (record.to_string(), "put", true),
+            (format!("{record}/disabled"), "put", true),
+            (format!("{record}/weight"), "put", true),
+            (format!("{record}/health"), "put", true),
+            (format!("{record}/health"), "delete", false),
+        ] {
+            let op = &document["paths"][&path][method];
+            assert!(op["responses"]["412"].is_object(), "{method} {path}");
+            let etag = &op["responses"]["200"]["headers"]["ETag"];
+            assert_eq!(etag.is_object(), tagged, "{method} {path}");
+        }
+        assert!(document["paths"][record]["delete"]["responses"]["412"].is_null());
     }
 
     #[test]

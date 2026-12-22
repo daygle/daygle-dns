@@ -34,6 +34,12 @@ export function clearLocalSession() {
 // The version of the settings each answer carried, by the answer.
 const versions = new WeakMap();
 
+// Options for a save that only goes ahead if `answer` is still current.
+function ifStill(answer) {
+  const version = versions.get(answer);
+  return version ? { headers: { 'If-Match': version } } : {};
+}
+
 // Save settings on top of the ones saved now: `change` gets them, just read,
 // and returns what to save, or null for nothing. When someone else saves in
 // between, the server refuses this save, and it starts over from theirs.
@@ -42,9 +48,8 @@ async function onTop(read, write, change) {
     const saved = await read();
     const body = await change(saved);
     if (body == null) return null;
-    const version = versions.get(saved);
     try {
-      return await write(body, version ? { headers: { 'If-Match': version } } : {});
+      return await write(body, ifStill(saved));
     } catch (e) {
       if (e.status !== 412 || left === 0) throw e;
     }
@@ -196,6 +201,11 @@ export const api = {
   users: () => request('GET', '/users'),
   createUser: (payload) => request('POST', '/users', payload),
   updateUser: (username, payload) => request('PATCH', `/users/${encodeURIComponent(username)}`, payload),
+  // `change` gets the account as it is now and returns the fields to change.
+  changeUser: (username, change) => {
+    const path = `/users/${encodeURIComponent(username)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PATCH', path, body, opts), change);
+  },
   deleteUser: (username) => request('DELETE', `/users/${encodeURIComponent(username)}`),
   // Console-managed TLS certificates (create self-signed or upload PEM pairs).
   certificates: () => request('GET', '/certificates'),
@@ -246,8 +256,21 @@ export const api = {
   // `query` (optional) is e.g. "update_ptr=true&create_reverse_zone=true".
   upsertRecord: (zoneId, body, query = '') =>
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records${query ? `?${query}` : ''}`, body),
-  replaceRecord: (zoneId, recordId, body, query = '') =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}${query ? `?${query}` : ''}`, body),
+  // `change` gets the record as it is now, with its `weight` and
+  // `health_check`, and returns the requests to send for it, in turn:
+  // `{method, path, query, body, done}`, with `path` below the record's own.
+  // `done` gets each answer. When someone else gets in between, those not
+  // sent yet are worked out again.
+  changeRecord: (zoneId, recordId, change) => {
+    const base = `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`;
+    return onTop(() => request('GET', base), async (steps, opts) => {
+      for (const { method = 'PUT', path = '', query = '', body, done = () => {} } of steps) {
+        const answer = await request(method, `${base}${path}${query ? `?${query}` : ''}`, body, opts);
+        opts = ifStill(answer);
+        done(answer);
+      }
+    }, change);
+  },
   deleteRecord: (zoneId, recordId, query = '') =>
     request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${recordId}${query ? `?${query}` : ''}`),
   setRecordDisabled: (zoneId, recordId, disabled, query = '') =>
@@ -258,10 +281,6 @@ export const api = {
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/weight`, { weight }),
   zoneAliases: () => request('GET', '/zone-aliases'),
   setZoneAliases: (zoneId, aliases) => request('PUT', `/zones/${encodeURIComponent(zoneId)}/aliases`, { aliases }),
-  setHealthCheck: (zoneId, recordId, body) =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/health`, body),
-  deleteHealthCheck: (zoneId, recordId) =>
-    request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/health`),
   downloadBackup: (queryLogs) =>
     request('GET', `/backup${queryLogs ? '?query_logs=true' : ''}`, undefined, { blob: true }),
   pendingRestore: () => request('GET', '/backup/restore'),

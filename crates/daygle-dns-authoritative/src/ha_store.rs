@@ -1052,16 +1052,21 @@ mod tests {
         };
         let a = add(&primary, &zone.id, "www", "A", "192.0.2.1", 5);
         add(&primary, &zone.id, "plain", "A", "192.0.2.9", 0);
-        primary.set_record_weight(&a.id, 7).unwrap();
         primary
-            .set_health_check(&HealthCheck {
-                record_id: a.id.clone(),
-                kind: "tcp".into(),
-                port: 80,
-                path: String::new(),
-                host: String::new(),
-                interval_secs: 10,
-            })
+            .set_record_weight(&a.id, 7, crate::store::ANY_RECORD)
+            .unwrap();
+        primary
+            .set_health_check(
+                &HealthCheck {
+                    record_id: a.id.clone(),
+                    kind: "tcp".into(),
+                    port: 80,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 10,
+                },
+                crate::store::ANY_RECORD,
+            )
             .unwrap();
         primary
             .set_zone_aliases(&zone.id, &["alias.test".to_string()])

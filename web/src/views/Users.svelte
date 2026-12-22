@@ -6,6 +6,7 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDateTime } from '../datetime.svelte.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
   import PageTabs from '../PageTabs.svelte';
   import { ha, usersReadOnly } from '../ha.svelte.js';
 
@@ -132,27 +133,44 @@
     if (!editSaving) editUser = null;
   }
 
+  // What the dialog's Save covers.
+  function profileOf(user) {
+    return {
+      first_name: user.first_name.trim(),
+      last_name: user.last_name.trim(),
+      email: user.email.trim(),
+      role: user.role,
+      enabled: user.enabled,
+    };
+  }
+
   async function saveEdit() {
     editError = null;
-    const payload = {};
-    for (const key of ['first_name', 'last_name', 'email']) {
-      if (editUser[key].trim() !== editOriginal[key]) payload[key] = editUser[key].trim();
-    }
-    if (editUser.role !== editOriginal.role) payload.role = editUser.role;
-    if (editUser.enabled !== editOriginal.enabled) payload.enabled = editUser.enabled;
-    if (Object.keys(payload).length === 0) {
+    if (Object.keys(changedFields(profileOf(editOriginal), profileOf(editUser))).length === 0) {
       editUser = null;
       return;
     }
     editSaving = true;
+    let payload;
     try {
-      await api.updateUser(editUser.username, payload);
+      // Keep what was changed elsewhere since the dialog was opened.
+      await api.changeUser(editUser.username, (now) => {
+        const [saved, was, mine] = [now, editOriginal, editUser].map(profileOf);
+        const conflict = conflictOf(saved, was, mine);
+        const next = withChanges(saved, was, mine);
+        Object.assign(editUser, next);
+        Object.assign(editOriginal, saved);
+        if (conflict) throw conflict;
+        payload = changedFields(saved, next);
+        return Object.keys(payload).length > 0 ? payload : null;
+      });
       const signedOut = 'role' in payload || 'enabled' in payload;
       notice = `Account '${editUser.username}' updated.${signedOut ? ' Its sessions were signed out so the change applies now.' : ''}`;
       editUser = null;
       await load();
     } catch (err) {
       editError = formatApiError(err);
+      await load(); // what was changed elsewhere, for when it is opened again
     } finally {
       editSaving = false;
     }

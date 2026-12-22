@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{
-    DynamicUpdate, MoveDirection, Record, RecordInput, SigningKeyRecord, SplitHorizonEntry,
-    SplitHorizonEntryInput, SplitHorizonNetwork, SplitHorizonNetworkInput, SplitHorizonRecord,
-    Zone, ZoneInput,
+    DynamicUpdate, MoveDirection, Record, RecordInput, RecordState, SigningKeyRecord,
+    SplitHorizonEntry, SplitHorizonEntryInput, SplitHorizonNetwork, SplitHorizonNetworkInput,
+    SplitHorizonRecord, Zone, ZoneInput,
 };
 use crate::validate_name;
 use daygle_dns_core::blocking::{
@@ -1329,6 +1329,12 @@ impl ZoneStore {
         .map_err(Into::into)
     }
 
+    /// A record with its weight and health check.
+    pub fn record_state(&self, id: &str) -> Result<Option<RecordState>> {
+        let conn = self.read_conn()?;
+        record_state_in(&conn, id)
+    }
+
     /// Mark stored records at an owner name as used after a successful
     /// authoritative answer. Only the first answer per record and minute is
     /// written, but the stored timestamp retains that answer's exact time.
@@ -1385,35 +1391,37 @@ impl ZoneStore {
     /// Enable or disable an existing record (Technitium-style staging):
     /// disabled records stay in the database for later re-enable but are
     /// skipped when the serving catalog is rebuilt. The zone serial is bumped
-    /// in the same transaction.
-    pub fn set_record_disabled(&self, id: &str, disabled: bool) -> Result<bool> {
+    /// in the same transaction. Returns `None` when there is no such record.
+    pub fn set_record_disabled(
+        &self,
+        id: &str,
+        disabled: bool,
+        check: RecordCheck<'_>,
+    ) -> Result<Option<RecordState>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let state: Option<(String, bool)> = tx
-            .query_row(
-                "SELECT zone_id, disabled FROM records WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
-            )
-            .optional()?;
-        let Some((zone_id, was_disabled)) = state else {
-            return Ok(false);
+        let Some(state) = checked_record(&tx, id, check)? else {
+            return Ok(None);
         };
-        if was_disabled == disabled {
-            return Ok(true);
+        if state.record.disabled == disabled {
+            return Ok(Some(state));
         }
+        let zone_id = state.record.zone_id.clone();
         // Enabling puts it in service: the CNAME rules a new record meets
         // apply (a disabled record is a staging copy, free to conflict).
         if !disabled {
-            let (name, rtype, content, zone_name): (String, String, String, String) = tx
-                .query_row(
-                    "SELECT r.name, r.rtype, r.content, z.name FROM records r
-                     JOIN zones z ON z.id = r.zone_id WHERE r.id = ?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?;
+            let zone_name: String =
+                tx.query_row("SELECT name FROM zones WHERE id = ?1", [&zone_id], |row| {
+                    row.get(0)
+                })?;
+            let Record {
+                name,
+                rtype,
+                content,
+                ..
+            } = &state.record;
             if let Some(conflict) =
-                enable_conflict(&tx, &zone_id, &zone_name, &name, &rtype, &content)?
+                enable_conflict(&tx, &zone_id, &zone_name, name, rtype, content)?
             {
                 return Err(DaygleError::InvalidRecord(conflict));
             }
@@ -1425,8 +1433,9 @@ impl ZoneStore {
         )?;
         bump_serial_in(&tx, &zone_id)?;
         journal_commit(&tx, &zone_id, before, self.ixfr_journal_depth())?;
+        let state = record_state_in(&tx, id)?;
         tx.commit()?;
-        Ok(true)
+        Ok(state)
     }
 
     /// Render a zone (SOA + every record, including disabled ones marked with
@@ -1472,55 +1481,53 @@ impl ZoneStore {
         zone_id: &str,
         record_id: &str,
         input: &RecordInput,
-    ) -> Result<Option<Record>> {
+        check: RecordCheck<'_>,
+    ) -> Result<Option<RecordState>> {
         let zone = self
             .get_zone(zone_id)?
             .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let prior: Option<(bool, Option<String>)> = tx
-            .query_row(
-                "SELECT disabled, last_used_at FROM records WHERE id = ?1 AND zone_id = ?2",
-                params![record_id, zone_id],
-                |row| Ok((row.get::<_, i64>(0)? != 0, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((disabled, last_used_at)) = prior else {
+        let Some(prior) = checked_record(&tx, record_id, check)?
+            .map(|state| state.record)
+            .filter(|record| record.zone_id == zone_id)
+        else {
             return Ok(None);
         };
         let before = journal_snapshot(&tx, zone_id)?;
         tx.execute("DELETE FROM records WHERE id = ?1", [record_id])?;
         let input = RecordInput {
-            disabled,
+            disabled: prior.disabled,
             ..input.clone()
         };
-        let mut record =
-            match insert_record_in_tx(&tx, zone_id, &zone.name, &input, AddMode::Strict)? {
-                Added::Inserted(record) => record,
-                // Edited into a copy of another record: two would be one.
-                Added::Exists(_) => {
-                    return Err(DaygleError::InvalidRecord(
-                        "an identical record already exists".to_string(),
-                    ))
-                }
-                Added::Skipped => {
-                    return Err(DaygleError::Internal(
-                        "a strict add left the record out".to_string(),
-                    ))
-                }
-            };
-        let last_modified_at = Utc::now().to_rfc3339();
+        let record = match insert_record_in_tx(&tx, zone_id, &zone.name, &input, AddMode::Strict)? {
+            Added::Inserted(record) => record,
+            // Edited into a copy of another record: two would be one.
+            Added::Exists(_) => {
+                return Err(DaygleError::InvalidRecord(
+                    "an identical record already exists".to_string(),
+                ))
+            }
+            Added::Skipped => {
+                return Err(DaygleError::Internal(
+                    "a strict add left the record out".to_string(),
+                ))
+            }
+        };
         tx.execute(
             "UPDATE records SET id = ?1, last_modified_at = ?3, last_used_at = ?4 WHERE id = ?2",
-            params![record_id, record.id, last_modified_at, last_used_at],
+            params![
+                record_id,
+                record.id,
+                Utc::now().to_rfc3339(),
+                prior.last_used_at
+            ],
         )?;
-        record.id = record_id.to_string();
-        record.last_modified_at = last_modified_at;
-        record.last_used_at = last_used_at;
         bump_serial_in(&tx, zone_id)?;
         journal_commit(&tx, zone_id, before, self.ixfr_journal_depth())?;
+        let state = record_state_in(&tx, record_id)?;
         tx.commit()?;
-        Ok(Some(record))
+        Ok(state)
     }
 
     /// Apply a batch of RFC 2136 dynamic-update changes to a zone atomically.
@@ -2112,34 +2119,51 @@ impl ZoneStore {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Add or replace the health check on a record.
-    pub fn set_health_check(&self, check: &crate::model::HealthCheck) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+    /// Add or replace the health check on a record. Returns `None` when there
+    /// is no such record.
+    pub fn set_health_check(
+        &self,
+        health: &crate::model::HealthCheck,
+        check: RecordCheck<'_>,
+    ) -> Result<Option<RecordState>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if checked_record(&tx, &health.record_id, check)?.is_none() {
+            return Ok(None);
+        }
+        tx.execute(
             "INSERT INTO health_checks (record_id, kind, port, path, host, interval_secs)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(record_id) DO UPDATE SET kind = excluded.kind, port = excluded.port,
                  path = excluded.path, host = excluded.host,
                  interval_secs = excluded.interval_secs",
             params![
-                check.record_id,
-                check.kind,
-                check.port,
-                check.path,
-                check.host,
-                check.interval_secs
+                health.record_id,
+                health.kind,
+                health.port,
+                health.path,
+                health.host,
+                health.interval_secs
             ],
         )?;
-        Ok(())
+        let state = record_state_in(&tx, &health.record_id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     /// Remove a record's health check. Returns whether it had one.
-    pub fn delete_health_check(&self, record_id: &str) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        Ok(conn.execute(
+    pub fn delete_health_check(&self, record_id: &str, check: RecordCheck<'_>) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if checked_record(&tx, record_id, check)?.is_none() {
+            return Ok(false);
+        }
+        let deleted = tx.execute(
             "DELETE FROM health_checks WHERE record_id = ?1",
             [record_id],
-        )? > 0)
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     // ---- Record weights --------------------------------------------------
@@ -2157,27 +2181,39 @@ impl ZoneStore {
         Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
     }
 
-    /// Set a record's load-balancing weight; 0 removes it.
-    pub fn set_record_weight(&self, record_id: &str, weight: u32) -> Result<()> {
+    /// Set a record's load-balancing weight; 0 removes it. Returns `None`
+    /// when there is no such record.
+    pub fn set_record_weight(
+        &self,
+        record_id: &str,
+        weight: u32,
+        check: RecordCheck<'_>,
+    ) -> Result<Option<RecordState>> {
         if weight > MAX_RECORD_WEIGHT {
             return Err(DaygleError::InvalidRecord(format!(
                 "weight must be 0 to {MAX_RECORD_WEIGHT}"
             )));
         }
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if checked_record(&tx, record_id, check)?.is_none() {
+            return Ok(None);
+        }
         if weight == 0 {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM record_weights WHERE record_id = ?1",
                 [record_id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO record_weights (record_id, weight) VALUES (?1, ?2)
                  ON CONFLICT(record_id) DO UPDATE SET weight = excluded.weight",
                 params![record_id, weight],
             )?;
         }
-        Ok(())
+        let state = record_state_in(&tx, record_id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     // ---- Zone aliases ----------------------------------------------------
@@ -2524,6 +2560,77 @@ fn row_to_zone(row: &rusqlite::Row<'_>) -> rusqlite::Result<Zone> {
 /// The columns [`row_to_record`] reads, in its order.
 const RECORD_COLUMNS: &str =
     "id, zone_id, name, rtype, content, ttl, priority, disabled, last_modified_at, last_used_at";
+
+/// Asked, in the transaction that changes a record, whether the record is
+/// still what the change was based on.
+pub type RecordCheck<'a> = &'a dyn Fn(&RecordState) -> bool;
+
+/// The change does not depend on what the record is.
+pub const ANY_RECORD: RecordCheck<'static> = &|_| true;
+
+/// The record a change is about to be made to, or [`DaygleError::Changed`]
+/// when `check` no longer knows it.
+fn checked_record(
+    conn: &Connection,
+    id: &str,
+    check: RecordCheck<'_>,
+) -> Result<Option<RecordState>> {
+    match record_state_in(conn, id)? {
+        Some(state) if !check(&state) => Err(DaygleError::Changed("the record".to_string())),
+        state => Ok(state),
+    }
+}
+
+/// A record with its weight and health check, which only A and AAAA records
+/// use.
+fn record_state_in(conn: &Connection, id: &str) -> Result<Option<RecordState>> {
+    let Some(record) = conn
+        .query_row(
+            &format!("SELECT {RECORD_COLUMNS} FROM records WHERE id = ?1"),
+            [id],
+            row_to_record,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if !matches!(record.rtype.as_str(), "A" | "AAAA") {
+        return Ok(Some(RecordState {
+            record,
+            weight: 0,
+            health_check: None,
+        }));
+    }
+    let weight = conn
+        .query_row(
+            "SELECT weight FROM record_weights WHERE record_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let health_check = conn
+        .query_row(
+            "SELECT kind, port, path, host, interval_secs FROM health_checks WHERE record_id = ?1",
+            [id],
+            |row| {
+                Ok(crate::model::HealthCheck {
+                    record_id: id.to_string(),
+                    kind: row.get(0)?,
+                    port: row.get(1)?,
+                    path: row.get(2)?,
+                    host: row.get(3)?,
+                    interval_secs: row.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(Some(RecordState {
+        record,
+        weight,
+        health_check,
+    }))
+}
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     Ok(Record {
@@ -7341,7 +7448,7 @@ mod tests {
             disabled: false,
         };
         let record = s.upsert_record(&zone.id, &input("192.0.2.1")).unwrap();
-        s.replace_record(&zone.id, &record.id, &input("192.0.2.2"))
+        s.replace_record(&zone.id, &record.id, &input("192.0.2.2"), ANY_RECORD)
             .unwrap();
         s.delete_record(&record.id).unwrap();
 
@@ -7694,17 +7801,18 @@ mod tests {
                 .unwrap(),
             1
         );
-        s.set_record_disabled(&original.id, true).unwrap();
+        s.set_record_disabled(&original.id, true, ANY_RECORD)
+            .unwrap();
         let serial = s.get_zone(&zone.id).unwrap().unwrap().serial;
 
         let replaced = s
-            .replace_record(&zone.id, &original.id, &input("192.0.2.2"))
+            .replace_record(&zone.id, &original.id, &input("192.0.2.2"), ANY_RECORD)
             .unwrap()
             .expect("record exists");
-        assert_eq!(replaced.id, original.id);
-        assert!(replaced.disabled, "staged state is kept");
-        assert!(replaced.last_modified_at >= original.last_modified_at);
-        assert_eq!(replaced.last_used_at.as_deref(), Some(last_used_at));
+        assert_eq!(replaced.record.id, original.id);
+        assert!(replaced.record.disabled, "staged state is kept");
+        assert!(replaced.record.last_modified_at >= original.last_modified_at);
+        assert_eq!(replaced.record.last_used_at.as_deref(), Some(last_used_at));
 
         let a_records: Vec<_> = s
             .list_records(&zone.id)
@@ -7718,7 +7826,7 @@ mod tests {
 
         // A rejected value leaves the original untouched.
         assert!(s
-            .replace_record(&zone.id, &original.id, &input("not-an-ip"))
+            .replace_record(&zone.id, &original.id, &input("not-an-ip"), ANY_RECORD)
             .is_err());
         let after = s.list_records(&zone.id).unwrap();
         assert!(after
@@ -7727,7 +7835,7 @@ mod tests {
 
         // Unknown ids report None.
         assert!(s
-            .replace_record(&zone.id, "missing", &input("192.0.2.3"))
+            .replace_record(&zone.id, "missing", &input("192.0.2.3"), ANY_RECORD)
             .unwrap()
             .is_none());
     }
@@ -8764,7 +8872,9 @@ mod tests {
         let mut staged = rec("www", "CNAME", "elsewhere.test.");
         staged.disabled = true;
         let staged = s.upsert_record(&zone.id, &staged).unwrap();
-        let err = s.set_record_disabled(&staged.id, false).unwrap_err();
+        let err = s
+            .set_record_disabled(&staged.id, false, ANY_RECORD)
+            .unwrap_err();
         assert!(err.to_string().contains("CNAME"), "{err}");
         assert!(s.get_record(&staged.id).unwrap().unwrap().disabled);
     }
@@ -8779,7 +8889,9 @@ mod tests {
         let mut copy = rec("www", "A", "192.0.2.1");
         copy.disabled = true;
         let copy = s.upsert_record(&zone.id, &copy).unwrap();
-        let err = s.set_record_disabled(&copy.id, false).unwrap_err();
+        let err = s
+            .set_record_disabled(&copy.id, false, ANY_RECORD)
+            .unwrap_err();
         assert!(err.to_string().contains("identical"), "{err}");
 
         let mut alias = rec("www", "ALIAS", "target.example.");
@@ -8787,7 +8899,9 @@ mod tests {
         let alias = s.upsert_record(&zone.id, &alias);
         // An ALIAS beside A records cannot be staged at all, or not enabled.
         if let Ok(alias) = alias {
-            let err = s.set_record_disabled(&alias.id, false).unwrap_err();
+            let err = s
+                .set_record_disabled(&alias.id, false, ANY_RECORD)
+                .unwrap_err();
             assert!(err.to_string().contains("ALIAS"), "{err}");
         }
     }

@@ -219,6 +219,7 @@ async fn ixfr_serves_deltas_to_a_current_client() {
                 priority: 0,
                 disabled: false,
             },
+            daygle_dns_authoritative::store::ANY_RECORD,
         )
         .unwrap();
     server.catalog.reload().unwrap();

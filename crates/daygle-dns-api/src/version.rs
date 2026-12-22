@@ -1,18 +1,20 @@
-//! Versions of the saved settings, so that a client which read them, worked
-//! on them and saves them again does not undo a change made in between.
+//! Versions of the settings, DNS records and console accounts, so that a
+//! client which read one, worked on it and saves it again does not undo a
+//! change made in between.
 //!
-//! The settings are answered with an `ETag`. A save that sends it back as
-//! `If-Match` is refused with `412` when the settings are no longer those.
+//! They are answered with an `ETag`. A save that sends it back as `If-Match`
+//! is refused with `412` when what it replaces is no longer that.
 //! Without the header a save is unconditional, as it always was.
 
 use std::sync::OnceLock;
 
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
+use daygle_dns_core::error::DaygleError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// The version of `settings`, a quoted `ETag` value.
+/// The version of `settings` (or a record, or an account), a quoted `ETag` value.
 ///
 /// It covers the secrets the API never shows, so it is keyed: a plain digest
 /// would let anyone who may read the redacted settings test guesses at a
@@ -48,29 +50,32 @@ pub(crate) fn tagged(mut response: Response, settings: &impl Serialize) -> Respo
 /// the settings it is about to replace. Call it with the lock that settings
 /// are written under held.
 pub(crate) fn check(headers: &HeaderMap, current: &impl Serialize) -> Result<(), Response> {
-    let mut sent = headers.get_all(header::IF_MATCH).iter().peekable();
-    if sent.peek().is_none() {
+    if matches(headers, current) {
         return Ok(());
     }
+    Err(crate::handlers::map_err(DaygleError::Changed(
+        "what this saves".to_string(),
+    )))
+}
+
+/// Whether `If-Match` names the version of `current`, or is not there.
+pub(crate) fn matches(headers: &HeaderMap, current: &impl Serialize) -> bool {
+    let mut sent = headers.get_all(header::IF_MATCH).iter().peekable();
+    if sent.peek().is_none() {
+        return true;
+    }
     let version = version_of(current).unwrap_or_default();
-    let matches = sent
-        .filter_map(|v| v.to_str().ok())
+    sent.filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         // A proxy that compresses answers marks their tags weak.
         .map(|tag| tag.trim().trim_start_matches("W/"))
-        .any(|tag| tag == "*" || tag == version);
-    if matches {
-        return Ok(());
-    }
-    Err(crate::handlers::error_response(
-        StatusCode::PRECONDITION_FAILED,
-        "the settings were changed since they were read: read them again and repeat the change",
-    ))
+        .any(|tag| tag == "*" || tag == version)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use std::collections::HashMap;
 

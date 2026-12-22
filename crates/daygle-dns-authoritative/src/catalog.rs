@@ -2088,6 +2088,7 @@ mod tests {
                     priority: 0,
                     disabled: false,
                 },
+                crate::store::ANY_RECORD,
             )
             .unwrap();
         catalog.reload().unwrap();
@@ -2141,17 +2142,24 @@ mod tests {
                 .is_none(),
             "no weights: served whole by the zone"
         );
-        store.set_record_weight(&first.id, 1).unwrap();
-        store.set_record_weight(&second.id, 1).unwrap();
         store
-            .set_health_check(&crate::model::HealthCheck {
-                record_id: first.id.clone(),
-                kind: "tcp".to_string(),
-                port: 1,
-                path: String::new(),
-                host: String::new(),
-                interval_secs: 30,
-            })
+            .set_record_weight(&first.id, 1, crate::store::ANY_RECORD)
+            .unwrap();
+        store
+            .set_record_weight(&second.id, 1, crate::store::ANY_RECORD)
+            .unwrap();
+        store
+            .set_health_check(
+                &crate::model::HealthCheck {
+                    record_id: first.id.clone(),
+                    kind: "tcp".to_string(),
+                    port: 1,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 30,
+                },
+                crate::store::ANY_RECORD,
+            )
             .unwrap();
         catalog.reload().unwrap();
         let drawn: BTreeSet<String> = (0..200)

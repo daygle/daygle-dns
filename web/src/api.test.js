@@ -83,3 +83,17 @@ test('settings without a version are saved without a check', async () => {
   await api.changeBlocklistSources((sources) => ({ sources: sources.slice(1) }));
   assert.deepEqual(calls, [['/api/config', 'GET', undefined], ['/api/policy/blocklist/sources', 'PUT', undefined]]);
 });
+
+test('each request for a record needs the version the one before it left', async () => {
+  const calls = versionedServer(1);
+  const sent = [];
+  await api.changeRecord('z', 'r/1', ({ n }) => [
+    { body: { n }, query: 'update_ptr=true', done: (answer) => sent.push(answer.n) },
+    { path: '/weight', body: { weight: 2 } },
+    { method: 'DELETE', path: '/health' },
+  ]);
+  assert.deepEqual(sent, [2]);
+  assert.deepEqual(calls.map(([method, version]) => [method, version]), [
+    ['GET', undefined], ['PUT', '"1"'], ['GET', undefined], ['PUT', '"2"'], ['PUT', '"2"'], ['DELETE', '"2"'],
+  ]);
+});

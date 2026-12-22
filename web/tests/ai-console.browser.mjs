@@ -68,8 +68,10 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
       await route.fulfill({status:412, json:{error:'the settings were changed since they were read'}});
       return;
     }
-    if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
-    switch (path) {
+    if (method !== 'GET') writes.push({path,method,body:route.request().postDataJSON()});
+    const custom = overrides.routes?.[path];
+    if (custom) data = custom(method, route.request().postDataJSON());
+    else switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
       case '/ha/status': data = haStatus(); break;
       case '/ha':
@@ -405,6 +407,89 @@ test('a setting both sides changed is pointed out before it is saved', async () 
     await saveAcme.click();
     await page.getByText("Let's Encrypt settings saved.").waitFor();
     assert.deepEqual([writes[1].body.renew_days, writes[1].body.email], [20, 'new@example.com']);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+test('a DNS record keeps what was changed elsewhere, and says when both changed it', async () => {
+  const zone = {id:'z1', name:'home.test', kind:'primary', enabled:true};
+  const record = {id:'r1', zone_id:'z1', name:'www.home.test', rtype:'A', content:'192.0.2.1', ttl:60, priority:0,
+    disabled:false, last_modified_at:'2026-12-22T12:00:00Z', last_used_at:null, weight:0, health_check:null};
+  const base = '/zones/z1/records/r1';
+  const set = (fields) => (method, body) => { if (method !== 'GET') Object.assign(record, fields(body)); return record; };
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/zones': () => [zone],
+    '/zones/z1/records': () => [record],
+    '/health-checks': () => record.health_check ? [{zone_id:'z1', healthy:true, ...record.health_check}] : [],
+    '/record-weights': () => ({r1:record.weight}),
+    [base]: set(({name, rtype, content, ttl, priority}) => ({name:`${name}.home.test`, rtype, content, ttl, priority})),
+    [`${base}/disabled`]: set(({disabled}) => ({disabled})),
+    [`${base}/weight`]: set(({weight}) => ({weight})),
+    [`${base}/health`]: set((check) => ({health_check:check && {record_id:'r1', ...check}})),
+  }});
+  try {
+    await page.getByRole('button', {name:'Zones', exact:true}).click();
+    await page.getByRole('button', {name:'Records', exact:true}).last().click();
+    const dialog = page.getByRole('dialog');
+    const edit = () => page.getByRole('button', {name:/^Edit/}).last().click();
+    const save = dialog.getByRole('button', {name:'Save Record'});
+    await edit();
+    Object.assign(record, {content:'192.0.2.9', weight:5});
+    await dialog.getByLabel(/^TTL/).fill('300');
+    await save.click();
+    await page.getByText(/A record saved and applied live/).waitFor();
+    assert.deepEqual(writes.map(w => [w.path, w.body]),
+      [[base, {name:'www', rtype:'A', content:'192.0.2.9', ttl:300, priority:0}]]);
+    assert.equal(record.weight, 5);
+
+    writes.length = 0;
+    await edit();
+    record.content = '192.0.2.10';
+    const value = dialog.getByLabel(/^Value/);
+    await value.fill('192.0.2.20');
+    await save.click();
+    await dialog.getByText(/Changed elsewhere too since you opened this page: content\./).waitFor();
+    assert.equal(writes.length, 0);
+    assert.equal(await value.inputValue(), '192.0.2.20');
+    await save.click();
+    await page.getByText(/A record saved and applied live/).waitFor();
+    assert.equal(record.content, '192.0.2.20');
+
+    writes.length = 0;
+    await page.getByRole('button', {name:/Health/}).last().click();
+    record.health_check = {record_id:'r1', kind:'tcp', port:22, path:'', host:'', interval_secs:30};
+    const saveHealth = dialog.getByRole('button', {name:/^Save/});
+    await saveHealth.click();
+    await dialog.getByText(/The health check was changed elsewhere/).waitFor();
+    assert.equal(writes.length, 0);
+    await saveHealth.click();
+    await page.getByText(/Health check saved/).waitFor();
+    assert.equal(record.health_check.port, 443);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+test('a console account keeps what was changed elsewhere, and says when both changed it', async () => {
+  const other = {username:'other', password_hash:'[redacted]', role:'admin', enabled:true, first_name:'', last_name:'',
+    email:'old@example.com', created_at:'2026-12-01T00:00:00Z', two_factor:false, last_login_at:null, preferences:{}};
+  const operator = {...other, username:'operator'};
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/users': () => [operator, other],
+    '/users/other': (method, body) => (method === 'PATCH' ? Object.assign(other, body) : other),
+  }});
+  try {
+    await page.getByRole('button', {name:'Users', exact:true}).click();
+    await page.locator('tr', {hasText:'other'}).getByRole('button', {name:/Edit/}).click();
+    const dialog = page.getByRole('dialog');
+    const save = dialog.getByRole('button', {name:/^Save/});
+    Object.assign(other, {email:'theirs@example.com', role:'viewer'});
+    await dialog.getByLabel('Email').fill('mine@example.com');
+    await dialog.getByLabel('First Name').fill('Sam');
+    await save.click();
+    await dialog.getByText(/Changed elsewhere too since you opened this page: email\./).waitFor();
+    assert.equal(writes.length, 0);
+    assert.equal(await dialog.getByRole('combobox').inputValue(), 'viewer');
+    await save.click();
+    await page.getByText(/Account 'other' updated/).waitFor();
+    assert.deepEqual(writes[0].body, {first_name:'Sam', email:'mine@example.com'});
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });

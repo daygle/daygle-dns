@@ -114,6 +114,16 @@ pub struct Record {
     pub last_used_at: Option<String>,
 }
 
+/// A record with what is kept beside it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordState {
+    #[serde(flatten)]
+    pub record: Record,
+    /// Load-balancing weight; 0 when it has none.
+    pub weight: u32,
+    pub health_check: Option<HealthCheck>,
+}
+
 /// Payload used to upsert a record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordInput {

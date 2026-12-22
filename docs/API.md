@@ -169,7 +169,8 @@ Additional endpoints:
 | `POST /api/auth/setup` | one-time creation of the first admin account (returns a session); body: `{ "username", "password" }` plus optional `name` (first/last display name), `email` |
 | `GET /api/users` | list accounts (password hashes redacted) |
 | `POST /api/users` | create an account (`username`, `password`, optional `role`) |
-| `PATCH /api/users/{username}` | reset password / change role / enable-disable |
+| `GET /api/users/{username}` | one account, with an `ETag` (its version) |
+| `PATCH /api/users/{username}` | reset password / change role / enable-disable; with `If-Match`, refused with `412` when the account was changed since that version was read (see [Configuration](#saving-without-undoing-someone-elses-change)) |
 | `DELETE /api/users/{username}` | delete an account |
 | `DELETE /api/users/{username}/two-factor` | turn off two-factor login for an account that lost its app and recovery codes (signs its sessions out) |
 
@@ -525,7 +526,8 @@ PUT /api/config  If-Match: "5c0e..."  -> 200, or 412 if changed since
 
 A successful `PUT` of `/api/config`, `/api/ha` or `/api/acme` answers with
 the new version. `If-Match` is optional: without it the save always goes
-ahead. Versions do not outlive a restart of the server.
+ahead. Versions do not outlive a restart of the server. A single DNS record
+and a console account have versions too: see their sections.
 
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's
@@ -1097,6 +1099,8 @@ round-trips through `/api/zones/import`.
 ```
 GET    /api/zones/{id}/records
 PUT    /api/zones/{id}/records
+GET    /api/zones/{id}/records/{rid}
+PUT    /api/zones/{id}/records/{rid}
 PUT    /api/zones/{id}/records/{rid}/disabled
 DELETE /api/zones/{id}/records/{rid}
 ```
@@ -1225,6 +1229,14 @@ that zone.
 record without deleting it - a disabled record stays in the zone but stops
 being served. The serial is bumped and the catalog reloaded, so the change
 is live immediately.
+
+`GET /api/zones/{id}/records/{rid}` answers one record with its `weight` (0
+when it has none) and `health_check` (`null` when it has none), and with an
+`ETag`. Send that as `If-Match` with any `PUT` under the record's path, or
+with `DELETE .../health`, and the change is refused with `412` if the record,
+its weight or its health check was changed in the meantime (see
+[Configuration](#saving-without-undoing-someone-elses-change)). Each such
+`PUT` answers with the new version, so several can follow one another.
 
 ### Networks
 

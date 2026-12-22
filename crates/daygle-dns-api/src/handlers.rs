@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Datelike;
 use daygle_dns_authoritative::model::{
-    MoveDirection, RecordInput, SplitHorizonEntryInput, SplitHorizonNetworkInput, ZoneInput,
+    MoveDirection, RecordInput, RecordState, SplitHorizonEntryInput, SplitHorizonNetworkInput,
+    ZoneInput,
 };
 use daygle_dns_authoritative::store::{MoveResult, ZoneStore};
 use daygle_dns_core::VERSION;
@@ -42,6 +43,7 @@ pub(crate) fn map_err(e: daygle_dns_core::error::DaygleError) -> Response {
         daygle_dns_core::error::DaygleError::InvalidRecord(_)
         | daygle_dns_core::error::DaygleError::InvalidPolicy(_)
         | daygle_dns_core::error::DaygleError::Config(_) => StatusCode::BAD_REQUEST,
+        daygle_dns_core::error::DaygleError::Changed(_) => StatusCode::PRECONDITION_FAILED,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error_response(status, e.to_string())
@@ -5381,6 +5383,32 @@ pub async fn list_records(State(state): State<AppState>, Path(id): Path<String>)
     .await
 }
 
+/// `GET /api/zones/{id}/records/{rid}` - one record, with its `weight` and
+/// `health_check`. Its version covers all three: every save under this path
+/// takes it as `If-Match`.
+pub async fn get_record(
+    State(state): State<AppState>,
+    Path((zone_id, rid)): Path<(String, String)>,
+) -> Response {
+    run_blocking(move || match state.catalog.store().record_state(&rid) {
+        Ok(Some(found)) if found.record.zone_id == zone_id => {
+            version::tagged(Json(&found).into_response(), &record_version(&found))
+        }
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "record not found"),
+        Err(e) => map_err(e),
+    })
+    .await
+}
+
+/// What a record's version is made of. Answering a query with it, or a
+/// change that was undone again, makes no new one.
+fn record_version(found: &RecordState) -> RecordState {
+    let mut found = found.clone();
+    found.record.last_used_at = None;
+    found.record.last_modified_at.clear();
+    found
+}
+
 /// `404` when the zone id in the path names no zone: a deleted or mistyped id
 /// must not look like an empty zone, and must not reach a write that fails on
 /// the database's foreign key instead.
@@ -5451,6 +5479,7 @@ pub async fn replace_record(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
     Query(options): Query<crate::reverse::ReverseOptions>,
+    headers: HeaderMap,
     Json(input): Json<RecordInput>,
 ) -> Response {
     run_blocking(move || {
@@ -5458,8 +5487,17 @@ pub async fn replace_record(
             return response;
         }
         let before = state.catalog.store().get_record(&rid).ok().flatten();
-        match state.catalog.store().replace_record(&zone_id, &rid, &input) {
-            Ok(Some(record)) => record_response(&state, before.as_ref(), record, &options),
+        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        match state
+            .catalog
+            .store()
+            .replace_record(&zone_id, &rid, &input, &check)
+        {
+            Ok(Some(saved)) => {
+                let version = record_version(&saved);
+                let response = record_response(&state, before.as_ref(), saved.record, &options);
+                version::tagged(response, &version)
+            }
             Ok(None) => error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => map_err(e),
         }
@@ -5527,6 +5565,7 @@ pub async fn set_record_disabled(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
     Query(options): Query<crate::reverse::ReverseOptions>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<RecordDisabledInput>,
 ) -> Response {
     run_blocking(move || {
@@ -5540,17 +5579,18 @@ pub async fn set_record_disabled(
             Ok(_) => return error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => return map_err(e),
         }
+        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
         match state
             .catalog
             .store()
-            .set_record_disabled(&rid, input.disabled)
+            .set_record_disabled(&rid, input.disabled, &check)
         {
-            Ok(true) => {
-                let record = state.catalog.store().get_record(&rid).ok().flatten();
-                let reverse = match (&record, input.disabled) {
-                    (Some(r), true) => crate::reverse::sync(&state, Some(r), None, &options),
-                    (Some(r), false) => crate::reverse::sync(&state, None, Some(r), &options),
-                    (None, _) => Ok(Default::default()),
+            Ok(Some(saved)) => {
+                let record = Some(&saved.record);
+                let reverse = if input.disabled {
+                    crate::reverse::sync(&state, record, None, &options)
+                } else {
+                    crate::reverse::sync(&state, None, record, &options)
                 };
                 let _ = state.catalog.reload();
                 let mut body = serde_json::json!({ "id": rid, "disabled": input.disabled });
@@ -5560,9 +5600,9 @@ pub async fn set_record_disabled(
                         Err(e) => serde_json::json!({ "added": [], "removed": [], "problem": e }),
                     };
                 }
-                Json(body).into_response()
+                version::tagged(Json(body).into_response(), &record_version(&saved))
             }
-            Ok(false) => error_response(StatusCode::NOT_FOUND, "record not found"),
+            Ok(None) => error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => map_err(e),
         }
     })
@@ -5604,6 +5644,7 @@ pub async fn list_health_checks(State(state): State<AppState>) -> Response {
 pub async fn set_health_check(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<HealthCheckInput>,
 ) -> Response {
     run_blocking(move || {
@@ -5621,7 +5662,7 @@ pub async fn set_health_check(
                 "only A and AAAA records can be health-checked",
             );
         }
-        let mut check = daygle_dns_authoritative::model::HealthCheck {
+        let mut health_check = daygle_dns_authoritative::model::HealthCheck {
             record_id: rid.clone(),
             kind: input.kind,
             port: input.port,
@@ -5629,17 +5670,24 @@ pub async fn set_health_check(
             host: input.host,
             interval_secs: input.interval_secs,
         };
-        if let Err(msg) = check.validate() {
+        if let Err(msg) = health_check.validate() {
             return error_response(StatusCode::BAD_REQUEST, msg);
         }
-        if let Err(e) = state.catalog.store().set_health_check(&check) {
-            return map_err(e);
-        }
+        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let saved = match state
+            .catalog
+            .store()
+            .set_health_check(&health_check, &check)
+        {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "record not found"),
+            Err(e) => return map_err(e),
+        };
         let _ = state.catalog.reload();
         if let Some(health) = &state.health {
             health.recheck(&rid);
         }
-        Json(check).into_response()
+        version::tagged(Json(health_check).into_response(), &record_version(&saved))
     })
     .await
 }
@@ -5649,6 +5697,7 @@ pub async fn set_health_check(
 pub async fn delete_health_check(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     run_blocking(move || {
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &zone_id) {
@@ -5659,7 +5708,8 @@ pub async fn delete_health_check(
             Ok(_) => return error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => return map_err(e),
         }
-        match state.catalog.store().delete_health_check(&rid) {
+        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        match state.catalog.store().delete_health_check(&rid, &check) {
             Ok(true) => {
                 let mut unhealthy = (*state.catalog.unhealthy()).clone();
                 unhealthy.remove(&rid);
@@ -5700,6 +5750,7 @@ pub async fn list_record_weights(State(state): State<AppState>) -> Response {
 pub async fn set_record_weight(
     State(state): State<AppState>,
     Path((zone_id, rid)): Path<(String, String)>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<RecordWeightInput>,
 ) -> Response {
     run_blocking(move || {
@@ -5717,11 +5768,21 @@ pub async fn set_record_weight(
                 "only A and AAAA records can be load-balanced",
             );
         }
-        if let Err(e) = state.catalog.store().set_record_weight(&rid, input.weight) {
-            return map_err(e);
-        }
+        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let saved = match state
+            .catalog
+            .store()
+            .set_record_weight(&rid, input.weight, &check)
+        {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "record not found"),
+            Err(e) => return map_err(e),
+        };
         let _ = state.catalog.reload();
-        Json(serde_json::json!({ "record_id": rid, "weight": input.weight })).into_response()
+        version::tagged(
+            Json(serde_json::json!({ "record_id": rid, "weight": input.weight })).into_response(),
+            &record_version(&saved),
+        )
     })
     .await
 }
@@ -8524,6 +8585,33 @@ pub async fn list_users(State(state): State<AppState>) -> Response {
     .await
 }
 
+/// `GET /api/users/{username}` - one console account (password hash
+/// redacted), with the version `PATCH` takes as `If-Match`.
+pub async fn get_user(State(state): State<AppState>, Path(username): Path<String>) -> Response {
+    run_blocking(
+        move || match state.catalog.store().get_console_user(username.trim()) {
+            Ok(Some(user)) => {
+                version::tagged(Json(user.redacted()).into_response(), &user_version(&user))
+            }
+            Ok(None) => error_response(StatusCode::NOT_FOUND, "user not found"),
+            Err(e) => map_err(e),
+        },
+    )
+    .await
+}
+
+/// What an account's version is made of: signing in, or its own display
+/// choices, make no new one.
+fn user_version(
+    user: &daygle_dns_authoritative::ConsoleUser,
+) -> daygle_dns_authoritative::ConsoleUser {
+    daygle_dns_authoritative::ConsoleUser {
+        last_login_at: None,
+        preferences: Default::default(),
+        ..user.clone()
+    }
+}
+
 /// Body of `POST /api/users`.
 #[derive(Deserialize)]
 pub struct CreateUserInput {
@@ -8601,6 +8689,7 @@ pub struct UpdateUserInput {
 pub async fn update_user(
     State(state): State<AppState>,
     Path(username): Path<String>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<UpdateUserInput>,
 ) -> Response {
     let _credential = state.sessions.credential_write.lock().await;
@@ -8611,8 +8700,11 @@ pub async fn update_user(
         Ok(u) => u,
         Err(e) => return map_err(e),
     };
-    if existing.is_none() {
+    let Some(existing) = existing else {
         return error_response(StatusCode::NOT_FOUND, "user not found");
+    };
+    if let Err(response) = version::check(&headers, &user_version(&existing)) {
+        return response;
     }
 
     if let Some(password) = &input.password {
@@ -8668,7 +8760,7 @@ pub async fn update_user(
         "api",
         format!("console account '{username}' updated"),
     );
-    Json(serde_json::json!(user.redacted())).into_response()
+    version::tagged(Json(user.redacted()).into_response(), &user_version(&user))
 }
 
 /// `DELETE /api/users/{username}` - remove a console account. The last

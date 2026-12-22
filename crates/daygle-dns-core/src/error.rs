@@ -61,6 +61,10 @@ pub enum DaygleError {
     #[error("already exists: {0}")]
     AlreadyExists(String),
 
+    /// What a change was based on is no longer what is stored.
+    #[error("{0} was changed since it was read: read it again and repeat the change")]
+    Changed(String),
+
     /// Database failure.
     #[error("database error: {0}")]
     Database(String),
@@ -102,6 +106,7 @@ pub enum DaygleErrorKind {
     Resolution,
     NotFound,
     AlreadyExists,
+    Changed,
     Database,
     Tls,
     Internal,
@@ -120,6 +125,7 @@ impl DaygleError {
             DaygleError::Resolution { .. } | DaygleError::Dnssec(_) => DaygleErrorKind::Resolution,
             DaygleError::NotFound(_) => DaygleErrorKind::NotFound,
             DaygleError::AlreadyExists(_) => DaygleErrorKind::AlreadyExists,
+            DaygleError::Changed(_) => DaygleErrorKind::Changed,
             DaygleError::Database(_) => DaygleErrorKind::Database,
             DaygleError::Tls(_) => DaygleErrorKind::Tls,
             DaygleError::Internal(_) => DaygleErrorKind::Internal,
