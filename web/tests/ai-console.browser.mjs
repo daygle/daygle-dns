@@ -35,9 +35,12 @@ const status = {enabled:true,mode:'enforce',workers:2,backend:'fasttext',threat_
 const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_score:.96,threat:{...row,over_threshold:true},reasons:['Current snapshot contains this name.'],signals:row.signals,category_blocking_groups:['Kids']};
 async function open(role = 'admin', width = 1280, overrides = {}) {
   const live = {...status, ...overrides};
+  const acme = {email:'old@example.com', directory:'', agree_terms:false, ca_certificate:'', renew_days:30,
+    cloudflare_api_token:'', ...overrides.acme};
   const haSettings = {
     sync_models:false, ai_failover_delay_secs:0, role: overrides.haRole || 'primary', enabled: true, sync_interval_secs: 60,
     sync_ai: {enabled:true, threats:true, labels:true, exemptions:true},
+    ...overrides.haSettings,
   };
   const haStatus = () => ({
     role:haSettings.role, enabled:true, warnings:[], peer:{}, synced_ai:{threats:2, labels:5, exemptions:1},
@@ -74,6 +77,14 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
       case '/ai/threats':
         if (url.searchParams.get('q') === 'slow') await new Promise(r => setTimeout(r, 700));
         data = {entries:url.searchParams.get('q') === 'slow' ? [{...row, domain:'stale.example.com'}] : [row],total:1,page:1}; break;
+      case '/certificates':
+        data = writes.filter(w => w.path === '/certificates/acme')
+          .map(w => ({name:w.body.name, names:w.body.domains, acme:{status:'pending', domains:w.body.domains}})); break;
+      case '/certificates/acme': data = {}; break;
+      case '/acme':
+        if (method === 'PUT') Object.assign(acme, route.request().postDataJSON());
+        data = {settings:acme, directory_url:acme.directory || 'https://le.example/dir',
+          lets_encrypt:'https://le.example/dir', lets_encrypt_staging:'https://staging.example/dir'}; break;
       case '/ai/verdicts': data = {entries:[],total:0,page:1}; break;
       case '/ai/explain': data = explain; break;
       case '/ai/overrides': data = []; break;
@@ -92,7 +103,7 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
   await page.goto(base);
   if (width < 900) await page.getByRole('button',{name:'Menu'}).click();
   await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
-  return {page,live,errors,writes,queries,requests};
+  return {page,live,acme,haSettings,errors,writes,queries,requests};
 }
 
 test('desktop decision, nested engineering tabs, keyboard and historical DNS outcome', async () => {
@@ -297,6 +308,80 @@ test('the language model form sends only its changes and follows the rest', asyn
     while (writes.length < 2) await new Promise(r => setTimeout(r, 20));
     assert.deepEqual(writes[1].body.ai.llm_model, 'two');
     assert.deepEqual(writes[1].body.ai.llm_url, 'http://127.0.0.1:11434');
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('each part of High Availability saves only its own changes', async () => {
+  const {page, haSettings, writes, errors} = await open('admin', 1280, {haSettings:{
+    node_name:'dns1', interface:'eth0', virtual_address:'192.0.2.5/24', virtual_router_id:51, peer_address:'192.0.2.7',
+    preempt_delay_secs:60, vrrp_password:'[redacted]', peer_url:'https://old.example', witness_address:'', witness_secret:'',
+  }});
+  try {
+    await page.getByRole('button', {name:'High Availability', exact:true}).first().click();
+    await page.getByRole('tab', {name:'Floating Address'}).click();
+    await page.getByLabel('Node Name').fill('mine');
+    await page.getByRole('tab', {name:'AI Sync'}).click();
+    // Changed elsewhere since the page was opened.
+    Object.assign(haSettings, {peer_address:'192.0.2.8', sync_models:true,
+      sync_ai:{...haSettings.sync_ai, labels:false}});
+    const save = page.getByRole('button', {name:'Save AI Sync'});
+    page.once('dialog', d => d.accept());
+    await page.getByRole('checkbox', {name:/Operator exemptions/}).uncheck();
+    await save.click();
+    await page.getByText(/AI sync settings saved/).waitFor();
+    assert.deepEqual(writes[0].body.sync_ai, {enabled:true, threats:true, labels:false, exemptions:false});
+    assert.equal(writes[0].body.sync_models, true);
+    assert.equal(writes[0].body.node_name, 'dns1');
+    assert.equal(writes[0].body.peer_address, '192.0.2.8');
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await page.getByRole('checkbox', {name:/Category labels/}).isChecked(), false);
+    // The edit on the other tab is still there, next to what changed.
+    await page.getByRole('tab', {name:'Floating Address'}).click();
+    assert.equal(await page.getByLabel('Node Name').inputValue(), 'mine');
+    assert.equal(await page.getByLabel(/^Peer Address/).inputValue(), '192.0.2.8');
+    Object.assign(haSettings, {virtual_router_id:60, sync_models:false});
+    await page.getByRole('button', {name:'Save', exact:true}).click();
+    await page.getByText(/keepalived is being configured/).waitFor();
+    const {node_name, virtual_router_id, sync_models, vrrp_password} = writes[1].body;
+    assert.deepEqual([node_name, virtual_router_id, sync_models, vrrp_password], ['mine', 60, false, '[redacted]']);
+    assert.equal(await page.getByLabel('Virtual Router ID').inputValue(), '60');
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('ACME settings are saved over the current ones', async () => {
+  const {page, acme, writes, errors} = await open();
+  try {
+    await page.getByRole('button', {name:'Certificates', exact:true}).click();
+    const settings = page.getByRole('button', {name:"Let's Encrypt Settings"});
+    await settings.click();
+    acme.email = 'new@example.com';
+    await page.getByLabel('Renew Days Before Expiry').fill('20');
+    await page.getByRole('dialog').getByRole('button', {name:/^Save/}).click();
+    await page.getByText("Let's Encrypt settings saved.").waitFor();
+    assert.equal(writes[0].body.email, 'new@example.com');
+    assert.equal(writes[0].body.renew_days, 20);
+
+    // Requesting a certificate saves the accepted terms, and nothing stale.
+    await page.getByRole('button', {name:'Add Certificate'}).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText("Let's Encrypt", {exact:true}).first().click();
+    await dialog.getByPlaceholder('lan-dns').fill('cert');
+    await dialog.getByLabel(/Domain Names/).fill('dns.example.com');
+    await dialog.getByLabel(/I accept the terms/).check();
+    const request = dialog.locator('button:not([type=button])').last();
+    Object.assign(acme, {email:'newer@example.com', directory:'https://ca.example/dir'});
+    await request.click();
+    await dialog.getByText(/certificate authority was changed to/).waitFor();
+    assert.equal(writes.length, 1, 'terms accepted for one CA are not sent for another');
+    assert.equal(await dialog.getByLabel(/I accept the terms/).isChecked(), false);
+    await dialog.getByLabel(/I accept the terms/).check();
+    await request.click();
+    await page.getByText(/Requesting 'cert'/).waitFor();
+    assert.deepEqual(writes[1].body, {email:'newer@example.com', directory:'https://ca.example/dir', agree_terms:true,
+      ca_certificate:'', renew_days:20, cloudflare_api_token:''});
+    assert.equal(writes[2].path, '/certificates/acme');
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });

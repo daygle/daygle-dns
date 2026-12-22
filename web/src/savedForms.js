@@ -38,8 +38,17 @@ function mergedList(saved, loaded, form) {
   return [...kept, ...added];
 }
 
-// Fields of the Settings page that only make sense together: when one was
-// changed, all of them are taken from the form.
+// Fields that only make sense together: when `form` changed one of a group,
+// all of the group is taken from it. Updates and returns `next`.
+export function keepTogether(next, loaded, form, ...groups) {
+  for (const fields of groups) {
+    if (fields.every((f) => same(form[f], loaded[f]))) continue;
+    for (const f of fields) next[f] = plain(form[f]);
+  }
+  return next;
+}
+
+// Such groups on the Settings page, by section.
 const TIED = [
   ...['dot', 'doh', 'doq'].map((l) => [l, 'self_signed', 'certificate', 'cert_path', 'key_path']),
   ['web', 'http_enabled', 'https_enabled', 'redirect_http'],
@@ -51,8 +60,7 @@ const TIED = [
 export function withSettingsChanges(saved, loaded, form) {
   const next = withChanges(saved, loaded, form);
   for (const [section, ...fields] of TIED) {
-    if (fields.every((f) => same(form[section][f], loaded[section][f]))) continue;
-    for (const f of fields) next[section][f] = form[section][f];
+    keepTogether(next[section], loaded[section], form[section], fields);
   }
   return next;
 }

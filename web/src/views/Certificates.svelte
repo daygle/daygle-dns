@@ -7,6 +7,7 @@
   import { icons } from '../icons.svelte.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { ha, acmeReadOnly } from '../ha.svelte.js';
+  import { changedFields, keepTogether, withChanges } from '../savedForms.js';
 
   let certs = $state([]);
   let loading = $state(true);
@@ -23,6 +24,7 @@
   // ACME (Let's Encrypt) settings, and its dialog (null when closed).
   let acme = $state(null);
   let acmeForm = $state(null);
+  let acmeLoaded = null; // what the dialog was filled in from
   let acmeError = $state(null);
 
   const me = getStoredUser();
@@ -131,10 +133,14 @@
     return 'custom';
   }
 
+  function acmeFormOf(s) {
+    return { ...s, ca: caChoice(s), renew_days: s.renew_days || 30 };
+  }
+
   function openAcme() {
     acmeError = null;
-    const s = acme?.settings || {};
-    acmeForm = { ...s, ca: caChoice(s), renew_days: s.renew_days || 30 };
+    acmeForm = acmeFormOf(acme?.settings || {});
+    acmeLoaded = acmePayload(acmeForm);
   }
 
   function acmePayload(f) {
@@ -154,7 +160,14 @@
     acmeError = null;
     busy = true;
     try {
-      acme = await api.saveAcmeSettings(acmePayload(acmeForm));
+      // The API replaces all the settings: put what was changed here on top
+      // of the ones saved now. The terms are those of the CA shown.
+      const saved = acmePayload(acmeFormOf((await api.acmeSettings()).settings));
+      const edited = acmePayload(acmeForm);
+      const next = withChanges(saved, acmeLoaded, edited);
+      acme = await api.saveAcmeSettings(
+        keepTogether(next, acmeLoaded, edited, ['directory', 'ca_certificate', 'agree_terms']),
+      );
       acmeForm = null;
       notice = 'Let\'s Encrypt settings saved.';
     } catch (err) {
@@ -190,7 +203,7 @@
     formError = null;
     form = {
       replacing: null, mode: 'self', name: '', serverName: '', addresses: '', certPem: '', keyPem: '',
-      domains: '', challenge: 'http', email: acme?.settings?.email || '', agree: !!acme?.settings?.agree_terms,
+      domains: '', challenge: 'http', email: acme?.settings?.email || '', emailShown: acme?.settings?.email || '', agree: !!acme?.settings?.agree_terms,
       cloudflareToken: '',
     };
   }
@@ -284,19 +297,28 @@
       return;
     }
     const token = form.challenge === 'cloudflare' ? form.cloudflareToken.trim() : '';
-    if (form.challenge === 'cloudflare' && !token && !acme.settings.cloudflare_api_token) {
-      formError = 'Enter a Cloudflare API token with DNS edit rights for the zone.';
-      return;
-    }
+    const email = form.email.trim();
     busy = true;
     try {
-      if (!acme.settings.agree_terms || (form.email.trim() && form.email.trim() !== acme.settings.email) || token) {
-        acme = await api.saveAcmeSettings({
-          ...acme.settings,
-          email: form.email.trim(),
-          agree_terms: true,
-          ...(token ? { cloudflare_api_token: token } : {}),
-        });
+      const shownCa = acme.directory_url;
+      acme = await api.acmeSettings();
+      if (acme.directory_url !== shownCa) {
+        form.agree = !!acme.settings.agree_terms;
+        formError = `The certificate authority was changed to ${caName()} (${acme.directory_url}) since this page was opened. Check its terms of service and try again.`;
+        return;
+      }
+      if (form.challenge === 'cloudflare' && !token && !acme.settings.cloudflare_api_token) {
+        formError = 'Enter a Cloudflare API token with DNS edit rights for the zone.';
+        return;
+      }
+      const settings = {
+        ...acme.settings,
+        agree_terms: true,
+        ...(email && email !== form.emailShown ? { email } : {}),
+        ...(token ? { cloudflare_api_token: token } : {}),
+      };
+      if (Object.keys(changedFields(acme.settings, settings)).length > 0) {
+        acme = await api.saveAcmeSettings(settings);
       }
       await api.requestAcmeCertificate({ name, domains, challenge: form.challenge });
       follow(name, `Requesting '${name}' from ${caName()}. This usually takes under a minute.`, 'issued');

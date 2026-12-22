@@ -11,6 +11,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
   import { refreshHa } from '../ha.svelte.js';
+  import { keepTogether, withChanges } from '../savedForms.js';
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
@@ -24,8 +25,12 @@
   const current = $derived(TABS.find((t) => t.id === tab));
 
   let data = $state(null);
+  // The settings as edited. The Floating Address tab and the AI tab's two
+  // parts each save their own fields of it.
   let form = $state(null);
-  let ai = $state(null);
+  const ai = $derived(form?.sync_ai);
+  const RECOVERY_FIELDS = ['sync_models', 'ai_failover_delay_secs'];
+  const AI_FIELDS = ['sync_ai'];
   const source = $derived(status?.ai_source);
   const syncHealth = $derived.by(() => {
     if (status?.runtime_error) return 'Runtime change pending';
@@ -49,28 +54,33 @@
   const isBackup = $derived(form?.enabled && form?.role === 'backup');
   const isPrimary = $derived(form?.enabled && form?.role === 'primary');
 
-  async function load() {
+  // `edits` are the fields of the form to keep as they were changed; all
+  // others show the settings.
+  async function load(edits = {}) {
     error = null;
     try {
-      data = await api.ha();
-      form = { ...data.settings };
-      ai = data.settings.sync_ai ? { ...data.settings.sync_ai } : null;
+      const next = await api.ha();
+      form = withChanges(structuredClone(next.settings), data?.settings || {}, edits);
+      data = next;
       if (!pair.url) pair.url = form.peer_url || '';
     } catch (e) {
       error = formatApiError(e);
     }
   }
 
-  onMount(load);
+  onMount(() => load());
 
-  async function run(action, done) {
+  const without = (fields) => Object.fromEntries(Object.entries(form).filter(([k]) => !fields.includes(k)));
+
+  // `saved` names the fields the action saves; unsaved edits to others stay.
+  async function run(action, done, saved = []) {
     busy = true;
     error = null;
     notice = null;
     try {
       const result = await action();
       if (done) notice = done(result);
-      await load();
+      await load(without(saved));
       refreshHa();
       return result;
     } catch (e) {
@@ -81,38 +91,43 @@
     }
   }
 
+  // Save these fields. The API replaces all the settings, so they go on top
+  // of the ones saved now, which may have changed since the page read them.
+  function saveFields(fields, notice) {
+    return run(async () => {
+      const { settings } = await api.ha();
+      const next = withChanges(settings, data.settings, fields);
+      if ('role' in fields) {
+        // Whose URL it is depends on the role; a secret is that witness's.
+        keepTogether(next, data.settings, fields, ['role', 'peer_url'], ['witness_address', 'witness_secret']);
+      }
+      return api.saveHa(next);
+    }, () => notice, Object.keys(fields));
+  }
+
   function save() {
-    const settings = {
-      ...form,
+    return saveFields({
+      ...without([...RECOVERY_FIELDS, ...AI_FIELDS]),
       virtual_router_id: Number(form.virtual_router_id),
       preempt_delay_secs: Number(form.preempt_delay_secs),
       sync_interval_secs: Number(form.sync_interval_secs),
-    };
-    return run(() => api.saveHa(settings), () => 'Saved. keepalived is being configured.');
+    }, 'Saved. keepalived is being configured.');
   }
 
-  async function saveRecovery() {
-    const draft = form;
-    const changes = {
+  function saveRecovery() {
+    return saveFields({
       sync_models: !!form.sync_models,
       ai_failover_delay_secs: Number(form.ai_failover_delay_secs || 0),
-    };
-    const saved = await run(() => api.saveHa({ ...data.settings, ...changes }), () => 'Recovery settings saved.');
-    if (saved) form = { ...draft, ...changes };
+    }, 'Recovery settings saved.');
   }
 
-  async function saveAi() {
+  function saveAi() {
     const previous = data.settings.sync_ai;
     const withdrawing = previous.enabled && ['threats', 'labels', 'exemptions'].some(
       key => previous[key] && (!ai.enabled || !ai[key]),
     );
     if (withdrawing && !confirm('The next successful sync will remove deselected AI results from the backup. Continue?')) return;
-    const draft = form;
-    const saved = await run(
-      () => api.saveHa({ ...data.settings, sync_ai: { ...ai } }),
-      () => 'AI sync settings saved. The backup will apply them on its next successful sync.',
-    );
-    if (saved) form = { ...draft, sync_ai: saved.settings.sync_ai };
+    return saveFields({ sync_ai: ai }, 'AI sync settings saved. The backup will apply them on its next successful sync.');
   }
 
   async function createToken() {
@@ -259,7 +274,7 @@
       {/each}
       {#if isAdmin}
         <div class="row actions">
-          <button class="secondary" onclick={load} disabled={busy}>Reload</button>
+          <button class="secondary" onclick={() => load()} disabled={busy}>Reload</button>
           {#if status.role === 'backup'}
             <button onclick={syncNow} disabled={busy}>Sync Now</button>
             <button class="danger" onclick={() => (confirmPromote = true)} disabled={busy}>Promote to Primary</button>
@@ -312,7 +327,7 @@
         <p class="muted help">Change these settings on the primary. The backup enforces synced results even with its scanner off. Expired entries stop matching automatically.</p>
         {#if status.sync_error || status.sync?.last_error}<p class="err-text">{status.sync_error || status.sync.last_error}</p>{/if}
         <div class="row actions">
-          <button class="secondary" onclick={load} disabled={busy}>Reload</button>
+          <button class="secondary" onclick={() => load()} disabled={busy}>Reload</button>
           {#if isAdmin}<button onclick={syncNow} disabled={busy}>Sync Now</button>{/if}
         </div>
       {/if}
