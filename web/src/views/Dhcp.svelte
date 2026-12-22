@@ -5,6 +5,8 @@
   import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
+  import { withChanges, withItem, withoutItem } from '../savedLists.js';
+  import { reveal } from '../reveal.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
@@ -62,7 +64,7 @@
   let error = $state(null);
   let notice = $state(null);
   let saving = $state(false);
-  let edit = $state(null); // { kind: 'v4' | 'v6', index, form }
+  let edit = $state(null); // { kind: 'v4' | 'v6', original, form }
   let form = $state(null); // the Settings tab's form copy
 
   const DEFAULTS = { enabled: false, scopes: [], scopes_v6: [], dns_zone: '' };
@@ -95,17 +97,26 @@
     }
   }
 
-  async function save(next, message) {
+  // Show the settings as saved now, keeping what was changed in the form.
+  function adopt(saved) {
+    const { enabled, dns_zone } = withChanges(saved, settings, form);
+    settings = saved;
+    form = { enabled, dns_zone };
+  }
+
+  // Apply `change` to the settings as saved now and save the result.
+  async function save(change, message) {
     saving = true;
     error = null;
     notice = null;
     try {
+      adopt({ ...DEFAULTS, ...((await api.config()).dhcp || {}) });
+      const next = change(settings);
       await api.updateSettings({ dhcp: next });
       settings = next;
-      form = { enabled: next.enabled, dns_zone: next.dns_zone };
       notice = message;
       edit = null;
-      await loadStatus();
+      await load();
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -130,7 +141,7 @@
       const s = index === null ? null : settings.scopes[index];
       edit = {
         kind,
-        index,
+        original: s,
         form: {
           name: s?.name || '',
           enabled: s ? s.enabled !== false : true,
@@ -151,7 +162,7 @@
       const s = index === null ? null : settings.scopes_v6[index];
       edit = {
         kind,
-        index,
+        original: s,
         form: {
           name: s?.name || '',
           enabled: s ? s.enabled !== false : true,
@@ -177,7 +188,7 @@
   function saveScope() {
     const f = edit.form;
     const key = edit.kind === 'v4' ? 'scopes' : 'scopes_v6';
-    const saved = edit.index === null ? null : settings[key][edit.index];
+    const { original } = edit;
     let scope;
     if (edit.kind === 'v4') {
       scope = {
@@ -192,7 +203,7 @@
         domain_name: f.domain_name.trim(),
         ntp_servers: list(f.ntp_servers),
         lease_secs: Math.round(Number(f.lease_hours) * 3600) || 86400,
-        reservations: parseReservations(f.reservations, saved?.reservations),
+        reservations: parseReservations(f.reservations, original?.reservations),
         options: lines(f.options).map((l) => {
           const [code, ...rest] = l.split(/\s+/);
           return { code: Number(code), value: rest.join(' ') };
@@ -210,20 +221,20 @@
         domain_search: list(f.domain_search),
         valid_secs: Math.round(Number(f.valid_hours) * 3600) || 86400,
         preferred_secs: Math.round(Number(f.preferred_hours) * 3600) || 43200,
-        reservations: parseReservations(f.reservations, saved?.reservations),
+        reservations: parseReservations(f.reservations, original?.reservations),
       };
     }
-    const scopes = [...settings[key]];
-    if (edit.index === null) scopes.push(scope);
-    else scopes[edit.index] = scope;
-    save({ ...settings, [key]: scopes }, edit.index === null ? `Scope "${scope.name}" added.` : `Scope "${scope.name}" saved.`);
+    save(
+      (saved) => ({ ...saved, [key]: withItem(saved[key], scope, original) }),
+      `Scope "${scope.name}" ${original ? 'saved' : 'added'}.`,
+    );
   }
 
   function removeScope(kind, index) {
     const key = kind === 'v4' ? 'scopes' : 'scopes_v6';
     const name = settings[key][index].name;
     if (!confirm(`Delete scope "${name}"? Its leases stay until they expire.`)) return;
-    save({ ...settings, [key]: settings[key].filter((_, i) => i !== index) }, `Scope "${name}" deleted.`);
+    save((saved) => ({ ...saved, [key]: withoutItem(saved[key], name) }), `Scope "${name}" deleted.`);
   }
 
   // Leases ------------------------------------------------------------------
@@ -247,15 +258,15 @@
 
   function reserve(lease) {
     const key = isV6(lease) ? 'scopes_v6' : 'scopes';
-    const i = scopeOf(lease);
-    const scopes = [...settings[key]];
-    const scope = { ...scopes[i] };
-    scope.reservations = [
-      ...(scope.reservations || []),
-      { client: lease.hw_address, address: lease.address, hostname: lease.hostname, description: '' },
-    ];
-    scopes[i] = scope;
-    save({ ...settings, [key]: scopes }, `${lease.address} is now reserved for this device.`);
+    const reservation = {
+      client: lease.hw_address, address: lease.address, hostname: lease.hostname, description: '',
+    };
+    save((saved) => {
+      const scope = saved[key].find((s) => s.name === lease.scope);
+      if (!scope) throw new Error(`The scope "${lease.scope}" no longer exists.`);
+      const reservations = [...(scope.reservations || []), reservation];
+      return { ...saved, [key]: withItem(saved[key], { ...scope, reservations }, scope) };
+    }, `${lease.address} is now reserved for this device.`);
   }
 
   async function removeLease(lease) {
@@ -281,7 +292,7 @@
 
   function saveSettings() {
     save(
-      { ...settings, enabled: form.enabled, dns_zone: form.dns_zone.trim() },
+      (saved) => ({ ...saved, enabled: form.enabled, dns_zone: form.dns_zone.trim() }),
       form.enabled ? 'DHCP settings saved.' : 'DHCP settings saved. The server is off.',
     );
   }
@@ -513,10 +524,10 @@
   {@const f = edit.form}
   <Modal labelledBy="dhcp-title" width={760} onDismiss={() => closeEdit()}>
     <div class="spread modal-title">
-      <h3 id="dhcp-title" style="margin: 0">{edit.index === null ? `Add ${edit.kind === 'v4' ? 'IPv4' : 'IPv6'} Scope` : `Edit Scope - ${f.name}`}</h3>
+      <h3 id="dhcp-title" style="margin: 0">{!edit.original ? `Add ${edit.kind === 'v4' ? 'IPv4' : 'IPv6'} Scope` : `Edit Scope - ${f.name}`}</h3>
       <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-    {#if error}<p class="dialog-error">{error}</p>{/if}
+    {#if error}<p class="dialog-error" use:reveal>{error}</p>{/if}
     <div class="grid2">
       <label>Name <input bind:value={f.name} placeholder={edit.kind === 'v4' ? 'LAN' : 'LAN IPv6'} /></label>
       <label>Interface
@@ -590,7 +601,7 @@
 
     <div class="row actions">
       <button onclick={saveScope} disabled={saving || !f.name.trim()}>
-        {saving ? 'Saving...' : edit.index === null ? 'Add Scope' : 'Save Scope'}
+        {saving ? 'Saving...' : !edit.original ? 'Add Scope' : 'Save Scope'}
       </button>
       <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
     </div>

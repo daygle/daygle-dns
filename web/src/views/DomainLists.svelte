@@ -1,6 +1,7 @@
 <script>
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { domainKey as norm, newDomains } from '../savedLists.js';
 
   // One of the two lists: kind is 'allow' (policy.allowlist) or 'block'
   // (policy.blocklist). Each change is saved and applied at once.
@@ -39,7 +40,6 @@
   let adding = $state('');
   let bulk = $state(null); // text of the Bulk Add box while it is open
 
-  const norm = (d) => d.trim().toLowerCase().replace(/\.$/, '');
   const otherSet = $derived(new Set(otherEntries.map(norm)));
   const shown = $derived.by(() => {
     const q = search.trim().toLowerCase();
@@ -70,12 +70,16 @@
       .filter((s) => s && !/^(\d+\.){3}\d+$/.test(s) && !/^[0-9a-f]*:[0-9a-f:.]*$/i.test(s));
   }
 
-  async function save(next, message) {
+  // Apply `change` to the list as saved now and save the result. It returns
+  // the new list and what to say.
+  async function save(change) {
     busy = true;
     error = null;
     notice = null;
+    const { key } = k;
     try {
-      await api.updateSettings({ policy: { [k.key]: next } });
+      const { list, message } = change((await api.config())?.policy?.[key] || []);
+      await api.updateSettings({ policy: { [key]: list } });
       notice = message;
       await load();
       return true;
@@ -87,23 +91,19 @@
     }
   }
 
-  // The domains in `text` that are not on the list yet.
-  function fresh(text) {
-    const have = new Set(entries.map(norm));
-    return [...new Map(parse(text).map((d) => [norm(d), d])).values()].filter((d) => !have.has(norm(d)));
-  }
-  const bulkCount = $derived(bulk === null ? 0 : fresh(bulk).length);
+  const bulkCount = $derived(bulk === null ? 0 : newDomains(entries, parse(bulk)).length);
 
-  async function add(text) {
-    const added = fresh(text);
-    if (added.length === 0) {
-      notice = null;
-      error = 'Nothing new to add: every domain given is already on the list.';
-      return false;
-    }
-    const message =
-      added.length === 1 ? `${added[0]} was added.` : `${added.length} domains were added.`;
-    return save([...entries, ...added], message);
+  function add(text) {
+    return save((saved) => {
+      const added = newDomains(saved, parse(text));
+      if (added.length === 0) {
+        throw new Error('Nothing new to add: every domain given is already on the list.');
+      }
+      return {
+        list: [...saved, ...added],
+        message: added.length === 1 ? `${added[0]} was added.` : `${added.length} domains were added.`,
+      };
+    });
   }
 
   async function addOne(e) {
@@ -116,7 +116,10 @@
   }
 
   function remove(domain) {
-    save(entries.filter((d) => d !== domain), `${domain} was removed.`);
+    save((saved) => ({
+      list: saved.filter((d) => norm(d) !== norm(domain)),
+      message: `${domain} was removed.`,
+    }));
   }
 
   $effect(() => {

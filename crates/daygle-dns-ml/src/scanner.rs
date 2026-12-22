@@ -626,6 +626,9 @@ impl Scanner {
             if let Err(e) = self.store.prune_evidence() {
                 self.log_warn(format!("AI could not prune its evidence tables: {e}"));
             }
+            if let Err(e) = self.store.prune_candidates() {
+                self.log_warn(format!("AI could not forget old model versions: {e}"));
+            }
             if expired > 0 {
                 self.log_info(format!("AI re-queued {expired} expired verdict(s)"));
             }

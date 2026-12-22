@@ -17,6 +17,13 @@ use crate::assessment::{score_of_record, AssessmentScore, SignalObservation};
 use crate::calibration::{CalibrationMap, Metrics};
 use crate::fusion::{self, SignalWeights};
 
+/// Candidate versions kept beside the one in force and the one a rollback
+/// returns to. Each holds a copy of its model (several MB) and every retrain
+/// adds one.
+const CANDIDATES_KEPT: i64 = 20;
+/// A model copy this new may belong to a candidate still being recorded.
+const ARTIFACT_GRACE_SECS: i64 = 86_400;
+
 pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS ai_signal_observations (
     domain       TEXT NOT NULL,
@@ -584,8 +591,9 @@ impl AiStore {
         let sha = crate::candidate::hex(&Sha256::digest(bytes));
         let conn = self.lock()?;
         conn.execute(
-            "INSERT OR IGNORE INTO ai_model_artifacts (sha256, path, size, bytes, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO ai_model_artifacts (sha256, path, size, bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(sha256) DO UPDATE SET created_at = excluded.created_at",
             params![sha, path, bytes.len() as i64, bytes, now_epoch()],
         )?;
         Ok(sha)
@@ -681,6 +689,37 @@ impl AiStore {
             .query_map(params![limit.clamp(1, 100)], candidate_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Forget candidate versions past [`CANDIDATES_KEPT`], oldest use first,
+    /// and the model copies no version refers to any more. Returns how many
+    /// versions went.
+    pub fn prune_candidates(&self) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM ai_candidates
+             WHERE status != 'active'
+               AND id NOT IN (SELECT superseded_id FROM ai_candidates WHERE status = 'active')
+               AND id NOT IN (SELECT id FROM ai_candidates
+                              ORDER BY MAX(created_at, promoted_at, rolled_back_at) DESC, id DESC
+                              LIMIT ?1)",
+            params![CANDIDATES_KEPT],
+        )?;
+        // A kept version whose predecessor went has nothing to roll back to.
+        tx.execute(
+            "UPDATE ai_candidates SET superseded_id = 0
+             WHERE superseded_id != 0 AND superseded_id NOT IN (SELECT id FROM ai_candidates)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM ai_model_artifacts
+             WHERE created_at < ?1
+               AND sha256 NOT IN (SELECT model_sha256 FROM ai_candidates)",
+            params![now_epoch() - ARTIFACT_GRACE_SECS],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn active_candidate(&self) -> Result<Option<CandidateVersion>> {
@@ -1258,6 +1297,60 @@ mod tests {
             "rolled_back"
         );
         // Nothing before the first candidate to restore.
+        assert!(store.rollback_active_candidate().unwrap().is_none());
+    }
+
+    #[test]
+    fn old_candidates_and_their_models_are_forgotten() {
+        let (_dir, store) = store();
+        let age = |sql: &str| store.lock().unwrap().execute(sql, []).unwrap();
+        let bytes = |id: i64| {
+            let sha = store.candidate(id).unwrap().unwrap().model_sha256;
+            store.model_artifact(&sha).unwrap()
+        };
+        let ids: Vec<i64> = (0..30)
+            .map(|i| candidate(&store, 0.5 + i as f32 / 100.0, None))
+            .collect();
+        // In force: the third version, which replaced the second, which
+        // replaced the first.
+        for id in &ids[..3] {
+            store.promote_candidate(*id).unwrap();
+        }
+        // All of it long ago, newest last.
+        age("UPDATE ai_candidates SET created_at = id, promoted_at = MIN(promoted_at, id)");
+        let oldest_sha = store.candidate(ids[0]).unwrap().unwrap().model_sha256;
+
+        // Copies just stored stay: their candidate may not be written yet.
+        assert_eq!(store.prune_candidates().unwrap(), 8);
+        assert!(store.model_artifact(&oldest_sha).unwrap().is_some());
+        age("UPDATE ai_model_artifacts SET created_at = 1");
+        // One of them is stored again for a candidate about to be recorded.
+        let again = store
+            .store_model_artifact(
+                "/models/learned.bin",
+                format!("model-bytes-{}", 0.5 + 3.0 / 100.0_f32).as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(store.prune_candidates().unwrap(), 0);
+        assert!(store.model_artifact(&oldest_sha).unwrap().is_none());
+        assert!(store.model_artifact(&again).unwrap().is_some());
+
+        // The newest twenty, the one in force and the one before it are left,
+        // models included.
+        let mut kept: Vec<i64> = store
+            .candidates(100)
+            .unwrap()
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        kept.sort_unstable();
+        let expected: Vec<i64> = ids[1..3].iter().chain(&ids[10..]).copied().collect();
+        assert_eq!(kept, expected);
+        assert!(kept.iter().all(|id| bytes(*id).is_some()));
+
+        // A rollback works, and stops where the history now ends.
+        let restored = store.rollback_active_candidate().unwrap().unwrap();
+        assert_eq!(restored.id, ids[1]);
         assert!(store.rollback_active_candidate().unwrap().is_none());
     }
 

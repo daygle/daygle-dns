@@ -1926,7 +1926,8 @@ in force) and `POST /api/ai/calibration/disable` returns to the uncalibrated
 score. `GET /api/ai/candidates` lists the atomic candidate versions (model
 artifact hash, threshold, calibration, weights, scoring config, validation
 report); `snapshot` records the current system, `promote` activates one as a
-whole and `rollback` restores the complete previous one. `GET
+whole and `rollback` restores the complete previous one; the 20 most recent
+are kept besides the one in force and the one before it. `GET
 /api/ai/authority` reports each source's stage and measured false-positive
 record. Its `reviewed_sources` field counts explicit reviews for current feed and
 model findings. A matching operator label confirms a finding and a
@@ -2972,7 +2973,10 @@ by DUID (hex). With no range it is stateless: it answers
 Information-request with the DNS servers and search list only. Routers
 keep sending the router advertisements; their managed (M) and other (O)
 flags decide whether devices ask. Rapid Commit is supported; relayed
-DHCPv6 and prefix delegation are not.
+DHCPv6 and prefix delegation are not. Two IPv6 scopes may not hand out the
+same addresses, and two whose prefixes overlap must each name a different
+`interface`. Settings saved before this was checked still load, with a
+warning in the Server Log.
 
 ### Backup and restore
 

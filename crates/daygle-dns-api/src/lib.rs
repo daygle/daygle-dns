@@ -1481,9 +1481,11 @@ mod credential_tests {
             }
         });
         sessions.invalidate_login_attempts();
-        db.set_console_user_enabled("alice", false).unwrap();
+        db.update_console_user("alice", None, None, Some(false), None, None, None)
+            .unwrap();
         sessions.revoke_user("alice").unwrap();
-        db.set_console_user_enabled("alice", true).unwrap();
+        db.update_console_user("alice", None, None, Some(true), None, None, None)
+            .unwrap();
         drop(guard);
         assert!(!waiter.await.unwrap());
         assert!(sessions.verify(&token).is_none());

@@ -34,6 +34,7 @@ mod console;
 mod cookies;
 mod ddr;
 mod devices;
+mod dhcp_settings;
 mod dns64;
 mod dnssec;
 mod doh;

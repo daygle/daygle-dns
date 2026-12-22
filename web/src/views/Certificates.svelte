@@ -93,14 +93,19 @@
     }
   }
 
-  async function load() {
-    error = null;
+  // `poll` is the refresh while a certificate is requested: it leaves the
+  // error of an action on the page and clears only its own.
+  let pollError = null;
+  async function load(poll = false) {
+    if (!poll) error = null;
     try {
       certs = await api.certificates();
+      if (error === pollError) error = null;
       settle();
       if (!isViewer && !acme) acme = await api.acmeSettings();
     } catch (e) {
-      error = formatApiError(e);
+      if (poll) pollError = formatApiError(e);
+      if (!poll || !error) error = formatApiError(e);
     } finally {
       loading = false;
     }
@@ -114,7 +119,7 @@
   const requesting = $derived(certs.some((c) => c.acme?.status === 'pending'));
   $effect(() => {
     if (!requesting) return;
-    const id = setInterval(load, 2000);
+    const id = setInterval(() => load(true), 2000);
     return () => clearInterval(id);
   });
 

@@ -4,6 +4,8 @@
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
+  import { movedItem, withItem, withoutItem } from '../savedLists.js';
+  import { reveal } from '../reveal.js';
 
   // Viewers are read-only (the server refuses their changes).
   const isAdmin = getStoredUser()?.role !== 'viewer';
@@ -68,17 +70,20 @@
     return r.qname + r.wildcard + r.client_ip + r.response_ip + (r.nsdname || 0) + (r.nsip || 0);
   }
 
-  async function saveAll(next, message) {
+  // Apply `change` to the zones as saved now and save the result.
+  async function saveAll(change, message) {
     saving = true;
     error = null;
     notice = null;
     try {
+      zones = (await api.config()).rpz || [];
+      const next = change(zones);
       await api.updateSettings({ rpz: next });
       zones = next;
       notice = message;
       edit = null;
+      await load();
       // Remote zones load in the background; give them a moment.
-      await loadStatus();
       setTimeout(loadStatus, 1500);
     } catch (e) {
       error = formatApiError(e);
@@ -92,7 +97,7 @@
     error = null;
     const z = index === null ? null : zones[index];
     edit = {
-      index,
+      original: z,
       name: z?.name || '',
       enabled: z ? z.enabled !== false : true,
       source: z?.source || 'local',
@@ -115,7 +120,7 @@
     const z = zones[index];
     edit = {
       ...edit,
-      index: null,
+      original: null,
       name: `copy.${z.name}`,
       enabled: false,
       duplicateOf: z.name,
@@ -142,23 +147,22 @@
       policy: edit.policy,
       cname_target: edit.policy === 'cname' ? edit.cname_target.trim() : '',
     };
-    const next = [...zones];
-    if (edit.index === null) next.push(zone);
-    else next[edit.index] = zone;
-    saveAll(next, edit.index === null ? `Zone "${zone.name}" added.` : `Zone "${zone.name}" saved.`);
+    const { original, duplicateOf } = edit;
+    saveAll(
+      (saved) => withItem(saved, zone, original, duplicateOf),
+      `Zone "${zone.name}" ${original ? 'saved' : 'added'}.`,
+    );
   }
 
   function removeZone(index) {
     const name = zones[index].name;
     if (!confirm(`Delete response policy zone "${name}"?`)) return;
-    saveAll(zones.filter((_, i) => i !== index), `Zone "${name}" deleted.`);
+    saveAll((saved) => withoutItem(saved, name), `Zone "${name}" deleted.`);
   }
 
   function move(index, by) {
-    const next = [...zones];
-    const [z] = next.splice(index, 1);
-    next.splice(index + by, 0, z);
-    saveAll(next, 'Order saved.');
+    const { name } = zones[index];
+    saveAll((saved) => movedItem(saved, name, by), 'Order saved.');
   }
 
   async function refreshNow() {
@@ -315,10 +319,10 @@
 {#if edit}
   <Modal labelledBy="rpz-title" width={760} onDismiss={() => closeEdit()}>
     <div class="spread modal-title">
-      <h3 id="rpz-title" style="margin: 0">{edit.index === null ? edit.duplicateOf ? 'Duplicate Response Policy Zone' : 'Add Response Policy Zone' : `Edit Zone - ${zones[edit.index].name}`}</h3>
+      <h3 id="rpz-title" style="margin: 0">{!edit.original ? edit.duplicateOf ? 'Duplicate Response Policy Zone' : 'Add Response Policy Zone' : `Edit Zone - ${edit.original.name}`}</h3>
       <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
-    {#if error}<p class="dialog-error">{error}</p>{/if}
+    {#if error}<p class="dialog-error" use:reveal>{error}</p>{/if}
     {#if edit.duplicateOf}
       <p class="muted help">
         Copied from "{edit.duplicateOf}" under a new name, added below it
@@ -400,7 +404,7 @@
 
     <div class="row actions">
       <button onclick={saveZone} disabled={saving || !edit.name.trim()}>
-        {saving ? 'Saving...' : edit.index === null ? 'Add Zone' : 'Save Zone'}
+        {saving ? 'Saving...' : !edit.original ? 'Add Zone' : 'Save Zone'}
       </button>
       <button class="secondary" onclick={closeEdit} disabled={saving}>Cancel</button>
     </div>

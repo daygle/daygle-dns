@@ -4298,6 +4298,12 @@ impl DaygleConfig {
             .collect();
         both.sort();
         both.dedup();
+        let dhcp = self.dhcp.check_v6_overlap().err().map(|e| {
+            format!(
+                "dhcp: {e}. Change one of them: until they no longer overlap, other \
+                     changes to the DHCP settings are refused."
+            )
+        });
         both.into_iter()
             .map(|zone| {
                 format!(
@@ -4306,6 +4312,7 @@ impl DaygleConfig {
                      TSIG-signed updates only, so its GSS-TSIG entries have no effect."
                 )
             })
+            .chain(dhcp)
             .collect()
     }
 

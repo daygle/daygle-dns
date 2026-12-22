@@ -3445,9 +3445,8 @@ impl ZoneStore {
     }
 
     /// Apply several changes to a console account at once: all of them or,
-    /// on any error, none. `None` leaves a field unchanged. Refuses, like
-    /// [`Self::set_console_user_role`] and [`Self::set_console_user_enabled`],
-    /// a change that would leave no enabled admin.
+    /// on any error, none. `None` leaves a field unchanged. Refuses a change
+    /// that would leave no enabled admin.
     #[allow(clippy::too_many_arguments)]
     pub fn update_console_user(
         &self,
@@ -3541,81 +3540,6 @@ impl ZoneStore {
             params![username, old_hash, new_hash],
         )?;
         Ok(n > 0)
-    }
-
-    /// Change a console account's role.
-    ///
-    /// Refuses to demote the last enabled admin to a non-admin role, which
-    /// would otherwise lock the operator out of the console.
-    pub fn set_console_user_role(&self, username: &str, role: Role) -> Result<()> {
-        let conn = self.lock_conn()?;
-        if role != Role::Admin {
-            // Only enforce when demoting FROM admin; other role transitions
-            // (viewer -> editor, etc.) are unaffected.
-            let current: String = conn
-                .query_row(
-                    "SELECT role FROM console_users WHERE username = ?1",
-                    [username],
-                    |r| r.get(0),
-                )
-                .map_err(|_| DaygleError::Config(format!("user '{username}' not found")))?;
-            if current == Role::Admin.as_str() {
-                let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM console_users WHERE role = 'admin' AND enabled = 1",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if count <= 1 {
-                    return Err(DaygleError::Config(
-                        "cannot demote the last enabled admin".to_string(),
-                    ));
-                }
-            }
-        }
-        let n = conn.execute(
-            "UPDATE console_users SET role = ?2 WHERE username = ?1",
-            params![username, role.as_str()],
-        )?;
-        if n == 0 {
-            return Err(DaygleError::Config(format!("user '{username}' not found")));
-        }
-        Ok(())
-    }
-
-    /// Enable or disable a console account. Disabled accounts cannot log in.
-    ///
-    /// Refuses to disable an enabled admin when no other enabled admin exists.
-    pub fn set_console_user_enabled(&self, username: &str, enabled: bool) -> Result<()> {
-        let conn = self.lock_conn()?;
-        if !enabled {
-            let (role, was_enabled): (String, i64) = conn
-                .query_row(
-                    "SELECT role, enabled FROM console_users WHERE username = ?1",
-                    [username],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|_| DaygleError::Config(format!("user '{username}' not found")))?;
-            if role == Role::Admin.as_str() && was_enabled != 0 {
-                let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM console_users WHERE role = 'admin' AND enabled = 1",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if count <= 1 {
-                    return Err(DaygleError::Config(
-                        "cannot disable the last enabled admin".to_string(),
-                    ));
-                }
-            }
-        }
-        let n = conn.execute(
-            "UPDATE console_users SET enabled = ?2 WHERE username = ?1",
-            params![username, enabled as i64],
-        )?;
-        if n == 0 {
-            return Err(DaygleError::Config(format!("user '{username}' not found")));
-        }
-        Ok(())
     }
 
     /// Delete a console account. Returns whether a row was removed.
@@ -8591,13 +8515,16 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s2 = s.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(("disable", s2.set_console_user_enabled("admin", false)));
+            let _ = tx.send((
+                "disable",
+                s2.update_console_user("admin", None, None, Some(false), None, None, None),
+            ));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(("disable", Err(_))) => {}
             Ok(("disable", Ok(()))) => panic!("last enabled admin unexpectedly disabled"),
             Ok(_) => panic!("unexpected result"),
-            Err(_) => panic!("set_console_user_enabled deadlocked"),
+            Err(_) => panic!("update_console_user deadlocked"),
         }
         assert!(s.count_enabled_admins().unwrap() == 1);
     }
@@ -8622,25 +8549,31 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s2 = s.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(("demote", s2.set_console_user_role("admin", Role::Viewer)));
+            let _ = tx.send((
+                "demote",
+                s2.update_console_user("admin", None, Some(Role::Viewer), None, None, None, None),
+            ));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(("demote", Err(_))) => {}
             Ok(("demote", Ok(()))) => panic!("last admin unexpectedly demoted"),
             Ok(_) => panic!("unexpected result"),
-            Err(_) => panic!("set_console_user_role deadlocked"),
+            Err(_) => panic!("update_console_user deadlocked"),
         }
 
         let (tx, rx) = std::sync::mpsc::channel();
         let s2 = s.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(("disable", s2.set_console_user_enabled("admin", false)));
+            let _ = tx.send((
+                "disable",
+                s2.update_console_user("admin", None, None, Some(false), None, None, None),
+            ));
         });
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(("disable", Err(_))) => {}
             Ok(("disable", Ok(()))) => panic!("last admin unexpectedly disabled"),
             Ok(_) => panic!("unexpected result"),
-            Err(_) => panic!("set_console_user_enabled deadlocked"),
+            Err(_) => panic!("update_console_user deadlocked"),
         }
 
         // A viewer can still be removed freely, and an admin stays enabled.

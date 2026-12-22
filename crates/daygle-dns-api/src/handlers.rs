@@ -5656,6 +5656,8 @@ pub async fn delete_health_check(
                 let mut unhealthy = (*state.catalog.unhealthy()).clone();
                 unhealthy.remove(&rid);
                 if state.catalog.set_unhealthy(unhealthy).is_ok() {
+                    // A healthy record is served differently without its
+                    // check too.
                     let _ = state.catalog.reload();
                 }
                 StatusCode::NO_CONTENT.into_response()
@@ -9510,7 +9512,7 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
                 .to_ascii_lowercase(),
             ..dhcp.clone()
         };
-        if let Err(msg) = dhcp.check() {
+        if let Err(msg) = dhcp.check().and_then(|()| dhcp.check_v6_overlap()) {
             return error_response(StatusCode::BAD_REQUEST, format!("dhcp: {msg}"));
         }
         config.dhcp = dhcp;
