@@ -1291,6 +1291,11 @@ fn report_auto_install_failure(
 /// The release this server last ran, to notice an update on the next start.
 const LAST_VERSION: &str = "updates_last_version";
 
+/// The release whose installation is being reported and the destinations
+/// that already have the report, so a restart between retries does not send
+/// it to them again. `None` once the report is settled.
+const INSTALLED_PROGRESS: &str = "updates_installed_progress";
+
 /// How long a new release must have been running before its installation is
 /// reported: an installer run by hand still checks the service meanwhile.
 const INSTALLED_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1316,6 +1321,41 @@ pub fn record_running_version(
 /// `None` on a first start, the same release or a downgrade.
 fn updated_from<'a>(last: Option<&'a str>, running: &str) -> Option<&'a str> {
     last.filter(|last| version_lt(last, running))
+}
+
+/// The destinations that already have the report about `running`.
+fn installed_progress(
+    store: &daygle_dns_authoritative::store::ZoneStore,
+    running: &str,
+) -> crate::alerts::Delivered {
+    match store.get_named_setting::<Option<(String, crate::alerts::Delivered)>>(INSTALLED_PROGRESS)
+    {
+        Ok(Some(Some((release, delivered)))) if release == running => delivered,
+        Ok(_) => Default::default(),
+        Err(error) => {
+            tracing::warn!("cannot read the update report's progress: {error}");
+            Default::default()
+        }
+    }
+}
+
+/// One attempt to report `running` to the destinations that do not have the
+/// report yet, remembering those it reached if another one failed.
+async fn deliver_installed(
+    store: &daygle_dns_authoritative::store::ZoneStore,
+    settings: &daygle_dns_core::config::AlertSettings,
+    alert: &daygle_dns_core::alerts::Alert,
+    running: &str,
+    delivered: &mut crate::alerts::Delivered,
+) -> Result<(), String> {
+    let before = delivered.clone();
+    let result = crate::alerts::deliver_remaining(settings, alert, delivered).await;
+    if result.is_err() && *delivered != before {
+        if let Err(error) = store.put_named_setting(INSTALLED_PROGRESS, &(running, &*delivered)) {
+            tracing::warn!("cannot record the update report's progress: {error}");
+        }
+    }
+    result
 }
 
 fn installed_alert(previous: &str, running: &str) -> daygle_dns_core::alerts::Alert {
@@ -1362,7 +1402,7 @@ pub async fn report_installed_update(
             }
         }
         let alert = installed_alert(previous, running);
-        let mut delivered = crate::alerts::Delivered::default();
+        let mut delivered = installed_progress(&store, running);
         let mut retries = INSTALLED_RETRIES.iter();
         loop {
             let settings = config.load().alerts.clone();
@@ -1371,7 +1411,7 @@ pub async fn report_installed_update(
             if !settings.enabled || !settings.wants(alert.kind) {
                 break;
             }
-            match crate::alerts::deliver_remaining(&settings, &alert, &mut delivered).await {
+            match deliver_installed(&store, &settings, &alert, running, &mut delivered).await {
                 Ok(()) => {
                     logs.info("alerts", format!("alert sent: {}", alert.title));
                     break;
@@ -1391,6 +1431,12 @@ pub async fn report_installed_update(
     if last.as_deref() != Some(running) {
         if let Err(error) = record_running_version(&store) {
             tracing::warn!("cannot record the running version: {error}");
+            // Still pending: keep the progress for the next start.
+            return;
+        }
+        // Settled: installing this release again later is reported anew.
+        if let Err(error) = store.put_named_setting(INSTALLED_PROGRESS, &()) {
+            tracing::warn!("cannot clear the update report's progress: {error}");
         }
     }
 }
@@ -2626,6 +2672,42 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0]["kind"], "update_installed");
         assert_eq!(accepted[0]["title"], "Daygle DNS was updated to 1.1.0");
+    }
+
+    #[tokio::test]
+    async fn a_restart_between_retries_does_not_repeat_the_alert() {
+        let (url, accepted) = webhook(0).await;
+        // A port nothing listens on: the email fails every time.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let smtp_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let settings = daygle_dns_core::config::AlertSettings {
+            enabled: true,
+            webhook_url: url,
+            smtp_server: "127.0.0.1".into(),
+            smtp_port,
+            smtp_security: "none".into(),
+            email_from: "dns@example.com".into(),
+            email_to: vec!["ops@example.com".into()],
+            ..Default::default()
+        };
+        let store = daygle_dns_authoritative::store::ZoneStore::open(":memory:").unwrap();
+        let alert = installed_alert("1.0.0", "1.1.0");
+        for _start in 0..2 {
+            // Each start knows only what the database kept.
+            let mut delivered = installed_progress(&store, "1.1.0");
+            let result =
+                deliver_installed(&store, &settings, &alert, "1.1.0", &mut delivered).await;
+            let error = result.unwrap_err();
+            assert!(error.starts_with("email: "), "{error}");
+        }
+        assert_eq!(accepted.lock().unwrap().len(), 1);
+
+        // Another release is reported to every destination again, and so is
+        // this one after its report was settled.
+        assert_eq!(installed_progress(&store, "1.2.0"), Default::default());
+        store.put_named_setting(INSTALLED_PROGRESS, &()).unwrap();
+        assert_eq!(installed_progress(&store, "1.1.0"), Default::default());
     }
 
     #[tokio::test]

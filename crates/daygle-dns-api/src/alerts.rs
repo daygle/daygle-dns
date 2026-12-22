@@ -49,7 +49,7 @@ pub async fn deliver(settings: &AlertSettings, alert: &Alert) -> Result<(), Stri
 
 /// The destinations that already have an alert, so a retry after one of
 /// them failed does not send it to the other again.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Delivered {
     webhook: bool,
     email: bool,
