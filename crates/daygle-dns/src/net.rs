@@ -69,6 +69,10 @@ pub fn bind_udp_std(addr: SocketAddr, v6_only: bool) -> std::io::Result<std::net
 /// The kernel spreads clients across them by a hash of their address and
 /// port. Only on Linux: elsewhere SO_REUSEPORT does not balance, and
 /// `shared` is never asked for (see `ServerSettings::udp_socket_count`).
+///
+/// Port 0 is bound without SO_REUSEPORT, which is set once the port is
+/// chosen: with it set, Linux may pick a port that another server's shared
+/// sockets already hold, and the two would take each other's queries.
 pub fn bind_udp_std_shared(
     addr: SocketAddr,
     v6_only: bool,
@@ -79,10 +83,16 @@ pub fn bind_udp_std_shared(
     }
     let socket = socket_for(addr, v6_only, Type::DGRAM, Protocol::UDP)?;
     #[cfg(target_os = "linux")]
-    socket.set_reuse_port(true)?;
+    if addr.port() != 0 {
+        socket.set_reuse_port(true)?;
+    }
     socket
         .bind(&addr.into())
         .map_err(|e| bind_error(e, addr, "UDP"))?;
+    #[cfg(target_os = "linux")]
+    if addr.port() == 0 {
+        socket.set_reuse_port(true)?;
+    }
     Ok(socket.into())
 }
 
@@ -110,6 +120,39 @@ pub fn bind_tcp(addr: SocketAddr, v6_only: bool) -> std::io::Result<tokio::net::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shared sockets on port 0 each get a port of their own, which only
+    /// sockets naming it join, and clients are still spread across those.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_port_zero_is_never_another_servers_port() {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        // Enough that picking ports with SO_REUSEPORT set repeats some.
+        for _ in 0..100 {
+            let sockets: Vec<_> = (0..200)
+                .map(|_| bind_udp_std_shared(any, false, true).unwrap())
+                .collect();
+            let ports: std::collections::HashSet<u16> = sockets
+                .iter()
+                .map(|s| s.local_addr().unwrap().port())
+                .collect();
+            assert_eq!(ports.len(), sockets.len());
+        }
+
+        let first = bind_udp_std_shared(any, false, true).unwrap();
+        let addr = first.local_addr().unwrap();
+        let second = bind_udp_std_shared(addr, false, true).unwrap();
+        for _ in 0..64 {
+            let client = std::net::UdpSocket::bind(any).unwrap();
+            client.send_to(b"x", addr).unwrap();
+        }
+        for socket in [first, second] {
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            socket.recv_from(&mut [0u8; 8]).expect("gets some clients");
+        }
+    }
 
     #[tokio::test]
     async fn port_in_use_names_the_address() {
