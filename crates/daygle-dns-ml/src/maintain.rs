@@ -1113,8 +1113,6 @@ impl Retrainer {
     /// Both files are kept, so this is itself reversible.
     pub fn rollback(&self) -> Result<()> {
         let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        // The operator chose the model now: nothing is left to watch.
-        let _ = std::fs::remove_file(self.watch_path());
         let previous = previous_model_path(&self.learned);
         if !previous.is_file() {
             return Err(DaygleError::Config(
@@ -1127,6 +1125,9 @@ impl Retrainer {
                 DaygleError::Config(format!("the previous model could not be loaded: {error}"))
             })
         })?;
+        // The operator chose the model now: nothing is left to watch. A
+        // restore that failed leaves the watched model live, and watched.
+        let _ = std::fs::remove_file(self.watch_path());
         // A candidate was judged against the model just replaced; it is
         // no longer a fair comparison.
         if self.discard_candidate() {
@@ -2475,6 +2476,32 @@ mod tests {
         assert_eq!(std::fs::read(&stats).unwrap(), b"original stats");
         assert!(!previous_stats_path(&learned).exists());
         assert!(!recover_rotation(&ai.store, &learned).unwrap());
+    }
+
+    /// A restore that fails leaves the watched model live, so it stays
+    /// watched; one that works ends the watch.
+    #[test]
+    fn a_failed_restore_keeps_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("ai.db");
+        let learned = crate::learn::learned_model_path(&database);
+        std::fs::write(&learned, b"live").unwrap();
+        let retrainer = Retrainer::new(
+            Arc::new(AiStore::open(&database).unwrap()),
+            Arc::new(ArcSwap::from_pointee(AiSettings::default())),
+            Arc::new(LogStore::new(16)),
+            learned.clone(),
+            Arc::new(ArcSwap::from_pointee(String::new())),
+        );
+        let watch = retrainer.watch_path();
+        std::fs::write(&watch, b"{}").unwrap();
+        assert!(retrainer.rollback().is_err(), "nothing to restore");
+        assert!(watch.exists());
+
+        std::fs::write(previous_model_path(&learned), b"older").unwrap();
+        retrainer.rollback().unwrap();
+        assert_eq!(std::fs::read(&learned).unwrap(), b"older");
+        assert!(!watch.exists());
     }
 
     /// A few held-out corrections decide only against the model in use: 1

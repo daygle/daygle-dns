@@ -233,11 +233,13 @@ async fn probe(check: &HealthCheck, record: &Record) -> Result<(), String> {
     } else {
         check.host.clone()
     };
-    // Connect to the record's address, but name the host (Host header and
+    // Connect to the record's address (never through a proxy the server's
+    // environment names), but name the host (Host header and
     // SNI). Certificates are not verified: this checks that the service
     // answers, and an address-only check could not verify them anyway.
     let client = reqwest::Client::builder()
         .resolve(&host, addr)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .tls_danger_accept_invalid_certs(true)

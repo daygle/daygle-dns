@@ -283,8 +283,9 @@ apply() {
     [ -e "$backup" ] || cp -p "$KEEPALIVED_CONF" "$backup"
     log "kept the existing keepalived.conf as $backup"
   fi
-  install -m 0644 -o root -g root "$PRIV/keepalived.conf" "$KEEPALIVED_CONF.daygle-new" 2>/dev/null \
-    || install -m 0644 "$PRIV/keepalived.conf" "$KEEPALIVED_CONF.daygle-new"
+  # Root only: it holds the VRRP password, and only keepalived reads it.
+  install -m 0600 -o root -g root "$PRIV/keepalived.conf" "$KEEPALIVED_CONF.daygle-new" 2>/dev/null \
+    || install -m 0600 "$PRIV/keepalived.conf" "$KEEPALIVED_CONF.daygle-new"
   mv -f "$KEEPALIVED_CONF.daygle-new" "$KEEPALIVED_CONF"
 
   # Let the DNS server bind the floating address while the peer holds it.

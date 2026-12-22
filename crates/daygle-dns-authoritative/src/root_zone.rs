@@ -722,14 +722,23 @@ async fn bind_pair(
     Err(last_error.unwrap_or_else(|| std::io::Error::other("no free port")))
 }
 
+/// How long the loopback responder waits after a failed receive or accept: a
+/// brief error (out of file descriptors, say) must neither end it, as the
+/// resolver keeps sending root queries here, nor make it spin.
+const RESPONDER_RETRY: Duration = Duration::from_millis(100);
+/// How long a TCP client of the responder may take over one step.
+const RESPONDER_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn serve_udp(root: std::sync::Weak<LocalRoot>, socket: tokio::net::UdpSocket) {
     let mut buf = vec![0u8; 4096];
     loop {
-        let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
-            return;
-        };
+        let received = socket.recv_from(&mut buf).await;
         let Some(root) = root.upgrade() else {
             return;
+        };
+        let Ok((len, peer)) = received else {
+            tokio::time::sleep(RESPONDER_RETRY).await;
+            continue;
         };
         let Some((mut response, limit)) = root.handle(&buf[..len]) else {
             continue;
@@ -749,20 +758,25 @@ async fn serve_udp(root: std::sync::Weak<LocalRoot>, socket: tokio::net::UdpSock
 
 async fn serve_tcp(root: std::sync::Weak<LocalRoot>, listener: tokio::net::TcpListener) {
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
+        let accepted = listener.accept().await;
+        if root.strong_count() == 0 {
             return;
+        }
+        let Ok((mut stream, _)) = accepted else {
+            tokio::time::sleep(RESPONDER_RETRY).await;
+            continue;
         };
         let root = root.clone();
         tokio::spawn(async move {
             loop {
                 let mut len = [0u8; 2];
-                let read =
-                    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len));
+                let read = tokio::time::timeout(RESPONDER_TIMEOUT, stream.read_exact(&mut len));
                 if !matches!(read.await, Ok(Ok(_))) {
                     return;
                 }
                 let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
-                if stream.read_exact(&mut buf).await.is_err() {
+                let read = tokio::time::timeout(RESPONDER_TIMEOUT, stream.read_exact(&mut buf));
+                if !matches!(read.await, Ok(Ok(_))) {
                     return;
                 }
                 let Some(root) = root.upgrade() else {
@@ -776,7 +790,8 @@ async fn serve_tcp(root: std::sync::Weak<LocalRoot>, listener: tokio::net::TcpLi
                 };
                 let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
                 framed.extend_from_slice(&bytes);
-                if stream.write_all(&framed).await.is_err() {
+                let written = tokio::time::timeout(RESPONDER_TIMEOUT, stream.write_all(&framed));
+                if !matches!(written.await, Ok(Ok(()))) {
                     return;
                 }
             }

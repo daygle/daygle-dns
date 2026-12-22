@@ -409,31 +409,43 @@ impl Detector {
     }
 
     /// Put `file` in place as the detector and load it; the detector it
-    /// replaces is kept as the previous one. A load failure puts the files
-    /// back.
+    /// replaces is kept as the previous one. A failure puts the files back.
     fn promote(&self, file: &Path, record: &serde_json::Value) -> Result<()> {
-        let previous = learn::previous_model_path(&self.learned);
-        let had_current = self.learned.is_file();
-        if had_current {
-            std::fs::rename(&self.learned, &previous)?;
-            let _ = std::fs::rename(
-                learn::stats_path(&self.learned),
-                learn::previous_stats_path(&self.learned),
-            );
-        }
-        std::fs::rename(file, &self.learned)?;
-        if let Err(error) = self.install(&self.learned) {
-            let _ = std::fs::remove_file(&self.learned);
-            if had_current {
-                let _ = std::fs::rename(&previous, &self.learned);
-                let _ = std::fs::rename(
-                    learn::previous_stats_path(&self.learned),
+        let mut moves = Moves::default();
+        let mut replaced = Vec::new();
+        if self.learned.is_file() {
+            for (current, previous) in [
+                (
+                    self.learned.clone(),
+                    learn::previous_model_path(&self.learned),
+                ),
+                (
                     learn::stats_path(&self.learned),
-                );
+                    learn::previous_stats_path(&self.learned),
+                ),
+            ] {
+                // The older detector is only given up once the new one works.
+                if previous.is_file() {
+                    let mut aside = previous.clone().into_os_string();
+                    aside.push(".old");
+                    let aside = PathBuf::from(aside);
+                    moves.rename(&previous, &aside)?;
+                    replaced.push(aside);
+                }
+                if current.is_file() {
+                    moves.rename(&current, &previous)?;
+                }
             }
-            return Err(DaygleError::Config(format!(
+        }
+        moves.rename(file, &self.learned)?;
+        self.install(&self.learned).map_err(|error| {
+            DaygleError::Config(format!(
                 "the new threat detector could not be loaded: {error}"
-            )));
+            ))
+        })?;
+        moves.keep();
+        for aside in replaced {
+            let _ = std::fs::remove_file(aside);
         }
         if let Err(e) = std::fs::write(
             learn::stats_path(&self.learned),
@@ -457,34 +469,62 @@ impl Detector {
                 "there is no previous threat detector to restore".to_string(),
             ));
         }
-        let swap = |a: &Path, b: &Path| -> std::io::Result<()> {
-            let temp = a.with_extension("swap");
-            std::fs::rename(a, &temp)?;
-            std::fs::rename(b, a)?;
-            std::fs::rename(&temp, b)
-        };
-        swap(&self.learned, &previous)?;
-        let (stats, previous_stats) = (
-            learn::stats_path(&self.learned),
-            learn::previous_stats_path(&self.learned),
-        );
-        match (stats.is_file(), previous_stats.is_file()) {
-            (true, true) => swap(&stats, &previous_stats)?,
-            (true, false) => std::fs::rename(&stats, &previous_stats)?,
-            (false, true) => std::fs::rename(&previous_stats, &stats)?,
-            (false, false) => {}
+        let mut moves = Moves::default();
+        for (current, previous) in [
+            (self.learned.clone(), previous),
+            (
+                learn::stats_path(&self.learned),
+                learn::previous_stats_path(&self.learned),
+            ),
+        ] {
+            let staged = current.with_extension("swap");
+            let had_current = current.is_file();
+            if had_current {
+                moves.rename(&current, &staged)?;
+            }
+            if previous.is_file() {
+                moves.rename(&previous, &current)?;
+            }
+            if had_current {
+                moves.rename(&staged, &previous)?;
+            }
         }
-        if let Err(error) = self.install(&self.learned) {
-            let _ = swap(&self.learned, &previous);
-            return Err(DaygleError::Config(format!(
+        self.install(&self.learned).map_err(|error| {
+            DaygleError::Config(format!(
                 "the previous threat detector could not be loaded: {error}"
-            )));
-        }
+            ))
+        })?;
+        moves.keep();
         self.log(
             LogLevel::Info,
             "AI restored the previous threat detector".to_string(),
         );
         Ok(())
+    }
+}
+
+/// File renames that belong together: unless [`Self::keep`] is called, they
+/// are undone, last first, when this is dropped.
+#[derive(Default)]
+struct Moves(Vec<(PathBuf, PathBuf)>);
+
+impl Moves {
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)?;
+        self.0.push((from.to_path_buf(), to.to_path_buf()));
+        Ok(())
+    }
+
+    fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for Moves {
+    fn drop(&mut self) {
+        for (from, to) in self.0.iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
     }
 }
 
@@ -502,7 +542,71 @@ fn training_digest(pairs: &[(String, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_limit;
+    use super::*;
+
+    /// A detector over files in `dir` whose loader accepts any model that
+    /// does not start with "bad".
+    fn detector(dir: &Path) -> Detector {
+        let database = dir.join("ai.db");
+        let store = Arc::new(AiStore::open(&database).unwrap());
+        let settings = Arc::new(ArcSwap::from_pointee(AiSettings::default()));
+        let logs = Arc::new(LogStore::new(16));
+        let intel = crate::intel::Intel::new(store.clone(), settings.clone(), logs.clone());
+        let evidence = NetworkEvidence::new(store.clone(), intel, settings.clone());
+        let detector = Detector::new(store, settings, logs, evidence, &database);
+        detector.set_installer(Box::new(|path| {
+            match std::fs::read_to_string(path)?.starts_with("bad") {
+                true => Err(DaygleError::Config("bad model".to_string())),
+                false => Ok(()),
+            }
+        }));
+        detector
+    }
+
+    /// The files of a detector: current, previous, and their records.
+    fn files(detector: &Detector) -> [Option<String>; 4] {
+        [
+            detector.learned.clone(),
+            learn::previous_model_path(&detector.learned),
+            learn::stats_path(&detector.learned),
+            learn::previous_stats_path(&detector.learned),
+        ]
+        .map(|path| std::fs::read_to_string(path).ok())
+    }
+
+    /// A detector that does not load changes nothing: the current one, the
+    /// one before it and both their records stay as they were.
+    #[test]
+    fn a_detector_that_does_not_load_leaves_the_files_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let detector = detector(dir.path());
+        let new = dir.path().join("new.bin");
+        for name in ["one", "two"] {
+            std::fs::write(&new, name).unwrap();
+            detector.promote(&new, &serde_json::json!(name)).unwrap();
+        }
+        let before = files(&detector);
+        assert_eq!(
+            before,
+            ["two", "one", "\"two\"", "\"one\""].map(|s| Some(s.to_string()))
+        );
+        std::fs::write(&new, "bad").unwrap();
+        assert!(detector.promote(&new, &serde_json::json!("bad")).is_err());
+        assert_eq!(files(&detector), before);
+
+        // A restore exchanges models and records together, or not at all.
+        detector.rollback().unwrap();
+        let [current, previous, record, previous_record] = before.clone();
+        assert_eq!(
+            files(&detector),
+            [previous, current, previous_record, record]
+        );
+        detector.rollback().unwrap();
+        std::fs::write(learn::previous_model_path(&detector.learned), "bad old").unwrap();
+        let before = files(&detector);
+        assert!(detector.rollback().is_err());
+        assert_eq!(files(&detector), before);
+    }
 
     #[test]
     fn a_retrain_within_the_target_goes_live() {

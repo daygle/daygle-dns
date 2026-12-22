@@ -217,6 +217,31 @@ pub struct AuthorityRow {
     pub updated_at: i64,
 }
 
+const CALIBRATION_COLUMNS: &str = "version, method, points, source_model, fitted_on, fitted_at,
+     metrics, active, created_at";
+
+fn calibration_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CalibrationRecord> {
+    let points: String = r.get(2)?;
+    let metrics: String = r.get(6)?;
+    Ok(CalibrationRecord {
+        map: CalibrationMap {
+            version: r.get(0)?,
+            method: match r.get::<_, String>(1)?.as_str() {
+                "isotonic" => crate::calibration::Method::Isotonic,
+                _ => crate::calibration::Method::Identity,
+            },
+            points: serde_json::from_str(&points).unwrap_or_default(),
+            source_model: r.get(3)?,
+            fitted_on: r.get::<_, i64>(4)? as usize,
+            fitted_at: r.get(5)?,
+            metrics: serde_json::from_str(&metrics).ok(),
+        },
+        metrics: serde_json::from_str(&metrics).ok(),
+        active: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
 const CANDIDATE_COLUMNS: &str = "id, version, status, model_path, model_sha256, model_size, \
      block_threshold, calibration_version, calibration, signal_weights, scoring_config, \
      validation_report, metrics, superseded_id, created_at, promoted_at, rolled_back_at";
@@ -505,33 +530,12 @@ impl AiStore {
     /// Every recorded calibration map, newest first.
     pub fn calibrations(&self, limit: u32) -> Result<Vec<CalibrationRecord>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT version, method, points, source_model, fitted_on, fitted_at, metrics,
-                    active, created_at
-             FROM ai_calibrations ORDER BY created_at DESC, version LIMIT ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CALIBRATION_COLUMNS} FROM ai_calibrations
+             ORDER BY created_at DESC, version LIMIT ?1"
+        ))?;
         let rows = stmt
-            .query_map(params![limit.clamp(1, 200)], |r| {
-                let points: String = r.get(2)?;
-                let metrics: String = r.get(6)?;
-                Ok(CalibrationRecord {
-                    map: CalibrationMap {
-                        version: r.get(0)?,
-                        method: match r.get::<_, String>(1)?.as_str() {
-                            "isotonic" => crate::calibration::Method::Isotonic,
-                            _ => crate::calibration::Method::Identity,
-                        },
-                        points: serde_json::from_str(&points).unwrap_or_default(),
-                        source_model: r.get(3)?,
-                        fitted_on: r.get::<_, i64>(4)? as usize,
-                        fitted_at: r.get(5)?,
-                        metrics: serde_json::from_str(&metrics).ok(),
-                    },
-                    metrics: serde_json::from_str(&metrics).ok(),
-                    active: r.get(7)?,
-                    created_at: r.get(8)?,
-                })
-            })?
+            .query_map(params![limit.clamp(1, 200)], calibration_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -539,74 +543,27 @@ impl AiStore {
     /// The calibration map in force, if any.
     pub fn active_calibration(&self) -> Result<Option<CalibrationMap>> {
         let conn = self.lock()?;
-        let row: Option<String> = conn
+        Ok(conn
             .query_row(
-                "SELECT version FROM ai_calibrations WHERE active = 1
-                 ORDER BY created_at DESC LIMIT 1",
+                &format!(
+                    "SELECT {CALIBRATION_COLUMNS} FROM ai_calibrations WHERE active = 1
+                     ORDER BY created_at DESC LIMIT 1"
+                ),
                 [],
-                |r| r.get(0),
+                calibration_row,
             )
-            .optional()?;
-        let Some(version) = row else {
-            return Ok(None);
-        };
-        let record: Option<String> = conn
-            .query_row(
-                "SELECT points FROM ai_calibrations WHERE version = ?1",
-                params![version],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(points) = record else {
-            return Ok(None);
-        };
-        let method: String = conn.query_row(
-            "SELECT method FROM ai_calibrations WHERE version = ?1",
-            params![version],
-            |r| r.get(0),
-        )?;
-        let source_model: String = conn.query_row(
-            "SELECT source_model FROM ai_calibrations WHERE version = ?1",
-            params![version],
-            |r| r.get(0),
-        )?;
-        let fitted_on: i64 = conn.query_row(
-            "SELECT fitted_on FROM ai_calibrations WHERE version = ?1",
-            params![version],
-            |r| r.get(0),
-        )?;
-        let fitted_at: i64 = conn.query_row(
-            "SELECT fitted_at FROM ai_calibrations WHERE version = ?1",
-            params![version],
-            |r| r.get(0),
-        )?;
-        let metrics: String = conn.query_row(
-            "SELECT metrics FROM ai_calibrations WHERE version = ?1",
-            params![version],
-            |r| r.get(0),
-        )?;
-        Ok(Some(CalibrationMap {
-            version,
-            method: if method == "isotonic" {
-                crate::calibration::Method::Isotonic
-            } else {
-                crate::calibration::Method::Identity
-            },
-            points: serde_json::from_str(&points).unwrap_or_default(),
-            source_model,
-            fitted_on: fitted_on as usize,
-            fitted_at,
-            metrics: serde_json::from_str(&metrics).ok(),
-        }))
+            .optional()?
+            .map(|record| record.map))
     }
 
     /// Put `version` in force, or clear the active map when `None`. Only one
-    /// map is ever active.
+    /// map is ever active, and an unknown version leaves it so.
     pub fn activate_calibration(&self, version: Option<&str>) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute("UPDATE ai_calibrations SET active = 0", [])?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE ai_calibrations SET active = 0", [])?;
         if let Some(version) = version {
-            let changed = conn.execute(
+            let changed = tx.execute(
                 "UPDATE ai_calibrations SET active = 1 WHERE version = ?1",
                 params![version],
             )?;
@@ -616,6 +573,7 @@ impl AiStore {
                 )));
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -645,7 +603,10 @@ impl AiStore {
             .optional()?)
     }
 
-    /// Record a candidate version. Nothing is promoted.
+    /// Record a candidate version. Nothing is promoted. A version is the hash
+    /// of what it contains, so one already recorded (a second snapshot of the
+    /// same scoring) is that record, with the newer validation where there is
+    /// one.
     pub fn save_candidate(&self, candidate: &NewCandidate) -> Result<CandidateVersion> {
         let calibration = candidate
             .calibration
@@ -663,7 +624,12 @@ impl AiStore {
                 (version, model_path, model_sha256, model_size, block_threshold,
                  calibration_version, calibration, signal_weights, scoring_config,
                  validation_report, metrics, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(version) DO UPDATE SET
+                 validation_report = CASE WHEN excluded.validation_report = 'null'
+                     THEN validation_report ELSE excluded.validation_report END,
+                 metrics = CASE WHEN excluded.metrics = ''
+                     THEN metrics ELSE excluded.metrics END",
             params![
                 candidate.version,
                 candidate.model_path,
@@ -683,11 +649,10 @@ impl AiStore {
                 now_epoch(),
             ],
         )?;
-        let id = conn.last_insert_rowid();
         let found = conn
             .query_row(
-                &format!("SELECT {CANDIDATE_COLUMNS} FROM ai_candidates WHERE id = ?1"),
-                params![id],
+                &format!("SELECT {CANDIDATE_COLUMNS} FROM ai_candidates WHERE version = ?1"),
+                params![candidate.version],
                 candidate_row,
             )
             .optional()?;
@@ -1149,6 +1114,40 @@ mod tests {
             })
             .unwrap()
             .id
+    }
+
+    /// Snapshotting the same scoring twice gives the same version, promoted
+    /// or not, rather than a duplicate-key error.
+    #[test]
+    fn recording_the_same_candidate_again_returns_it() {
+        let (_dir, store) = store();
+        let first = candidate(&store, 0.9, None);
+        candidate(&store, 0.8, None);
+        assert_eq!(candidate(&store, 0.9, None), first);
+        store.promote_candidate(first).unwrap();
+        assert_eq!(candidate(&store, 0.9, None), first);
+        assert_eq!(store.active_candidate().unwrap().unwrap().id, first);
+        assert_eq!(store.candidates(10).unwrap().len(), 2);
+    }
+
+    /// Activating a map that does not exist keeps the one in force.
+    #[test]
+    fn an_unknown_calibration_leaves_the_active_one() {
+        let (_dir, store) = store();
+        let map = CalibrationMap {
+            version: "map-1".to_string(),
+            method: crate::calibration::Method::Isotonic,
+            points: Vec::new(),
+            source_model: "builtin".to_string(),
+            fitted_on: 12,
+            fitted_at: 1_700_000_000,
+            metrics: None,
+        };
+        store.save_calibration(&map, None).unwrap();
+        store.activate_calibration(Some("map-1")).unwrap();
+        assert!(store.activate_calibration(Some("missing")).is_err());
+        let active = store.active_calibration().unwrap().unwrap();
+        assert_eq!((active.version.as_str(), active.fitted_on), ("map-1", 12));
     }
 
     #[test]

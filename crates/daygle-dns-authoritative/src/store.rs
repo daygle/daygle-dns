@@ -568,7 +568,8 @@ impl ZoneStore {
                 "IXFR journal depth must be between 1 and 4096".to_string(),
             ));
         }
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let conn = conn.transaction()?;
         let mut stmt = conn.prepare("SELECT id FROM zones")?;
         let zones = stmt
             .query_map([], |row| row.get::<_, String>(0))?
@@ -582,6 +583,7 @@ impl ZoneStore {
                 params![zone_id, depth as i64],
             )?;
         }
+        conn.commit()?;
         self.journal_depth.store(depth, Ordering::Release);
         Ok(())
     }
@@ -1244,7 +1246,7 @@ impl ZoneStore {
     }
 
     /// Point the stored references to the network `old` (any case) at
-    /// `new`: split horizon entries and filtering groups.
+    /// `new`: split horizon entries and filtering groups, all or none.
     pub fn rename_network_refs(&self, old: &str, new: &str) -> Result<()> {
         let rename = |list: &[String]| -> Option<Vec<String>> {
             let hit = list
@@ -1264,7 +1266,8 @@ impl ZoneStore {
         };
         let entries = self.list_split_horizon_entries()?;
         let groups = self.list_blocking_groups()?;
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let conn = conn.transaction()?;
         for entry in entries {
             if let Some(networks) = rename(&entry.networks) {
                 conn.execute(
@@ -1281,6 +1284,7 @@ impl ZoneStore {
                 )?;
             }
         }
+        conn.commit()?;
         Ok(())
     }
 
@@ -1859,7 +1863,7 @@ impl ZoneStore {
         let mut stmt = conn.prepare(
             "SELECT id, domain, networks, ips, records, ttl, disabled, position,
                     last_modified_at, last_used_at
-             FROM split_horizon_entries ORDER BY domain, position",
+             FROM split_horizon_entries ORDER BY domain, position, id",
         )?;
         let rows = stmt.query_map([], |row| {
             let networks: Vec<String> =
@@ -1944,7 +1948,10 @@ impl ZoneStore {
         Ok(entry)
     }
 
-    /// Update an existing split-horizon entry by id, keeping its position.
+    /// Update an existing split-horizon entry by id, keeping its position. One
+    /// whose domain changed goes to the end of the new domain's order, as a
+    /// new entry would: its old position belongs to another list and may be
+    /// taken there.
     pub fn update_split_horizon_entry(
         &self,
         id: &str,
@@ -1962,7 +1969,10 @@ impl ZoneStore {
         let conn = self.lock_conn()?;
         let changed = conn.execute(
             "UPDATE split_horizon_entries
-             SET domain = ?2, networks = ?3, ips = ?4, records = ?5, ttl = ?6, disabled = ?7,
+             SET position = CASE WHEN domain = ?2 THEN position ELSE (
+                     SELECT COALESCE(MAX(e.position), -1) + 1
+                     FROM split_horizon_entries e WHERE e.domain = ?2) END,
+                 domain = ?2, networks = ?3, ips = ?4, records = ?5, ttl = ?6, disabled = ?7,
                  last_modified_at = ?8
              WHERE id = ?1",
             params![
@@ -2016,7 +2026,7 @@ impl ZoneStore {
     }
 
     /// Move a split-horizon entry one position up or down within the ordering
-    /// of its domain by swapping its `position` with the adjacent entry's.
+    /// of its domain, renumbering that domain's entries.
     ///
     /// The caller must reload the catalog afterwards for the change to take
     /// effect. Entries of other domains are never affected.
@@ -2025,8 +2035,9 @@ impl ZoneStore {
         id: &str,
         direction: MoveDirection,
     ) -> Result<MoveResult> {
-        let conn = self.lock_conn()?;
-        let domain: Option<String> = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let domain: Option<String> = tx
             .query_row(
                 "SELECT domain FROM split_horizon_entries WHERE id = ?1",
                 [id],
@@ -2037,15 +2048,15 @@ impl ZoneStore {
             return Ok(MoveResult::NotFound);
         };
 
-        let mut stmt = conn.prepare(
-            "SELECT id, position FROM split_horizon_entries WHERE domain = ?1
-             ORDER BY position, id",
-        )?;
-        let rows: Vec<(String, i64)> = stmt
-            .query_map([&domain], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<_, _>>()?;
+        let mut ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM split_horizon_entries WHERE domain = ?1 ORDER BY position, id",
+            )?;
+            let rows = stmt.query_map([&domain], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
 
-        let Some(idx) = rows.iter().position(|(rid, _)| rid == id) else {
+        let Some(idx) = ids.iter().position(|rid| rid == id) else {
             return Ok(MoveResult::NotFound);
         };
         let swap_idx = match direction {
@@ -2055,18 +2066,19 @@ impl ZoneStore {
         let Some(swap_idx) = swap_idx else {
             return Ok(MoveResult::AtBoundary);
         };
-        if swap_idx >= rows.len() {
+        if swap_idx >= ids.len() {
             return Ok(MoveResult::AtBoundary);
         }
 
-        conn.execute(
-            "UPDATE split_horizon_entries SET position = ?2 WHERE id = ?1",
-            params![rows[idx].0, rows[swap_idx].1],
-        )?;
-        conn.execute(
-            "UPDATE split_horizon_entries SET position = ?2 WHERE id = ?1",
-            params![rows[swap_idx].0, rows[idx].1],
-        )?;
+        ids.swap(idx, swap_idx);
+        // Renumber everything, which also repairs duplicate positions.
+        for (position, entry) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE split_horizon_entries SET position = ?2 WHERE id = ?1",
+                params![entry, position as i64],
+            )?;
+        }
+        tx.commit()?;
         Ok(MoveResult::Moved)
     }
 
@@ -2451,7 +2463,8 @@ impl ZoneStore {
         Ok(changed > 0)
     }
 
-    /// True when the zone has at least one signing key (of any state).
+    /// The algorithm and private key of the zone's first signing key (of any
+    /// state), if it has one.
     pub fn get_signing_key(&self, zone_id: &str) -> Result<Option<(u8, Vec<u8>)>> {
         Ok(self
             .list_signing_keys(zone_id)?
@@ -2645,7 +2658,7 @@ fn row_to_console_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleUser>
     })
 }
 
-/// A console account (no password): what the admin UI and login responses see.
+/// A console account, with its password hash.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConsoleUser {
     pub username: String,
@@ -3684,7 +3697,6 @@ impl ZoneStore {
         }
     }
 
-    /// Persist the DB-backed runtime settings, replacing any previous value.
     /// A setting stored on its own (beside the runtime overlay) under
     /// `name`, such as the ACME settings and account.
     pub fn get_named_setting<T: serde::de::DeserializeOwned>(
@@ -3700,6 +3712,7 @@ impl ZoneStore {
         crate::ha_store::HaWrite(&conn).put_named_setting(name, value)
     }
 
+    /// Persist the DB-backed runtime settings, replacing any previous value.
     pub fn put_runtime_settings<T: serde::Serialize>(&self, settings: &T) -> Result<()> {
         let conn = self.lock_conn()?;
         crate::ha_store::HaWrite(&conn).put_runtime_settings(settings)
@@ -5549,7 +5562,6 @@ fn canonicalize_split_horizon_records(
     Ok((ips, canonical))
 }
 
-/// Add per-record last-modified/last-used metadata to older databases.
 /// Write one query-log row.
 fn insert_query_log_row(conn: &Connection, entry: &QueryLogRow) -> Result<()> {
     let block = entry.block.as_ref();
@@ -5626,6 +5638,7 @@ fn migrate_query_log_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Add per-record last-modified/last-used metadata to older databases.
 fn migrate_record_metadata(conn: &Connection) -> Result<()> {
     for (column, definition) in [
         ("last_modified_at", "TEXT NOT NULL DEFAULT ''"),
@@ -8315,6 +8328,45 @@ mod tests {
                 .unwrap(),
             MoveResult::NotFound
         );
+
+        // An entry moved to another domain goes to the end of its order.
+        let moved = s
+            .update_split_horizon_entry(
+                &other.id,
+                &SplitHorizonEntryInput {
+                    domain: "a.example.com".to_string(),
+                    networks: vec![],
+                    ips: vec!["10.0.0.9".to_string()],
+                    records: vec![],
+                    ttl: 60,
+                    disabled: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.position, 3);
+
+        // Entries an older version left on one position still move.
+        s.with_conn(|c| {
+            c.execute("UPDATE split_horizon_entries SET position = 0", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let order = || -> Vec<String> {
+            s.list_split_horizon_entries()
+                .unwrap()
+                .into_iter()
+                .map(|e| e.id)
+                .collect()
+        };
+        let mut expected = order();
+        assert_eq!(
+            s.move_split_horizon_entry(&expected[1], MoveDirection::Up)
+                .unwrap(),
+            MoveResult::Moved
+        );
+        expected.swap(0, 1);
+        assert_eq!(order(), expected);
     }
 
     #[test]

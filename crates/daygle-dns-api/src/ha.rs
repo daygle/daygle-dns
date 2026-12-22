@@ -26,6 +26,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use daygle_dns_core::atomic_file::replace;
 use daygle_dns_core::config::{DaygleConfig, RuntimeSettings};
 use daygle_dns_core::ha::{HaRole, HaSettings, KeepalivedParams};
 use serde::{Deserialize, Serialize};
@@ -521,14 +522,6 @@ fn preview(state: &AppState, settings: &HaSettings) -> Result<String, String> {
     ))
 }
 
-/// Write `contents` to `path` through a temporary file in the same
-/// directory, so the helper never reads half a file.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// Hand the settings to the root helper: the rendered file (for
 /// reference) and the request it rebuilds the file from. `Ok(false)` when
 /// the helper is not installed here (no HA directory).
@@ -544,8 +537,11 @@ pub(crate) fn stage_keepalived(
     }
     if !settings.enabled {
         if previously_enabled {
-            write_atomic(&dir.join("request"), daygle_dns_core::ha::DISABLE_REQUEST)
-                .map_err(|e| format!("cannot stage the request: {e}"))?;
+            replace(
+                &dir.join("request"),
+                daygle_dns_core::ha::DISABLE_REQUEST.as_bytes(),
+            )
+            .map_err(|e| format!("cannot stage the request: {e}"))?;
         }
         return Ok(true);
     }
@@ -555,11 +551,13 @@ pub(crate) fn stage_keepalived(
         "/usr/local/lib/daygle-dns/ha-notify.sh",
         "daygle-dns",
     );
-    write_atomic(&dir.join("keepalived.conf.staged"), &rendered)
+    // Both hold the VRRP password: `replace` leaves them readable by the
+    // service account (and root) only.
+    replace(&dir.join("keepalived.conf.staged"), rendered.as_bytes())
         .map_err(|e| format!("cannot stage keepalived.conf: {e}"))?;
-    write_atomic(
+    replace(
         &dir.join("request"),
-        &params.request_file(settings.install_keepalived),
+        params.request_file(settings.install_keepalived).as_bytes(),
     )
     .map_err(|e| format!("cannot stage the request: {e}"))?;
     Ok(true)

@@ -311,7 +311,6 @@
 
   $effect(() => {
     load();
-    api.certificates().then((list) => { certs = list || []; }).catch(() => {});
   });
 
   // A managed certificate in the picker, flagged when it is not usable.

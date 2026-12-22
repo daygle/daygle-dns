@@ -100,6 +100,8 @@ pub async fn serve(socket: UdpSocket, secret: String, shutdown: CancellationToke
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("witness: receive failed: {e}");
+                    // An error that keeps coming back must not spin.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
             },

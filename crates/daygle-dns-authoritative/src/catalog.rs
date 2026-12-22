@@ -437,13 +437,16 @@ impl AuthorityCatalog {
     }
 
     /// Record which health-checked records are failing, and reload when
-    /// that changed (so answers fail over to the healthy ones).
+    /// that changed (so answers fail over to the healthy ones). A failed
+    /// reload keeps the previous set, so the next call tries again.
     pub fn set_unhealthy(&self, unhealthy: std::collections::HashSet<String>) -> Result<()> {
-        if *self.unhealthy.load_full() == unhealthy {
+        let previous = self.unhealthy.load_full();
+        if *previous == unhealthy {
             return Ok(());
         }
         self.unhealthy.store(Arc::new(unhealthy));
         self.reload()
+            .inspect_err(|_| self.unhealthy.store(previous))
     }
 
     /// Woken whenever the published catalog zone's member list changes.
@@ -483,12 +486,6 @@ impl AuthorityCatalog {
         self.settings.load_full()
     }
 
-    /// Hot-swap the per-request gate settings: the AXFR/IXFR policy and the
-    /// RFC 2136 dynamic-update policy. The dispatcher and update handler read
-    /// these per request, so changes apply immediately.
-    ///
-    /// DNSSEC signing parameters are swapped separately, by
-    /// [`Self::update_dnssec_settings`].
     /// Update the IXFR journal retention and response ceiling immediately.
     /// Reducing retention prunes older history from every zone.
     pub fn update_ixfr_settings(&self, depth: usize, max_records: usize) -> Result<()> {
@@ -507,6 +504,12 @@ impl AuthorityCatalog {
         Ok(())
     }
 
+    /// Hot-swap the per-request gate settings: the AXFR/IXFR policy and the
+    /// RFC 2136 dynamic-update policy. The dispatcher and update handler read
+    /// these per request, so changes apply immediately.
+    ///
+    /// DNSSEC signing parameters are swapped separately, by
+    /// [`Self::update_dnssec_settings`].
     pub fn update_gate_settings(
         &self,
         axfr_enabled: bool,
@@ -779,7 +782,6 @@ impl AuthorityCatalog {
         Ok(served_records(self.store.list_records(&zone.id)?).1)
     }
 
-    /// Clone out the current split-horizon index (cheap `Arc` bump).
     /// Replace the named networks (built-in and configured) and rebuild the
     /// split-horizon index that refers to them.
     pub fn set_networks(&self, networks: Vec<daygle_dns_core::config::NamedNetwork>) -> Result<()> {
@@ -792,6 +794,7 @@ impl AuthorityCatalog {
         Ok(())
     }
 
+    /// Clone out the current split-horizon index (cheap `Arc` bump).
     pub fn split_horizon(&self) -> Arc<SplitHorizonIndex> {
         self.split_horizon.load_full()
     }
@@ -1426,13 +1429,6 @@ fn signed_zone(
     Ok(handler)
 }
 
-/// Serve a secondary zone from the records its master transferred
-/// (`wire`, see [`encode_transfer`]), signatures and denial proofs
-/// included, without re-signing anything.
-///
-/// A transferred record too large to be encoded into one DNS message could
-/// never travel in an answer, so it is left out and returned to be reported
-/// with the record table's oversized rows (see [`served_records`]).
 /// Whether a stored transfer holds signatures (the master signs the zone).
 fn transfer_is_signed(wire: &[u8]) -> bool {
     decode_transfer(wire).is_ok_and(|records| {
@@ -1442,6 +1438,13 @@ fn transfer_is_signed(wire: &[u8]) -> bool {
     })
 }
 
+/// Serve a secondary zone from the records its master transferred
+/// (`wire`, see [`encode_transfer`]), signatures and denial proofs
+/// included, without re-signing anything.
+///
+/// A transferred record too large to be encoded into one DNS message could
+/// never travel in an answer, so it is left out and returned to be reported
+/// with the record table's oversized rows (see [`served_records`]).
 fn secondary_zone(origin: &Name, wire: &[u8]) -> Result<(ZoneData, Vec<OversizedRecord>)> {
     let mut map: BTreeMap<RrKey, RecordSet> = BTreeMap::new();
     let mut rrsigs = Vec::new();
@@ -1877,8 +1880,6 @@ pub(crate) fn build_signer(
     Ok(DnssecSigner::new(dnskey.0, dnskey.1, origin, sig_duration))
 }
 
-/// Build the DNSKEY record for a stored key without a signer (used to keep
-/// retired keys published during the rollover grace period).
 /// Reconstruct the DNSKEY record data for a stored pkcs8 key.
 pub(crate) fn build_dnskey_rdata(algorithm: u8, der: &[u8]) -> Result<DNSKEY> {
     let key_der = rustls_pki_types::PrivatePkcs8KeyDer::from(der);
@@ -1893,22 +1894,15 @@ pub(crate) fn build_dnskey_rdata(algorithm: u8, der: &[u8]) -> Result<DNSKEY> {
     Ok(DNSKEY::new(true, true, false, public))
 }
 
+/// Build the DNSKEY record for a stored key without a signer (used to keep
+/// retired keys published during the rollover grace period).
 pub(crate) fn build_dnskey_record(
     origin: &Name,
     algorithm: u8,
     der: &[u8],
     ttl: u32,
 ) -> Result<Record> {
-    let key_der = rustls_pki_types::PrivatePkcs8KeyDer::from(der);
-    let public = match Algorithm::from_u8(algorithm) {
-        Algorithm::ED25519 => Ed25519SigningKey::from_pkcs8(&key_der)
-            .and_then(|key| key.to_public_key())
-            .map_err(|e| DaygleError::Internal(format!("invalid signing key: {e}")))?,
-        algorithm => EcdsaSigningKey::from_pkcs8(&key_der, algorithm)
-            .and_then(|key| key.to_public_key())
-            .map_err(|e| DaygleError::Internal(format!("invalid signing key: {e}")))?,
-    };
-    let dnskey = DNSKEY::new(true, true, false, public);
+    let dnskey = build_dnskey_rdata(algorithm, der)?;
     Ok(Record::from_rdata(
         origin.clone(),
         ttl,
@@ -2194,6 +2188,26 @@ mod tests {
         assert!(catalog.contains(&LowerName::from(
             Name::from_ascii("www.example.net.").unwrap()
         )));
+    }
+
+    /// Health results a failed reload could not apply are not remembered as
+    /// applied: the same results are tried again.
+    #[test]
+    fn unhealthy_records_are_retried_after_a_failed_reload() {
+        let catalog = catalog();
+        let rename = |from: &str, to: &str| {
+            catalog
+                .store()
+                .with_conn(|c| Ok(c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), [])?))
+                .unwrap()
+        };
+        let down = std::collections::HashSet::from(["record-1".to_string()]);
+        rename("zones", "zones_away");
+        assert!(catalog.set_unhealthy(down.clone()).is_err());
+        assert!(catalog.unhealthy().is_empty());
+        rename("zones_away", "zones");
+        catalog.set_unhealthy(down.clone()).unwrap();
+        assert_eq!(*catalog.unhealthy(), down);
     }
 
     /// DNSSEC settings swap live; only turning signing on or off, or a new

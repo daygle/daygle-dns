@@ -9,6 +9,7 @@
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import { saveText } from '../download.js';
+  import { withNamedZone } from '../namedZones.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -202,8 +203,6 @@
   // The list is re-read first so a concurrent change is not overwritten.
   async function saveSettingsZone(name) {
     const fresh = await api.config();
-    const key = (n) => n.trim().replace(/\.$/, '').toLowerCase();
-    const others = (list) => list.filter((z) => key(z.name) !== key(editingName || name));
     if (newZone.zone_type === 'root') {
       if (editingName === null && fresh.recursive?.local_root?.enabled) {
         throw new Error('A Secondary ROOT Zone already exists');
@@ -212,19 +211,19 @@
         recursive: { local_root: { enabled: true, sources: splitLines(newZone.sourcesText) } },
       });
     } else if (newZone.zone_type === 'stub') {
-      const list = others(fresh.authoritative?.stub_zones || []);
-      if (list.some((z) => key(z.name) === key(name))) throw new Error(`A stub zone named ${name} already exists`);
-      list.push({
+      const zone = {
         name,
         nss: splitLines(newZone.nssText),
         refresh_secs: Number(newZone.refresh_secs) || 3600,
         enabled: newZone.stubEnabled,
-      });
+      };
+      const list = withNamedZone(fresh.authoritative?.stub_zones || [], zone, editingName);
+      if (!list) throw new Error(`A stub zone named ${name} already exists`);
       await api.updateSettings({ authoritative: { stub_zones: list } });
     } else {
-      const list = others(fresh.recursive?.conditional_zones || []);
-      if (list.some((z) => key(z.name) === key(name))) throw new Error(`A conditional forwarder for ${name} already exists`);
-      list.push({ name, upstreams: splitLines(newZone.upstreamsText) });
+      const zone = { name, upstreams: splitLines(newZone.upstreamsText) };
+      const list = withNamedZone(fresh.recursive?.conditional_zones || [], zone, editingName);
+      if (!list) throw new Error(`A conditional forwarder for ${name} already exists`);
       await api.updateSettings({ recursive: { conditional_zones: list } });
     }
   }

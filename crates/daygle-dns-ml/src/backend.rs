@@ -60,6 +60,7 @@ impl Channel {
         [Channel::Content, Channel::Threat]
     }
 }
+
 /// Severity attached to a verdict category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -148,6 +149,7 @@ impl ClassificationInput {
         }
     }
 }
+
 /// A pluggable classification backend. Cheap to share: every implementation
 /// is `Send + Sync`, and one that can be swapped at runtime hides its interior
 /// mutability behind [`Reloadable`].

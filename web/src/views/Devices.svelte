@@ -5,6 +5,7 @@
   import { loadDeviceNames } from '../devices.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { latestRequest } from './aiWorkflow.js';
 
   const COLUMNS = [
     { key: 'address', label: 'Address', locked: true },
@@ -42,15 +43,20 @@
     return devices.filter((d) => [d.name, d.address, d.mac].some((v) => v && v.toLowerCase().includes(q)));
   });
 
+  // A slow answer for the period chosen before must not replace this one.
+  const requests = latestRequest();
+
   async function load() {
+    const current = requests.begin();
     error = null;
     try {
       const data = await api.devices(hours);
+      if (!current()) return;
       devices = data.devices || [];
       logEnabled = data.query_log_enabled !== false;
       loaded = true;
     } catch (e) {
-      error = formatApiError(e);
+      if (current()) error = formatApiError(e);
     }
   }
 

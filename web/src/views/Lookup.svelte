@@ -3,6 +3,7 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { reverseRecordName } from '../reverseZone.js';
+  import { saveText } from '../download.js';
 
   // Resolve one name the way client queries are resolved and show why it
   // worked or failed: the answer, the reason for a failure, and every
@@ -41,15 +42,7 @@
     if (!result) return;
     const safeName = result.name.replace(/\.$/, '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'root';
     const safeType = result.type.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const blob = new Blob([JSON.stringify(result, null, 2), '\n'], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `dns-lookup-${safeName}-${safeType}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveText(`${JSON.stringify(result, null, 2)}\n`, 'application/json', `dns-lookup-${safeName}-${safeType}.json`);
   }
 
   // What a failure message means, in plain words, with what to try.

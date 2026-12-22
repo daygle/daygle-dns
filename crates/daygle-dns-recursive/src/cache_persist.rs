@@ -38,17 +38,27 @@ pub fn write_snapshot(path: &Path, entries: &[PersistedEntry]) -> io::Result<usi
         entries.len().saturating_mul(ENTRY_OVERHEAD + 128) + SNAPSHOT_MAGIC.len() + 4,
     );
     buf.extend_from_slice(SNAPSHOT_MAGIC);
-    buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    let count_at = buf.len();
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    let mut written = 0u32;
     for entry in entries {
-        encode_entry(&mut buf, entry);
+        // Every entry shares one stream, so half an entry would make the
+        // whole file unreadable: leave out one that cannot be encoded.
+        let start = buf.len();
+        match encode_entry(&mut buf, entry) {
+            Some(()) => written += 1,
+            None => buf.truncate(start),
+        }
     }
+    buf[count_at..count_at + 4].copy_from_slice(&written.to_be_bytes());
     daygle_dns_core::atomic_file::replace(path, &buf)?;
-    Ok(entries.len())
+    Ok(written as usize)
 }
 
 /// One entry: scope, type, the (case-preserved) query name, answer and
-/// failure expiries, the optional failure SOA and the answer records.
-fn encode_entry(buf: &mut Vec<u8>, entry: &PersistedEntry) {
+/// failure expiries, the optional failure SOA and the answer records. `None`
+/// (with part of the entry in `buf`) when it has no wire form.
+fn encode_entry(buf: &mut Vec<u8>, entry: &PersistedEntry) -> Option<()> {
     buf.extend_from_slice(&entry.key.scope.to_be_bytes());
     buf.extend_from_slice(&entry.key.rtype.to_be_bytes());
     buf.extend_from_slice(&entry.valid_through_secs.to_be_bytes());
@@ -57,49 +67,45 @@ fn encode_entry(buf: &mut Vec<u8>, entry: &PersistedEntry) {
     if let Some(code) = entry.failure_code {
         buf.extend_from_slice(&code.to_be_bytes());
     }
-    encode_name(buf, &entry.query.name().to_string());
+    encode_name(buf, &entry.query.name().to_string())?;
     // The failure SOA, if any (also wire-encoded like every record).
     buf.push(u8::from(entry.failure_soa.is_some()));
     let records = entry.failure_soa.as_slice();
     for record in records {
-        encode_record(buf, record);
+        encode_record(buf, record)?;
     }
-    buf.extend_from_slice(&(entry.answers.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&u16::try_from(entry.answers.len()).ok()?.to_be_bytes());
     for record in &entry.answers {
-        encode_record(buf, record);
+        encode_record(buf, record)?;
     }
+    Some(())
 }
 
-fn encode_name(buf: &mut Vec<u8>, name: &str) {
-    let Ok(name) = crate::name_text::parse_name(name) else {
-        return;
-    };
+fn encode_name(buf: &mut Vec<u8>, name: &str) -> Option<()> {
+    let name = crate::name_text::parse_name(name).ok()?;
     let mut wire = Vec::with_capacity(name.len() + 1);
     let mut encoder = BinEncoder::new(&mut wire);
     encoder.set_name_encoding(NameEncoding::Uncompressed);
-    if name.emit(&mut encoder).is_ok() {
-        drop(encoder);
-        buf.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&wire);
-    } else {
-        // Never happens for valid cache names; encode nothing rather than
-        // corrupt the stream.
-        buf.extend_from_slice(&0u16.to_be_bytes());
-    }
+    name.emit(&mut encoder).ok()?;
+    drop(encoder);
+    put_wire(buf, &wire)
 }
 
-fn encode_record(buf: &mut Vec<u8>, record: &Record) {
+/// `wire`, after its length.
+fn put_wire(buf: &mut Vec<u8>, wire: &[u8]) -> Option<()> {
+    buf.extend_from_slice(&u16::try_from(wire.len()).ok()?.to_be_bytes());
+    buf.extend_from_slice(wire);
+    Some(())
+}
+
+fn encode_record(buf: &mut Vec<u8>, record: &Record) -> Option<()> {
     // One encoder per record: an encoder's buffer is capped at 64 KiB.
     let mut wire = Vec::with_capacity(512);
     let mut encoder = BinEncoder::new(&mut wire);
     encoder.set_name_encoding(NameEncoding::Uncompressed);
-    if record.emit(&mut encoder).is_ok() {
-        drop(encoder);
-        buf.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&wire);
-    } else {
-        buf.extend_from_slice(&0u16.to_be_bytes());
-    }
+    record.emit(&mut encoder).ok()?;
+    drop(encoder);
+    put_wire(buf, &wire)
 }
 
 #[derive(Debug)]
@@ -290,6 +296,25 @@ mod tests {
             failure_code: None,
             failure_soa: None,
         }
+    }
+
+    /// An entry with no wire form is left out; the rest of the snapshot is
+    /// still readable.
+    #[test]
+    fn an_entry_that_cannot_be_encoded_does_not_spoil_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.bin");
+        let mut oversized = entry_a();
+        // More answer data than one record's 16-bit length can carry.
+        oversized.answers[0].data =
+            hickory_proto::rr::RData::NULL(hickory_proto::rr::rdata::NULL::with(vec![0; 70_000]));
+        assert_eq!(
+            write_snapshot(&path, &[oversized, entry_failure()]).unwrap(),
+            1
+        );
+        let restored = read_snapshot(&path).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].query, entry_failure().query);
     }
 
     fn entry_failure() -> PersistedEntry {

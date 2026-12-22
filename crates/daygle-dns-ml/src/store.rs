@@ -189,7 +189,8 @@ pub struct NewVerdict {
     /// The model's own threat score for this verdict (see
     /// [`VerdictRow::threat_score`]).
     pub threat_score: f32,
-    /// Seconds until the verdict expires (0: never).
+    /// Seconds until the verdict expires (0: at once, so it is classified
+    /// again on the next scan).
     pub expires_after_secs: i64,
 }
 
@@ -1829,10 +1830,12 @@ impl AiStore {
             "SELECT domain, category FROM ai_verdicts
              WHERE channel = 'threat' AND status = 'classified'
                AND severity != 'disputed' AND category != ''
-               AND evidence LIKE '%corroborated by %'",
+               AND instr(evidence, ?1) > 0",
         )?;
         let collected = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([crate::verify::CORROBORATED_NOTE], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<std::result::Result<_, _>>()?;
         Ok(collected)
     }
@@ -2020,9 +2023,6 @@ impl AiStore {
         Ok(collected)
     }
 
-    /// Paginated verdict list, most recently classified first (pending rows
-    /// last), with an optional status filter and a domain substring search.
-    /// Returns the page plus the total row count under the same filter.
     /// One verdict row, with the operator relabel and exemption applied.
     pub fn verdict(&self, domain: &str, channel: &str) -> Result<Option<VerdictRow>> {
         let conn = self.lock()?;
@@ -2038,6 +2038,9 @@ impl AiStore {
             .optional()?)
     }
 
+    /// Paginated verdict list, most recently classified first (pending rows
+    /// last), with an optional status filter and a domain substring search.
+    /// Returns the page plus the total row count under the same filter.
     pub fn list_verdicts(
         &self,
         status: Option<&str>,

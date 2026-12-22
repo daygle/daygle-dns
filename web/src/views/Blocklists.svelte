@@ -205,10 +205,10 @@
     try {
       let format = draft.format;
       const verdict = await validateDraft();
-      if (verdict === false || (verdict && !verdict.ok)) {
+      if (verdict && !verdict.ok) {
         return; // mismatch is shown on the editor; nothing was saved
       }
-      if (verdict && verdict.ok) format = verdict.format;
+      if (verdict) format = verdict.format;
       if (format === 'auto') {
         // Auto-detect needs a reachable URL; without one we cannot pick a
         // concrete format to store.

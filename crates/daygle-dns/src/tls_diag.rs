@@ -799,16 +799,11 @@ pub fn p256_ca_warning(
 
 // ---- Hickory bridge --------------------------------------------------------
 
-/// Which hickory event a line is, and how to pull the client out of it.
-#[derive(Debug)]
-enum Shape {
-    /// `"<prefix><addr>: <reason>"` inside the rendered message.
-    Prefixed(&'static str),
-    /// `"https handshake src: <addr> error: <reason>"`.
-    Handshake,
-    /// No address (Hickory's handshake timeouts log none).
-    NoAddress(&'static str),
-}
+/// How Hickory's HTTP/3 server starts the one event worth surfacing, a
+/// request it could not accept: `"<this><addr>: <reason>"`. The DoT, HTTP/2
+/// and DoQ listeners are this server's own and report their failures here
+/// themselves.
+const REJECTED_REQUEST: &str = "error accepting request ";
 
 /// How much of a message the classification pass renders. Tracing exposes
 /// no event format template (the callsite name is `"event <file>:<line>"`),
@@ -843,82 +838,27 @@ fn render_limited(value: &dyn std::fmt::Debug, limit: usize) -> String {
     out.buf
 }
 
-/// First pass: the (bounded) rendered message, enough to classify.
-#[derive(Debug, Default)]
-struct Peek {
-    message: Option<String>,
+/// Reads an event's message, rendered to at most `limit` bytes.
+struct MessageText {
+    limit: usize,
+    text: Option<String>,
 }
 
-impl Peek {
-    fn store(&mut self, name: &str, text: String) {
-        if name == "message" && self.message.is_none() {
-            self.message = Some(text);
-        }
+impl MessageText {
+    fn of(event: &Event<'_>, limit: usize) -> Option<String> {
+        let mut message = Self { limit, text: None };
+        event.record(&mut message);
+        message.text
     }
 }
 
-impl tracing::field::Visit for Peek {
+impl tracing::field::Visit for MessageText {
+    // `fmt::Arguments` renders through `Debug` exactly as through `Display`,
+    // so format-argument messages arrive fully rendered here.
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" && self.message.is_none() {
-            self.message = Some(render_limited(value, PEEK_LIMIT));
+        if field.name() == "message" {
+            self.text = Some(render_limited(value, self.limit));
         }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.store(field.name(), value.to_string());
-    }
-}
-
-/// Map a Hickory event's rendered message to the protocol tag and the shape
-/// of its payload. Only actionable events are classified: handshake
-/// failures, connection drops and rejected requests - not routine
-/// per-request logs.
-fn classify(rendered: &str) -> Option<(&'static str, Shape)> {
-    Some(match rendered {
-        "https timeout expired during handshake" => (
-            HTTPS,
-            Shape::NoAddress("handshake timeout (client address unavailable)"),
-        ),
-        m if m.starts_with("https handshake src: ") => (HTTPS, Shape::Handshake),
-        m if m.starts_with("handshake error from ") => {
-            (HTTPS, Shape::Prefixed("handshake error from "))
-        }
-        m if m.starts_with("error while handling request from ") => {
-            (HTTPS, Shape::Prefixed("error while handling request from "))
-        }
-        m if m.starts_with("error accepting request ") => {
-            (HTTPS, Shape::Prefixed("error accepting request "))
-        }
-        _ => return None,
-    })
-}
-
-/// An event's rendered message and named fields.
-#[derive(Debug, Default)]
-struct Rendered {
-    message: Option<String>,
-    fields: HashMap<String, String>,
-}
-
-impl Rendered {
-    fn store(&mut self, name: &str, text: String) {
-        if name == "message" && self.message.is_none() {
-            self.message = Some(text);
-        } else {
-            self.fields.insert(name.to_string(), text);
-        }
-    }
-}
-
-impl tracing::field::Visit for Rendered {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        // `fmt::Arguments` renders through `Debug` exactly as through
-        // `Display`, so format-argument messages arrive fully rendered here.
-        self.store(field.name(), format!("{value:?}"));
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.store(field.name(), value.to_string());
     }
 }
 
@@ -932,30 +872,17 @@ fn parse_peer(text: &str) -> Option<SocketAddr> {
         .or_else(|| text.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 0)))
 }
 
-fn extract(shape: &Shape, rendered: &Rendered) -> (Option<SocketAddr>, String) {
-    let message = rendered.message.clone().unwrap_or_default();
-    match shape {
-        Shape::Prefixed(prefix) => {
-            let rest = message.strip_prefix(prefix).unwrap_or(&message);
-            match rest.split_once(": ") {
-                Some((addr, reason)) => match parse_peer(addr) {
-                    Some(peer) => (Some(peer), reason.to_string()),
-                    None => (None, message.clone()),
-                },
-                None => (None, message.clone()),
-            }
-        }
-        Shape::Handshake => {
-            let rest = message
-                .strip_prefix("https handshake src: ")
-                .unwrap_or(&message);
-            match rest.split_once(" error: ") {
-                Some((addr, reason)) => (parse_peer(addr), reason.to_string()),
-                None => (None, message.clone()),
-            }
-        }
-        Shape::NoAddress(reason) => (None, reason.to_string()),
-    }
+/// The client and the reason in a [`REJECTED_REQUEST`] message, or `None` for
+/// any other message.
+fn rejected_request(message: &str) -> Option<(Option<SocketAddr>, String)> {
+    let rest = message.strip_prefix(REJECTED_REQUEST)?;
+    let named = rest
+        .split_once(": ")
+        .and_then(|(addr, reason)| Some((parse_peer(addr)?, reason)));
+    Some(match named {
+        Some((peer, reason)) => (Some(peer), reason.to_string()),
+        None => (None, message.to_string()),
+    })
 }
 
 /// The [`tracing`] layer that surfaces Hickory's DoH failures in the
@@ -988,23 +915,20 @@ where
         if !meta.target().starts_with("hickory_server") {
             return;
         }
-        let mut peek = Peek::default();
-        event.record(&mut peek);
-        let Some(rendered) = peek.message.as_deref() else {
+        if !MessageText::of(event, PEEK_LIMIT).is_some_and(|m| m.starts_with(REJECTED_REQUEST)) {
             return;
-        };
-        let Some((protocol, shape)) = classify(rendered) else {
-            return;
-        };
+        }
         let Some(session) = current() else {
             return;
         };
         // Matched (rare: real failures): render in full to extract the
         // client address and the actionable reason.
-        let mut full = Rendered::default();
-        event.record(&mut full);
-        let (peer, reason) = extract(&shape, &full);
-        session.record_peer(protocol, peer, &reason);
+        let Some((peer, reason)) =
+            MessageText::of(event, usize::MAX).and_then(|m| rejected_request(&m))
+        else {
+            return;
+        };
+        session.record_peer(HTTPS, peer, &reason);
     }
 }
 
@@ -1463,65 +1387,28 @@ mod tests {
     }
 
     #[test]
-    fn classifies_hickory_event_messages() {
-        // The DoT listener reports its own failures; Hickory's are no
-        // longer classified.
-        assert!(classify("tls handshake error").is_none());
-        assert!(classify("https timeout expired during handshake").is_some());
-        assert!(classify("https handshake src: 127.0.0.1:443 error: bad").is_some());
-        assert!(classify("handshake error from 127.0.0.1:443: bad").is_some());
-        assert!(classify("error while handling request from 127.0.0.1:1: bad path: /x").is_some());
-        assert!(classify("error accepting request 127.0.0.1:1: broken").is_some());
-        // Routine events stay out of the log.
-        assert!(classify("Received request: Request {").is_none());
-        assert!(classify("starting TLS request").is_none());
-        assert!(classify("accepted TCP request").is_none());
-    }
-
-    #[test]
     fn peeks_at_messages_within_the_render_limit() {
-        let heavy = format!("Received request: {:#?}", vec!["large"; 50]);
-        let peeked = render_limited(&heavy, PEEK_LIMIT);
+        let peeked = render_limited(&vec!["large"; 50], PEEK_LIMIT);
         assert!(peeked.len() <= PEEK_LIMIT, "{} bytes", peeked.len());
-        assert!(classify(&peeked).is_none());
     }
 
     #[test]
     fn pulls_client_and_reason_out_of_hickory_events() {
-        // DoH request rejection: address and actionable reason in the text.
-        let mut rendered = Rendered::default();
-        rendered.store(
-            "message",
-            "error while handling request from 127.0.0.1:51000: bad path: /x, expected: /dns-query"
-                .to_string(),
-        );
-        let (protocol, shape) = classify(
-            "error while handling request from 127.0.0.1:51000: bad path: /x, expected: /dns-query",
-        )
-        .unwrap();
-        let (client, reason) = extract(&shape, &rendered);
-        assert_eq!(protocol, HTTPS);
+        let (client, reason) =
+            rejected_request("error accepting request 127.0.0.1:51000: stream reset").unwrap();
         assert_eq!(client, Some("127.0.0.1:51000".parse().unwrap()));
-        assert!(reason.starts_with("bad path: /x"), "{reason}");
-
-        // DoH handshake failure: address embedded before " error: ".
-        let mut rendered = Rendered::default();
-        rendered.store(
-            "message",
-            "https handshake src: 127.0.0.1:443 error: invalid certificate".to_string(),
-        );
-        let (protocol, shape) =
-            classify("https handshake src: 127.0.0.1:443 error: invalid certificate").unwrap();
-        let (client, reason) = extract(&shape, &rendered);
-        assert_eq!(protocol, HTTPS);
-        assert_eq!(client, Some("127.0.0.1:443".parse().unwrap()));
-        assert_eq!(reason, "invalid certificate");
-
-        // Handshake timeout: no address, but the reason still says why.
-        let (protocol, shape) = classify("https timeout expired during handshake").unwrap();
-        let (client, reason) = extract(&shape, &Rendered::default());
-        assert_eq!(protocol, HTTPS);
+        assert_eq!(reason, "stream reset");
+        // Without a readable address the whole message is the reason.
+        let (client, reason) = rejected_request("error accepting request broken").unwrap();
         assert!(client.is_none());
-        assert!(reason.contains("timeout"), "{reason}");
+        assert_eq!(reason, "error accepting request broken");
+        // Routine events stay out of the log.
+        for routine in [
+            "Received request: Request {",
+            "starting TLS request",
+            "accepted TCP request",
+        ] {
+            assert!(rejected_request(routine).is_none(), "{routine}");
+        }
     }
 }

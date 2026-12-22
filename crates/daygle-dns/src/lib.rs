@@ -1267,8 +1267,14 @@ async fn run_dns_supervisor(
                             }
                         };
 
-                        if let Some(ack) = ack {
-                            let _ = ack.send(outcome);
+                        match (ack, outcome) {
+                            (Some(ack), outcome) => {
+                                let _ = ack.send(outcome);
+                            }
+                            // Nobody waits for the answer: the server log is
+                            // where the operator can see it.
+                            (None, Err(e)) => shared.logs.error("dns", e.to_string()),
+                            (None, Ok(())) => {}
                         }
                     }
                     None => {
@@ -1809,7 +1815,6 @@ async fn bind_listeners_inner(
     Ok(())
 }
 
-/// Import BIND zone files from `authoritative.zones_dir` (if configured).
 /// Split horizon kept its own named networks before networks were shared
 /// (Settings -> Networks): adopt them as the server's networks, once. A name
 /// taken by a built-in network is renamed, along with what refers to it.
@@ -1855,6 +1860,7 @@ fn adopt_legacy_networks(
     Ok(())
 }
 
+/// Import BIND zone files from `authoritative.zones_dir` (if configured).
 fn import_zone_files(
     catalog: &AuthorityCatalog,
     config: &DaygleConfig,

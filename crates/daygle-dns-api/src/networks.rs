@@ -19,16 +19,14 @@ use crate::handlers::{error_response, map_err, rebuild_advanced_blocking, valida
 use crate::AppState;
 
 /// Where the network `name` is used: config settings and stored ones.
-fn users(state: &AppState, config: &DaygleConfig, name: &str) -> Vec<String> {
+fn users(
+    state: &AppState,
+    config: &DaygleConfig,
+    name: &str,
+) -> daygle_dns_core::error::Result<Vec<String>> {
     let mut users = config.network_users(name);
-    match state.catalog.store().network_users(name) {
-        Ok(stored) => users.extend(stored),
-        Err(e) => state.logs.warn(
-            "api",
-            format!("cannot list where network '{name}' is used: {e}"),
-        ),
-    }
-    users
+    users.extend(state.catalog.store().network_users(name)?);
+    Ok(users)
 }
 
 /// `GET /api/networks`: the built-in and configured networks, each with
@@ -43,7 +41,13 @@ pub async fn list_networks(State(state): State<AppState>) -> Response {
             .map(|n| {
                 let is_builtin = builtin.iter().any(|b| b.name == n.name);
                 serde_json::json!({
-                    "used_by": users(&state, &config, &n.name),
+                    "used_by": users(&state, &config, &n.name).unwrap_or_else(|e| {
+                        state.logs.warn(
+                            "api",
+                            format!("cannot list where network '{}' is used: {e}", n.name),
+                        );
+                        config.network_users(&n.name)
+                    }),
                     "builtin": is_builtin,
                     "name": n.name,
                     "cidrs": n.cidrs,
@@ -180,7 +184,11 @@ pub async fn delete_network(State(state): State<AppState>, Path(name): Path<Stri
     else {
         return error_response(StatusCode::NOT_FOUND, format!("no network named '{name}'"));
     };
-    let used_by = users(&state, &old, &old.networks[index].name);
+    // Not known is not unused: a failed check refuses the delete.
+    let used_by = match users(&state, &old, &old.networks[index].name) {
+        Ok(used_by) => used_by,
+        Err(e) => return map_err(e),
+    };
     if !used_by.is_empty() {
         return (
             StatusCode::CONFLICT,

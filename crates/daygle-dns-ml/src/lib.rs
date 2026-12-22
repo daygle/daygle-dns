@@ -933,12 +933,12 @@ impl AiEngine {
         self.intel.update_now();
     }
 
-    /// Each threat feed with its download state, for the status API.
     /// The language-model server's management side, for the console.
     pub fn llm(&self) -> Arc<llm::LlmManager> {
         self.llm.clone()
     }
 
+    /// Each threat feed with its download state, for the status API.
     pub fn intel_status(&self) -> Vec<serde_json::Value> {
         self.intel.status()
     }
@@ -1486,8 +1486,9 @@ impl AiEngine {
         self.snapshot.clone()
     }
 
-    /// The model file the threat channel classifies with: the learned model
-    /// when one is active, otherwise the configured one.
+    /// The category model in use: the learned model when one is active,
+    /// otherwise the configured one. It finds threats too, unless the binary
+    /// threat detector does.
     pub fn live_model_path(&self) -> String {
         self.shared.model.load_full().to_string()
     }
@@ -1688,8 +1689,6 @@ impl AiEngine {
         }))
     }
 
-    /// The calibration map in force, the recorded candidates and the note
-    /// that an uncalibrated confidence is not a real-world probability.
     /// Calibration maps are tied to the classifier's threat scores, and the
     /// scanner applies none while the binary threat detector scores threats.
     fn refuse_calibration_for_detector(&self) -> Result<()> {
@@ -1701,6 +1700,8 @@ impl AiEngine {
         Ok(())
     }
 
+    /// The calibration map in force, the recorded candidates and the note
+    /// that an uncalibrated confidence is not a real-world probability.
     pub fn calibration_status(&self) -> Result<serde_json::Value> {
         let active = self.store.active_calibration()?;
         let records = self.store.calibrations(50)?;
@@ -2718,9 +2719,6 @@ fn threat_channel(
     )))
 }
 
-/// An error for a scoring change that could not be applied everywhere: the
-/// original failure, plus whatever also failed while putting the previous
-/// version back. Both are named, so a half-applied change is never silent.
 /// What taking a promotion back needs, captured before it changed anything. The
 /// API publishes a version's configuration after the engine has committed the
 /// promotion; when that fails the version has to leave force again, and a first
@@ -2748,6 +2746,9 @@ pub struct ScheduledActivationUndo {
     previous_threshold: f32,
 }
 
+/// An error for a scoring change that could not be applied everywhere: the
+/// original failure, plus whatever also failed while putting the previous
+/// version back. Both are named, so a half-applied change is never silent.
 fn failed_change(
     what: &str,
     cause: impl std::fmt::Display,
@@ -2762,15 +2763,6 @@ fn failed_change(
     DaygleError::Internal(message)
 }
 
-/// Turn off a calibration map that a different model has made stale, and
-/// re-score the verdicts stored under it. A map is fitted to one model's score
-/// distribution (its `source_model`); a retrain, a scheduled promotion or a
-/// restore replaces that distribution, so leaving the map in force would
-/// compare every verdict by a calibration of the previous model's confidence.
-/// Never fails the caller: the model is already live, so a logged, named
-/// failure is better than leaving the map applied silently.
-/// Reconcile a watcher rollback after its file rotation, including a restart
-/// between restoring the predecessor artifact and restoring its scoring.
 /// Put the scanner's scoring back to what the store records as in force for
 /// the model `live_model`: the active calibration map, the active version's
 /// signal weights when that version belongs to this model (default weights
@@ -2913,6 +2905,8 @@ fn recover_held_scoring(
 /// How long after a failed attempt to recover held scoring the next one runs.
 const HELD_RECOVERY_RETRY_SECS: i64 = 900;
 
+/// Reconcile a watcher rollback after its file rotation, including a restart
+/// between restoring the predecessor artifact and restoring its scoring.
 fn restore_binary_rollback_scoring(
     store: &AiStore,
     scanner: &Scanner,
@@ -2962,6 +2956,13 @@ fn restore_binary_rollback_scoring(
     Ok(())
 }
 
+/// Turn off a calibration map that a different model has made stale, and
+/// re-score the verdicts stored under it. A map is fitted to one model's score
+/// distribution (its `source_model`); a retrain, a scheduled promotion or a
+/// restore replaces that distribution, so leaving the map in force would
+/// compare every verdict by a calibration of the previous model's confidence.
+/// Never fails the caller: the model is already live, so a logged, named
+/// failure is better than leaving the map applied silently.
 fn retire_calibration_for_changed_model(
     store: &AiStore,
     scanner: &Scanner,
@@ -3015,8 +3016,6 @@ fn retire_calibration_for_changed_model(
     );
 }
 
-/// Whether a learned model should be preferred over the configured one: it
-/// exists and is at least as new (or nothing is configured).
 /// Complete the file half of a scheduled activation if its scoring record
 /// committed but the learned model rotation did not. The active record stores
 /// the model bytes in `ai_model_artifacts`; restoring them here makes startup
@@ -3102,6 +3101,8 @@ fn recover_scheduled_activation(
 /// and refresh it; the operator never points at it to replace a model.
 pub const SHIPPED_MODEL_FILE: &str = "daygle-starter.bin";
 
+/// Whether a learned model should be preferred over the configured one: it
+/// exists and is at least as new (or nothing is configured).
 fn prefer_learned(learned: &Path, configured: &str) -> bool {
     if !learned.is_file() {
         return false;

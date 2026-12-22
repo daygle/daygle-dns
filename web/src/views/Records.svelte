@@ -7,6 +7,7 @@
   import { defaultReverseZone, reverseRecordName } from '../reverseZone.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { latestRequest } from './aiWorkflow.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -140,19 +141,29 @@
     await loadRecords(zone.id);
   }
 
+  // Picking another zone while one loads must not show the first one's
+  // records under the second.
+  const recordRequests = latestRequest();
+
   async function loadRecords(zoneId) {
+    const current = recordRequests.begin();
     recordsLoading = true;
     error = null;
     try {
-      records = await api.records(zoneId);
+      const loaded = await api.records(zoneId);
+      if (!current()) return;
+      records = loaded;
       const checks = await api.healthChecks().catch(() => []);
+      if (!current()) return;
       health = Object.fromEntries(checks.filter((c) => c.zone_id === zoneId).map((c) => [c.record_id, c]));
-      weights = await api.recordWeights().catch(() => ({}));
+      const loadedWeights = await api.recordWeights().catch(() => ({}));
+      if (current()) weights = loadedWeights;
     } catch (e) {
+      if (!current()) return;
       error = formatApiError(e);
       records = [];
     } finally {
-      recordsLoading = false;
+      if (current()) recordsLoading = false;
     }
   }
 

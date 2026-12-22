@@ -1150,7 +1150,9 @@ else
     if [ "$PRESERVE_USERS" != "1" ] && [ -n "${ADMIN_USER:-}" ] && [ -n "${ADMIN_PASSWORD:-}" ]; then
         # Explicit credentials: also write the admin account to the config so the
         # GUI is reachable immediately without the setup page.
-        ADMIN_HASH="$("$PREFIX/bin/daygle-dns" hash-password "$ADMIN_PASSWORD")"
+        # The password goes in on stdin: arguments show in the process list.
+        # (Its prompt is printed, and answered at once.)
+        ADMIN_HASH="$(printf '%s\n' "$ADMIN_PASSWORD" | "$PREFIX/bin/daygle-dns" hash-password)"
         cat >> "$CONFIG_FILE" <<EOF
 
 # Added by the installer: LAN web GUI login.

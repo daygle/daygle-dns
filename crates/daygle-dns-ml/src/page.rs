@@ -977,6 +977,9 @@ fn extract_page(html: &str, inspect_forms: bool) -> (String, String, bool, bool,
     let mut has_password_form = false;
     let mut has_sensitive_form = false;
     let mut refresh = None;
+    // Once no `</title>` is found, none follows any later `<title>` either:
+    // looking again for each one made a page of them take quadratic time.
+    let mut title_may_close = true;
     while i < html.len() {
         match lower[i..].find('<') {
             Some(offset) => {
@@ -1028,6 +1031,7 @@ fn extract_page(html: &str, inspect_forms: bool) -> (String, String, bool, bool,
                 }
                 if lower[open..].starts_with("<title")
                     && title.is_empty()
+                    && title_may_close
                     && lower[open..].find('>').is_some()
                 {
                     let start = open + lower[open..].find('>').unwrap_or(0) + 1;
@@ -1036,6 +1040,7 @@ fn extract_page(html: &str, inspect_forms: bool) -> (String, String, bool, bool,
                         i = start + end + "</title>".len();
                         continue;
                     }
+                    title_may_close = false;
                 }
                 let tail = &lower[open + 1..];
                 let end = if inspect_forms {
@@ -1156,6 +1161,18 @@ fn meta_refresh(tag: &str) -> Option<String> {
         .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
         .unwrap_or(value);
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// A page of nothing but opening title tags is read in one pass.
+#[test]
+fn unclosed_titles_are_read_in_linear_time() {
+    let html = "<title>x ".repeat(200_000);
+    let started = std::time::Instant::now();
+    let (title, text) = extract(&html);
+    assert!(title.is_empty());
+    assert!(text.starts_with("x x "));
+    // Over 100 billion steps the old way.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
 #[test]
@@ -1722,7 +1739,7 @@ pub fn evidence_note(outcome: &Result<PageContent, String>) -> String {
 fn note_for(outcome: &Result<PageContent, String>, reading: Option<&TextVerdict>) -> String {
     match outcome {
         Ok(page) => {
-            let title = truncate(&page.title, 80);
+            let title = crate::evidence::quote_site_text(&truncate(&page.title, 80));
             match reading {
                 Some(verdict) => format!(
                     "page \"{title}\" reads {} ({:.0}%: {})",

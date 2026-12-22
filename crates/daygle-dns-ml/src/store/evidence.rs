@@ -12,7 +12,7 @@
 //! * `ai_page_texts` - the title and opening text of pages the page stage
 //!   read, so a page-text model can be trained on them ([`crate::page_model`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use daygle_dns_core::{config::FusionMode, error::Result};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS ai_threat_rate (
     threats    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_threat_rate_at ON ai_threat_rate (at);
+CREATE TABLE IF NOT EXISTS ai_published_blocks (
+    domain TEXT PRIMARY KEY
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ai_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -712,9 +715,6 @@ impl AiStore {
         Ok(rows)
     }
 
-    /// Send these domains' threat verdicts back to the scan queue, so the
-    /// next cycle classifies them again with the evidence as it is now. The
-    /// verdict's fields stay until then.
     /// [`Self::requeue_threat_domains`] for the ones whose verdict blocks now
     /// (a classified threat). A verdict already disputed is left alone, so a
     /// name re-checked every cycle is not re-classified every cycle.
@@ -771,6 +771,9 @@ impl AiStore {
         Ok(queued)
     }
 
+    /// Send these domains' threat verdicts back to the scan queue, so the
+    /// next cycle classifies them again with the evidence as it is now. The
+    /// verdict's fields stay until then.
     pub fn requeue_threat_domains(&self, domains: &[String]) -> Result<usize> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -839,6 +842,38 @@ impl AiStore {
              ON CONFLICT(key) DO UPDATE SET value = ?2",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    // ── Published blocks ────────────────────────────────────────────────
+
+    /// The domains the last published block snapshot held, so a restarted
+    /// server knows which of its blocks are not new.
+    pub fn published_blocks(&self) -> Result<HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT domain FROM ai_published_blocks")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Record `domains` as the published block snapshot. Only the difference
+    /// is written.
+    pub fn save_published_blocks(&self, domains: HashSet<&str>) -> Result<()> {
+        let stored = self.published_blocks()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        {
+            let mut delete = tx.prepare("DELETE FROM ai_published_blocks WHERE domain = ?1")?;
+            for domain in stored.iter().filter(|d| !domains.contains(d.as_str())) {
+                delete.execute([domain])?;
+            }
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO ai_published_blocks (domain) VALUES (?1)")?;
+            for domain in domains.iter().filter(|d| !stored.contains(**d)) {
+                insert.execute([domain])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

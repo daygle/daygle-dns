@@ -26,6 +26,9 @@ use crate::{ddns, net, v6};
 /// The named setting holding this server's DHCPv6 DUID (hex).
 const DUID_SETTING: &str = "dhcp_server_duid";
 const LOG: &str = "dhcp";
+/// The wait after a failed receive, so an error that keeps coming back (an
+/// interface that is gone, say) does not spin.
+const RECEIVE_RETRY: Duration = Duration::from_millis(100);
 
 /// How the listeners are doing, for the console.
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
@@ -593,7 +596,10 @@ impl DhcpService {
                     _ = token.cancelled() => return,
                     r = socket.recv_v4(&mut buf) => r,
                 };
-                let Ok(r) = received else { continue };
+                let Ok(r) = received else {
+                    tokio::time::sleep(RECEIVE_RETRY).await;
+                    continue;
+                };
                 let Ok(request) = dhcproto::v4::Message::from_bytes(&buf[..r.len]) else {
                     continue;
                 };
@@ -697,7 +703,10 @@ impl DhcpService {
                     _ = token.cancelled() => return,
                     r = socket.recv_v6(&mut buf) => r,
                 };
-                let Ok(r) = received else { continue };
+                let Ok(r) = received else {
+                    tokio::time::sleep(RECEIVE_RETRY).await;
+                    continue;
+                };
                 // Relayed messages (Relay-forw, 12) are not served.
                 if r.len == 0 || buf[0] == 12 {
                     continue;

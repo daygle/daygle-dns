@@ -9,6 +9,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { parseReservations, reservationsText } from '../dhcpReservations.js';
   import { ha, isBackup, syncedReadOnly } from '../ha.svelte.js';
 
   const LEASE_COLUMNS = [
@@ -122,17 +123,6 @@
     return text.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
   }
 
-  function reservationsText(rs) {
-    return (rs || []).map((r) => [r.client, r.address, r.hostname].filter(Boolean).join(', ')).join('\n');
-  }
-
-  function parseReservations(text) {
-    return lines(text).map((l) => {
-      const [client = '', address = '', hostname = ''] = l.split(/[,\s]+/);
-      return { client, address, hostname, description: '' };
-    });
-  }
-
   function startEdit(kind, index) {
     error = null;
     notice = null;
@@ -186,6 +176,8 @@
 
   function saveScope() {
     const f = edit.form;
+    const key = edit.kind === 'v4' ? 'scopes' : 'scopes_v6';
+    const saved = edit.index === null ? null : settings[key][edit.index];
     let scope;
     if (edit.kind === 'v4') {
       scope = {
@@ -200,7 +192,7 @@
         domain_name: f.domain_name.trim(),
         ntp_servers: list(f.ntp_servers),
         lease_secs: Math.round(Number(f.lease_hours) * 3600) || 86400,
-        reservations: parseReservations(f.reservations),
+        reservations: parseReservations(f.reservations, saved?.reservations),
         options: lines(f.options).map((l) => {
           const [code, ...rest] = l.split(/\s+/);
           return { code: Number(code), value: rest.join(' ') };
@@ -218,10 +210,9 @@
         domain_search: list(f.domain_search),
         valid_secs: Math.round(Number(f.valid_hours) * 3600) || 86400,
         preferred_secs: Math.round(Number(f.preferred_hours) * 3600) || 43200,
-        reservations: parseReservations(f.reservations),
+        reservations: parseReservations(f.reservations, saved?.reservations),
       };
     }
-    const key = edit.kind === 'v4' ? 'scopes' : 'scopes_v6';
     const scopes = [...settings[key]];
     if (edit.index === null) scopes.push(scope);
     else scopes[edit.index] = scope;

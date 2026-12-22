@@ -602,10 +602,15 @@ pub fn expressions(host: &str) -> Vec<String> {
     out
 }
 
-/// A protobuf JSON duration (`"300s"`, `"1.5s"`).
+/// The longest duration taken from an answer: far past any real one, and
+/// small enough to add to a time.
+const MAX_DURATION: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// A protobuf JSON duration (`"300s"`, `"1.5s"`), at most [`MAX_DURATION`].
 fn parse_duration(value: Option<&str>) -> Option<Duration> {
     let secs: f64 = value?.strip_suffix('s')?.parse().ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    // `from_secs_f64` panics on what does not fit: cap it first.
+    (secs >= 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_DURATION.as_secs_f64())))
 }
 
 #[cfg(test)]
@@ -692,6 +697,9 @@ mod tests {
             parse_duration(Some("1.5s")),
             Some(Duration::from_millis(1500))
         );
+        assert_eq!(parse_duration(Some("1e300s")), Some(MAX_DURATION));
+        assert_eq!(parse_duration(Some("-1s")), None);
+        assert_eq!(parse_duration(Some("NaNs")), None);
         assert_eq!(parse_duration(Some("5m")), None);
         assert_eq!(parse_duration(None), None);
     }
