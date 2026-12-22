@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
   import NetworkPicker from '../NetworkPicker.svelte';
-  import { withChanges } from '../savedForms.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // Who may use this server: recursion access and the always-refused
   // networks. Saved on their own (like the other Clients tabs), so they
@@ -16,8 +16,7 @@
 
   const dirty = $derived(loaded !== null && JSON.stringify(form) !== JSON.stringify(loaded));
 
-  async function savedAccess() {
-    const { recursive, policy } = await api.config();
+  function accessIn({ recursive, policy }) {
     return {
       access: recursive?.recursion_access || 'private_networks',
       recursion: recursive?.recursion_networks || [],
@@ -29,7 +28,7 @@
   async function load() {
     api.networks().then((data) => { networks = data.networks || []; }).catch(() => {});
     try {
-      loaded = await savedAccess();
+      loaded = accessIn(await api.config());
       form = $state.snapshot(loaded);
     } catch (e) {
       error = formatApiError(e);
@@ -43,12 +42,16 @@
     try {
       // Put this page's changes on top of what is saved now, so that a change
       // made elsewhere since it was opened is kept.
-      const saved = await savedAccess();
-      form = withChanges(saved, loaded, form);
-      loaded = saved;
-      await api.updateSettings({
-        recursive: { recursion_access: form.access, recursion_networks: form.recursion },
-        policy: { denied_networks: form.denied, allowed_networks: form.allowed },
+      await api.changeSettings((config) => {
+        const saved = accessIn(config);
+        const conflict = conflictOf(saved, loaded, form);
+        form = withChanges(saved, loaded, form);
+        loaded = saved;
+        if (conflict) throw conflict;
+        return {
+          recursive: { recursion_access: form.access, recursion_networks: form.recursion },
+          policy: { denied_networks: form.denied, allowed_networks: form.allowed },
+        };
       });
       notice = 'Access saved and applied.';
       await load();

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
-  import { withChanges } from '../savedForms.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // The `[updates]` settings: background release checks, automatic AI model
   // updates and scheduled stable-release installation. Saved on their own;
@@ -14,8 +14,7 @@
 
   const dirty = $derived(form !== null && JSON.stringify(form) !== JSON.stringify(loaded));
 
-  async function savedUpdates() {
-    const updates = (await api.config()).updates || {};
+  function updatesIn({ updates = {} }) {
     return {
       enabled: updates.enabled ?? true,
       check_interval_secs: updates.check_interval_secs ?? 3600,
@@ -28,7 +27,7 @@
   async function load() {
     error = null;
     try {
-      loaded = await savedUpdates();
+      loaded = updatesIn(await api.config());
       form = { ...loaded };
     } catch (e) {
       error = formatApiError(e);
@@ -41,10 +40,14 @@
     error = null;
     try {
       // Keep what was changed elsewhere since the form was filled in.
-      const saved = await savedUpdates();
-      form = withChanges(saved, loaded, form);
-      loaded = saved;
-      await api.updateSettings({ updates: form });
+      await api.changeSettings((config) => {
+        const saved = updatesIn(config);
+        const conflict = conflictOf(saved, loaded, form);
+        form = withChanges(saved, loaded, form);
+        loaded = saved;
+        if (conflict) throw conflict;
+        return { updates: form };
+      });
       loaded = { ...form };
       notice = 'Update settings saved.';
     } catch (e) {

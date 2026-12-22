@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Datelike;
@@ -17,7 +17,7 @@ use daygle_dns_authoritative::store::{MoveResult, ZoneStore};
 use daygle_dns_core::VERSION;
 use serde::{Deserialize, Serialize};
 
-use crate::AppState;
+use crate::{version, AppState};
 
 /// A uniform error response body.
 #[derive(Serialize)]
@@ -966,8 +966,12 @@ pub struct BlocklistSourcesInput {
 ///
 /// Removing the last source (or disabling all of them) clears the remote
 /// blocklist right away, matching a fresh install with no sources.
+///
+/// The sources are part of the settings, so `If-Match` takes the version of
+/// `GET /api/config`.
 pub async fn replace_blocklist_sources(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut input): Json<BlocklistSourcesInput>,
 ) -> Response {
     // Stored as checked: a name or URL with stray spaces would otherwise be
@@ -1011,6 +1015,9 @@ pub async fn replace_blocklist_sources(
         }
 
         let old_config = (*state.config.load_full()).clone();
+        if let Err(response) = version::check(&headers, &old_config) {
+            return response;
+        }
         let mut config = old_config.clone();
         config.policy.blocklist_sources = input.sources.clone();
 
@@ -3970,7 +3977,8 @@ pub async fn config(
     } else {
         ConfigView::ReadOnly
     };
-    config_response(&state.config.load_full(), view)
+    let config = state.config.load_full();
+    version::tagged(config_response(&config, view), &*config)
 }
 
 /// `GET /api/config/defaults` - the built-in default configuration, in the
@@ -9119,19 +9127,25 @@ fn stamp_client_policies(
 ///
 /// The merged configuration is validated first (invalid input is rejected
 /// with 400 and nothing changes), persisted to the database, stored in the
-/// live `ArcSwap`, and the DNS listeners are rebuilt when needed.
+/// live `ArcSwap`, and the DNS listeners are rebuilt when needed. An
+/// `If-Match` that names another version of them is refused with 412.
 pub async fn update_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::Json(update): axum::Json<SettingsUpdate>,
 ) -> Response {
     // Once an update starts, keep its serialization guards alive through
     // the blocking storage work even if the HTTP client disconnects.
-    tokio::spawn(apply_settings_update(state, update))
+    tokio::spawn(apply_settings_update(state, headers, update))
         .await
         .expect("settings update task panicked")
 }
 
-async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Response {
+async fn apply_settings_update(
+    state: AppState,
+    headers: HeaderMap,
+    update: SettingsUpdate,
+) -> Response {
     let _config_write = state.config_write.lock().await;
     let scoring_engine = update.ai.as_ref().and_then(|_| ai_engine(&state));
     let _scoring_change = match &scoring_engine {
@@ -9139,6 +9153,9 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         None => None,
     };
     let old_config = (*state.config.load_full()).clone();
+    if let Err(response) = version::check(&headers, &old_config) {
+        return response;
+    }
     let mut config = old_config.clone();
     let mut listeners_affected = false;
 
@@ -10375,7 +10392,8 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         "api",
         "settings updated via the console".to_string(),
     );
-    config_response(&state.config.load_full(), ConfigView::Admin)
+    let config = state.config.load_full();
+    version::tagged(config_response(&config, ConfigView::Admin), &*config)
 }
 
 // ---- Managed TLS certificates --------------------------------------------
@@ -10678,18 +10696,20 @@ pub async fn acme_http_challenge(
 /// `GET /api/acme` - the ACME settings.
 pub async fn get_acme_settings(State(state): State<AppState>) -> Response {
     run_blocking(move || {
-        let mut settings = crate::acme::settings(&state);
+        let stored = crate::acme::settings(&state);
+        let mut settings = stored.clone();
         // Write-only: the browser sees only whether one is stored.
         if !settings.cloudflare_api_token.is_empty() {
             settings.cloudflare_api_token = REDACTED.to_string();
         }
-        Json(serde_json::json!({
+        let response = Json(serde_json::json!({
             "settings": settings,
             "directory_url": settings.directory_url(),
             "lets_encrypt": crate::acme::LETS_ENCRYPT,
             "lets_encrypt_staging": crate::acme::LETS_ENCRYPT_STAGING,
         }))
-        .into_response()
+        .into_response();
+        version::tagged(response, &stored)
     })
     .await
 }
@@ -10697,22 +10717,35 @@ pub async fn get_acme_settings(State(state): State<AppState>) -> Response {
 /// `PUT /api/acme` - save the ACME settings.
 pub async fn put_acme_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::Json(settings): axum::Json<crate::acme::AcmeSettings>,
 ) -> Response {
-    let cloudflare_api_token = if settings.cloudflare_api_token == REDACTED {
-        crate::acme::settings(&state).cloudflare_api_token
-    } else {
-        settings.cloudflare_api_token.trim().to_string()
-    };
-    let settings = crate::acme::AcmeSettings {
-        email: settings.email.trim().to_string(),
-        directory: settings.directory.trim().to_string(),
-        cloudflare_api_token,
-        ..settings
-    };
-    match crate::acme::save_settings(&state, &settings) {
+    let guard = state.config_write.clone().lock_owned().await;
+    let saved = run_blocking({
+        let state = state.clone();
+        move || {
+            let _config_write = guard;
+            let stored = crate::acme::settings(&state);
+            version::check(&headers, &stored)?;
+            let cloudflare_api_token = if settings.cloudflare_api_token == REDACTED {
+                stored.cloudflare_api_token
+            } else {
+                settings.cloudflare_api_token.trim().to_string()
+            };
+            let settings = crate::acme::AcmeSettings {
+                email: settings.email.trim().to_string(),
+                directory: settings.directory.trim().to_string(),
+                cloudflare_api_token,
+                ..settings
+            };
+            crate::acme::save_settings(&state, &settings)
+                .map_err(|e| error_response(StatusCode::BAD_REQUEST, e))
+        }
+    })
+    .await;
+    match saved {
         Ok(()) => get_acme_settings(State(state)).await,
-        Err(e) => error_response(StatusCode::BAD_REQUEST, e),
+        Err(response) => response,
     }
 }
 

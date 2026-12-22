@@ -115,6 +115,7 @@ pub mod otel;
 pub mod reports;
 pub mod reverse;
 mod update;
+mod version;
 
 // The release-cache warmer is spawned by the binary next to the ACME
 // renewals; `update` itself stays internal.

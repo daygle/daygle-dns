@@ -31,13 +31,33 @@ export function clearLocalSession() {
   try { localStorage.removeItem(USER_KEY); } catch (_) { /* storage blocked */ }
 }
 
+// The version of the settings each answer carried, by the answer.
+const versions = new WeakMap();
+
+// Save settings on top of the ones saved now: `change` gets them, just read,
+// and returns what to save, or null for nothing. When someone else saves in
+// between, the server refuses this save, and it starts over from theirs.
+async function onTop(read, write, change) {
+  for (let left = 4; ; left -= 1) {
+    const saved = await read();
+    const body = await change(saved);
+    if (body == null) return null;
+    const version = versions.get(saved);
+    try {
+      return await write(body, version ? { headers: { 'If-Match': version } } : {});
+    } catch (e) {
+      if (e.status !== 412 || left === 0) throw e;
+    }
+  }
+}
+
 let onUnauthorized = null;
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
 }
 
 async function request(method, path, body, opts = {}) {
-  const init = { method, headers: { ...CONSOLE_HEADERS }, credentials: 'same-origin' };
+  const init = { method, headers: { ...CONSOLE_HEADERS, ...opts.headers }, credentials: 'same-origin' };
   if (opts.raw) {
     // A file or blob sent as-is (e.g. a backup to restore).
     init.headers['Content-Type'] = 'application/octet-stream';
@@ -80,7 +100,11 @@ async function request(method, path, body, opts = {}) {
   // started in the background (an ACME certificate request or renewal):
   // that is no data, not malformed JSON.
   const text = await res.text();
-  return text.trim() === '' ? null : JSON.parse(text);
+  if (text.trim() === '') return null;
+  const data = JSON.parse(text);
+  const version = res.headers.get('ETag');
+  if (version) versions.set(data, version);
+  return data;
 }
 
 export function formatApiError(e) {
@@ -204,7 +228,10 @@ export const api = {
   stats: (window) => request('GET', `/stats?window=${window || '1h'}`),
   config: () => request('GET', '/config'),
   configDefaults: () => request('GET', '/config/defaults'),
+  // Only for a setting of its own, such as a switch: anything worked out
+  // from the settings as they were goes through `changeSettings`.
   updateSettings: (body) => request('PUT', '/config', body),
+  changeSettings: (change) => onTop(api.config, (body, opts) => request('PUT', '/config', body, opts), change),
   logs: (n) => request('GET', `/logs?limit=${n || 200}`),
   // Searchable per-query history (SQLite-backed). `qs` is a raw query string.
   queryLogs: (qs) => request('GET', `/querylogs?${qs}`),
@@ -241,7 +268,7 @@ export const api = {
   stageRestore: (file) => request('POST', '/backup/restore', file, { raw: true }),
   cancelRestore: () => request('DELETE', '/backup/restore'),
   acmeSettings: () => request('GET', '/acme'),
-  saveAcmeSettings: (settings) => request('PUT', '/acme', settings),
+  changeAcmeSettings: (change) => onTop(api.acmeSettings, (body, opts) => request('PUT', '/acme', body, opts), change),
   requestAcmeCertificate: (body) => request('POST', '/certificates/acme', body),
   renewCertificate: (name) => request('POST', `/certificates/${encodeURIComponent(name)}/renew`),
   exportZone: (zoneId) => request('GET', `/zones/${encodeURIComponent(zoneId)}/export`, undefined, { text: true }),
@@ -257,8 +284,12 @@ export const api = {
   trustAnchors: () => request('GET', '/trust-anchors'),
   blocklistSources: () => request('GET', '/policy/blocklist/sources'),
   refreshBlocklistSources: () => request('POST', '/policy/blocklist/sources'),
-  replaceBlocklistSources: (sources, renames = {}) =>
-    request('PUT', '/policy/blocklist/sources', { sources, renames }),
+  // `change` gets the sources as saved now and returns `{sources, renames}`.
+  changeBlocklistSources: (change) => onTop(
+    api.config,
+    ({ sources, renames = {} }, opts) => request('PUT', '/policy/blocklist/sources', { sources, renames }, opts),
+    (config) => change(config.policy?.blocklist_sources || []),
+  ),
   validateBlocklistSource: (url, format) =>
     request(
       'GET',
@@ -294,7 +325,7 @@ export const api = {
   haStatus: () => request('GET', '/ha/status'),
   // A backup's AI results copied from the primary (query: kind, q, limit).
   haSyncedAi: (query) => request('GET', `/ha/synced-ai?${query}`),
-  saveHa: (settings) => request('PUT', '/ha', settings),
+  changeHa: (change) => onTop(api.ha, (body, opts) => request('PUT', '/ha', body, opts), change),
   haPairingToken: () => request('POST', '/ha/pairing-token', {}),
   haProbe: (url) => request('POST', '/ha/pair/probe', { url }),
   haPair: (url, token, fingerprint) => request('POST', '/ha/pair', { url, token, fingerprint }),

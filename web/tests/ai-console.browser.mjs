@@ -62,6 +62,12 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
     requests.push({path,method});
     let data = null;
     let code = 200;
+    // Someone else saves just before this save arrives.
+    if (method === 'PUT' && overrides.before?.length) {
+      overrides.before.shift()({haSettings, acme, live});
+      await route.fulfill({status:412, json:{error:'the settings were changed since they were read'}});
+      return;
+    }
     if (method !== 'GET') writes.push({path,body:route.request().postDataJSON()});
     switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
@@ -350,6 +356,58 @@ test('each part of High Availability saves only its own changes', async () => {
   } finally { await page.close(); }
 });
 
+test('a save someone else got ahead of is repeated on top of theirs', async () => {
+  const before = [
+    ({haSettings}) => { haSettings.ai_failover_delay_secs = 30; },
+    ({haSettings}) => { haSettings.sync_ai = {...haSettings.sync_ai, labels:false}; },
+  ];
+  const {page, writes, requests, errors} = await open('admin', 1280, {before});
+  try {
+    await page.getByRole('button', {name:'High Availability', exact:true}).first().click();
+    await page.getByRole('tab', {name:'AI Sync'}).click();
+    page.once('dialog', d => d.accept());
+    await page.getByRole('checkbox', {name:/Operator exemptions/}).uncheck();
+    await page.getByRole('button', {name:'Save AI Sync'}).click();
+    await page.getByText(/AI sync settings saved/).waitFor();
+    assert.equal(requests.filter(r => r.method === 'PUT').length, 3);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].body.ai_failover_delay_secs, 30);
+    assert.deepEqual(writes[0].body.sync_ai, {enabled:true, threats:true, labels:false, exemptions:false});
+    assert.equal(await page.getByRole('checkbox', {name:/Category labels/}).isChecked(), false);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+test('a setting both sides changed is pointed out before it is saved', async () => {
+  const {page, acme, haSettings, writes, errors} = await open('admin', 1280, {haSettings:{node_name:'dns1', virtual_router_id:51}});
+  try {
+    await page.getByRole('button', {name:'High Availability', exact:true}).first().click();
+    await page.getByRole('tab', {name:'Floating Address'}).click();
+    await page.getByLabel('Node Name').fill('mine');
+    Object.assign(haSettings, {node_name:'theirs', virtual_router_id:60});
+    const save = page.getByRole('button', {name:'Save', exact:true});
+    await save.click();
+    await page.getByText(/Changed elsewhere too since you opened this page: node name\./).waitFor();
+    assert.equal(writes.length, 0);
+    assert.equal(await page.getByLabel('Node Name').inputValue(), 'mine');
+    assert.equal(await page.getByLabel('Virtual Router ID').inputValue(), '60');
+    await save.click();
+    await page.getByText(/keepalived is being configured/).waitFor();
+    assert.deepEqual([writes[0].body.node_name, writes[0].body.virtual_router_id], ['mine', 60]);
+
+    await page.getByRole('button', {name:'Certificates', exact:true}).click();
+    await page.getByRole('button', {name:"Let's Encrypt Settings"}).click();
+    await page.getByLabel('Renew Days Before Expiry').fill('20');
+    Object.assign(acme, {renew_days:10, email:'new@example.com'});
+    const saveAcme = page.getByRole('dialog').getByRole('button', {name:/^Save/});
+    await saveAcme.click();
+    await page.getByText(/Changed elsewhere too since you opened this page: renew days\./).waitFor();
+    assert.equal(writes.length, 1);
+    await saveAcme.click();
+    await page.getByText("Let's Encrypt settings saved.").waitFor();
+    assert.deepEqual([writes[1].body.renew_days, writes[1].body.email], [20, 'new@example.com']);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
 test('ACME settings are saved over the current ones', async () => {
   const {page, acme, writes, errors} = await open();
   try {

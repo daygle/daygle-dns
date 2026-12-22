@@ -62,8 +62,10 @@
     stubEnabled: true,
     sourcesText: '',
   });
-  // Name of the stub/forwarder being edited, or null when adding a zone.
-  let editingName = $state(null);
+  // The stub, forwarder or root zone being edited, as it was when it was
+  // opened, or null when adding a zone.
+  let editing = $state.raw(null);
+  const editingName = $derived(editing?.name ?? null);
 
   // Stub and conditional-forwarder zones live in the server settings, not
   // the zone database, so they come from the config rather than /zones.
@@ -134,7 +136,7 @@
       sourcesText: '',
     };
     zoneFileName = '';
-    editingName = null;
+    editing = null;
   }
 
   function splitLines(text) {
@@ -153,7 +155,7 @@
   function openEditStub(stub) {
     clearMessages();
     resetZoneForm();
-    editingName = stub.name;
+    editing = $state.snapshot(stub);
     newZone.zone_type = 'stub';
     newZone.name = stub.name;
     newZone.nssText = stub.nss.join('\n');
@@ -165,10 +167,10 @@
   function openEditRoot() {
     clearMessages();
     resetZoneForm();
-    editingName = '.';
+    editing = { name: '.', sources: [...(localRoot?.sources || [])] };
     newZone.zone_type = 'root';
     newZone.name = '.';
-    newZone.sourcesText = (localRoot?.sources || []).join('\n');
+    newZone.sourcesText = editing.sources.join('\n');
     showAdd = true;
   }
 
@@ -192,7 +194,7 @@
   function openEditForwarder(fwd) {
     clearMessages();
     resetZoneForm();
-    editingName = fwd.name;
+    editing = $state.snapshot(fwd);
     newZone.zone_type = 'forwarder';
     newZone.name = fwd.name;
     newZone.upstreamsText = fwd.upstreams.join('\n');
@@ -200,32 +202,39 @@
   }
 
   // Save a stub or forwarder by replacing that whole list in the settings.
-  // The list is re-read first so a concurrent change is not overwritten.
-  async function saveSettingsZone(name) {
-    const fresh = await api.config();
+  function saveSettingsZone(name) {
+    return api.changeSettings((fresh) => {
+      config = fresh;
+      return withSettingsZone(fresh, name);
+    });
+  }
+
+  function withSettingsZone(fresh, name) {
     if (newZone.zone_type === 'root') {
-      if (editingName === null && fresh.recursive?.local_root?.enabled) {
+      const root = fresh.recursive?.local_root;
+      if (editing === null && root?.enabled) {
         throw new Error('A Secondary ROOT Zone already exists');
       }
-      await api.updateSettings({
-        recursive: { local_root: { enabled: true, sources: splitLines(newZone.sourcesText) } },
-      });
-    } else if (newZone.zone_type === 'stub') {
+      if (editing !== null && JSON.stringify(root?.sources || []) !== JSON.stringify(editing.sources)) {
+        throw new Error('The sources were changed elsewhere since you opened this. Close it and open it again to see the change.');
+      }
+      return { recursive: { local_root: { enabled: true, sources: splitLines(newZone.sourcesText) } } };
+    }
+    if (newZone.zone_type === 'stub') {
       const zone = {
         name,
         nss: splitLines(newZone.nssText),
         refresh_secs: Number(newZone.refresh_secs) || 3600,
         enabled: newZone.stubEnabled,
       };
-      const list = withNamedZone(fresh.authoritative?.stub_zones || [], zone, editingName);
+      const list = withNamedZone(fresh.authoritative?.stub_zones || [], zone, editing);
       if (!list) throw new Error(`A stub zone named ${name} already exists`);
-      await api.updateSettings({ authoritative: { stub_zones: list } });
-    } else {
-      const zone = { name, upstreams: splitLines(newZone.upstreamsText) };
-      const list = withNamedZone(fresh.recursive?.conditional_zones || [], zone, editingName);
-      if (!list) throw new Error(`A conditional forwarder for ${name} already exists`);
-      await api.updateSettings({ recursive: { conditional_zones: list } });
+      return { authoritative: { stub_zones: list } };
     }
+    const zone = { name, upstreams: splitLines(newZone.upstreamsText) };
+    const list = withNamedZone(fresh.recursive?.conditional_zones || [], zone, editing);
+    if (!list) throw new Error(`A conditional forwarder for ${name} already exists`);
+    return { recursive: { conditional_zones: list } };
   }
 
   async function removeSettingsZone(kind, name) {
@@ -237,18 +246,16 @@
     if (!confirm(message)) return;
     clearMessages();
     try {
-      const fresh = await api.config();
-      if (kind === 'root') {
-        const sources = fresh.recursive?.local_root?.sources || [];
-        await api.updateSettings({ recursive: { local_root: { enabled: false, sources } } });
-        rootStatus = null;
-      } else if (kind === 'stub') {
-        const list = (fresh.authoritative?.stub_zones || []).filter((z) => z.name !== name);
-        await api.updateSettings({ authoritative: { stub_zones: list } });
-      } else {
-        const list = (fresh.recursive?.conditional_zones || []).filter((z) => z.name !== name);
-        await api.updateSettings({ recursive: { conditional_zones: list } });
-      }
+      await api.changeSettings(({ recursive, authoritative }) => {
+        if (kind === 'root') {
+          return { recursive: { local_root: { enabled: false, sources: recursive?.local_root?.sources || [] } } };
+        }
+        const others = (list) => (list || []).filter((z) => z.name !== name);
+        return kind === 'stub'
+          ? { authoritative: { stub_zones: others(authoritative?.stub_zones) } }
+          : { recursive: { conditional_zones: others(recursive?.conditional_zones) } };
+      });
+      if (kind === 'root') rootStatus = null;
       notice = kind === 'root' ? 'Secondary ROOT Zone deleted.' : `Zone ${name} deleted.`;
       await loadConfig();
     } catch (e) {
@@ -415,13 +422,13 @@
       savingZone = true;
       const newZoneWasRoot = newZone.zone_type === 'root';
       try {
-        const editing = editingName !== null;
+        const wasEditing = editing !== null;
         await saveSettingsZone(name);
         showAdd = false;
         resetZoneForm();
-        notice = editing ? `Zone ${name} updated and applied live.` : `Zone ${name} created and applied live.`;
+        notice = wasEditing ? `Zone ${name} updated and applied live.` : `Zone ${name} created and applied live.`;
         await loadConfig();
-        if (newZoneWasRoot && !editing) {
+        if (newZoneWasRoot && !wasEditing) {
           notice = 'Secondary ROOT Zone added. The root zone is being transferred and verified.';
           await loadRootStatus();
         }

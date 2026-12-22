@@ -1,6 +1,7 @@
 // Forms over the settings. Each remembers what it was filled in from, and a
 // save puts only what was changed in it on top of the settings as saved now,
-// so that a change made elsewhere in between survives.
+// so that a change made elsewhere in between survives. Where both changed the
+// same setting, the save stops and says so.
 const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -21,11 +22,51 @@ function merged(saved, loaded, form) {
   return form;
 }
 
+// An error naming what was changed both in `form` and elsewhere, and not
+// alike, or null. A form that throws it has taken in the settings as saved
+// now, so saving again goes through. In `groups` are fields that only make
+// sense together (see `keepTogether`).
+export function conflictOf(saved, loaded, form, ...groups) {
+  return conflictError(conflicting(saved, loaded, form, groups));
+}
+
+function conflictError(names) {
+  if (names.length === 0) return null;
+  return new Error(`Changed elsewhere too since you opened this page: ${names.join(', ').replaceAll('_', ' ')}. `
+    + 'Your changes are still here and not saved yet: save again to keep yours, or reload the page to see the others.');
+}
+
+function conflicting(saved, loaded, form, groups) {
+  const tied = groups.flatMap((fields) => {
+    const differing = (a, b) => fields.filter((f) => !same(a[f], b[f]));
+    const mine = differing(form, loaded).length > 0 && differing(form, saved).length > 0;
+    return mine ? differing(saved, loaded) : [];
+  });
+  const single = Object.keys(form).filter((k) => !groups.flat().includes(k))
+    .flatMap((k) => clashes(saved[k], loaded[k], form[k], k));
+  return [...tied, ...single];
+}
+
+function clashes(saved, loaded, form, name) {
+  if (same(form, loaded) || same(saved, loaded) || same(form, saved)) return [];
+  const all = [saved, loaded, form];
+  if (all.every(isObject)) {
+    return Object.keys(form).flatMap((k) => clashes(saved[k], loaded[k], form[k], `${name} ${k}`));
+  }
+  if (all.every(Array.isArray)) {
+    // Entries are merged by name: only one that both changed is in the way.
+    const names = new Set([...loaded, ...form].map(entryKey));
+    return [...names].flatMap((n) => clashes(...all.map((list) => list.find((x) => entryKey(x) === n)), `${name} ${n}`));
+  }
+  return [name];
+}
+
+const entryKey = (x) => (isObject(x) ? (x.name ?? x.domain).toLowerCase() : x);
+
 // Entries added, removed and (when they are objects with a name) edited in
 // `form`, applied to `saved`.
 function mergedList(saved, loaded, form) {
-  const key = (x) => (isObject(x) ? (x.name ?? x.domain).toLowerCase() : x);
-  const find = (list, x) => list.find((y) => key(y) === key(x));
+  const find = (list, x) => list.find((y) => entryKey(y) === entryKey(x));
   const kept = saved.flatMap((entry) => {
     const [was, now] = [find(loaded, entry), find(form, entry)];
     if (now === undefined) return was === undefined ? [entry] : [];
@@ -57,6 +98,13 @@ const TIED = [
   ['telemetry', 'endpoint', 'headers'],
 ];
 
+export function settingsConflict(saved, loaded, form) {
+  return conflictError(Object.keys(form).flatMap((section) => {
+    const groups = TIED.filter(([s]) => s === section).map(([, ...fields]) => fields);
+    return conflicting(saved[section], loaded[section], form[section], groups).map((name) => `${section} ${name}`);
+  }));
+}
+
 export function withSettingsChanges(saved, loaded, form) {
   const next = withChanges(saved, loaded, form);
   for (const [section, ...fields] of TIED) {
@@ -74,15 +122,16 @@ export function changedFields(saved, edited) {
 // changed in it. `read` gives its content by section, as the API takes it,
 // and `fill` puts settings in it; it was last filled from `loadedConfig`,
 // when `read` gave `loaded`. Returns the same for now: `saved`, and `next`
-// with the changes, to be saved.
-export function rebase({ read, fill, merge = withChanges }, loadedConfig, loaded, config) {
+// with the changes, to be saved unless there is a `conflict`.
+export function rebase({ read, fill, merge = withChanges, conflictIn = conflictOf }, loadedConfig, loaded, config) {
   const mine = plain(read());
   const sections = Object.keys(mine);
   // Nothing changed elsewhere: leave the form just as it was typed.
-  if (sections.every((s) => same(config[s], loadedConfig[s]))) return { saved: loaded, next: mine };
+  if (sections.every((s) => same(config[s], loadedConfig[s]))) return { saved: loaded, next: mine, conflict: null };
   fill(config);
   const saved = plain(read());
   const next = merge(saved, loaded, mine);
+  const conflict = conflictIn(saved, loaded, mine);
   fill({ ...config, ...Object.fromEntries(sections.map((s) => [s, { ...config[s], ...next[s] }])) });
-  return { saved, next };
+  return { saved, next, conflict };
 }

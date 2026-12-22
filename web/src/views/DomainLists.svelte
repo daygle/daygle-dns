@@ -78,8 +78,12 @@
     notice = null;
     const { key } = k;
     try {
-      const { list, message } = change((await api.config())?.policy?.[key] || []);
-      await api.updateSettings({ policy: { [key]: list } });
+      let message;
+      await api.changeSettings((config) => {
+        const changed = change(config.policy?.[key] || []);
+        message = changed.message;
+        return { policy: { [key]: changed.list } };
+      });
       notice = message;
       await load();
       return true;

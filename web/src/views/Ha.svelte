@@ -11,7 +11,7 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
   import { refreshHa } from '../ha.svelte.js';
-  import { keepTogether, withChanges } from '../savedForms.js';
+  import { conflictOf, keepTogether, withChanges } from '../savedForms.js';
 
   const isAdmin = getStoredUser()?.role !== 'viewer';
 
@@ -28,9 +28,12 @@
   // The settings as edited. The Floating Address tab and the AI tab's two
   // parts each save their own fields of it.
   let form = $state(null);
+  let base = {}; // the settings the form was filled in from
   const ai = $derived(form?.sync_ai);
   const RECOVERY_FIELDS = ['sync_models', 'ai_failover_delay_secs'];
   const AI_FIELDS = ['sync_ai'];
+  // Whose URL it is depends on the role, and a secret is that witness's.
+  const TIED = [['role', 'peer_url'], ['witness_address', 'witness_secret']];
   const source = $derived(status?.ai_source);
   const syncHealth = $derived.by(() => {
     if (status?.runtime_error) return 'Runtime change pending';
@@ -55,12 +58,16 @@
   const isPrimary = $derived(form?.enabled && form?.role === 'primary');
 
   // `edits` are the fields of the form to keep as they were changed; all
-  // others show the settings.
+  // others show the settings. If one was also changed elsewhere, the form is
+  // left for saving to point that out.
   async function load(edits = {}) {
     error = null;
     try {
       const next = await api.ha();
-      form = withChanges(structuredClone(next.settings), data?.settings || {}, edits);
+      if (!conflictOf(next.settings, base, edits, ...('role' in edits ? TIED : []))) {
+        form = withChanges(structuredClone(next.settings), base, edits);
+        base = next.settings;
+      }
       data = next;
       if (!pair.url) pair.url = form.peer_url || '';
     } catch (e) {
@@ -94,15 +101,20 @@
   // Save these fields. The API replaces all the settings, so they go on top
   // of the ones saved now, which may have changed since the page read them.
   function saveFields(fields, notice) {
-    return run(async () => {
-      const { settings } = await api.ha();
-      const next = withChanges(settings, data.settings, fields);
-      if ('role' in fields) {
-        // Whose URL it is depends on the role; a secret is that witness's.
-        keepTogether(next, data.settings, fields, ['role', 'peer_url'], ['witness_address', 'witness_secret']);
-      }
-      return api.saveHa(next);
-    }, () => notice, Object.keys(fields));
+    const names = Object.keys(fields);
+    const only = (settings) => Object.fromEntries(names.map((k) => [k, settings[k]]));
+    let mine = fields;
+    return run(() => api.changeHa((now) => {
+      const edited = { ...form, ...mine };
+      const conflict = conflictOf(now.settings, base, edited, ...TIED);
+      const merged = keepTogether(withChanges(now.settings, base, edited), base, edited, ...TIED);
+      form = merged;
+      mine = only(merged);
+      base = now.settings;
+      data = now;
+      if (conflict) throw conflict;
+      return { ...now.settings, ...mine };
+    }), () => notice, names);
   }
 
   function save() {

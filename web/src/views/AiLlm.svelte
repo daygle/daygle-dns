@@ -3,7 +3,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { formatDateTime } from '../datetime.svelte.js';
   import { formatBytes, isRunning, percent, titleCase } from '../aiLabels.js';
-  import { changedFields, withChanges } from '../savedForms.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
 
   // The language-model reader (a local Ollama server): connection, models
   // and the Ollama server itself.
@@ -72,8 +72,13 @@
     };
   }
 
+  // The model is one on that server: they are saved together.
+  const SERVER = ['llm_url', 'llm_model'];
+  const conflictWith = (saved) => conflictOf(settings(saved), settings(loaded), settings(form), SERVER);
+
   // `keepForm` keeps what was changed in the form; the rest of it follows
-  // the settings.
+  // the settings. One that was also changed elsewhere is left for saving to
+  // point out.
   async function load(keepForm = false) {
     clearTimeout(pollTimer);
     const version = ++loadVersion;
@@ -82,8 +87,13 @@
       if (destroyed || version !== loadVersion) return;
       llm = data;
       const saved = formOf(data);
-      form = keepForm && form ? withChanges(saved, loaded, form) : { ...saved };
-      loaded = saved;
+      if (!keepForm || !form) {
+        form = { ...saved };
+        loaded = saved;
+      } else if (!conflictWith(saved)) {
+        form = withChanges(saved, loaded, form);
+        loaded = saved;
+      }
       error = null;
     } catch (e) {
       if (destroyed || version !== loadVersion) return;
@@ -126,13 +136,18 @@
     if (error) return;
     busy = true;
     try {
-      const ai = { ...changed };
-      // The model is one on that server: they are saved together.
-      if ('llm_url' in ai || 'llm_model' in ai) {
+      await api.changeSettings(async () => {
+        const saved = formOf(await api.aiLlm());
+        const conflict = conflictWith(saved);
+        const next = withChanges(saved, loaded, form);
+        const ofServer = SERVER.some((k) => k in changed);
+        if (ofServer) Object.assign(next, { url: form.url, model: form.model });
+        form = next;
+        loaded = saved;
+        if (conflict) throw conflict;
         const { llm_url, llm_model } = settings(form);
-        Object.assign(ai, { llm_url, llm_model });
-      }
-      await api.updateSettings({ ai });
+        return { ai: { ...changed, ...(ofServer ? { llm_url, llm_model } : {}) } };
+      });
       notice = 'Language model settings saved.';
       await load();
     } catch (e) {

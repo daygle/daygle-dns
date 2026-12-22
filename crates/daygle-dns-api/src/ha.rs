@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path as UrlPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use daygle_dns_core::atomic_file::replace;
@@ -827,7 +827,7 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         .into_iter()
         .map(|(name, ip)| serde_json::json!({ "name": name, "address": ip.to_string() }))
         .collect();
-    Json(serde_json::json!({
+    let response = Json(serde_json::json!({
         "settings": settings_view(&settings),
         "node_name": settings.display_name(),
         "detected_interface": default_interface(),
@@ -844,14 +844,23 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         "pinned_fingerprint": (!secrets.peer_fingerprint.is_empty()).then(|| display_fingerprint(&secrets.peer_fingerprint)),
         "status": status_json(&state).await,
     }))
-    .into_response()
+    .into_response();
+    crate::version::tagged(response, &settings)
 }
 
 /// Save `[ha]` (persisted with the runtime settings, published live), then
 /// stage keepalived for the root helper.
-async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Response> {
+///
+/// `If-Match` in `headers` must name the settings being replaced; a change
+/// the server makes itself sends none.
+async fn save_ha(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut settings: HaSettings,
+) -> Result<(), Response> {
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
+    crate::version::check(headers, &old.ha)?;
     if settings.vrrp_password == crate::handlers::REDACTED_VALUE {
         settings.vrrp_password = old.ha.vrrp_password.clone();
     }
@@ -954,10 +963,11 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
 /// `PUT /api/ha`
 pub async fn put_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(settings): Json<HaSettings>,
 ) -> Response {
     let sync_guard = state.ha.sync_lock.lock().await;
-    if let Err(response) = save_ha(&state, settings).await {
+    if let Err(response) = save_ha(&state, &headers, settings).await {
         return response;
     }
     drop(sync_guard);
@@ -1094,7 +1104,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
                     peer_url,
                     ..state.config.load().ha.clone()
                 };
-                let _ = save_ha(&state, ha).await;
+                let _ = save_ha(&state, &HeaderMap::new(), ha).await;
             }
         }
     };
@@ -1102,7 +1112,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
     if url_changed {
         let mut ha = config.ha.clone();
         ha.peer_url = url;
-        if let Err(response) = save_ha(&state, ha).await {
+        if let Err(response) = save_ha(&state, &HeaderMap::new(), ha).await {
             restore(previous, None).await;
             return response;
         }
@@ -1177,7 +1187,7 @@ pub async fn promote(State(state): State<AppState>) -> Response {
             )
         }
     };
-    if let Err(response) = save_ha(&state, ha).await {
+    if let Err(response) = save_ha(&state, &HeaderMap::new(), ha).await {
         return response;
     }
     let result = run_blocking({

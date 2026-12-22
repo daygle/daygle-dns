@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
-  import { withChanges } from '../savedForms.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   let loaded = $state(false);
   let cnameInspection = $state(true);
@@ -64,10 +64,18 @@
   // Save what `form` changed in a section, keeping what was changed
   // elsewhere since it was read.
   async function saveSection(name, form, body) {
-    const next = withChanges(SECTIONS[name].read(await api.config()), shown[name], form);
-    await api.updateSettings(body(next));
+    let mine = form;
+    await api.changeSettings((config) => {
+      const saved = SECTIONS[name].read(config);
+      const conflict = conflictOf(saved, shown[name], mine);
+      mine = withChanges(saved, shown[name], mine);
+      shown[name] = saved;
+      SECTIONS[name].show(mine);
+      if (conflict) throw conflict;
+      return body(mine);
+    });
     show(name, await api.config());
-    return next;
+    return mine;
   }
 
   async function load() {

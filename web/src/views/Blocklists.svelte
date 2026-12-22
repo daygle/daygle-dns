@@ -127,18 +127,6 @@
     };
   }
 
-  // The sources as saved now, so that a change made elsewhere since the page
-  // opened is kept.
-  async function savedSources() {
-    try {
-      sources = (await api.blocklistSources()).sources || [];
-    } catch (e) {
-      if (e.status !== 404) throw e;
-      sources = []; // none configured
-    }
-    return sources.map(toConfig);
-  }
-
   // Probe the URL live: catches a typo'd or mislabeled source before it is
   // saved, and resolves the format when the editor is set to auto-detect.
   async function validateDraft() {
@@ -227,18 +215,22 @@
         enabled: draft.enabled,
         scope: draft.scope,
       };
-      let next;
-      const saved = await savedSources();
-      try {
-        next = withItem(saved, source, original);
-      } catch (e) {
-        draft.result = { ok: false, msg: e.message };
+      // Client groups that select a renamed source follow the rename.
+      const renames = original && original.name !== name ? { [original.name]: name } : {};
+      let refused = null;
+      await api.changeBlocklistSources((saved) => {
+        try {
+          return { sources: withItem(saved.map(toConfig), source, original), renames };
+        } catch (e) {
+          refused = e.message;
+          return null;
+        }
+      });
+      if (refused) {
+        draft.result = { ok: false, msg: refused };
+        await load(); // the list behind the dialog shows what changed
         return;
       }
-
-      // Client groups that select a renamed source follow the rename.
-      const renamed = original && original.name !== name;
-      await api.replaceBlocklistSources(next, renamed ? { [original.name]: name } : {});
       draft = null;
       await load();
       notice = `Source "${name}" saved - fetching it now.`;
@@ -271,7 +263,7 @@
     error = null;
     notice = null;
     try {
-      await api.replaceBlocklistSources(withoutItem(await savedSources(), source.name));
+      await api.changeBlocklistSources((saved) => ({ sources: withoutItem(saved.map(toConfig), source.name) }));
       await load();
       notice = `Source "${source.name}" removed.`;
     } catch (e) {

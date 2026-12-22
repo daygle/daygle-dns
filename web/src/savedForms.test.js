@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { changedFields, rebase, withChanges, withSettingsChanges } from './savedForms.js';
+import { changedFields, conflictOf, rebase, settingsConflict, withChanges, withSettingsChanges } from './savedForms.js';
 
 test('only the fields a form changed are saved', () => {
   const loaded = { enabled: false, zone: '', scopes: [] };
@@ -108,4 +108,59 @@ test('explicit threshold and authority changes are included', () => {
   const saved = { block_threshold: 0.99, authority: { enabled: false, model_stage: 'propose' } };
   const edited = { block_threshold: 0.95, authority: { enabled: true, model_stage: 'propose' } };
   assert.deepEqual(changedFields(saved, edited), edited);
+});
+
+const conflict = (saved, loaded, form, ...groups) => conflictOf(saved, loaded, form, ...groups)?.message ?? null;
+
+test('only what both sides changed, and not alike, is a conflict', () => {
+  const loaded = { a_b: 1, c: 1, list: ['x'], o: { p: 1, q: 1 } };
+  assert.equal(conflict({ ...loaded, c: 2 }, loaded, { ...loaded, a_b: 2 }), null);
+  assert.equal(conflict({ ...loaded, c: 2 }, loaded, { ...loaded, c: 2 }), null);
+  assert.equal(conflict({ ...loaded, list: ['x', 'y'] }, loaded, { ...loaded, list: ['z'] }), null);
+  assert.match(conflict({ ...loaded, a_b: 3 }, loaded, { ...loaded, a_b: 2 }), /page: a b\. /);
+  assert.match(conflict({ ...loaded, o: { p: 2, q: 2 } }, loaded, { ...loaded, o: { p: 3, q: 1 } }), /page: o p\. /);
+  // Saving once more, from the settings as they were found, goes through.
+  const saved = { ...loaded, c: 3 };
+  const mine = { ...loaded, c: 2 };
+  assert.equal(conflict(saved, saved, withChanges(saved, loaded, mine)), null);
+});
+
+test('a named entry conflicts only with itself', () => {
+  const list = (a, b) => ({ zones: [a, b].filter(Boolean) });
+  const [a, b] = [{ name: 'a', on: true, secs: 1 }, { name: 'b', on: true, secs: 1 }];
+  const loaded = list(a, b);
+  assert.equal(conflict(list({ ...a, on: false }, b), loaded, list({ ...a, secs: 2 }, { ...b, on: false })), null);
+  assert.match(conflict(list({ ...a, secs: 3 }, b), loaded, list({ ...a, secs: 2 }, b)), /zones a secs/);
+  // Deleted on one side and edited on the other.
+  assert.match(conflict(list(b), loaded, list({ ...a, secs: 2 }, b)), /page: zones a\./);
+  assert.match(conflict(list({ ...a, secs: 2 }, b), loaded, list(b)), /page: zones a\./);
+});
+
+test('fields that belong together conflict together, and every section is named', () => {
+  const loaded = { url: 'u', token: 't', on: true };
+  const groups = [['url', 'token']];
+  assert.match(conflict({ ...loaded, url: 'v' }, loaded, { ...loaded, token: 'mine' }, ...groups), /page: url\. /);
+  assert.equal(conflict({ ...loaded, url: 'v' }, loaded, { ...loaded, on: false }, ...groups), null);
+
+  const [was, saved, form] = [settings(), settings(), settings()];
+  assert.equal(settingsConflict(saved, was, form), null);
+  saved.log_export.url = 'https://theirs';
+  form.log_export.authorization = 'mine';
+  saved.web.http_port = 81;
+  form.web.http_port = 82;
+  assert.match(settingsConflict(saved, was, form).message, /page: web http port, log export url\. /);
+});
+
+test('a form with a conflict keeps its own value for the next save', () => {
+  const config = { s: { hosts: ['a'], on: 1 } };
+  const p = page(config);
+  const loaded = p.read();
+  p.on = 2;
+  const now = { s: { hosts: ['b'], on: 3 } };
+  const first = rebase(p, config, loaded, now);
+  assert.match(first.conflict.message, /s on/);
+  assert.deepEqual(p.read(), { s: { hosts: ['b'], on: 2 } });
+  const second = rebase(p, now, first.saved, now);
+  assert.equal(second.conflict, null);
+  assert.deepEqual(changedFields(second.saved.s, second.next.s), { on: 2 });
 });

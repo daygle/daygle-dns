@@ -54,13 +54,15 @@
     notice = null;
     error = null;
     try {
-      const fresh = await api.config();
-      const { saved, next } = rebase(
-        { read: () => ({ recursive: buildBody() }), fill }, config, { recursive: JSON.parse(savedBody) }, fresh,
-      );
-      config = fresh;
-      savedBody = JSON.stringify(saved.recursive);
-      await api.updateSettings({ recursive: changedFields(saved.recursive, next.recursive) });
+      await api.changeSettings((fresh) => {
+        const { saved, next, conflict } = rebase(
+          { read: () => ({ recursive: buildBody() }), fill }, config, { recursive: JSON.parse(savedBody) }, fresh,
+        );
+        config = fresh;
+        savedBody = JSON.stringify(saved.recursive);
+        if (conflict) throw conflict;
+        return { recursive: changedFields(saved.recursive, next.recursive) };
+      });
       notice = 'Cache settings saved and applied.';
       await load();
       onSaved();

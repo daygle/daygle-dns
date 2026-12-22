@@ -5,7 +5,7 @@
   import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
-  import { withChanges } from '../savedForms.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
   import { withItem, withoutItem } from '../savedLists.js';
   import { reveal } from '../reveal.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
@@ -99,10 +99,13 @@
   }
 
   // Show the settings as saved now, keeping what was changed in the form.
+  // Returns the error for a field that was changed on both sides, if any.
   function adopt(saved) {
+    const conflict = conflictOf(saved, settings, form);
     const { enabled, dns_zone } = withChanges(saved, settings, form);
     settings = saved;
     form = { enabled, dns_zone };
+    return conflict;
   }
 
   // Apply `change` to the settings as saved now and save the result.
@@ -111,10 +114,10 @@
     error = null;
     notice = null;
     try {
-      adopt({ ...DEFAULTS, ...((await api.config()).dhcp || {}) });
-      const next = change(settings);
-      await api.updateSettings({ dhcp: next });
-      settings = next;
+      await api.changeSettings((config) => {
+        const conflict = adopt({ ...DEFAULTS, ...(config.dhcp || {}) });
+        return { dhcp: change(settings, conflict) };
+      });
       notice = message;
       edit = null;
       await load();
@@ -293,7 +296,10 @@
 
   function saveSettings() {
     save(
-      (saved) => ({ ...saved, enabled: form.enabled, dns_zone: form.dns_zone.trim() }),
+      (saved, conflict) => {
+        if (conflict) throw conflict;
+        return { ...saved, enabled: form.enabled, dns_zone: form.dns_zone.trim() };
+      },
       form.enabled ? 'DHCP settings saved.' : 'DHCP settings saved. The server is off.',
     );
   }

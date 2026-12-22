@@ -188,8 +188,7 @@
     labelsError = null;
     try {
       // Keep what was changed elsewhere since the labels were loaded.
-      const { ai } = await api.config();
-      await api.updateSettings({ ai: changedThreatLabels(ai, savedLabels, list) });
+      await api.changeSettings(({ ai }) => ({ ai: changedThreatLabels(ai, savedLabels, list) }));
       labelsNotice = disabled ? 'Threat labels saved for the next scanner start.' : 'Threat labels saved and applied live.';
       await Promise.all([loadCategories(), load()]);
     } catch (e) {

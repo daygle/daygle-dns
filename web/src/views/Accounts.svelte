@@ -5,7 +5,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
-  import { withChanges } from '../savedForms.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // DNS accounts, as NextDNS does them: each account has a client ID, and a
   // device set up with `<client id>.<domain>` as its DoT/DoQ host name (or
@@ -40,15 +40,19 @@
   onMount(load);
 
   // Take in the settings as saved now, keeping the form's unsaved changes.
-  function adopt(now) {
+  // One that was also changed elsewhere is left for saving to point out.
+  function adopt(now, saving = false) {
     const fresh = {
       domain: now?.domain || '',
       require: !!now?.require,
       exempt_networks: now?.exempt_networks || [],
       log_refusals: !!now?.log_refusals,
     };
+    const conflict = conflictOf(fresh, saved, settings);
+    if (conflict && !saving) return;
     settings = withChanges(fresh, saved, settings);
     saved = fresh;
+    if (conflict) throw conflict;
   }
 
   async function load() {
@@ -92,8 +96,10 @@
     // Without a domain nothing can be recognised, so nothing is required.
     if (!settings.domain) settings.require = false;
     run(async () => {
-      adopt((await api.accounts()).settings);
-      await api.updateSettings({ accounts: settings });
+      await api.changeSettings((config) => {
+        adopt(config.accounts, true);
+        return { accounts: settings };
+      });
       // Nothing is unsaved any more: the reload shows what the server kept.
       saved = $state.snapshot(settings);
     }, 'Account settings saved.');

@@ -119,13 +119,15 @@
     notice = null;
     error = null;
     try {
-      const fresh = await api.config();
-      const { saved, next } = rebase(
-        { read: () => ({ authoritative: buildBody() }), fill }, config, { authoritative: JSON.parse(savedBody) }, fresh,
-      );
-      config = fresh;
-      savedBody = JSON.stringify(saved.authoritative);
-      await api.updateSettings({ authoritative: changedFields(saved.authoritative, next.authoritative) });
+      await api.changeSettings((fresh) => {
+        const { saved, next, conflict } = rebase(
+          { read: () => ({ authoritative: buildBody() }), fill }, config, { authoritative: JSON.parse(savedBody) }, fresh,
+        );
+        config = fresh;
+        savedBody = JSON.stringify(saved.authoritative);
+        if (conflict) throw conflict;
+        return { authoritative: changedFields(saved.authoritative, next.authoritative) };
+      });
       notice = 'Zone settings saved and applied.';
       await load();
     } catch (e) {

@@ -76,10 +76,10 @@
     error = null;
     notice = null;
     try {
-      zones = (await api.config()).rpz || [];
-      const next = change(zones);
-      await api.updateSettings({ rpz: next });
-      zones = next;
+      await api.changeSettings((config) => {
+        zones = config.rpz || [];
+        return { rpz: change(zones) };
+      });
       notice = message;
       edit = null;
       await load();

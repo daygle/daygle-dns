@@ -6464,6 +6464,54 @@ fn path_parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The settings whose saves can be made conditional on their version (see
+/// `version`): where each is read, and where it is saved.
+const VERSIONED: &[(&str, &[&str])] = &[
+    ("/config", &["/config", "/policy/blocklist/sources"]),
+    ("/ha", &["/ha"]),
+    ("/acme", &["/acme"]),
+];
+
+/// Describe the `ETag` of versioned settings on `op`, or the `If-Match` a
+/// save of them takes.
+fn describe_version(op: &mut Value, path: &str, method: &str) {
+    let tag = json!({
+        "ETag": {
+            "description": "The version of these settings, for the `If-Match` of a save.",
+            "schema": { "type": "string" }
+        }
+    });
+    let saved = VERSIONED.iter().find(|(_, saves)| saves.contains(&path));
+    match (method, saved) {
+        ("get", Some((read, _))) if *read == path => {
+            op["responses"]["200"]["headers"] = tag;
+        }
+        ("put", Some((read, _))) => {
+            if *read == path {
+                op["responses"]["200"]["headers"] = tag;
+            }
+            op["responses"]["412"] = json!({
+                "description": "The settings were changed since the version in `If-Match` \
+                    was read; nothing was saved.",
+                "content": { "application/json": { "schema": schema_ref("Error") } }
+            });
+            let mut parameters = op["parameters"].as_array().cloned().unwrap_or_default();
+            parameters.push(json!({
+                "name": "If-Match",
+                "in": "header",
+                "required": false,
+                "description": format!(
+                    "Save only if the settings are still the ones read: the `ETag` of \
+                        `GET /api{read}`."
+                ),
+                "schema": { "type": "string" }
+            }));
+            op["parameters"] = Value::Array(parameters);
+        }
+        _ => {}
+    }
+}
+
 /// One operation object: tag, summary, parameters, security and responses.
 fn operation(path: &str, method: &str, summary: &str) -> Value {
     let mut op = json!({
@@ -6510,6 +6558,7 @@ fn operation(path: &str, method: &str, summary: &str) -> Value {
     if !parameters.is_empty() {
         op["parameters"] = Value::Array(parameters);
     }
+    describe_version(&mut op, path, method);
     op
 }
 
@@ -6801,6 +6850,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conditional_saves_are_described() {
+        let document = document();
+        for (path, read) in [
+            ("/config", true),
+            ("/ha", true),
+            ("/acme", true),
+            ("/policy/blocklist/sources", false),
+        ] {
+            let item = &document["paths"][path];
+            assert_eq!(
+                item["get"]["responses"]["200"]["headers"]["ETag"].is_object(),
+                read,
+                "{path}"
+            );
+            let put = &item["put"];
+            assert!(put["responses"]["412"].is_object(), "{path}");
+            assert_eq!(put["parameters"][0]["name"], "If-Match", "{path}");
+        }
+        assert!(document["paths"]["/config"]["post"]["responses"]["412"].is_null());
     }
 
     #[test]

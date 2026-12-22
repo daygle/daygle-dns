@@ -508,6 +508,25 @@ POST /api/config
 `GET` returns the effective `DaygleConfig` document (the TOML configuration,
 serialized as JSON) with secrets redacted (see [Console users and roles](#console-users-and-roles)).
 
+#### Saving without undoing someone else's change
+
+`GET /api/config`, `GET /api/ha` and `GET /api/acme` answer with an `ETag`:
+the version of the settings they return. Send it back as `If-Match` when
+saving them, and the save is refused with `412`, changing nothing, if they
+were changed in the meantime (by another user, another API client, an HA sync
+or the config file). Read them again, repeat the change on the new settings
+and save once more. `PUT /api/policy/blocklist/sources` takes the version of
+`GET /api/config`, which the sources are part of.
+
+```
+GET /api/config                      -> ETag: "5c0e..."
+PUT /api/config  If-Match: "5c0e..."  -> 200, or 412 if changed since
+```
+
+A successful `PUT` of `/api/config`, `/api/ha` or `/api/acme` answers with
+the new version. `If-Match` is optional: without it the save always goes
+ahead. Versions do not outlive a restart of the server.
+
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's
 **Restore Defaults** buttons read it.
@@ -1416,7 +1435,8 @@ and the Let's Encrypt (`lets_encrypt`, `lets_encrypt_staging`) directories.
 An account with the CA is created on first use and kept in the database. On
 an HA backup that received the primary's settings
 (`sync.acme_synced` in `GET /api/ha`), `PUT /api/acme` answers `409`: they
-are managed on the primary.
+are managed on the primary. A save can be made conditional with `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 `POST /api/certificates/acme` `{name, domains, challenge}` requests a
 certificate (`agree_terms` must be set). It answers `202` and runs in the
@@ -3095,7 +3115,9 @@ console's own certificate fingerprint (`console_fingerprint`), whether it is
 `paired`, the `pinned_fingerprint` on a backup, and `status`.
 
 `PUT /api/ha` saves the section (send the redacted password back unchanged
-to keep it), publishes it live and stages keepalived for the root helper:
+to keep it), publishes it live and stages keepalived for the root helper. It
+replaces the whole section, so read it first and send its `ETag` as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)):
 
 ```json
 { "enabled": true, "role": "primary", "node_name": "dns1",

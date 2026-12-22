@@ -7,7 +7,7 @@
   import { icons } from '../icons.svelte.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
   import { ha, acmeReadOnly } from '../ha.svelte.js';
-  import { changedFields, keepTogether, withChanges } from '../savedForms.js';
+  import { changedFields, conflictOf, keepTogether, withChanges } from '../savedForms.js';
 
   let certs = $state([]);
   let loading = $state(true);
@@ -155,6 +155,8 @@
     };
   }
 
+  const OF_CA = ['directory', 'ca_certificate', 'agree_terms'];
+
   async function saveAcme(e) {
     e.preventDefault();
     acmeError = null;
@@ -162,12 +164,16 @@
     try {
       // The API replaces all the settings: put what was changed here on top
       // of the ones saved now. The terms are those of the CA shown.
-      const saved = acmePayload(acmeFormOf((await api.acmeSettings()).settings));
-      const edited = acmePayload(acmeForm);
-      const next = withChanges(saved, acmeLoaded, edited);
-      acme = await api.saveAcmeSettings(
-        keepTogether(next, acmeLoaded, edited, ['directory', 'ca_certificate', 'agree_terms']),
-      );
+      acme = await api.changeAcmeSettings(({ settings }) => {
+        const saved = acmePayload(acmeFormOf(settings));
+        const edited = acmePayload(acmeForm);
+        const conflict = conflictOf(saved, acmeLoaded, edited, OF_CA);
+        const next = keepTogether(withChanges(saved, acmeLoaded, edited), acmeLoaded, edited, OF_CA);
+        acmeForm = acmeFormOf(next);
+        acmeLoaded = saved;
+        if (conflict) throw conflict;
+        return next;
+      });
       acmeForm = null;
       notice = 'Let\'s Encrypt settings saved.';
     } catch (err) {
@@ -301,25 +307,24 @@
     busy = true;
     try {
       const shownCa = acme.directory_url;
-      acme = await api.acmeSettings();
-      if (acme.directory_url !== shownCa) {
-        form.agree = !!acme.settings.agree_terms;
-        formError = `The certificate authority was changed to ${caName()} (${acme.directory_url}) since this page was opened. Check its terms of service and try again.`;
-        return;
-      }
-      if (form.challenge === 'cloudflare' && !token && !acme.settings.cloudflare_api_token) {
-        formError = 'Enter a Cloudflare API token with DNS edit rights for the zone.';
-        return;
-      }
-      const settings = {
-        ...acme.settings,
-        agree_terms: true,
-        ...(email && email !== form.emailShown ? { email } : {}),
-        ...(token ? { cloudflare_api_token: token } : {}),
-      };
-      if (Object.keys(changedFields(acme.settings, settings)).length > 0) {
-        acme = await api.saveAcmeSettings(settings);
-      }
+      const saved = await api.changeAcmeSettings((now) => {
+        acme = now;
+        if (acme.directory_url !== shownCa) {
+          form.agree = !!acme.settings.agree_terms;
+          throw new Error(`The certificate authority was changed to ${caName()} (${acme.directory_url}) since this page was opened. Check its terms of service and try again.`);
+        }
+        if (form.challenge === 'cloudflare' && !token && !acme.settings.cloudflare_api_token) {
+          throw new Error('Enter a Cloudflare API token with DNS edit rights for the zone.');
+        }
+        const settings = {
+          ...acme.settings,
+          agree_terms: true,
+          ...(email && email !== form.emailShown ? { email } : {}),
+          ...(token ? { cloudflare_api_token: token } : {}),
+        };
+        return Object.keys(changedFields(acme.settings, settings)).length > 0 ? settings : null;
+      });
+      if (saved) acme = saved;
       await api.requestAcmeCertificate({ name, domains, challenge: form.challenge });
       follow(name, `Requesting '${name}' from ${caName()}. This usually takes under a minute.`, 'issued');
       form = null;

@@ -7,7 +7,7 @@
   import { icons } from '../icons.svelte.js';
   import { display, setDisplayDefaults, timeZoneOptions, DATE_FORMAT_OPTIONS, TIME_FORMAT_OPTIONS, previewDateTime, formatDateTime } from '../datetime.svelte.js';
   import { THEME_OPTIONS } from '../theme.svelte.js';
-  import { changedFields, rebase, withSettingsChanges } from '../savedForms.js';
+  import { changedFields, rebase, settingsConflict, withSettingsChanges } from '../savedForms.js';
   import { formatTrustAnchors, lapsedTrustAnchors, parseTrustAnchors } from '../trustAnchors.js';
   import { ha, syncedReadOnly, mixedNotice } from '../ha.svelte.js';
 
@@ -682,14 +682,19 @@
     notice = null;
     error = null;
     try {
-      const fresh = await api.config();
-      const { saved, next: body } = rebase(
-        { read: buildBody, fill, merge: withSettingsChanges }, config, JSON.parse(savedBody), fresh,
-      );
-      config = fresh;
-      savedBody = JSON.stringify(saved);
-      const changed = changedFields(saved, body);
-      if (Object.keys(changed).length > 0) await api.updateSettings(changed);
+      let body;
+      await api.changeSettings((fresh) => {
+        const { saved, next, conflict } = rebase(
+          { read: buildBody, fill, merge: withSettingsChanges, conflictIn: settingsConflict },
+          config, JSON.parse(savedBody), fresh,
+        );
+        config = fresh;
+        savedBody = JSON.stringify(saved);
+        if (conflict) throw conflict;
+        body = next;
+        const changed = changedFields(saved, body);
+        return Object.keys(changed).length > 0 ? changed : null;
+      });
       setDisplayDefaults(body.display);
       // If this page's own address stopped being served, follow the
       // console to where it now is.
