@@ -67,6 +67,7 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
         if (method === 'PUT') Object.assign(haSettings, route.request().postDataJSON());
         data = {settings:haSettings, status:haStatus()}; break;
       case '/ai/status': data = live; break;
+      case '/ai/llm': if (overrides.llm) data = overrides.llm; else code = 404; break;
       case '/config':
         if (method === 'PUT') Object.assign(live, route.request().postDataJSON().ai);
         data = {ai:{...live, autonomy:true,max_domains_per_scan:500,threshold_fpr_target:.01,authority:{}}}; break;
@@ -91,7 +92,7 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
   await page.goto(base);
   if (width < 900) await page.getByRole('button',{name:'Menu'}).click();
   await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
-  return {page,errors,writes,queries,requests};
+  return {page,live,errors,writes,queries,requests};
 }
 
 test('desktop decision, nested engineering tabs, keyboard and historical DNS outcome', async () => {
@@ -248,6 +249,57 @@ for (const allowed of [true, false]) {
   });
 }
 
+
+test('threat labels saved elsewhere survive a save here', async () => {
+  // As the settings API gives them: no active_threat_labels.
+  const {page, live, writes, errors} = await open('admin', 1280, {active_threat_labels:undefined,
+    auto_block_categories:['phishing','scam'], auto_block_removals:[]});
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Threats'}).click();
+    await page.getByRole('checkbox',{name:'News',exact:true}).check();
+    Object.assign(live, {auto_block_categories:['phishing','gambling'], auto_block_removals:['scam']});
+    await page.getByRole('button',{name:'Save Labels'}).click();
+    await page.getByText(/Threat labels saved and applied/).waitFor();
+    assert.deepEqual(writes[0].body.ai, {
+      auto_block_categories:['phishing','gambling','news'], auto_block_removals:['scam'],
+    });
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('the language model form sends only its changes and follows the rest', async () => {
+  // A download in progress keeps the page refreshing.
+  const llm = {enabled:false, url:'http://127.0.0.1:11434', model:'one', candidates_per_scan:6, timeout_secs:60,
+    release_after_scan:true, reachable:true, version:'1', models:[], model_present:true, service:{}, pull:{done:false, model:'one'}};
+  const {page, writes, errors} = await open('admin', 1280, {llm});
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Engineering',exact:true}).click();
+    await page.getByRole('tab',{name:'Ollama (Optional)'}).click();
+    const pages = page.getByLabel('Pages Per Scan');
+    const limit = page.getByLabel('Answer Time Limit (Seconds)');
+    const save = page.getByRole('button',{name:'Save',exact:true});
+    await pages.waitFor();
+    llm.timeout_secs = 90;
+    await page.waitForFunction(() => [...document.querySelectorAll('input[type=number]')].some(i => i.value === '90'));
+    assert.equal(await save.isDisabled(), true, 'a change made elsewhere is not an unsaved edit');
+    await pages.fill('9');
+    llm.timeout_secs = 120;
+    await page.waitForFunction(() => [...document.querySelectorAll('input[type=number]')].some(i => i.value === '120'));
+    assert.equal(await pages.inputValue(), '9');
+    await save.click();
+    await page.getByText('Language model settings saved.').waitFor();
+    assert.deepEqual(writes[0].body, {ai:{llm_candidates_per_scan:9}});
+    await limit.fill('120');
+    await page.getByLabel('Model',{exact:true}).fill('two');
+    await save.click();
+    while (writes.length < 2) await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(writes[1].body.ai.llm_model, 'two');
+    assert.deepEqual(writes[1].body.ai.llm_url, 'http://127.0.0.1:11434');
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
 
 test('HA AI Sync confirms withdrawals and shows the applied selection on the backup', async () => {
   for (const haRole of ['primary', 'backup']) {

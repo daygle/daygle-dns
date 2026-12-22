@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { latestRequest, canManageAi, activeThreatLabels, binaryPreference, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+import { latestRequest, canManageAi, activeThreatLabels, changedThreatLabels, binaryPreference, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
 
 test('latest response wins, even after invalidation or teardown', () => {
   const gate = latestRequest();
@@ -67,7 +67,6 @@ test('binary preferences follow the running backend independently of saved label
         });
         assert.equal(pref.active, active);
         assert.equal(pref.allowed, !removed);
-        assert.equal(pref.listed, listed);
       }
     }
   }
@@ -82,4 +81,22 @@ test('starter limitations and authority restrictions are independent', () => {
     authority.enabled = false;
     assert.equal(binaryPreference({...status, authority}).restricted, false);
   }
+});
+
+test('saving threat labels applies only what was ticked and unticked', () => {
+  const loaded = ['malware', 'phishing', 'scam', 'gambling', 'binary-threat'];
+  // Elsewhere: phishing turned off, dating added. Here: scam and gambling
+  // off, News on.
+  const saved = {
+    auto_block_categories: ['Malware', 'scam', 'gambling', 'dating'],
+    auto_block_removals: ['Phishing', 'news'],
+  };
+  assert.deepEqual(changedThreatLabels(saved, loaded, ['malware', 'phishing', 'binary-threat', 'News']), {
+    auto_block_categories: ['malware', 'dating', 'news'],
+    auto_block_removals: ['phishing', 'scam', 'gambling'],
+  });
+  // Turning the implicit binary label off and on again.
+  const off = changedThreatLabels(saved, ['binary-threat'], []);
+  assert.ok(off.auto_block_removals.includes('binary-threat'));
+  assert.ok(!changedThreatLabels(off, [], ['binary-threat']).auto_block_removals.includes('binary-threat'));
 });

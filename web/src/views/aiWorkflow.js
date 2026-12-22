@@ -24,6 +24,24 @@ export function activeThreatLabels(status) {
   return (status?.auto_block_categories || []).filter(l => !removed.has(l.toLowerCase()));
 }
 
+// The label settings to save: `saved` (the settings as they are now) with
+// the labels ticked and unticked since the page showed `loaded`. An unticked
+// label becomes a removal as well, because leaving it off the list does not
+// turn a built-in family off. Labels nobody touched are left alone, so an
+// implicit one (binary-threat, a built-in family) is not made explicit.
+export function changedThreatLabels(saved, loaded, form) {
+  const lower = labels => (labels || []).map(l => l.toLowerCase());
+  const [was, now] = [lower(loaded), lower(form)];
+  const added = now.filter(l => !was.includes(l));
+  const withdrawn = was.filter(l => !now.includes(l));
+  const kept = lower(activeThreatLabels(saved)).filter(l => !withdrawn.includes(l));
+  const removals = lower(saved?.auto_block_removals).filter(l => !added.includes(l));
+  return {
+    auto_block_categories: [...new Set([...kept, ...added])],
+    auto_block_removals: [...new Set([...removals, ...withdrawn])],
+  };
+}
+
 export const binaryLabel = 'binary-threat';
 
 // An implicit opt-in must survive a detector restart without becoming an
@@ -36,7 +54,6 @@ export function binaryPreference(status) {
   return {
     active,
     allowed: !includesBinary(status.auto_block_removals),
-    listed: includesBinary(status.auto_block_categories),
     starter: active && status.binary_backend_can_block === false,
     restricted: authority?.enabled && ['monitor', 'propose'].includes(stage),
   };

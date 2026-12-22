@@ -1,6 +1,6 @@
 <script>
   import { onDestroy, tick } from 'svelte';
-  import { latestRequest, canManageAi, activeThreatLabels, binaryPreference, binaryLabel, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+  import { latestRequest, canManageAi, activeThreatLabels, changedThreatLabels, binaryPreference, binaryLabel, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
   import { blockSourceLabel } from '../blockSources.js';
   import AiFeedback from './AiFeedback.svelte';
   import IconButton from '../IconButton.svelte';
@@ -78,10 +78,7 @@
   // The list as last saved, and how many stored verdicts each label carries:
   // together they say what a save would delete before it happens.
   let savedLabels = $state([]);
-  // The families forced off, kept across saves: a label unticked here joins
-  // them, and a family removed in an earlier visit stays off.
   let binary = $state(null);
-  let removalLabels = $state([]);
   let threatCounts = $state({});
   let modelLabels = $state([]);
   let savingLabels = $state(false);
@@ -123,7 +120,6 @@
       binary = binaryPreference(status);
       threatLabels = activeThreatLabels(status).filter(l => l.toLowerCase() !== binaryLabel);
       if (binary.allowed) threatLabels.push(binaryLabel);
-      removalLabels = [...(status?.auto_block_removals || [])].map((l) => l.toLowerCase());
       savedLabels = [...threatLabels];
       threatCounts = status?.threat_counts || {};
       labelsText = threatLabels.join(', ');
@@ -139,7 +135,6 @@
       try {
         const config = await api.config();
         threatLabels = activeThreatLabels(config?.ai);
-        removalLabels = [...(config?.ai?.auto_block_removals || [])].map((l) => l.toLowerCase());
         savedLabels = [...threatLabels];
         labelsText = threatLabels.join(', ');
         categoriesReady = true;
@@ -192,22 +187,9 @@
     labelsNotice = null;
     labelsError = null;
     try {
-      // Unticking is expressed as a removal as well as by dropping the label
-      // from the list: a built-in family the list still named (or one the
-      // defaults name) stays off because a removal wins.
-      const next = binary?.allowed && !binary.listed
-        ? list.filter(l => l !== binaryLabel)
-        : [...list];
-      const lowered = list.map((l) => l.toLowerCase());
-      const withdrawn = savedLabels
-        .map((l) => l.toLowerCase())
-        .filter((label) => !lowered.includes(label));
-      const removals = [...new Set([...removalLabels, ...withdrawn])].filter(
-        (label) => !lowered.includes(label),
-      );
-      await api.updateSettings({
-        ai: { auto_block_categories: next, auto_block_removals: removals },
-      });
+      // Keep what was changed elsewhere since the labels were loaded.
+      const { ai } = await api.config();
+      await api.updateSettings({ ai: changedThreatLabels(ai, savedLabels, list) });
       labelsNotice = disabled ? 'Threat labels saved for the next scanner start.' : 'Threat labels saved and applied live.';
       await Promise.all([loadCategories(), load()]);
     } catch (e) {

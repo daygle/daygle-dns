@@ -3,6 +3,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { formatDateTime } from '../datetime.svelte.js';
   import { formatBytes, isRunning, percent, titleCase } from '../aiLabels.js';
+  import { changedFields, withChanges } from '../savedForms.js';
 
   // The language-model reader (a local Ollama server): connection, models
   // and the Ollama server itself.
@@ -14,15 +15,13 @@
   let testing = $state(false);
   let testResult = $state(null);
   let form = $state(null);
+  let loaded = $state(null); // the settings the form was filled in from
   let downloadName = $state('');
   let pollTimer = null;
   let destroyed = false;
   let loadVersion = 0;
-  const dirty = $derived(!!form && !!llm && (
-    form.enabled !== !!llm.enabled || normUrl(form.url) !== normUrl(llm.url) ||
-    form.model.trim() !== (llm.model ?? '') || Number(form.perScan) !== llm.candidates_per_scan ||
-    Number(form.timeout) !== llm.timeout_secs || form.release !== (llm.release_after_scan !== false)
-  ));
+  const changed = $derived(form && loaded ? changedFields(settings(loaded), settings(form)) : {});
+  const dirty = $derived(Object.keys(changed).length > 0);
   export function allowNavigation() {
     return !busy && (!dirty || confirm('Discard unsaved Ollama settings?'));
   }
@@ -50,8 +49,8 @@
     return (url || '').trim().replace(/\/+$/, '');
   }
 
-  function fill(data) {
-    form = {
+  function formOf(data) {
+    return {
       enabled: !!data.enabled,
       url: data.url ?? '',
       model: data.model ?? '',
@@ -61,6 +60,20 @@
     };
   }
 
+  // The form as the settings API takes it.
+  function settings(form) {
+    return {
+      llm_enabled: form.enabled,
+      llm_url: normUrl(form.url),
+      llm_model: form.model.trim(),
+      llm_candidates_per_scan: Number(form.perScan),
+      llm_timeout_secs: Number(form.timeout),
+      llm_release_after_scan: form.release,
+    };
+  }
+
+  // `keepForm` keeps what was changed in the form; the rest of it follows
+  // the settings.
   async function load(keepForm = false) {
     clearTimeout(pollTimer);
     const version = ++loadVersion;
@@ -68,7 +81,9 @@
       const data = await api.aiLlm();
       if (destroyed || version !== loadVersion) return;
       llm = data;
-      if (!keepForm || !form) fill(data);
+      const saved = formOf(data);
+      form = keepForm && form ? withChanges(saved, loaded, form) : { ...saved };
+      loaded = saved;
       error = null;
     } catch (e) {
       if (destroyed || version !== loadVersion) return;
@@ -111,16 +126,13 @@
     if (error) return;
     busy = true;
     try {
-      await api.updateSettings({
-        ai: {
-          llm_enabled: form.enabled,
-          llm_url: form.url.trim(),
-          llm_model: form.model.trim(),
-          llm_candidates_per_scan: Number(form.perScan),
-          llm_timeout_secs: Number(form.timeout),
-          llm_release_after_scan: form.release,
-        },
-      });
+      const ai = { ...changed };
+      // The model is one on that server: they are saved together.
+      if ('llm_url' in ai || 'llm_model' in ai) {
+        const { llm_url, llm_model } = settings(form);
+        Object.assign(ai, { llm_url, llm_model });
+      }
+      await api.updateSettings({ ai });
       notice = 'Language model settings saved.';
       await load();
     } catch (e) {
