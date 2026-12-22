@@ -5,6 +5,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
+  import { withChanges } from '../savedLists.js';
 
   // DNS accounts, as NextDNS does them: each account has a client ID, and a
   // device set up with `<client id>.<domain>` as its DoT/DoQ host name (or
@@ -38,17 +39,23 @@
 
   onMount(load);
 
+  // Take in the settings as saved now, keeping the form's unsaved changes.
+  function adopt(now) {
+    const fresh = {
+      domain: now?.domain || '',
+      require: !!now?.require,
+      exempt_networks: now?.exempt_networks || [],
+      log_refusals: !!now?.log_refusals,
+    };
+    settings = withChanges(fresh, saved, settings);
+    saved = fresh;
+  }
+
   async function load() {
     try {
       const data = await api.accounts();
       accounts = data.accounts || [];
-      saved = {
-        domain: data.settings?.domain || '',
-        require: !!data.settings?.require,
-        exempt_networks: [...(data.settings?.exempt_networks || [])],
-        log_refusals: !!data.settings?.log_refusals,
-      };
-      if (!loaded) settings = { ...saved, exempt_networks: [...saved.exempt_networks] };
+      adopt(data.settings);
       api.networks().then((d) => { networks = d.networks || []; }).catch(() => {});
       const config = await api.config().catch(() => null);
       if (config) {
@@ -81,17 +88,14 @@
 
   function saveSettings(e) {
     e.preventDefault();
-    const domainValue = settings.domain.trim().replace(/\.$/, '').toLowerCase();
+    settings.domain = settings.domain.trim().replace(/\.$/, '').toLowerCase();
     // Without a domain nothing can be recognised, so nothing is required.
-    const accountsSettings = {
-      domain: domainValue,
-      require: !!settings.require && !!domainValue,
-      exempt_networks: [...settings.exempt_networks],
-      log_refusals: !!settings.log_refusals,
-    };
+    if (!settings.domain) settings.require = false;
     run(async () => {
-      await api.updateSettings({ accounts: accountsSettings });
-      settings = { ...accountsSettings, exempt_networks: [...accountsSettings.exempt_networks] };
+      adopt((await api.accounts()).settings);
+      await api.updateSettings({ accounts: settings });
+      // Nothing is unsaved any more: the reload shows what the server kept.
+      saved = $state.snapshot(settings);
     }, 'Account settings saved.');
   }
 

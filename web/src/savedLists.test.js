@@ -43,6 +43,17 @@ test('only the fields a form changed are saved', () => {
   });
 });
 
+test('entries added to and removed from a list are merged into it', () => {
+  const merge = (saved, loaded, form) => withChanges({ n: saved }, { n: loaded }, { n: form }).n;
+  // Here b was removed and c added; elsewhere x was added and a removed.
+  assert.deepEqual(merge(['b', 'x'], ['a', 'b'], ['a', 'c']), ['x', 'c']);
+  assert.deepEqual(merge(['a', 'c'], ['a'], ['a', 'c']), ['a', 'c']);
+  // Untouched here: whatever is saved, as a copy.
+  const saved = ['x'];
+  assert.deepEqual(merge(saved, ['a'], ['a']), saved);
+  assert.notEqual(merge(saved, ['a'], ['a']), saved);
+});
+
 test('domains already listed or given twice are not added', () => {
   assert.deepEqual(newDomains(['A.example.'], ['a.example', 'b.example', 'B.example.', '*.a.example']), [
     'B.example.', '*.a.example',
