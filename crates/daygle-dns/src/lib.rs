@@ -648,6 +648,11 @@ pub async fn bind_with(
                 format!("restore: {e}"),
             );
         }
+        // The backup remembers the version it was made on; that is not an
+        // update of this server.
+        if let Err(e) = daygle_dns_api::record_running_version(&store) {
+            warn!("restore: {e}");
+        }
         let message = format!(
             "restored from a backup; the previous database was kept as {}",
             aside.display()
@@ -1066,6 +1071,13 @@ pub async fn bind_with(
     // self-update, and skipped while checks are disabled.
     tokio::spawn(daygle_dns_api::refresh_release_forever(
         shared.config.clone(),
+        shutdown.clone(),
+    ));
+    // Tell the operator when this start is the first on a newer release.
+    tokio::spawn(daygle_dns_api::report_installed_update(
+        shared.config.clone(),
+        catalog.store_handle(),
+        logs.clone(),
         shutdown.clone(),
     ));
     // Install stable releases at the configured local hour when opted in.

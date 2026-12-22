@@ -44,15 +44,34 @@ pub fn install(config: Arc<ArcSwap<DaygleConfig>>, logs: Arc<LogStore>) {
 /// Send `alert` to every configured destination; the error names each one
 /// that failed.
 pub async fn deliver(settings: &AlertSettings, alert: &Alert) -> Result<(), String> {
+    deliver_remaining(settings, alert, &mut Delivered::default()).await
+}
+
+/// The destinations that already have an alert, so a retry after one of
+/// them failed does not send it to the other again.
+#[derive(Debug, Default)]
+pub(crate) struct Delivered {
+    webhook: bool,
+    email: bool,
+}
+
+/// [`deliver`] to the configured destinations not yet in `delivered`.
+pub(crate) async fn deliver_remaining(
+    settings: &AlertSettings,
+    alert: &Alert,
+    delivered: &mut Delivered,
+) -> Result<(), String> {
     let mut errors = Vec::new();
-    if !settings.webhook_url.trim().is_empty() {
-        if let Err(e) = send_webhook(settings.webhook_url.trim(), alert).await {
-            errors.push(format!("webhook: {e}"));
+    if !delivered.webhook && !settings.webhook_url.trim().is_empty() {
+        match send_webhook(settings.webhook_url.trim(), alert).await {
+            Ok(()) => delivered.webhook = true,
+            Err(e) => errors.push(format!("webhook: {e}")),
         }
     }
-    if settings.email_configured() {
-        if let Err(e) = send_email(settings, alert).await {
-            errors.push(format!("email: {e}"));
+    if !delivered.email && settings.email_configured() {
+        match send_email(settings, alert).await {
+            Ok(()) => delivered.email = true,
+            Err(e) => errors.push(format!("email: {e}")),
         }
     }
     if errors.is_empty() {
