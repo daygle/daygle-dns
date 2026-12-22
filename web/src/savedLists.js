@@ -40,22 +40,6 @@ export function movedItem(list, name, by) {
   return next;
 }
 
-// `saved` with what `form` changed since it was filled in from `loaded`: the
-// fields that differ and, in a list, the entries added and removed.
-export function withChanges(saved, loaded, form) {
-  const next = { ...saved };
-  for (const [k, now] of Object.entries(form)) {
-    if (!Array.isArray(now)) {
-      if (now !== loaded[k]) next[k] = now;
-      continue;
-    }
-    const kept = saved[k].filter((x) => now.includes(x) || !loaded[k].includes(x));
-    const added = now.filter((x) => !loaded[k].includes(x) && !kept.includes(x));
-    next[k] = [...kept, ...added];
-  }
-  return next;
-}
-
 // A domain as the lists compare it.
 export const domainKey = (d) => d.trim().toLowerCase().replace(/\.$/, '');
 

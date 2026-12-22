@@ -1,6 +1,7 @@
 <script>
   import { api, formatApiError } from '../api.js';
   import SettingsForm from './SettingsForm.svelte';
+  import { changedFields, rebase } from '../savedForms.js';
 
   // Cache -> Settings: how long answers are kept, how many, and refreshing
   // and serve-stale. Saved on its own as a partial `recursive` update, so
@@ -13,6 +14,7 @@
     'serve_stale_secs'];
 
   let recursive = $state(null);
+  let config = null; // the settings the form was filled in from
   let savedBody = $state('');
   let busy = $state(false);
   let notice = $state(null);
@@ -25,11 +27,16 @@
     );
   }
 
+  // Put settings in the form.
+  function fill(config) {
+    recursive = Object.fromEntries(KEYS.map((k) => [k, config.recursive?.[k]]));
+  }
+
   async function load() {
     error = null;
     try {
-      const config = await api.config();
-      recursive = Object.fromEntries(KEYS.map((k) => [k, config.recursive?.[k]]));
+      config = await api.config();
+      fill(config);
       savedBody = JSON.stringify(buildBody());
     } catch (e) {
       error = formatApiError(e);
@@ -47,7 +54,13 @@
     notice = null;
     error = null;
     try {
-      await api.updateSettings({ recursive: buildBody() });
+      const fresh = await api.config();
+      const { saved, next } = rebase(
+        { read: () => ({ recursive: buildBody() }), fill }, config, { recursive: JSON.parse(savedBody) }, fresh,
+      );
+      config = fresh;
+      savedBody = JSON.stringify(saved.recursive);
+      await api.updateSettings({ recursive: changedFields(saved.recursive, next.recursive) });
       notice = 'Cache settings saved and applied.';
       await load();
       onSaved();
@@ -64,7 +77,7 @@
     error = null;
     try {
       const d = await api.configDefaults();
-      recursive = Object.fromEntries(KEYS.map((k) => [k, d.recursive[k]]));
+      fill(d);
       notice = 'Default cache settings restored. Click Save Changes to apply them.';
     } catch (e) {
       error = formatApiError(e);

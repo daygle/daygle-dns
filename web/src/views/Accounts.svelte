@@ -5,7 +5,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
-  import { withChanges } from '../savedLists.js';
+  import { withChanges } from '../savedForms.js';
 
   // DNS accounts, as NextDNS does them: each account has a client ID, and a
   // device set up with `<client id>.<domain>` as its DoT/DoQ host name (or

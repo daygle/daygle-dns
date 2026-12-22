@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
-  import { changedAiSettings } from './aiSettingsPatch.js';
+  import { changedFields } from '../savedForms.js';
   import SettingsForm from './SettingsForm.svelte';
 
   // AI -> Settings: when and how the scanner runs and when its detections
@@ -191,7 +191,7 @@
     if (error) return;
     busy = true;
     try {
-      const patch = changedAiSettings(JSON.parse(savedBody), body);
+      const patch = changedFields(JSON.parse(savedBody), body);
       if (Object.keys(patch).length === 0) return;
       await api.updateSettings({ ai: patch });
       notice = patch.enabled === true && aiRunning === false ? 'AI settings saved. Restart required to start the scanner.' : 'AI settings saved. Running scanner settings apply live.';

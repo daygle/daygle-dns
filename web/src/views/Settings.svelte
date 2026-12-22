@@ -7,6 +7,7 @@
   import { icons } from '../icons.svelte.js';
   import { display, setDisplayDefaults, timeZoneOptions, DATE_FORMAT_OPTIONS, TIME_FORMAT_OPTIONS, previewDateTime, formatDateTime } from '../datetime.svelte.js';
   import { THEME_OPTIONS } from '../theme.svelte.js';
+  import { changedFields, rebase, withSettingsChanges } from '../savedForms.js';
   import { formatTrustAnchors, lapsedTrustAnchors, parseTrustAnchors } from '../trustAnchors.js';
   import { ha, syncedReadOnly, mixedNotice } from '../ha.svelte.js';
 
@@ -367,54 +368,59 @@
         proxyNetworks = [];
         return;
       }
-      server = { ...config.server };
-      recursive = { ...config.recursive };
-      // An unset mode means: forwarding when upstreams exist, else recursive.
-      recursive.mode = config.recursive.mode || (config.recursive.upstreams?.length ? 'forwarding' : 'recursive');
-      recursive.outbound_ip_versions = config.recursive.outbound_ip_versions || 'both';
-      dot = { ...config.dot };
-      doh = { ...config.doh };
-      doq = { ...config.doq };
-      dotNetworks = [...(config.dot?.allowed_networks || [])];
-      dohNetworks = [...(config.doh?.allowed_networks || [])];
-      doqNetworks = [...(config.doq?.allowed_networks || [])];
-      proxyNetworks = [...(config.server?.proxy_protocol || [])];
-      api_ = { ...config.api };
-      display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', theme: 'light', ...config.display };
-      web_ = {
-        http_enabled: true, https_enabled: false, https_port: 5443, https_certificate: '', redirect_http: false,
-        ...config.web,
-        http_port: config.web?.http_port || config.api?.port || 5380,
-      };
-      syslog_ = { enabled: false, server: '', facility: 'daemon', level: 'info', queries: false, ...config.syslog };
-      export_ = { ...EXPORT_DEFAULTS, ...config.log_export };
-      telemetry_ = { ...TELEMETRY_DEFAULTS, ...config.telemetry };
-      tracePercent = Math.round(Number(telemetry_.trace_sample_ratio) * 100000) / 1000;
-      dnstap_ = { ...DNSTAP_DEFAULTS, ...config.dnstap };
-      logging_ = Object.fromEntries(
-        Object.entries(LOGGING_DEFAULTS).map(([k, v]) => [k, config.logging?.[k] ?? v]),
-      );
-      alerts_ = { ...ALERT_DEFAULTS, ...config.alerts };
-      rrl_ = { ...RRL_DEFAULTS, ...config.rrl };
-      rateLimit_ = { ...config.rate_limit };
-      ddr_ = { enabled: true, name: '', ...config.ddr };
-      reports_ = { ...REPORT_DEFAULTS, ...config.reports };
-      rrlExempt = [...(config.rrl?.exempt || [])];
-      alertTo = (config.alerts?.email_to || []).join('\n');
-      dns64 = { enabled: !!config.dns64?.enabled, prefix: config.dns64?.prefix || '64:ff9b::/96' };
-      dns64Clients = [...(config.dns64?.clients || [])];
-      ecs = { enabled: false, subnet: '', ipv4_prefix: 24, ipv6_prefix: 56, ...config.ecs };
-      dotCertMode = certModeOf(dot);
-      dohCertMode = certModeOf(doh);
-      doqCertMode = certModeOf(doq);
-      upstreamText = (recursive.upstreams || []).join('\n');
-      rootHintsText = (recursive.root_hints || []).join('\n');
-      trustAnchorsText = formatTrustAnchors(recursive.negative_trust_anchors);
+      fill(config);
       savedBody = JSON.stringify(buildBody());
       api.trustAnchors().then((s) => (rootKeys = s)).catch(() => (rootKeys = null));
     } catch (e) {
       error = formatApiError(e);
     }
+  }
+
+  // Put settings in the form.
+  function fill(config) {
+    server = { ...config.server };
+    recursive = { ...config.recursive };
+    // An unset mode means: forwarding when upstreams exist, else recursive.
+    recursive.mode = config.recursive.mode || (config.recursive.upstreams?.length ? 'forwarding' : 'recursive');
+    recursive.outbound_ip_versions = config.recursive.outbound_ip_versions || 'both';
+    dot = { ...config.dot };
+    doh = { ...config.doh };
+    doq = { ...config.doq };
+    dotNetworks = [...(config.dot?.allowed_networks || [])];
+    dohNetworks = [...(config.doh?.allowed_networks || [])];
+    doqNetworks = [...(config.doq?.allowed_networks || [])];
+    proxyNetworks = [...(config.server?.proxy_protocol || [])];
+    api_ = { ...config.api };
+    display_ = { time_zone: 'system', date_format: 'system', time_format: 'system', theme: 'light', ...config.display };
+    web_ = {
+      http_enabled: true, https_enabled: false, https_port: 5443, https_certificate: '', redirect_http: false,
+      ...config.web,
+      http_port: config.web?.http_port || config.api?.port || 5380,
+    };
+    syslog_ = { enabled: false, server: '', facility: 'daemon', level: 'info', queries: false, ...config.syslog };
+    export_ = { ...EXPORT_DEFAULTS, ...config.log_export };
+    telemetry_ = { ...TELEMETRY_DEFAULTS, ...config.telemetry };
+    tracePercent = Math.round(Number(telemetry_.trace_sample_ratio) * 100000) / 1000;
+    dnstap_ = { ...DNSTAP_DEFAULTS, ...config.dnstap };
+    logging_ = Object.fromEntries(
+      Object.entries(LOGGING_DEFAULTS).map(([k, v]) => [k, config.logging?.[k] ?? v]),
+    );
+    alerts_ = { ...ALERT_DEFAULTS, ...config.alerts };
+    rrl_ = { ...RRL_DEFAULTS, ...config.rrl };
+    rateLimit_ = { ...config.rate_limit };
+    ddr_ = { enabled: true, name: '', ...config.ddr };
+    reports_ = { ...REPORT_DEFAULTS, ...config.reports };
+    rrlExempt = [...(config.rrl?.exempt || [])];
+    alertTo = (config.alerts?.email_to || []).join('\n');
+    dns64 = { enabled: !!config.dns64?.enabled, prefix: config.dns64?.prefix || '64:ff9b::/96' };
+    dns64Clients = [...(config.dns64?.clients || [])];
+    ecs = { enabled: false, subnet: '', ipv4_prefix: 24, ipv6_prefix: 56, ...config.ecs };
+    dotCertMode = certModeOf(dot);
+    dohCertMode = certModeOf(doh);
+    doqCertMode = certModeOf(doq);
+    upstreamText = (recursive.upstreams || []).join('\n');
+    rootHintsText = (recursive.root_hints || []).join('\n');
+    trustAnchorsText = formatTrustAnchors(recursive.negative_trust_anchors);
   }
 
   export function allowNavigation() {
@@ -676,8 +682,14 @@
     notice = null;
     error = null;
     try {
-      const body = buildBody();
-      await api.updateSettings(body);
+      const fresh = await api.config();
+      const { saved, next: body } = rebase(
+        { read: buildBody, fill, merge: withSettingsChanges }, config, JSON.parse(savedBody), fresh,
+      );
+      config = fresh;
+      savedBody = JSON.stringify(saved);
+      const changed = changedFields(saved, body);
+      if (Object.keys(changed).length > 0) await api.updateSettings(changed);
       setDisplayDefaults(body.display);
       // If this page's own address stopped being served, follow the
       // console to where it now is.
