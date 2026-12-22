@@ -290,3 +290,78 @@ test('HA AI Sync confirms withdrawals and shows the applied selection on the bac
     } finally { await page.close(); }
   }
 });
+
+// Serves the Update page from a mutable `live` object.
+async function openUpdate(live) {
+  const opened = await open();
+  const {page} = opened;
+  const dismissals = [];
+  await page.route('**/api/update**', async route => {
+    const path = new URL(route.request().url()).pathname.slice(4);
+    let data;
+    if (path === '/update') data = {version:live.version, can_update:true, gates:[], latest_release:'2.0.0', updater_outdated:live.version !== '2.0.0', updater_bootstrap_required:false, checks_enabled:true, check_interval_secs:3600, latest_checked_secs_ago:5, state:live.state};
+    else if (path === '/update/status') data = {version:live.version, can_update:true, gates:[], state:live.state, log:'build output'};
+    else if (path === '/update/preflight') data = {ready:true, checks:[]};
+    else if (path === '/update/start') { live.state = run('building'); data = {started:true, pid:1}; }
+    else if (path === '/update/dismiss') { dismissals.push(path); live.state = {phase:''}; data = {dismissed:true}; }
+    await route.fulfill({status:200, json:data});
+  });
+  await page.route('**/api/auth/setup', route => route.fulfill({status:200, json:{}}));
+  const show = () => page.getByRole('button',{name:'Update',exact:true}).click();
+  return {...opened, dismissals, show};
+}
+const run = (phase, message = phase) => ({kind:'install', phase, pid:1, started_at:'2026-12-17T23:00:00Z', message, exit_code:phase === 'error' ? 1 : 0});
+
+test('a finished update needs no dismissal', async () => {
+  const live = {version:'2.0.0', state:run('done')};
+  const {page,errors,dismissals,show} = await openUpdate(live);
+  try {
+    await show();
+    await page.getByText('Up to date',{exact:true}).waitFor();
+    await page.getByText(/Last update completed/).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Dismiss'}).count(), 0);
+    assert.deepEqual(dismissals, []);
+    // An older success does not hide a newer release either.
+    live.version = '1.0.0';
+    await page.getByRole('button',{name:'Status',exact:true}).click();
+    await show();
+    await page.getByRole('button',{name:'Update Now'}).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('an update started here reloads the console when it completes', async () => {
+  const live = {version:'1.0.0', state:run('error','old failure')};
+  const {page,errors,show} = await openUpdate(live);
+  try {
+    await show();
+    page.once('dialog', d => d.accept());
+    await page.getByRole('button',{name:'Update Now'}).click();
+    await page.getByText('Updating...').waitFor();
+    assert.equal(await page.getByText(/old failure/).count(), 0);
+    const reloaded = page.waitForEvent('load');
+    live.version = '2.0.0';
+    live.state = run('done','Installed v2.0.0.');
+    await page.getByText('Reloading the console automatically...').waitFor();
+    assert.equal(await page.getByRole('button',{name:'Update Now'}).count(), 0);
+    await reloaded;
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a failed update can be retried without dismissing it', async () => {
+  const live = {version:'1.0.0', state:run('building')};
+  const {page,errors,dismissals,show} = await openUpdate(live);
+  try {
+    await show();
+    await page.getByText('Updating...').waitFor();
+    live.state = run('error','compiler exited');
+    await page.getByText(/The last update failed: compiler exited/).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Update Now'}).isEnabled(), true);
+    if (process.env.SHOT) await page.screenshot({path:process.env.SHOT});
+    await page.getByRole('button',{name:'Dismiss'}).click();
+    await page.getByText(/The last update failed/).waitFor({state:'detached'});
+    assert.equal(dismissals.length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
