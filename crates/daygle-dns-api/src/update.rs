@@ -1288,6 +1288,113 @@ fn report_auto_install_failure(
     }
 }
 
+/// The release this server last ran, to notice an update on the next start.
+const LAST_VERSION: &str = "updates_last_version";
+
+/// How long a new release must have been running before its installation is
+/// reported: an installer run by hand still checks the service meanwhile.
+const INSTALLED_SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits between attempts to report an installed update. Right after the
+/// restart the resolver may not reach the mail server yet.
+const INSTALLED_RETRIES: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(5 * 60),
+    std::time::Duration::from_secs(15 * 60),
+    std::time::Duration::from_secs(60 * 60),
+];
+
+/// Remember the running release as the last one, so it is not reported as
+/// an update.
+pub fn record_running_version(
+    store: &daygle_dns_authoritative::store::ZoneStore,
+) -> daygle_dns_core::Result<()> {
+    store.put_named_setting(LAST_VERSION, &daygle_dns_core::VERSION)
+}
+
+/// The older release this server ran before `running`, if it was updated.
+/// `None` on a first start, the same release or a downgrade.
+fn updated_from<'a>(last: Option<&'a str>, running: &str) -> Option<&'a str> {
+    last.filter(|last| version_lt(last, running))
+}
+
+fn installed_alert(previous: &str, running: &str) -> daygle_dns_core::alerts::Alert {
+    daygle_dns_core::alerts::Alert {
+        kind: daygle_dns_core::alerts::AlertKind::UpdateInstalled,
+        key: format!("update-installed:{running}"),
+        title: format!("Daygle DNS was updated to {running}"),
+        message: format!(
+            "This server was updated from {previous} to {running} and is running the new \
+             release. Release notes: https://github.com/daygle/daygle-dns/releases/tag/v{running}"
+        ),
+    }
+}
+
+/// Report (once) that this start is the first on a newer release, however
+/// it was installed: from the console, on schedule or by hand. The previous
+/// release is kept in the database, and only replaced once the report is
+/// settled, so a restart in between does not lose it. A release that is
+/// rolled back is never reported: the updater is still running until its
+/// health checks pass, and the wait for it ends with the process.
+pub async fn report_installed_update(
+    config: std::sync::Arc<arc_swap::ArcSwap<daygle_dns_core::config::DaygleConfig>>,
+    store: daygle_dns_authoritative::store::ZoneStore,
+    logs: std::sync::Arc<daygle_dns_core::LogStore>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let running = daygle_dns_core::VERSION;
+    let last = match store.get_named_setting::<String>(LAST_VERSION) {
+        Ok(last) => last,
+        Err(error) => {
+            tracing::warn!("cannot read the last running version: {error}");
+            None
+        }
+    };
+    if let Some(previous) = updated_from(last.as_deref(), running) {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(INSTALLED_SETTLE) => {}
+            }
+            let busy = tokio::task::spawn_blocking(update_in_progress).await;
+            if !busy.unwrap_or(false) {
+                break;
+            }
+        }
+        let alert = installed_alert(previous, running);
+        let mut delivered = crate::alerts::Delivered::default();
+        let mut retries = INSTALLED_RETRIES.iter();
+        loop {
+            let settings = config.load().alerts.clone();
+            // Not wanted: drop it, rather than send it whenever alerts are
+            // next switched on.
+            if !settings.enabled || !settings.wants(alert.kind) {
+                break;
+            }
+            match crate::alerts::deliver_remaining(&settings, &alert, &mut delivered).await {
+                Ok(()) => {
+                    logs.info("alerts", format!("alert sent: {}", alert.title));
+                    break;
+                }
+                Err(e) => logs.warn(
+                    "alerts",
+                    format!("cannot send the alert '{}': {e}", alert.title),
+                ),
+            }
+            let Some(wait) = retries.next() else { break };
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(*wait) => {}
+            }
+        }
+    }
+    if last.as_deref() != Some(running) {
+        if let Err(error) = record_running_version(&store) {
+            tracing::warn!("cannot record the running version: {error}");
+        }
+    }
+}
+
 /// Run the scheduled stable-release installer independently of the release
 /// check cadence. This polls the configured local hour once per minute, while
 /// the release itself is fetched only when the scheduled attempt is due.
@@ -2461,6 +2568,88 @@ mod tests {
             "1.0.144",
             &manifest
         ));
+    }
+
+    #[test]
+    fn only_a_newer_release_counts_as_an_update() {
+        assert_eq!(updated_from(None, "1.2.0"), None);
+        assert_eq!(updated_from(Some("1.2.0"), "1.2.0"), None);
+        assert_eq!(updated_from(Some("1.3.0"), "1.2.0"), None);
+        assert_eq!(updated_from(Some("1.1.9"), "1.2.0"), Some("1.1.9"));
+    }
+
+    /// Serves `/`, answering the first `failures` posts with an error, and
+    /// returns its URL and the bodies it accepted.
+    async fn webhook(
+        failures: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let accepted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = accepted.clone();
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let (seen, posts) = (seen.clone(), posts.clone());
+                async move {
+                    if posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < failures {
+                        return axum::http::StatusCode::BAD_GATEWAY;
+                    }
+                    seen.lock().unwrap().push(body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_retry_skips_the_destination_that_already_has_the_alert() {
+        let (url, accepted) = webhook(1).await;
+        let settings = daygle_dns_core::config::AlertSettings {
+            enabled: true,
+            webhook_url: url,
+            ..Default::default()
+        };
+        let alert = installed_alert("1.0.0", "1.1.0");
+        let mut delivered = crate::alerts::Delivered::default();
+        for (attempt, ok) in [(1, false), (2, true), (3, true)] {
+            let result = crate::alerts::deliver_remaining(&settings, &alert, &mut delivered).await;
+            assert_eq!(result.is_ok(), ok, "attempt {attempt}: {result:?}");
+        }
+        let accepted = accepted.lock().unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0]["kind"], "update_installed");
+        assert_eq!(accepted[0]["title"], "Daygle DNS was updated to 1.1.0");
+    }
+
+    #[tokio::test]
+    async fn starts_without_an_update_only_record_the_version() {
+        for last in [None, Some("999.0.0"), Some(daygle_dns_core::VERSION)] {
+            let store = daygle_dns_authoritative::store::ZoneStore::open(":memory:").unwrap();
+            if let Some(last) = last {
+                store.put_named_setting(LAST_VERSION, &last).unwrap();
+            }
+            report_installed_update(
+                Default::default(),
+                store.clone(),
+                std::sync::Arc::new(daygle_dns_core::LogStore::new(16)),
+                Default::default(),
+            )
+            .await;
+            assert_eq!(
+                store
+                    .get_named_setting::<String>(LAST_VERSION)
+                    .unwrap()
+                    .as_deref(),
+                Some(daygle_dns_core::VERSION)
+            );
+        }
     }
 
     #[test]

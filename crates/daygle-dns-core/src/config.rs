@@ -558,6 +558,8 @@ pub struct AlertSettings {
     pub update_available: bool,
     /// A scheduled automatic update failed (including its recovery result).
     pub update_failure: bool,
+    /// Daygle DNS was updated and is running the new release.
+    pub update_installed: bool,
     /// The AI scanner (in Enforce mode) started blocking new domains.
     pub ai_blocks: bool,
     /// The AI rejected a model it retrained (its shadow trial went badly).
@@ -590,6 +592,7 @@ impl Default for AlertSettings {
             dnssec: true,
             update_available: true,
             update_failure: true,
+            update_installed: true,
             ai_blocks: false,
             ai_model: true,
         }
@@ -613,6 +616,7 @@ impl AlertSettings {
             K::Dnssec => self.dnssec,
             K::UpdateAvailable => self.update_available,
             K::UpdateFailure => self.update_failure,
+            K::UpdateInstalled => self.update_installed,
             K::AiBlocks => self.ai_blocks,
             K::AiModel => self.ai_model,
             K::Test | K::Report => true,
@@ -7089,6 +7093,18 @@ mod tests {
         // Older persisted settings do not contain the new preference.
         let legacy: AlertSettings = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
         assert!(legacy.update_failure);
+    }
+
+    #[test]
+    fn update_installed_alert_defaults_on_and_can_be_disabled() {
+        let mut alerts = AlertSettings::default();
+        assert!(alerts.wants(crate::alerts::AlertKind::UpdateInstalled));
+        alerts.update_installed = false;
+        assert!(!alerts.wants(crate::alerts::AlertKind::UpdateInstalled));
+
+        // Older persisted settings do not contain the new preference.
+        let legacy: AlertSettings = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(legacy.update_installed);
     }
 
     /// Every setting the console saves into the database overlay must come

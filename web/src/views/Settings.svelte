@@ -218,7 +218,7 @@
     enabled: false, webhook_url: '', smtp_server: '', smtp_port: 587, smtp_security: 'starttls',
     smtp_username: '', smtp_password: '', email_from: '', email_to: [],
     blocklist_failures: true, zone_transfer_failures: true, high_availability: true, certificate_expiry: true,
-    dnssec: true, update_available: true, update_failure: true, ai_blocks: false,
+    dnssec: true, update_available: true, update_failure: true, update_installed: true, ai_blocks: false,
     ai_model: true,
   };
   const ALERT_EVENTS = [
@@ -228,6 +228,7 @@
     ['certificate_expiry', 'A certificate expires within 14 days, or cannot be renewed'],
     ['dnssec', 'DNSSEC: a key rollover needs a new DS record, signing fails, or the root keys change or cannot be checked'],
     ['update_available', 'A new Daygle DNS release is available'],
+    ['update_installed', 'Daygle DNS was updated and is running the new release'],
     ['update_failure', 'An automatic stable-release installation fails'],
     ['ai_blocks', 'The AI starts blocking new domains (Enforce mode)'],
     ['ai_model', 'The AI rejects or rolls back a model, or one of its lists stops updating'],

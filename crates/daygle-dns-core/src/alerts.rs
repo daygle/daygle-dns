@@ -24,6 +24,8 @@ pub enum AlertKind {
     Dnssec,
     UpdateAvailable,
     UpdateFailure,
+    /// This server now runs a newer release than before.
+    UpdateInstalled,
     AiBlocks,
     /// The AI set aside a model it retrained.
     AiModel,
@@ -44,7 +46,7 @@ impl AlertKind {
             | Self::Dnssec => 6 * HOUR,
             Self::CertificateExpiry => 24 * HOUR,
             // Keyed by version/run: one alert per release or failed run.
-            Self::UpdateAvailable | Self::UpdateFailure => u64::MAX / 4,
+            Self::UpdateAvailable | Self::UpdateFailure | Self::UpdateInstalled => u64::MAX / 4,
             Self::AiBlocks | Self::AiModel | Self::Test | Self::Report => 0,
         })
     }

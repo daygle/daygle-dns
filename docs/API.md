@@ -2804,6 +2804,7 @@ needs attention:
 | `dnssec` | `true` | A key rollover started (the parent DS needs the new key), or re-signing failed; or a root key was published, revoked or had its hold-down restarted, or the root keys could not be checked for 7 days (RFC 5011) (`dnssec`). |
 | `update_available` | `true` | A newer release is available (`update_available`), once per release. |
 | `update_failure` | `true` | A scheduled stable-release update failed; includes rollback and service health-check results (`update_failure`). |
+| `update_installed` | `true` | This server was updated and is running the new release, however it was installed (`update_installed`). Sent once, about a minute after the restart, and retried for about 80 minutes if it cannot be delivered. |
 | `ai_blocks` | `false` | The AI scanner in Enforce mode started blocking new domains (`ai_blocks`). |
 | `ai_model` | `true` | The AI rejected a retrained model, rolled back a model that went live, or a threat feed or popular-sites list has not updated for 2 days (`ai_model`). |
 
