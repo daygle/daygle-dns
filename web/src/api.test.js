@@ -97,3 +97,29 @@ test('each request for a record needs the version the one before it left', async
     ['GET', undefined], ['PUT', '"1"'], ['GET', undefined], ['PUT', '"2"'], ['PUT', '"2"'], ['DELETE', '"2"'],
   ]);
 });
+
+// Each of these dialogs reads the one item it changes and saves it with the
+// version it read.
+for (const [name, args, read, method, path, change, body] of [
+  ['changeBlockingGroup', ['g/1'], '/policy/blocking/g%2F1', 'POST', '/policy/blocking', (g) => ({ id: g.id }), { id: 7 }],
+  ['changeNetwork', ['My LAN'], '/networks/My%20LAN', 'POST', '/networks', () => ({ name: 'B' }), { original_name: 'My LAN', name: 'B' }],
+  ['changeSplitHorizonEntry', ['e1'], '/split-horizon/entries/e1', 'PUT', '/split-horizon/entries/e1', (e) => ({ ttl: e.id }), { ttl: 7 }],
+  ['changeAccount', ['a1'], '/accounts/a1', 'PUT', '/accounts/a1', (a) => ({ name: a.name }), { name: 'n' }],
+  ['changeDeviceName', ['fd00::1', ''], '/devices/name?address=fd00%3A%3A1&mac=', 'PUT', '/devices/name', (now) => `${now}2`, { address: 'fd00::1', mac: '', name: 'n2' }],
+  ['changePreferences', [], '/auth/preferences', 'PUT', '/auth/preferences', (p) => ({ ...p, theme: 'dark' }), { time_zone: 'UTC', theme: 'dark' }],
+  ['changeZone', ['z1'], '/zones/z1', 'PUT', '/zones/z1/soa', (z) => [{ path: '/soa', body: { retry: z.id } }], { retry: 7 }],
+]) {
+  test(`${name} saves over the version it read`, async () => {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push([init.method, url, init.headers['If-Match'], init.body && JSON.parse(init.body)]);
+      const answer = { id: 7, name: 'n', preferences: { time_zone: 'UTC' } };
+      return new Response(JSON.stringify(answer), { status: 200, headers: { ETag: '"5"' } });
+    };
+    await api[name](...args, change);
+    assert.deepEqual(calls, [
+      ['GET', `/api${read}`, undefined, undefined],
+      [method, `/api${path}`, '"5"', body],
+    ]);
+  });
+}

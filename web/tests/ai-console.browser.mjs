@@ -493,6 +493,92 @@ test('a console account keeps what was changed elsewhere, and says when both cha
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });
+// The saves in `writes` that go to `path`.
+const savesTo = (writes, path) => writes.filter(w => w.path === path).map(w => w.body);
+
+test('a zone keeps what was changed elsewhere, and sends only what was changed', async () => {
+  const zone = {id:'z', name:'example.com', zone_type:'primary', enabled:true, serial:5, primary_ns:'ns1.example.com.',
+    admin_mailbox:'hostmaster.example.com.', refresh:100, retry:200, expire:300, minimum:60, last_modified_at:'2026-12-17T23:00:00Z'};
+  let aliases = [{name:'one.test', zone_id:'z'}];
+  const save = change => (method, body) => { if (method === 'PUT') change(body); return zone; };
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/zones':() => [{...zone}], '/zone-aliases':() => aliases, '/zones/z':() => ({...zone, aliases}),
+    '/zones/z/soa':save(({bump_serial, ...soa}) => Object.assign(zone, soa, {serial:zone.serial + (bump_serial ? 1 : 0)})),
+    '/zones/z/enabled':save(({enabled}) => { zone.enabled = enabled; }),
+    '/zones/z/aliases':save(body => { aliases = body.aliases.map(name => ({name, zone_id:'z'})); }),
+  }});
+  try {
+    await page.getByRole('button',{name:'Zones',exact:true}).first().click();
+    const edit = () => page.locator('tr',{hasText:'example.com'}).getByRole('button',{name:/^Edit/}).click();
+    const dialog = page.getByRole('dialog');
+    const save = dialog.getByRole('button',{name:/^Save/});
+    await edit();
+    await dialog.getByLabel(/^Refresh/).fill('111');
+    await dialog.getByLabel(/Increment Serial/).uncheck();
+    await dialog.getByLabel(/Also Serve/).fill('one.test\nmine.test');
+    Object.assign(zone, {retry:222, enabled:false, serial:9});
+    aliases = [{name:'one.test'}, {name:'theirs.test'}];
+    await save.click();
+    await dialog.waitFor({state:'detached'});
+    const [soa] = savesTo(writes, '/zones/z/soa');
+    assert.deepEqual([soa.refresh, soa.retry, soa.serial], [111, 222, undefined]);
+    assert.deepEqual(savesTo(writes, '/zones/z/aliases'), [{aliases:['one.test', 'theirs.test', 'mine.test']}]);
+    assert.deepEqual(savesTo(writes, '/zones/z/enabled'), []);
+
+    // The same setting changed on both sides is pointed out first.
+    await edit();
+    await dialog.getByLabel(/^Expire/).fill('333');
+    zone.expire = 444;
+    await save.click();
+    await dialog.getByText(/Changed elsewhere too since you opened this page: expire\./).waitFor();
+    assert.equal(savesTo(writes, '/zones/z/soa').length, 1);
+    await save.click();
+    await dialog.waitFor({state:'detached'});
+    assert.equal(savesTo(writes, '/zones/z/soa')[1].expire, 333);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a filtering group keeps what was changed elsewhere, and a new one replaces none', async () => {
+  let group = {id:'g', name:'Kids', enabled:true, clients:['10.0.0.1','10.0.0.2'], allow:['ok.test'], block:[], allow_regex:[],
+    block_regex:[], blocklists:[], response:{kind:'nx_domain'}, ai_mode:null, schedule:[], sections:{rules:'add'}, position:0};
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/policy/blocking':(method, body) => method === 'POST' ? (group = {...group, ...body}) : [group],
+    '/policy/blocking/g':() => group,
+  }});
+  try {
+    await page.getByRole('button',{name:'Clients',exact:true}).first().click();
+    await page.getByText('Filtering Groups',{exact:true}).first().click();
+    const row = page.locator('tr',{hasText:'10.0.0.1'});
+    const dialog = page.getByRole('dialog');
+    const save = dialog.getByRole('button',{name:/^(Save|Add) Group$/});
+    await row.getByRole('button',{name:/^Edit/}).click();
+    await dialog.getByLabel(/^Name/).fill('Children');
+    group = {...group, allow:['ok.test','theirs.test']};
+    await save.click();
+    await dialog.waitFor({state:'detached'});
+    assert.deepEqual([group.name, group.allow], ['Children', ['ok.test','theirs.test']]);
+
+    await row.getByRole('button',{name:/^Edit/}).click();
+    await dialog.getByLabel(/^Name/).fill('Mine');
+    group = {...group, name:'Theirs'};
+    await save.click();
+    await dialog.getByText(/Changed elsewhere too since you opened this page: name\./).waitFor();
+    await save.click();
+    await dialog.waitFor({state:'detached'});
+    assert.equal(group.name, 'Mine');
+
+    // Another group under a name that is taken would overwrite that one.
+    const before = writes.length;
+    await page.getByRole('button',{name:/^Add .*Group/}).click();
+    await dialog.getByLabel(/^Name/).fill('mine');
+    await save.click();
+    await dialog.getByText(/already a group named "mine"/).waitFor();
+    assert.equal(writes.length, before);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
 test('ACME settings are saved over the current ones', async () => {
   const {page, acme, writes, errors} = await open();
   try {

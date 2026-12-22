@@ -42,6 +42,14 @@ test('named entries are merged field by field', () => {
   assert.deepEqual(mergeList([a], [a, b], [a, b, c]), [a, c]);
 });
 
+test('entries without a name are taken as a whole', () => {
+  const [a, b, c] = ['1', '2', '3'].map((content) => ({ rtype: 'A', content }));
+  assert.deepEqual(mergeList([a], [a], [a, b]), [a, b]);
+  assert.deepEqual(mergeList([a, c], [a], [a, b]), [a, b]);
+  assert.match(conflictOf({ n: [a, c] }, { n: [a] }, { n: [a, b] }).message, /: n\. /);
+  assert.deepEqual(mergeList([], [a], [b]), [b]);
+});
+
 const listener = { self_signed: false, certificate: '', cert_path: '/c', key_path: '/k', port: 853 };
 const settings = () => ({
   dot: { ...listener }, doh: { ...listener }, doq: { ...listener },

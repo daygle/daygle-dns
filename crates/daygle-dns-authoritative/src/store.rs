@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::{
-    DynamicUpdate, MoveDirection, Record, RecordInput, RecordState, SigningKeyRecord,
+    DynamicUpdate, MoveDirection, Record, RecordInput, RecordState, SigningKeyRecord, SoaEdit,
     SplitHorizonEntry, SplitHorizonEntryInput, SplitHorizonNetwork, SplitHorizonNetworkInput,
-    SplitHorizonRecord, Zone, ZoneInput,
+    SplitHorizonRecord, Zone, ZoneInput, ZoneState,
 };
 use crate::validate_name;
 use daygle_dns_core::blocking::{
@@ -734,11 +734,7 @@ impl ZoneStore {
     /// List all zones ordered by name.
     pub fn list_zones(&self) -> Result<Vec<Zone>> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
-                    retry, expire, minimum, created_at, enabled, last_modified_at
-             FROM zones ORDER BY name",
-        )?;
+        let mut stmt = conn.prepare(&format!("SELECT {ZONE_COLUMNS} FROM zones ORDER BY name"))?;
         let rows = stmt.query_map([], row_to_zone)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
@@ -746,9 +742,7 @@ impl ZoneStore {
     pub fn get_zone(&self, id: &str) -> Result<Option<Zone>> {
         let conn = self.read_conn()?;
         conn.query_row(
-            "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
-                    retry, expire, minimum, created_at, enabled, last_modified_at
-             FROM zones WHERE id = ?1",
+            &format!("SELECT {ZONE_COLUMNS} FROM zones WHERE id = ?1"),
             [id],
             row_to_zone,
         )
@@ -756,13 +750,17 @@ impl ZoneStore {
         .map_err(Into::into)
     }
 
+    /// A zone with its aliases.
+    pub fn zone_state(&self, id: &str) -> Result<Option<ZoneState>> {
+        let conn = self.read_conn()?;
+        zone_state_in(&conn, id)
+    }
+
     pub fn find_zone_by_name(&self, name: &str) -> Result<Option<Zone>> {
         let normalized = normalize_fqdn(name);
         let conn = self.read_conn()?;
         conn.query_row(
-            "SELECT id, name, primary_ns, admin_mailbox, serial, refresh,
-                    retry, expire, minimum, created_at, enabled, last_modified_at
-             FROM zones WHERE name = ?1",
+            &format!("SELECT {ZONE_COLUMNS} FROM zones WHERE name = ?1"),
             [&normalized],
             row_to_zone,
         )
@@ -879,32 +877,41 @@ impl ZoneStore {
         Ok(serial)
     }
 
-    /// Replace the SOA metadata (mname, rname, serial, and timers) of a zone
-    /// with values learned from a zone transfer.
-    // The parameters are the individual SOA fields; grouping them into a struct
-    // would only add indirection at the single transfer call site.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_zone_soa(
+    /// Change a primary zone's SOA. The serial is never set back by it: it is
+    /// taken as it is now, whatever record changes came in between. Returns
+    /// `None` when there is no such zone.
+    pub fn edit_zone_soa(
         &self,
         id: &str,
-        primary_ns: &str,
-        admin_mailbox: &str,
-        serial: u32,
-        refresh: u32,
-        retry: u32,
-        expire: u32,
-        minimum: u32,
-    ) -> Result<()> {
+        edit: &SoaEdit,
+        check: Check<'_, ZoneState>,
+    ) -> Result<Option<ZoneState>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let Some(ZoneState { zone, .. }) = checked(zone_state_in(&tx, id)?, "the zone", check)?
+        else {
+            return Ok(None);
+        };
+        let before = journal_snapshot(&tx, id)?;
+        let edit = edit.clone();
+        let serial = edit.serial.filter(|_| !edit.bump_serial);
         let soa = (
-            primary_ns.to_string(),
-            admin_mailbox.to_string(),
-            serial,
-            refresh,
-            retry,
-            expire,
-            minimum,
+            edit.primary_ns.unwrap_or(zone.primary_ns),
+            edit.admin_mailbox.unwrap_or(zone.admin_mailbox),
+            serial.unwrap_or(zone.serial),
+            edit.refresh.unwrap_or(zone.refresh),
+            edit.retry.unwrap_or(zone.retry),
+            edit.expire.unwrap_or(zone.expire),
+            edit.minimum.unwrap_or(zone.minimum),
         );
-        set_zone_soa_in(&*self.lock_conn()?, id, &soa)
+        set_zone_soa_in(&tx, id, &soa)?;
+        if edit.bump_serial {
+            bump_serial_in(&tx, id)?;
+            journal_commit(&tx, id, before, self.ixfr_journal_depth())?;
+        }
+        let state = zone_state_in(&tx, id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     /// Store a secondary zone's transfer: its SOA, its records (one that
@@ -932,21 +939,23 @@ impl ZoneStore {
     }
 
     /// Enable or disable a zone while retaining its data and configuration.
-    pub fn set_zone_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.lock_conn()?;
-        let changed = conn.execute(
+    /// Returns `None` when there is no such zone.
+    pub fn set_zone_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        check: Check<'_, ZoneState>,
+    ) -> Result<Option<ZoneState>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(zone_state_in(&tx, id)?, "the zone", check)?;
+        tx.execute(
             "UPDATE zones SET enabled = ?2, last_modified_at = ?3 WHERE id = ?1 AND enabled != ?2",
             params![id, enabled, Utc::now().to_rfc3339()],
         )?;
-        if changed > 0 {
-            return Ok(true);
-        }
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM zones WHERE id = ?1)",
-            [id],
-            |row| row.get(0),
-        )?;
-        Ok(exists)
+        let state = zone_state_in(&tx, id)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     // ---- Secondary zones --------------------------------------------------
@@ -1021,14 +1030,7 @@ impl ZoneStore {
     /// Fetch a single blocking group by id.
     pub fn get_blocking_group(&self, id: &str) -> Result<Option<BlockingGroup>> {
         let conn = self.read_conn()?;
-        let group = conn
-            .query_row(
-                &format!("SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups WHERE id = ?1"),
-                [id],
-                row_to_blocking_group,
-            )
-            .optional()?;
-        Ok(group)
+        blocking_group_in(&conn, id)
     }
 
     /// Create a blocking group, or update one in place (its id and position
@@ -1042,6 +1044,17 @@ impl ZoneStore {
     /// client and unscheduled, and follows no other group; no other group
     /// may take its name.
     pub fn upsert_blocking_group(&self, input: &BlockingGroupInput) -> Result<BlockingGroup> {
+        self.upsert_blocking_group_if(input, &any)
+    }
+
+    /// [`Self::upsert_blocking_group`], if a group that is there already
+    /// passes `check`. The Default group counts as there, and as
+    /// [`BlockingGroup::unsaved_default`] until its first save.
+    pub fn upsert_blocking_group_if(
+        &self,
+        input: &BlockingGroupInput,
+        check: Check<'_, BlockingGroup>,
+    ) -> Result<BlockingGroup> {
         let is_default = input.id.as_deref() == Some(DEFAULT_GROUP_ID);
         let sanitized;
         let input = if is_default {
@@ -1091,11 +1104,12 @@ impl ZoneStore {
             .map_err(|e| DaygleError::Database(format!("encode response: {e}")))?;
         // Both branches below stamp the wall-clock time of this create/edit.
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        if is_default && !conn_exists_default(&conn)? {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if is_default && !conn_exists_default(&tx)? {
             // Created on first save, at the end of the order (the order is
             // not used for it: it is always evaluated last).
-            let taken: bool = conn.query_row(
+            let taken: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM blocking_groups WHERE name = ?1 COLLATE NOCASE)",
                 [DEFAULT_GROUP_NAME],
                 |r| r.get(0),
@@ -1105,7 +1119,7 @@ impl ZoneStore {
                     "a filtering group is already named '{DEFAULT_GROUP_NAME}': rename it first, as that name is now used by the default settings"
                 )));
             }
-            conn.execute(
+            tx.execute(
                 "INSERT INTO blocking_groups (id, name, position)
                  VALUES (?1, ?2, (SELECT COALESCE(MAX(position), -1) + 1 FROM blocking_groups))",
                 params![DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME],
@@ -1113,7 +1127,7 @@ impl ZoneStore {
         }
         let id = match &input.id {
             Some(id) => Some(id.clone()),
-            None => conn
+            None => tx
                 .query_row(
                     "SELECT id FROM blocking_groups WHERE name = ?1 COLLATE NOCASE",
                     [&name],
@@ -1122,7 +1136,8 @@ impl ZoneStore {
                 .optional()?,
         };
         if let Some(id) = &id {
-            let duplicate: bool = conn.query_row(
+            checked(blocking_group_in(&tx, id)?, "the filtering group", check)?;
+            let duplicate: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM blocking_groups
                                 WHERE name = ?1 COLLATE NOCASE AND id != ?2)",
                 params![name, id],
@@ -1133,7 +1148,7 @@ impl ZoneStore {
                     "a filtering group named '{name}' already exists"
                 )));
             }
-            let updated = conn.execute(
+            let updated = tx.execute(
                 "UPDATE blocking_groups SET name = ?2, enabled = ?3, clients = ?4,
                     allow = ?5, block = ?6, allow_regex = ?7, block_regex = ?8,
                     response = ?9, blocklists = ?10, last_modified_at = ?11,
@@ -1171,18 +1186,18 @@ impl ZoneStore {
                     sections,
                 ],
             )?;
-            drop(conn);
             if updated == 0 {
                 return Err(DaygleError::NotFound(format!("filtering group {id}")));
             }
-            return self
-                .get_blocking_group(id)?
-                .ok_or_else(|| DaygleError::NotFound(format!("filtering group {id}")));
+            let group = blocking_group_in(&tx, id)?
+                .ok_or_else(|| DaygleError::NotFound(format!("filtering group {id}")))?;
+            tx.commit()?;
+            return Ok(group);
         }
         let id = Uuid::new_v4().to_string();
         // New rows land after every existing group; updates keep their spot.
         // No group has this name (checked above, under the same lock).
-        conn.execute(
+        tx.execute(
             "INSERT INTO blocking_groups
                 (id, name, enabled, clients, allow, block, allow_regex, block_regex,
                  response, blocklists, position, last_modified_at, ai_blocking,
@@ -1218,10 +1233,11 @@ impl ZoneStore {
                 sections,
             ],
         )?;
-        drop(conn);
-        self.get_blocking_group(&id)?.ok_or_else(|| {
+        let group = blocking_group_in(&tx, &id)?.ok_or_else(|| {
             DaygleError::Internal("blocking group vanished after upsert".to_string())
-        })
+        })?;
+        tx.commit()?;
+        Ok(group)
     }
 
     /// The stored settings that name the network `name` (any case): split
@@ -1264,27 +1280,29 @@ impl ZoneStore {
                     .collect()
             })
         };
-        let entries = self.list_split_horizon_entries()?;
-        let groups = self.list_blocking_groups()?;
         let mut conn = self.lock_conn()?;
-        let conn = conn.transaction()?;
-        for entry in entries {
-            if let Some(networks) = rename(&entry.networks) {
-                conn.execute(
-                    "UPDATE split_horizon_entries SET networks = ?2 WHERE id = ?1",
-                    params![entry.id, encode_json(&networks, "networks")?],
-                )?;
+        let tx = conn.transaction()?;
+        for (table, column) in [
+            ("split_horizon_entries", "networks"),
+            ("blocking_groups", "clients"),
+        ] {
+            let lists = {
+                let mut stmt = tx.prepare(&format!("SELECT id, {column} FROM {table}"))?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, decode_list(row, 1)?))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (id, list) in lists {
+                if let Some(renamed) = rename(&list) {
+                    tx.execute(
+                        &format!("UPDATE {table} SET {column} = ?2 WHERE id = ?1"),
+                        params![id, encode_json(&renamed, column)?],
+                    )?;
+                }
             }
         }
-        for group in groups {
-            if let Some(clients) = rename(&group.clients) {
-                conn.execute(
-                    "UPDATE blocking_groups SET clients = ?2 WHERE id = ?1",
-                    params![group.id, encode_json(&clients, "clients")?],
-                )?;
-            }
-        }
-        conn.commit()?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1396,7 +1414,7 @@ impl ZoneStore {
         &self,
         id: &str,
         disabled: bool,
-        check: RecordCheck<'_>,
+        check: Check<'_, RecordState>,
     ) -> Result<Option<RecordState>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -1481,7 +1499,7 @@ impl ZoneStore {
         zone_id: &str,
         record_id: &str,
         input: &RecordInput,
-        check: RecordCheck<'_>,
+        check: Check<'_, RecordState>,
     ) -> Result<Option<RecordState>> {
         let zone = self
             .get_zone(zone_id)?
@@ -1867,37 +1885,17 @@ impl ZoneStore {
     /// List all split-horizon entries ordered by domain then position.
     pub fn list_split_horizon_entries(&self) -> Result<Vec<SplitHorizonEntry>> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, domain, networks, ips, records, ttl, disabled, position,
-                    last_modified_at, last_used_at
-             FROM split_horizon_entries ORDER BY domain, position, id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let networks: Vec<String> =
-                serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
-            let ips: Vec<String> =
-                serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
-            let mut records: Vec<SplitHorizonRecord> =
-                serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default();
-            // Rows written before typed records existed carry ips only;
-            // derive the A/AAAA records so callers always see both in sync.
-            if records.is_empty() && !ips.is_empty() {
-                records = ips_to_records(&ips);
-            }
-            Ok(SplitHorizonEntry {
-                id: row.get(0)?,
-                domain: row.get(1)?,
-                networks,
-                ips,
-                records,
-                ttl: row.get(5)?,
-                disabled: row.get::<_, i64>(6)? != 0,
-                position: row.get(7)?,
-                last_modified_at: row.get(8)?,
-                last_used_at: row.get(9)?,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SPLIT_HORIZON_COLUMNS} FROM split_horizon_entries
+             ORDER BY domain, position, id"
+        ))?;
+        let rows = stmt.query_map([], row_to_split_horizon_entry)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_split_horizon_entry(&self, id: &str) -> Result<Option<SplitHorizonEntry>> {
+        let conn = self.read_conn()?;
+        split_horizon_entry_in(&conn, id)
     }
 
     /// Create a split-horizon entry. Entries for the same domain are ordered
@@ -1963,6 +1961,7 @@ impl ZoneStore {
         &self,
         id: &str,
         input: &SplitHorizonEntryInput,
+        check: Check<'_, SplitHorizonEntry>,
     ) -> Result<Option<SplitHorizonEntry>> {
         let domain = normalize_fqdn(&input.domain);
         validate_split_horizon_entry(&domain, input)?;
@@ -1973,8 +1972,10 @@ impl ZoneStore {
             .map_err(|e| DaygleError::Database(format!("encode ips: {e}")))?;
         let records_json = serde_json::to_string(&records)
             .map_err(|e| DaygleError::Database(format!("encode records: {e}")))?;
-        let conn = self.lock_conn()?;
-        let changed = conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(split_horizon_entry_in(&tx, id)?, "the entry", check)?;
+        tx.execute(
             "UPDATE split_horizon_entries
              SET position = CASE WHEN domain = ?2 THEN position ELSE (
                      SELECT COALESCE(MAX(e.position), -1) + 1
@@ -1993,15 +1994,9 @@ impl ZoneStore {
                 chrono::Utc::now().to_rfc3339(),
             ],
         )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        drop(conn);
-        self.list_split_horizon_entries()?
-            .into_iter()
-            .find(|e| e.id == id)
-            .ok_or_else(|| DaygleError::Internal("entry vanished after update".to_string()))
-            .map(Some)
+        let entry = split_horizon_entry_in(&tx, id)?;
+        tx.commit()?;
+        Ok(entry)
     }
 
     /// Delete a split-horizon entry by id.
@@ -2124,7 +2119,7 @@ impl ZoneStore {
     pub fn set_health_check(
         &self,
         health: &crate::model::HealthCheck,
-        check: RecordCheck<'_>,
+        check: Check<'_, RecordState>,
     ) -> Result<Option<RecordState>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -2152,7 +2147,11 @@ impl ZoneStore {
     }
 
     /// Remove a record's health check. Returns whether it had one.
-    pub fn delete_health_check(&self, record_id: &str, check: RecordCheck<'_>) -> Result<bool> {
+    pub fn delete_health_check(
+        &self,
+        record_id: &str,
+        check: Check<'_, RecordState>,
+    ) -> Result<bool> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         if checked_record(&tx, record_id, check)?.is_none() {
@@ -2187,7 +2186,7 @@ impl ZoneStore {
         &self,
         record_id: &str,
         weight: u32,
-        check: RecordCheck<'_>,
+        check: Check<'_, RecordState>,
     ) -> Result<Option<RecordState>> {
         if weight > MAX_RECORD_WEIGHT {
             return Err(DaygleError::InvalidRecord(format!(
@@ -2223,24 +2222,19 @@ impl ZoneStore {
         let conn = self.read_conn()?;
         let mut stmt =
             conn.prepare("SELECT name, zone_id, created_at FROM zone_aliases ORDER BY name")?;
-        let rows = stmt.query_map([], |row| {
-            Ok(crate::model::ZoneAlias {
-                name: row.get(0)?,
-                zone_id: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_zone_alias)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Replace the aliases of `zone_id` with `names`, returning them as
-    /// stored. A name may not be a hosted zone, another zone's alias, or
+    /// Replace the aliases of `zone_id` with `names`, returning the zone with
+    /// them as stored. A name may not be a hosted zone, another zone's alias, or
     /// inside or above the zone itself.
     pub fn set_zone_aliases(
         &self,
         zone_id: &str,
         names: &[String],
-    ) -> Result<Vec<crate::model::ZoneAlias>> {
+        check: Check<'_, ZoneState>,
+    ) -> Result<ZoneState> {
         let zone = self
             .get_zone(zone_id)?
             .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
@@ -2269,6 +2263,7 @@ impl ZoneStore {
         }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
+        checked(zone_state_in(&tx, zone_id)?, "the zone", check)?;
         for name in &wanted {
             let hosted: i64 =
                 tx.query_row("SELECT COUNT(*) FROM zones WHERE name = ?1", [name], |r| {
@@ -2305,22 +2300,17 @@ impl ZoneStore {
             }
         }
         tx.execute("DELETE FROM zone_aliases WHERE zone_id = ?1", [zone_id])?;
-        let mut stored = Vec::new();
         for name in wanted {
             let created_at = kept.remove(&name).unwrap_or_else(|| now.clone());
             tx.execute(
                 "INSERT INTO zone_aliases (name, zone_id, created_at) VALUES (?1, ?2, ?3)",
                 params![name, zone_id, created_at],
             )?;
-            stored.push(crate::model::ZoneAlias {
-                name,
-                zone_id: zone_id.to_string(),
-                created_at,
-            });
         }
+        let state = zone_state_in(&tx, zone_id)?
+            .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
         tx.commit()?;
-        stored.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(stored)
+        Ok(state)
     }
 
     // ---- Catalog zones (RFC 9432) ----------------------------------------
@@ -2540,6 +2530,9 @@ impl ZoneStore {
     }
 }
 
+const ZONE_COLUMNS: &str = "id, name, primary_ns, admin_mailbox, serial, refresh, retry, expire,
+    minimum, created_at, enabled, last_modified_at";
+
 fn row_to_zone(row: &rusqlite::Row<'_>) -> rusqlite::Result<Zone> {
     Ok(Zone {
         id: row.get(0)?,
@@ -2561,24 +2554,50 @@ fn row_to_zone(row: &rusqlite::Row<'_>) -> rusqlite::Result<Zone> {
 const RECORD_COLUMNS: &str =
     "id, zone_id, name, rtype, content, ttl, priority, disabled, last_modified_at, last_used_at";
 
-/// Asked, in the transaction that changes a record, whether the record is
-/// still what the change was based on.
-pub type RecordCheck<'a> = &'a dyn Fn(&RecordState) -> bool;
+/// Asked, under the lock a change is written with, whether what it changes
+/// is still what the change was based on.
+pub type Check<'a, T> = &'a dyn Fn(&T) -> bool;
 
-/// The change does not depend on what the record is.
-pub const ANY_RECORD: RecordCheck<'static> = &|_| true;
+/// A [`Check`] for a change that does not depend on what is there.
+pub fn any<T>(_: &T) -> bool {
+    true
+}
 
-/// The record a change is about to be made to, or [`DaygleError::Changed`]
-/// when `check` no longer knows it.
+/// `current`, or [`DaygleError::Changed`] when `check` no longer knows it.
+pub(crate) fn checked<T>(current: Option<T>, what: &str, check: Check<'_, T>) -> Result<Option<T>> {
+    match current {
+        Some(now) if !check(&now) => Err(DaygleError::Changed(what.to_string())),
+        current => Ok(current),
+    }
+}
+
 fn checked_record(
     conn: &Connection,
     id: &str,
-    check: RecordCheck<'_>,
+    check: Check<'_, RecordState>,
 ) -> Result<Option<RecordState>> {
-    match record_state_in(conn, id)? {
-        Some(state) if !check(&state) => Err(DaygleError::Changed("the record".to_string())),
-        state => Ok(state),
-    }
+    checked(record_state_in(conn, id)?, "the record", check)
+}
+
+/// A zone with its aliases.
+fn zone_state_in(conn: &Connection, id: &str) -> Result<Option<ZoneState>> {
+    let zone = conn
+        .query_row(
+            &format!("SELECT {ZONE_COLUMNS} FROM zones WHERE id = ?1"),
+            [id],
+            row_to_zone,
+        )
+        .optional()?;
+    let Some(zone) = zone else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT name, zone_id, created_at FROM zone_aliases WHERE zone_id = ?1 ORDER BY name",
+    )?;
+    let aliases = stmt
+        .query_map([id], row_to_zone_alias)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(Some(ZoneState { zone, aliases }))
 }
 
 /// A record with its weight and health check, which only A and AAAA records
@@ -2630,6 +2649,77 @@ fn record_state_in(conn: &Connection, id: &str) -> Result<Option<RecordState>> {
         weight,
         health_check,
     }))
+}
+
+const SPLIT_HORIZON_COLUMNS: &str = "id, domain, networks, ips, records, ttl, disabled, position,
+    last_modified_at, last_used_at";
+
+fn row_to_split_horizon_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<SplitHorizonEntry> {
+    let networks: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
+    let ips: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+    let mut records: Vec<SplitHorizonRecord> =
+        serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default();
+    // Rows written before typed records existed carry ips only; derive the
+    // A/AAAA records so callers always see both in sync.
+    if records.is_empty() && !ips.is_empty() {
+        records = ips_to_records(&ips);
+    }
+    Ok(SplitHorizonEntry {
+        id: row.get(0)?,
+        domain: row.get(1)?,
+        networks,
+        ips,
+        records,
+        ttl: row.get(5)?,
+        disabled: row.get::<_, i64>(6)? != 0,
+        position: row.get(7)?,
+        last_modified_at: row.get(8)?,
+        last_used_at: row.get(9)?,
+    })
+}
+
+fn split_horizon_entry_in(conn: &Connection, id: &str) -> Result<Option<SplitHorizonEntry>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {SPLIT_HORIZON_COLUMNS} FROM split_horizon_entries WHERE id = ?1"),
+            [id],
+            row_to_split_horizon_entry,
+        )
+        .optional()?)
+}
+
+fn device_name_in(conn: &Connection, address: &str, key: &str) -> Result<String> {
+    Ok(conn
+        .query_row(
+            "SELECT name FROM device_names WHERE client IN (?1, ?2) ORDER BY client = ?2 DESC",
+            [address, key],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn console_user_in(conn: &Connection, username: &str) -> Result<Option<ConsoleUser>> {
+    conn.query_row(
+        "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
+                    time_zone, date_format, time_format,
+                    EXISTS(SELECT 1 FROM console_user_two_factor t
+                           WHERE t.username = console_users.username AND t.secret != ''),
+                    last_login_at, theme
+             FROM console_users WHERE username = ?1",
+        [username],
+        row_to_console_user,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn row_to_zone_alias(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::model::ZoneAlias> {
+    Ok(crate::model::ZoneAlias {
+        name: row.get(0)?,
+        zone_id: row.get(1)?,
+        created_at: row.get(2)?,
+    })
 }
 
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
@@ -2728,6 +2818,16 @@ fn row_to_blocking_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlockingGr
             .get::<_, Option<String>>(22)?
             .and_then(|s| serde_json::from_str(&s).ok()),
     })
+}
+
+fn blocking_group_in(conn: &Connection, id: &str) -> Result<Option<BlockingGroup>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {BLOCKING_GROUP_COLUMNS} FROM blocking_groups WHERE id = ?1"),
+            [id],
+            row_to_blocking_group,
+        )
+        .optional()?)
 }
 
 /// Whether the Default filtering group has been saved.
@@ -3444,18 +3544,7 @@ impl ZoneStore {
 
     pub fn get_console_user(&self, username: &str) -> Result<Option<ConsoleUser>> {
         let conn = self.read_conn()?;
-        conn.query_row(
-            "SELECT username, password_hash, role, enabled, first_name, last_name, email, created_at,
-                    time_zone, date_format, time_format,
-                    EXISTS(SELECT 1 FROM console_user_two_factor t
-                           WHERE t.username = console_users.username AND t.secret != ''),
-                    last_login_at, theme
-             FROM console_users WHERE username = ?1",
-            [username],
-            row_to_console_user,
-        )
-        .optional()
-        .map_err(Into::into)
+        console_user_in(&conn, username)
     }
 
     /// Create a console account. The password must already be hashed.
@@ -3528,12 +3617,16 @@ impl ZoneStore {
         &self,
         username: &str,
         preferences: &DisplaySettings,
+        check: Check<'_, DisplaySettings>,
     ) -> Result<()> {
         preferences
             .check(true)
             .map_err(DaygleError::InvalidRecord)?;
-        let conn = self.lock_conn()?;
-        let n = conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let current = console_user_in(&tx, username)?.map(|user| user.preferences);
+        checked(current, "the preferences", check)?;
+        let n = tx.execute(
             "UPDATE console_users SET time_zone = ?2, date_format = ?3, time_format = ?4,
                     theme = ?5
              WHERE username = ?1",
@@ -3548,6 +3641,7 @@ impl ZoneStore {
         if n == 0 {
             return Err(DaygleError::NotFound(format!("user '{username}'")));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3906,19 +4000,41 @@ impl ZoneStore {
         Ok(rows)
     }
 
-    /// Name the device `client` (a MAC or IP address); an empty name
-    /// forgets it.
-    pub fn set_device_name(&self, client: &str, name: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        if name.is_empty() {
-            conn.execute("DELETE FROM device_names WHERE client = ?1", [client])?;
-        } else {
-            conn.execute(
-                "INSERT INTO device_names (client, name, updated_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(client) DO UPDATE SET name = ?2, updated_at = ?3",
-                params![client, name, Utc::now().to_rfc3339()],
+    /// The name given by hand to the device at `address`, kept under `key`
+    /// (its MAC address when known, else the address); empty when there is
+    /// none.
+    pub fn device_name(&self, address: &str, key: &str) -> Result<String> {
+        let conn = self.read_conn()?;
+        device_name_in(&conn, address, key)
+    }
+
+    /// Name that device; an empty name forgets it. A name kept for its
+    /// address gives way to one kept for the device.
+    pub fn set_device_name(
+        &self,
+        address: &str,
+        key: &str,
+        name: &str,
+        check: Check<'_, String>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        checked(
+            Some(device_name_in(&tx, address, key)?),
+            "the device's name",
+            check,
+        )?;
+        tx.execute(
+            "DELETE FROM device_names WHERE client IN (?1, ?2)",
+            [address, key],
+        )?;
+        if !name.is_empty() {
+            tx.execute(
+                "INSERT INTO device_names (client, name, updated_at) VALUES (?1, ?2, ?3)",
+                params![key, name, Utc::now().to_rfc3339()],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -7295,22 +7411,22 @@ mod tests {
             })
             .unwrap();
 
-        assert!(s.set_zone_enabled(&zone.id, false).unwrap());
+        assert!(s.set_zone_enabled(&zone.id, false, &any).unwrap().is_some());
         let disabled = s.get_zone(&zone.id).unwrap().unwrap();
         assert!(!disabled.enabled);
         assert!(disabled.last_modified_at >= zone.last_modified_at);
 
         // Repeating the current state is a successful no-op, not a new edit.
         let unchanged_timestamp = disabled.last_modified_at.clone();
-        assert!(s.set_zone_enabled(&zone.id, false).unwrap());
+        assert!(s.set_zone_enabled(&zone.id, false, &any).unwrap().is_some());
         assert_eq!(
             s.get_zone(&zone.id).unwrap().unwrap().last_modified_at,
             unchanged_timestamp
         );
 
-        assert!(s.set_zone_enabled(&zone.id, true).unwrap());
+        assert!(s.set_zone_enabled(&zone.id, true, &any).unwrap().is_some());
         assert!(s.get_zone(&zone.id).unwrap().unwrap().enabled);
-        assert!(!s.set_zone_enabled("missing", true).unwrap());
+        assert!(s.set_zone_enabled("missing", true, &any).unwrap().is_none());
     }
 
     #[test]
@@ -7448,7 +7564,7 @@ mod tests {
             disabled: false,
         };
         let record = s.upsert_record(&zone.id, &input("192.0.2.1")).unwrap();
-        s.replace_record(&zone.id, &record.id, &input("192.0.2.2"), ANY_RECORD)
+        s.replace_record(&zone.id, &record.id, &input("192.0.2.2"), &any)
             .unwrap();
         s.delete_record(&record.id).unwrap();
 
@@ -7801,12 +7917,11 @@ mod tests {
                 .unwrap(),
             1
         );
-        s.set_record_disabled(&original.id, true, ANY_RECORD)
-            .unwrap();
+        s.set_record_disabled(&original.id, true, &any).unwrap();
         let serial = s.get_zone(&zone.id).unwrap().unwrap().serial;
 
         let replaced = s
-            .replace_record(&zone.id, &original.id, &input("192.0.2.2"), ANY_RECORD)
+            .replace_record(&zone.id, &original.id, &input("192.0.2.2"), &any)
             .unwrap()
             .expect("record exists");
         assert_eq!(replaced.record.id, original.id);
@@ -7826,7 +7941,7 @@ mod tests {
 
         // A rejected value leaves the original untouched.
         assert!(s
-            .replace_record(&zone.id, &original.id, &input("not-an-ip"), ANY_RECORD)
+            .replace_record(&zone.id, &original.id, &input("not-an-ip"), &any)
             .is_err());
         let after = s.list_records(&zone.id).unwrap();
         assert!(after
@@ -7835,7 +7950,7 @@ mod tests {
 
         // Unknown ids report None.
         assert!(s
-            .replace_record(&zone.id, "missing", &input("192.0.2.3"), ANY_RECORD)
+            .replace_record(&zone.id, "missing", &input("192.0.2.3"), &any)
             .unwrap()
             .is_none());
     }
@@ -8150,6 +8265,7 @@ mod tests {
                     ttl: 120,
                     disabled: true,
                 },
+                &any,
             )
             .unwrap()
             .unwrap();
@@ -8180,6 +8296,7 @@ mod tests {
                     ttl: 60,
                     disabled: false,
                 },
+                &any
             )
             .unwrap()
             .is_none());
@@ -8373,6 +8490,7 @@ mod tests {
                     ttl: 60,
                     disabled: false,
                 },
+                &any,
             )
             .unwrap()
             .unwrap();
@@ -8872,9 +8990,7 @@ mod tests {
         let mut staged = rec("www", "CNAME", "elsewhere.test.");
         staged.disabled = true;
         let staged = s.upsert_record(&zone.id, &staged).unwrap();
-        let err = s
-            .set_record_disabled(&staged.id, false, ANY_RECORD)
-            .unwrap_err();
+        let err = s.set_record_disabled(&staged.id, false, &any).unwrap_err();
         assert!(err.to_string().contains("CNAME"), "{err}");
         assert!(s.get_record(&staged.id).unwrap().unwrap().disabled);
     }
@@ -8889,9 +9005,7 @@ mod tests {
         let mut copy = rec("www", "A", "192.0.2.1");
         copy.disabled = true;
         let copy = s.upsert_record(&zone.id, &copy).unwrap();
-        let err = s
-            .set_record_disabled(&copy.id, false, ANY_RECORD)
-            .unwrap_err();
+        let err = s.set_record_disabled(&copy.id, false, &any).unwrap_err();
         assert!(err.to_string().contains("identical"), "{err}");
 
         let mut alias = rec("www", "ALIAS", "target.example.");
@@ -8899,9 +9013,7 @@ mod tests {
         let alias = s.upsert_record(&zone.id, &alias);
         // An ALIAS beside A records cannot be staged at all, or not enabled.
         if let Ok(alias) = alias {
-            let err = s
-                .set_record_disabled(&alias.id, false, ANY_RECORD)
-                .unwrap_err();
+            let err = s.set_record_disabled(&alias.id, false, &any).unwrap_err();
             assert!(err.to_string().contains("ALIAS"), "{err}");
         }
     }

@@ -1,5 +1,5 @@
-//! Versions of the settings, DNS records and console accounts, so that a
-//! client which read one, worked on it and saves it again does not undo a
+//! Versions of the settings, DNS records, console accounts and other items
+//! with a dialog of their own, so that a client which read one, worked on it and saves it again does not undo a
 //! change made in between.
 //!
 //! They are answered with an `ETag`. A save that sends it back as `If-Match`
@@ -14,7 +14,7 @@ use daygle_dns_core::error::DaygleError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// The version of `settings` (or a record, or an account), a quoted `ETag` value.
+/// The version of `settings` (or of one item), a quoted `ETag` value.
 ///
 /// It covers the secrets the API never shows, so it is keyed: a plain digest
 /// would let anyone who may read the redacted settings test guesses at a
@@ -70,6 +70,15 @@ pub(crate) fn matches(headers: &HeaderMap, current: &impl Serialize) -> bool {
         // A proxy that compresses answers marks their tags weak.
         .map(|tag| tag.trim().trim_start_matches("W/"))
         .any(|tag| tag == "*" || tag == version)
+}
+
+/// [`matches`] for the store, which asks once it holds the lock: `version`
+/// gives what the version of an item is made of.
+pub(crate) fn guard<'a, T, V: Serialize>(
+    headers: &'a HeaderMap,
+    version: impl Fn(&T) -> V + 'a,
+) -> impl Fn(&T) -> bool + 'a {
+    move |now| matches(headers, &version(now))
 }
 
 #[cfg(test)]

@@ -87,7 +87,7 @@ async fn answers_fail_over_to_healthy_records() {
                     host: String::new(),
                     interval_secs: 1,
                 },
-                daygle_dns_authoritative::store::ANY_RECORD,
+                &daygle_dns_authoritative::store::any,
             )
             .unwrap();
     }

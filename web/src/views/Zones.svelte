@@ -10,6 +10,7 @@
   import { isHidden } from '../columns.svelte.js';
   import { saveText } from '../download.js';
   import { withNamedZone } from '../namedZones.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -307,59 +308,114 @@
   // so for those only the serving state can be changed here.
   function openSoa(zone) {
     clearMessages();
+    const secondary = zone.zone_type === 'secondary';
+    const settings = zoneSettings(zone, aliases[zone.id] || [], secondary);
     soaEdit = {
       zone,
-      secondary: zone.zone_type === 'secondary',
-      disabled: zone.enabled === false,
-      disabledBefore: zone.enabled === false,
-      primary_ns: zone.primary_ns || '',
-      admin_mailbox: mailboxForDisplay(zone.admin_mailbox || ''),
+      secondary,
+      ...zoneForm(settings),
+      base: settings,
       serial: zone.serial,
-      refresh: zone.refresh,
-      retry: zone.retry,
-      expire: zone.expire,
-      minimum: zone.minimum,
+      serialShown: zone.serial,
       bumpSerial: true,
-      aliasesText: (aliases[zone.id] || []).join('\n'),
-      aliasesBefore: (aliases[zone.id] || []).join('\n'),
     };
   }
 
-  const aliasesChanged = (form) => splitLines(form.aliasesText).join('\n') !== form.aliasesBefore;
+  const SOA_NAMES = ['primary_ns', 'admin_mailbox'];
+  const SOA_NUMBERS = ['refresh', 'retry', 'expire', 'minimum'];
+
+  // What the dialog changes in a zone. `base` holds this as the dialog was
+  // filled in from it, to tell what was changed here from what was changed
+  // elsewhere.
+  function zoneSettings(zone, aliasNames, secondary) {
+    const settings = { disabled: zone.enabled === false, aliases: aliasNames };
+    if (secondary) return settings;
+    return {
+      ...settings,
+      primary_ns: zone.primary_ns || '',
+      admin_mailbox: mailboxForDisplay(zone.admin_mailbox || ''),
+      ...Object.fromEntries(SOA_NUMBERS.map((f) => [f, zone[f]])),
+    };
+  }
+
+  const zoneForm = ({ aliases: names, ...settings }) => ({ ...settings, aliasesText: names.join('\n') });
+
+  // The same as typed in the dialog.
+  function typedSettings(form) {
+    const settings = { disabled: Boolean(form.disabled), aliases: splitLines(form.aliasesText) };
+    if (form.secondary) return settings;
+    return {
+      ...settings,
+      ...Object.fromEntries(SOA_NAMES.map((f) => [f, form[f].trim()])),
+      ...Object.fromEntries(SOA_NUMBERS.map((f) => [f, Number(form[f]) || form[f]])),
+    };
+  }
+
+  const zoneChanged = (form) => Object.keys(changedFields(form.base, typedSettings(form))).length > 0;
 
   function closeSoa() {
     if (!savingSoa) soaEdit = null;
   }
 
+  // Save the zone's settings on top of what was changed elsewhere since the
+  // dialog was opened. Its SOA, its state and its aliases have requests of
+  // their own. Returns whether the zone was turned on or off.
+  async function changeZone(form) {
+    let soaSent = false;
+    let statusChanged = false;
+    await api.changeZone(form.zone.id, (now) => {
+      const [was, mine] = [form.base, typedSettings(form)];
+      const saved = zoneSettings(now, now.aliases.map((a) => a.name), form.secondary);
+      const conflict = conflictOf(saved, was, mine);
+      const next = withChanges(saved, was, mine);
+      Object.assign(form, zoneForm(next), { base: saved });
+      if (conflict) throw conflict;
+
+      const { disabled, aliases: names, ...soa } = next;
+      const changed = changedFields(saved, next);
+      const steps = [];
+      // Sent even when nothing in it changed: it also advances the serial.
+      if (!form.secondary && (!soaSent || Object.keys(soa).some((f) => f in changed))) {
+        const body = { ...soa, bump_serial: form.bumpSerial };
+        // The serial moves by itself when a record changes, so only one that
+        // was typed here is sent.
+        if (!form.bumpSerial && Number(form.serial) !== form.serialShown) body.serial = Number(form.serial) || form.serial;
+        steps.push({
+          path: '/soa',
+          body,
+          done: (answer) => {
+            soaSent = true;
+            // As stored, which may be spelled differently.
+            const stored = zoneSettings(answer, [], false);
+            for (const f of Object.keys(soa)) form[f] = form.base[f] = stored[f];
+            form.serial = form.serialShown = answer.serial;
+          },
+        });
+      }
+      if ('disabled' in changed) {
+        steps.push({
+          path: '/enabled',
+          body: { enabled: !disabled },
+          done: () => {
+            statusChanged = true;
+            form.base.disabled = disabled;
+          },
+        });
+      }
+      if ('aliases' in changed) steps.push({ path: '/aliases', body: { aliases: names } });
+      return steps;
+    });
+    return statusChanged;
+  }
+
   async function saveSoa() {
     if (!soaEdit) return;
     const form = soaEdit;
-    const disabled = Boolean(form.disabled);
-    const statusChanged = disabled !== form.disabledBefore;
     savingSoa = true;
     dialogError = null;
     try {
-      if (!form.secondary) {
-        const body = {
-          primary_ns: form.primary_ns.trim(),
-          admin_mailbox: form.admin_mailbox.trim(),
-          refresh: Number(form.refresh) || form.refresh,
-          retry: Number(form.retry) || form.retry,
-          expire: Number(form.expire) || form.expire,
-          minimum: Number(form.minimum) || form.minimum,
-          bump_serial: form.bumpSerial,
-        };
-        if (!form.bumpSerial) body.serial = Number(form.serial) || form.serial;
-        await api.updateZoneSoa(form.zone.id, body);
-      }
-      // Serving state is its own endpoint, so it is only called when the
-      // checkbox actually moved.
-      if (statusChanged) {
-        await api.setZoneEnabled(form.zone.id, !disabled);
-      }
-      if (aliasesChanged(form)) {
-        await api.setZoneAliases(form.zone.id, splitLines(form.aliasesText));
-      }
+      const statusChanged = await changeZone(form);
+      const { disabled } = form;
       soaEdit = null;
       if (form.secondary && !statusChanged) {
         notice = `Settings for ${form.zone.name} saved and applied live.`;
@@ -378,6 +434,7 @@
       await loadZones();
     } catch (e) {
       dialogError = formatApiError(e);
+      await loadZones(); // for when it is opened again
     } finally {
       savingSoa = false;
     }
@@ -889,7 +946,7 @@
     <div class="row actions">
       <button
         onclick={saveSoa}
-        disabled={savingSoa || (soaEdit.secondary && soaEdit.disabled === soaEdit.disabledBefore && !aliasesChanged(soaEdit))}
+        disabled={savingSoa || (soaEdit.secondary && !zoneChanged(soaEdit))}
       >{savingSoa ? 'Saving...' : 'Save Zone'}</button>
       <button class="secondary" onclick={closeSoa} disabled={savingSoa}>Cancel</button>
     </div>

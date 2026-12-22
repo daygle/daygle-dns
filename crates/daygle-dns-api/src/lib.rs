@@ -824,7 +824,10 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(handlers::auth_login))
         .route("/auth/logout", post(handlers::auth_logout))
         .route("/auth/me", get(handlers::auth_me))
-        .route("/auth/preferences", put(handlers::auth_set_preferences))
+        .route(
+            "/auth/preferences",
+            get(handlers::auth_preferences).put(handlers::auth_set_preferences),
+        )
         .route(
             "/auth/columns",
             get(handlers::auth_columns).put(handlers::auth_set_columns),
@@ -887,7 +890,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/zones/import", post(handlers::import_zone))
         .route("/zones/defaults", get(handlers::zone_defaults_handler))
-        .route("/zones/{id}", delete(handlers::delete_zone))
+        .route(
+            "/zones/{id}",
+            get(handlers::get_zone).delete(handlers::delete_zone),
+        )
         .route("/zones/{id}/enabled", put(handlers::set_zone_enabled))
         .route("/zones/{id}/soa", put(handlers::update_zone_soa))
         .route(
@@ -935,7 +941,10 @@ pub fn router(state: AppState) -> Router {
             "/networks",
             get(networks::list_networks).post(networks::save_network),
         )
-        .route("/networks/{name}", delete(networks::delete_network))
+        .route(
+            "/networks/{name}",
+            get(networks::get_network).delete(networks::delete_network),
+        )
         .route("/split-horizon", get(handlers::get_split_horizon))
         .route(
             "/split-horizon/networks",
@@ -951,7 +960,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/split-horizon/entries/{id}",
-            put(handlers::update_split_horizon_entry).delete(handlers::delete_split_horizon_entry),
+            get(handlers::get_split_horizon_entry)
+                .put(handlers::update_split_horizon_entry)
+                .delete(handlers::delete_split_horizon_entry),
         )
         .route(
             "/split-horizon/entries/{id}/move",
@@ -986,11 +997,16 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts", get(accounts::list).post(accounts::create))
         .route(
             "/accounts/{id}",
-            put(accounts::update).delete(accounts::delete),
+            get(accounts::get)
+                .put(accounts::update)
+                .delete(accounts::delete),
         )
         .route("/accounts/{id}/new-id", post(accounts::new_client_id))
         .route("/devices", get(handlers::list_devices))
-        .route("/devices/name", put(handlers::set_device_name))
+        .route(
+            "/devices/name",
+            get(handlers::get_device_name).put(handlers::set_device_name),
+        )
         .route("/dhcp", get(handlers::dhcp_status))
         .route(
             "/dhcp/leases/{address}",
@@ -1002,7 +1018,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/policy/blocking/{id}",
-            delete(handlers::delete_blocking_group),
+            get(handlers::get_blocking_group).delete(handlers::delete_blocking_group),
         )
         .route(
             "/policy/blocking/{id}/move",
@@ -1249,6 +1265,7 @@ async fn security_headers(mut response: Response) -> Response {
 fn is_privileged_read(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
     path.starts_with("/users/")
+        || path.starts_with("/accounts/")
         || matches!(
             path,
             "/policy/blocklist/sources/validate"

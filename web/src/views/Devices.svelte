@@ -34,7 +34,7 @@
   let error = $state(null);
   let notice = $state(null);
   let search = $state('');
-  let editing = $state(null); // { address, mac, value }
+  let editing = $state(null); // { address, mac, value, base }
   let saving = $state(false);
 
   const shown = $derived.by(() => {
@@ -63,14 +63,26 @@
   function startEdit(d) {
     notice = null;
     error = null;
-    editing = { address: d.address, mac: d.mac, value: d.manual_name || d.name };
+    editing = { address: d.address, mac: d.mac, value: d.manual_name || d.name, base: d.manual_name };
+  }
+
+  function clearName(d) {
+    startEdit(d);
+    editing.value = '';
+    saveName('');
   }
 
   async function saveName(name) {
     saving = true;
     error = null;
     try {
-      await api.setDeviceName(editing.address, editing.mac, name.trim());
+      await api.changeDeviceName(editing.address, editing.mac, (now) => {
+        const changed = now !== editing.base && now !== name.trim();
+        editing.base = now; // `base` is the name given by hand as last seen here
+        if (!changed) return name.trim();
+        throw new Error(`The name of ${editing.address} was ${now ? `changed to "${now}"` : 'cleared'} elsewhere. `
+          + 'Yours is not saved yet: save again to keep yours, or cancel to leave it.');
+      });
       notice = name.trim()
         ? `${editing.address} is now called "${name.trim()}".`
         : `The name of ${editing.address} was cleared.`;
@@ -78,7 +90,9 @@
       await load();
       loadDeviceNames(true);
     } catch (e) {
-      error = formatApiError(e);
+      const message = formatApiError(e);
+      await load(); // for when it is opened again
+      error = message;
     } finally {
       saving = false;
     }
@@ -161,7 +175,7 @@
                     <div class="row" style="gap: 6px; justify-content: flex-end">
                       <IconButton icon="edit" label={d.manual_name ? 'Rename' : 'Name this device'} onclick={() => startEdit(d)} />
                       {#if d.manual_name}
-                        <IconButton icon="undo" label="Clear the name: go back to the name from DHCP or reverse DNS" onclick={() => { editing = { address: d.address, mac: d.mac, value: '' }; saveName(''); }} />
+                        <IconButton icon="undo" label="Clear the name: go back to the name from DHCP or reverse DNS" onclick={() => clearName(d)} />
                       {/if}
                     </div>
                   {/if}

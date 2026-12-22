@@ -40,6 +40,20 @@ function ifStill(answer) {
   return version ? { headers: { 'If-Match': version } } : {};
 }
 
+// Sends the requests that make up one save, in turn:
+// `{method, path, query, body, done}`, with `path` below the item's own
+// (`base`). `done` gets each answer. When someone else gets in between,
+// `onTop` works out again those not sent yet.
+function inTurn(base) {
+  return async (steps, opts) => {
+    for (const { method = 'PUT', path = '', query = '', body, done = () => {} } of steps) {
+      const answer = await request(method, `${base}${path}${query ? `?${query}` : ''}`, body, opts);
+      opts = ifStill(answer);
+      done(answer);
+    }
+  };
+}
+
 // Save settings on top of the ones saved now: `change` gets them, just read,
 // and returns what to save, or null for nothing. When someone else saves in
 // between, the server refuses this save, and it starts over from theirs.
@@ -192,6 +206,11 @@ export const api = {
     clearLocalSession();
   },
   me: () => request('GET', '/auth/me'),
+  changePreferences: (change) => onTop(
+    () => request('GET', '/auth/preferences'),
+    (body, opts) => request('PUT', '/auth/preferences', body, opts),
+    ({ preferences }) => change(preferences),
+  ),
   savePreferences: (prefs) => request('PUT', '/auth/preferences', prefs),
   columns: () => request('GET', '/auth/columns'),
   saveColumns: (table, hidden) => request('PUT', '/auth/columns', { table, hidden }),
@@ -250,26 +269,21 @@ export const api = {
   zoneDefaults: () => request('GET', '/zones/defaults'),
   createZone: (body) => request('POST', '/zones', body),
   deleteZone: (id) => request('DELETE', `/zones/${encodeURIComponent(id)}`),
-  setZoneEnabled: (id, enabled) => request('PUT', `/zones/${encodeURIComponent(id)}/enabled`, { enabled }),
-  updateZoneSoa: (id, body) => request('PUT', `/zones/${encodeURIComponent(id)}/soa`, body),
+  // `change` gets the zone as it is now, with its `aliases`, and returns the
+  // requests to send for it (see `inTurn`).
+  changeZone: (id, change) => {
+    const base = `/zones/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', base), inTurn(base), change);
+  },
   records: (zoneId) => request('GET', `/zones/${encodeURIComponent(zoneId)}/records`),
   // `query` (optional) is e.g. "update_ptr=true&create_reverse_zone=true".
   upsertRecord: (zoneId, body, query = '') =>
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records${query ? `?${query}` : ''}`, body),
   // `change` gets the record as it is now, with its `weight` and
-  // `health_check`, and returns the requests to send for it, in turn:
-  // `{method, path, query, body, done}`, with `path` below the record's own.
-  // `done` gets each answer. When someone else gets in between, those not
-  // sent yet are worked out again.
+  // `health_check`, and returns the requests to send for it (see `inTurn`).
   changeRecord: (zoneId, recordId, change) => {
     const base = `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`;
-    return onTop(() => request('GET', base), async (steps, opts) => {
-      for (const { method = 'PUT', path = '', query = '', body, done = () => {} } of steps) {
-        const answer = await request(method, `${base}${path}${query ? `?${query}` : ''}`, body, opts);
-        opts = ifStill(answer);
-        done(answer);
-      }
-    }, change);
+    return onTop(() => request('GET', base), inTurn(base), change);
   },
   deleteRecord: (zoneId, recordId, query = '') =>
     request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${recordId}${query ? `?${query}` : ''}`),
@@ -280,7 +294,6 @@ export const api = {
   setRecordWeight: (zoneId, recordId, weight) =>
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/weight`, { weight }),
   zoneAliases: () => request('GET', '/zone-aliases'),
-  setZoneAliases: (zoneId, aliases) => request('PUT', `/zones/${encodeURIComponent(zoneId)}/aliases`, { aliases }),
   downloadBackup: (queryLogs) =>
     request('GET', `/backup${queryLogs ? '?query_logs=true' : ''}`, undefined, { blob: true }),
   pendingRestore: () => request('GET', '/backup/restore'),
@@ -325,6 +338,11 @@ export const api = {
   updatePreflight: () => request('GET', '/update/preflight'),
   blockingGroups: () => request('GET', '/policy/blocking'),
   saveBlockingGroup: (body) => request('POST', '/policy/blocking', body),
+  changeBlockingGroup: (id, change) => onTop(
+    () => request('GET', `/policy/blocking/${encodeURIComponent(id)}`),
+    (body, opts) => request('POST', '/policy/blocking', body, opts),
+    change,
+  ),
   deleteBlockingGroup: (id) => request('DELETE', `/policy/blocking/${encodeURIComponent(id)}`),
   moveBlockingGroup: (id, direction) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }),
   allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
@@ -356,12 +374,21 @@ export const api = {
   haLocalizeCertificate: (name) =>
     request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}),
   devices: (hours) => request('GET', `/devices?hours=${hours}`),
-  setDeviceName: (address, mac, name) => request('PUT', '/devices/name', { address, mac, name }),
+  // `change` gets the name given by hand now ('' when none) and returns the
+  // new one.
+  changeDeviceName: (address, mac, change) => onTop(
+    () => request('GET', `/devices/name?${new URLSearchParams({ address, mac })}`),
+    (name, opts) => request('PUT', '/devices/name', { address, mac, name }, opts),
+    (now) => change(now.name),
+  ),
   // DNS accounts: devices recognised by the client ID in their DoT/DoQ host
   // name or DoH path. `{ settings, accounts }`.
   accounts: () => request('GET', '/accounts'),
   createAccount: (body) => request('POST', '/accounts', body),
-  updateAccount: (id, body) => request('PUT', `/accounts/${encodeURIComponent(id)}`, body),
+  changeAccount: (id, change) => {
+    const path = `/accounts/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
+  },
   newAccountClientId: (id) => request('POST', `/accounts/${encodeURIComponent(id)}/new-id`, {}),
   deleteAccount: (id) => request('DELETE', `/accounts/${encodeURIComponent(id)}`),
   deleteDhcpLease: (address) => request('DELETE', `/dhcp/leases/${encodeURIComponent(address)}`),
@@ -376,12 +403,20 @@ export const api = {
   testBlocking: (client, domain, listener, account) =>
     request('POST', '/policy/blocking/test', { client, domain, listener, account }),
   networks: () => request('GET', '/networks'),
-  saveNetwork: (body) => request('POST', '/networks', body),
+  createNetwork: (body) => request('POST', '/networks', body),
+  // `name`: what the network is called now.
+  changeNetwork: (name, change) => onTop(
+    () => request('GET', `/networks/${encodeURIComponent(name)}`),
+    (body, opts) => request('POST', '/networks', { original_name: name, ...body }, opts),
+    change,
+  ),
   deleteNetwork: (name) => request('DELETE', `/networks/${encodeURIComponent(name)}`),
   splitHorizon: () => request('GET', '/split-horizon'),
   createSplitHorizonEntry: (body) => request('POST', '/split-horizon/entries', body),
-  updateSplitHorizonEntry: (id, body) =>
-    request('PUT', `/split-horizon/entries/${encodeURIComponent(id)}`, body),
+  changeSplitHorizonEntry: (id, change) => {
+    const path = `/split-horizon/entries/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
+  },
   deleteSplitHorizonEntry: (id) =>
     request('DELETE', `/split-horizon/entries/${encodeURIComponent(id)}`),
   moveSplitHorizonEntry: (id, direction) =>

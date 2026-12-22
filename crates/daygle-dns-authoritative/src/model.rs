@@ -258,6 +258,28 @@ pub struct ZoneAlias {
     pub created_at: String,
 }
 
+/// A zone with the names it is also served under.
+#[derive(Debug, Clone, Serialize)]
+pub struct ZoneState {
+    #[serde(flatten)]
+    pub zone: Zone,
+    pub aliases: Vec<ZoneAlias>,
+}
+
+/// A change to a primary zone's SOA; what is `None` stays as it is.
+#[derive(Debug, Clone, Default)]
+pub struct SoaEdit {
+    pub primary_ns: Option<String>,
+    pub admin_mailbox: Option<String>,
+    pub serial: Option<u32>,
+    /// Advance the serial by one instead of setting it.
+    pub bump_serial: bool,
+    pub refresh: Option<u32>,
+    pub retry: Option<u32>,
+    pub expire: Option<u32>,
+    pub minimum: Option<u32>,
+}
+
 /// One deletion in an RFC 2136 dynamic update: an RRset (name + type), a
 /// single RR (name + type + content), or everything at a name (type `None`).
 #[derive(Debug, Clone, Default, PartialEq)]

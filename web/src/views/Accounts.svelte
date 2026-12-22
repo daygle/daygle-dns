@@ -117,13 +117,21 @@
   function rename(account) {
     if (!editing?.value.trim()) return;
     run(async () => {
-      await api.updateAccount(account.id, { name: editing.value.trim(), enabled: account.enabled });
+      const mine = editing.value.trim();
+      await api.changeAccount(account.id, ({ name: now, enabled }) => {
+        const changed = now !== editing.base && now !== mine;
+        editing.base = now; // the name as last seen here
+        if (!changed) return { name: mine, enabled };
+        accounts = accounts.map((a) => (a.id === account.id ? { ...a, name: now } : a));
+        throw new Error(`This account was renamed to '${now}' elsewhere. `
+          + 'Your name is not saved yet: save again to keep yours, or cancel to leave it.');
+      });
       editing = null;
     });
   }
 
   function setEnabled(account, enabled) {
-    run(() => api.updateAccount(account.id, { name: account.name, enabled }));
+    run(() => api.changeAccount(account.id, ({ name: now }) => ({ name: now, enabled })));
   }
 
   function newId(account) {
@@ -288,7 +296,7 @@
               {#if isAdmin}
                 <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end">
-                    <IconButton icon="edit" label="Rename {a.name}" disabled={busy} onclick={() => (editing = { id: a.id, value: a.name })} />
+                    <IconButton icon="edit" label="Rename {a.name}" disabled={busy} onclick={() => (editing = { id: a.id, value: a.name, base: a.name })} />
                     {#if a.enabled}
                       <IconButton icon="disallow" label="Disable {a.name}: its devices are no longer recognised" disabled={busy} onclick={() => setEnabled(a, false)} />
                     {:else}

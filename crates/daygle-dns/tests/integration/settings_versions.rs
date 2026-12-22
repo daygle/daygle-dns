@@ -1,5 +1,5 @@
-//! Conditional saves: `ETag` and `If-Match` on the settings, DNS records and
-//! console accounts.
+//! Conditional saves: `ETag` and `If-Match` on the settings and on every item
+//! with a dialog of its own.
 
 use reqwest::header::{ETAG, IF_MATCH};
 use reqwest::{Client, Method, StatusCode};
@@ -350,4 +350,238 @@ async fn an_account_is_not_saved_over_a_newer_one() {
         .send(Method::GET, "/users/nobody", &json!({}), None)
         .await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+async fn open_api(dir: &tempfile::TempDir) -> (daygle_dns::BoundServer, Api) {
+    let server = spawn(base_config(&dir.path().join("daygle-dns.db"))).await;
+    let api = Api {
+        client: Client::new(),
+        base: format!("http://{}/api", server.api_addr),
+    };
+    (server, api)
+}
+
+/// Read `path`, save there with `save`, and check that the version read
+/// before that is refused by every one of `saves` and nothing is changed.
+/// Returns the version now.
+async fn refuses_old_versions(api: &Api, path: &str, saves: &[(Method, String, Value)]) -> String {
+    let (_, first) = api.read(path).await;
+    assert_eq!(api.read(path).await.1, first, "{path}");
+    let (method, at, body) = &saves[0];
+    let saved = api.send(method.clone(), at, body, Some(&first)).await;
+    assert!(saved.status().is_success(), "{path}: {}", saved.status());
+    let answered = saved.headers().get(ETAG).cloned();
+    let (now, second) = api.read(path).await;
+    assert_ne!(first, second, "{path}");
+    if let Some(answered) = answered {
+        assert_eq!(answered.to_str().unwrap(), second, "{path}");
+    }
+    for (method, at, body) in saves {
+        let refused = api.send(method.clone(), at, body, Some(&first)).await;
+        assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED, "{at}");
+        let error: Value = refused.json().await.unwrap();
+        assert!(error["error"].as_str().unwrap().contains("was changed"));
+    }
+    assert_eq!(api.read(path).await, (now, second.clone()), "{path}");
+    second
+}
+
+/// A zone's version covers its SOA, state and aliases, and not the serial
+/// that a record change advances. That serial is never set back.
+#[tokio::test]
+async fn a_zones_settings_are_not_saved_over_newer_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let zone = json!({ "name": "versions.test" });
+    let zone = api.send(Method::POST, "/zones", &zone, None).await;
+    let zone: Value = zone.json().await.unwrap();
+    let path = format!("/zones/{}", zone["id"].as_str().unwrap());
+    let put = |at: &str, body: Value| (Method::PUT, format!("{path}/{at}"), body);
+    let saves = [
+        put("soa", json!({ "refresh": 111, "bump_serial": true })),
+        put("enabled", json!({ "enabled": false })),
+        put("aliases", json!({ "aliases": ["other.test"] })),
+    ];
+    let mut version_now = refuses_old_versions(&api, &path, &saves).await;
+
+    let (before, _) = api.read(&path).await;
+    let record = json!({ "name": "www", "rtype": "A", "content": "192.0.2.1", "ttl": 60 });
+    api.put(&format!("{path}/records"), &record, None).await;
+    let (bumped, unchanged) = api.read(&path).await;
+    assert!(bumped["serial"].as_u64() > before["serial"].as_u64());
+    assert_eq!(unchanged, version_now, "a record is not a setting");
+
+    let soa = json!({ "retry": 222 });
+    let saved = api
+        .put(&format!("{path}/soa"), &soa, Some(&version_now))
+        .await;
+    version_now = version(&saved);
+    let saved: Value = saved.json().await.unwrap();
+    assert_eq!(saved["serial"], bumped["serial"]);
+    assert_eq!(
+        (&saved["refresh"], &saved["retry"]),
+        (&json!(111), &json!(222))
+    );
+    for (_, at, body) in &saves[1..] {
+        version_now = version(&api.put(at, body, Some(&version_now)).await);
+    }
+    let (zone, current) = api.read(&path).await;
+    assert_eq!(current, version_now);
+    assert_eq!(zone["enabled"], false);
+    assert_eq!(zone["aliases"][0]["name"], "other.test");
+    let missing = api.send(Method::GET, "/zones/none", &json!({}), None).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    drop(server);
+}
+
+/// A filtering group, the Default one before its first save included.
+#[tokio::test]
+async fn a_filtering_group_is_not_saved_over_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let post = |body: Value| [(Method::POST, "/policy/blocking".to_string(), body)];
+    let default = json!({ "id": "default", "name": "Default", "block": ["ads.test"] });
+    refuses_old_versions(&api, "/policy/blocking/default", &post(default)).await;
+
+    let mut ids = Vec::new();
+    for name in ["Kids", "Guests"] {
+        let [(method, path, body)] = post(json!({ "name": name, "clients": ["10.0.0.0/24"] }));
+        let added: Value = api
+            .send(method, &path, &body, None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        ids.push(added["id"].as_str().unwrap().to_string());
+    }
+    let path = format!("/policy/blocking/{}", ids[1]);
+    let renamed = json!({ "id": ids[1], "name": "Visitors", "clients": ["10.0.1.0/24"] });
+    let current = refuses_old_versions(&api, &path, &post(renamed)).await;
+    // Where it stands in the order is not part of it.
+    let up = json!({ "direction": "up" });
+    let moved = api
+        .send(Method::POST, &format!("{path}/move"), &up, None)
+        .await;
+    assert_eq!(moved.status(), StatusCode::OK);
+    assert_eq!(api.read(&path).await.1, current);
+
+    // Domains allowed at the same moment are all kept.
+    let mut saves = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let (api, path) = (api.clone(), format!("{path}/allow"));
+        saves.spawn(async move {
+            let body = json!({ "domain": format!("allowed{n}.test") });
+            api.send(Method::POST, &path, &body, None).await.status()
+        });
+    }
+    assert!(saves.join_all().await.iter().all(|s| s.is_success()));
+    let (group, _) = api.read(&path).await;
+    assert_eq!(group["allow"].as_array().unwrap().len(), 8, "{group}");
+    drop(server);
+}
+
+/// Networks, split-horizon entries, DNS accounts and device names.
+#[tokio::test]
+async fn other_items_are_not_saved_over_newer_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let store = server.catalog.store();
+
+    let network = json!({ "name": "LAN", "cidrs": ["10.0.0.0/24"] });
+    let added = api.send(Method::POST, "/networks", &network, None).await;
+    assert_eq!(added.status(), StatusCode::OK);
+    let body = json!({ "original_name": "LAN", "name": "LAN", "cidrs": ["10.0.1.0/24"] });
+    let save = [(Method::POST, "/networks".to_string(), body)];
+    refuses_old_versions(&api, "/networks/lan", &save).await;
+
+    let entry =
+        |ip: &str| json!({ "domain": "nas.test", "networks": ["LAN"], "ips": [ip], "ttl": 60 });
+    let added = api
+        .send(
+            Method::POST,
+            "/split-horizon/entries",
+            &entry("10.0.0.5"),
+            None,
+        )
+        .await;
+    let added: Value = added.json().await.unwrap();
+    let id = added["id"].as_str().unwrap();
+    let path = format!("/split-horizon/entries/{id}");
+    let save = [(Method::PUT, path.clone(), entry("10.0.0.6"))];
+    let current = refuses_old_versions(&api, &path, &save).await;
+    let used = store.mark_split_horizon_used(id, "2026-12-22T12:00:00Z");
+    assert_eq!(used.unwrap(), 1);
+    assert_eq!(api.read(&path).await.1, current, "being used is no change");
+    // Renaming a network it names is one.
+    let body = json!({ "original_name": "LAN", "name": "Home", "cidrs": ["10.0.1.0/24"] });
+    api.send(Method::POST, "/networks", &body, None).await;
+    let (entry, renamed) = api.read(&path).await;
+    assert_ne!(renamed, current);
+    assert_eq!(entry["networks"], json!(["Home"]));
+
+    let account = json!({ "name": "Phone" });
+    let added = api.send(Method::POST, "/accounts", &account, None).await;
+    let added: Value = added.json().await.unwrap();
+    let path = format!("/accounts/{}", added["id"].as_str().unwrap());
+    let save = [(
+        Method::PUT,
+        path.clone(),
+        json!({ "name": "Tablet", "enabled": false }),
+    )];
+    let current = refuses_old_versions(&api, &path, &save).await;
+    store
+        .touch_dns_account("Tablet", "2026-12-22T12:00:00Z")
+        .unwrap();
+    let (account, unchanged) = api.read(&path).await;
+    assert!(account["last_seen_at"].is_string());
+    assert_eq!(unchanged, current);
+
+    // A name kept for the address moves to the MAC address once known.
+    let name = |mac: &str, name: &str| {
+        let body = json!({ "address": "10.0.1.9", "mac": mac, "name": name });
+        [(Method::PUT, "/devices/name".to_string(), body)]
+    };
+    let by_address = "/devices/name?address=10.0.1.9";
+    refuses_old_versions(&api, by_address, &name("", "Printer")).await;
+    let mac = "02:00:00:00:00:01";
+    let by_mac = format!("{by_address}&mac={mac}");
+    assert_eq!(api.read(&by_mac).await.0["name"], "Printer");
+    refuses_old_versions(&api, &by_mac, &name(mac, "Scanner")).await;
+    assert_eq!(store.list_device_names().unwrap().len(), 1);
+    for path in ["/networks/none", "/split-horizon/entries/x", "/accounts/x"] {
+        let missing = api.send(Method::GET, path, &json!({}), None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// A user's own preferences, which viewers save too; and a DNS account is as
+/// private as the list of them.
+#[tokio::test]
+async fn preferences_are_not_saved_over_newer_ones() {
+    use daygle_dns_core::config::{ApiUser, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.api.auth_required = true;
+    config.api.users = vec![ApiUser {
+        username: "reader".to_string(),
+        password_hash: daygle_dns_core::auth::hash_password_with("password", 100),
+        role: Role::Viewer,
+    }];
+    let server = spawn(config).await;
+    let base = format!("http://{}/api", server.api_addr);
+    let login = Client::new()
+        .post(format!("{base}/auth/login"))
+        .json(&json!({ "username": "reader", "password": "password" }));
+    let login: Value = login.send().await.unwrap().json().await.unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    let token = format!("Bearer {}", login["token"].as_str().unwrap());
+    headers.insert("authorization", token.parse().unwrap());
+    let client = Client::builder().default_headers(headers).build().unwrap();
+    let api = Api { client, base };
+    let path = "/auth/preferences";
+    let body = json!({ "time_zone": "UTC", "theme": "dark" });
+    refuses_old_versions(&api, path, &[(Method::PUT, path.to_string(), body)]).await;
+    assert_eq!(api.read(path).await.0["preferences"]["theme"], "dark");
+    let hidden = api.send(Method::GET, "/accounts/x", &json!({}), None).await;
+    assert_eq!(hidden.status(), StatusCode::FORBIDDEN);
 }

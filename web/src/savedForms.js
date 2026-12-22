@@ -17,8 +17,8 @@ export function withChanges(saved, loaded, form) {
 function merged(saved, loaded, form) {
   if (same(form, loaded)) return plain(saved);
   if (same(saved, loaded)) return plain(form);
-  if (Array.isArray(form)) return mergedList(saved, loaded, form);
-  if (isObject(form)) return withChanges(saved, loaded, form);
+  if ([saved, loaded, form].every(hasKeys)) return mergedList(saved, loaded, form);
+  if ([saved, loaded, form].every(isObject)) return withChanges(saved, loaded, form);
   return form;
 }
 
@@ -44,7 +44,7 @@ function conflicting(saved, loaded, form, groups) {
   });
   const single = Object.keys(form).filter((k) => !groups.flat().includes(k))
     .flatMap((k) => clashes(saved[k], loaded[k], form[k], k));
-  return [...tied, ...single];
+  return [...new Set([...tied, ...single])];
 }
 
 function clashes(saved, loaded, form, name) {
@@ -53,7 +53,7 @@ function clashes(saved, loaded, form, name) {
   if (all.every(isObject)) {
     return Object.keys(form).flatMap((k) => clashes(saved[k], loaded[k], form[k], `${name} ${k}`));
   }
-  if (all.every(Array.isArray)) {
+  if (all.every(hasKeys)) {
     // Entries are merged by name: only one that both changed is in the way.
     const names = new Set([...loaded, ...form].map(entryKey));
     return [...names].flatMap((n) => clashes(...all.map((list) => list.find((x) => entryKey(x) === n)), `${name} ${n}`));
@@ -62,6 +62,10 @@ function clashes(saved, loaded, form, name) {
 }
 
 const entryKey = (x) => (isObject(x) ? (x.name ?? x.domain).toLowerCase() : x);
+
+// Whether `list` can be merged entry by entry. One of objects without a name
+// (schedule windows, answers) is taken as a whole.
+const hasKeys = (list) => Array.isArray(list) && list.every((x) => !isObject(x) || (x.name ?? x.domain) !== undefined);
 
 // Entries added, removed and (when they are objects with a name) edited in
 // `form`, applied to `saved`.

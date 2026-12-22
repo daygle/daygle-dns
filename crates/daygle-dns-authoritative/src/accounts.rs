@@ -9,7 +9,7 @@ use daygle_dns_core::error::{DaygleError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::store::ZoneStore;
+use crate::store::{checked, Check, ZoneStore};
 
 /// The client-list entry prefix that names an account in a filtering group.
 pub const ACCOUNT_ENTRY_PREFIX: &str = "account:";
@@ -263,7 +263,12 @@ impl ZoneStore {
 
     /// Change an account. A new name is carried into the filtering groups
     /// that name the account; an empty client ID keeps the current one.
-    pub fn update_dns_account(&self, id: &str, input: &DnsAccountInput) -> Result<DnsAccount> {
+    pub fn update_dns_account(
+        &self,
+        id: &str,
+        input: &DnsAccountInput,
+        check: Check<'_, DnsAccount>,
+    ) -> Result<DnsAccount> {
         let name = input.name.trim().to_string();
         validate_account_name(&name)?;
         let requested_id = input.client_id.trim().to_ascii_lowercase();
@@ -272,7 +277,7 @@ impl ZoneStore {
         }
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let current = account_by_id(&tx, id)?
+            let current = checked(account_by_id(&tx, id)?, "the account", check)?
                 .ok_or_else(|| DaygleError::NotFound(format!("account '{id}'")))?;
             ensure_name_free(&tx, &name, Some(id))?;
             let client_id = if requested_id.is_empty() {
@@ -403,10 +408,10 @@ mod tests {
         // Renaming onto another account's name is refused; changing the
         // case of its own name is not.
         assert!(store
-            .update_dns_account(&chosen.id, &input("ÉVA", ""))
+            .update_dns_account(&chosen.id, &input("ÉVA", ""), &crate::store::any)
             .is_err());
         store
-            .update_dns_account(&chosen.id, &input("PHONE", ""))
+            .update_dns_account(&chosen.id, &input("PHONE", ""), &crate::store::any)
             .unwrap();
     }
 
@@ -428,6 +433,7 @@ mod tests {
                     enabled: false,
                     ..input("Renamed", "")
                 },
+                &crate::store::any,
             )
             .unwrap();
         let rotated = store.rotate_dns_account_client_id(&original.id).unwrap();
@@ -462,7 +468,7 @@ mod tests {
             .unwrap();
 
         store
-            .update_dns_account(&kid.id, &input("Kid tablet", ""))
+            .update_dns_account(&kid.id, &input("Kid tablet", ""), &crate::store::any)
             .unwrap();
         let clients = store
             .get_blocking_group(&group.id)

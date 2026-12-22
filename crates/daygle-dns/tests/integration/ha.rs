@@ -1107,7 +1107,7 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
                     host: String::new(),
                     interval_secs: 1,
                 },
-                daygle_dns_authoritative::store::ANY_RECORD,
+                &daygle_dns_authoritative::store::any,
             )
             .unwrap();
     }
@@ -1115,10 +1115,14 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
     let weighted = add("web", "192.0.2.1", 0);
     add("web", "192.0.2.2", 0);
     store
-        .set_record_weight(&weighted.id, 5, daygle_dns_authoritative::store::ANY_RECORD)
+        .set_record_weight(&weighted.id, 5, &daygle_dns_authoritative::store::any)
         .unwrap();
     store
-        .set_zone_aliases(&zone.id, &["lb-alias.test".to_string()])
+        .set_zone_aliases(
+            &zone.id,
+            &["lb-alias.test".to_string()],
+            &daygle_dns_authoritative::store::any,
+        )
         .unwrap();
     pair.primary.catalog.reload().unwrap();
     wait_for_addresses(&pair.primary, "web.lb.test.", &["192.0.2.1"]).await;
@@ -1177,7 +1181,7 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
 
     // A weight removed on the primary is removed on the backup.
     store
-        .set_record_weight(&weighted.id, 0, daygle_dns_authoritative::store::ANY_RECORD)
+        .set_record_weight(&weighted.id, 0, &daygle_dns_authoritative::store::any)
         .unwrap();
     pair.primary.catalog.reload().unwrap();
     pair.sync().await;
@@ -1232,14 +1236,14 @@ async fn a_promoted_backup_takes_over_the_copied_zones() {
     };
     let (plain, records) = zone("plain.test");
     store
-        .set_record_weight(
-            &records[0].id,
-            5,
-            daygle_dns_authoritative::store::ANY_RECORD,
-        )
+        .set_record_weight(&records[0].id, 5, &daygle_dns_authoritative::store::any)
         .unwrap();
     store
-        .set_zone_aliases(&plain.id, &["plain-alias.test".to_string()])
+        .set_zone_aliases(
+            &plain.id,
+            &["plain-alias.test".to_string()],
+            &daygle_dns_authoritative::store::any,
+        )
         .unwrap();
     let (signed, _) = zone("signed.test");
     let (status, body) =

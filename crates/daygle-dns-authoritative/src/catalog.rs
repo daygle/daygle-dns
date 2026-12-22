@@ -2088,7 +2088,7 @@ mod tests {
                     priority: 0,
                     disabled: false,
                 },
-                crate::store::ANY_RECORD,
+                &crate::store::any,
             )
             .unwrap();
         catalog.reload().unwrap();
@@ -2143,10 +2143,10 @@ mod tests {
             "no weights: served whole by the zone"
         );
         store
-            .set_record_weight(&first.id, 1, crate::store::ANY_RECORD)
+            .set_record_weight(&first.id, 1, &crate::store::any)
             .unwrap();
         store
-            .set_record_weight(&second.id, 1, crate::store::ANY_RECORD)
+            .set_record_weight(&second.id, 1, &crate::store::any)
             .unwrap();
         store
             .set_health_check(
@@ -2158,7 +2158,7 @@ mod tests {
                     host: String::new(),
                     interval_secs: 30,
                 },
-                crate::store::ANY_RECORD,
+                &crate::store::any,
             )
             .unwrap();
         catalog.reload().unwrap();
@@ -2186,7 +2186,7 @@ mod tests {
 
         // Under an alias, with the alias's name.
         store
-            .set_zone_aliases(&zone.id, &["Example.NET.".to_string()])
+            .set_zone_aliases(&zone.id, &["Example.NET.".to_string()], &crate::store::any)
             .unwrap();
         catalog.reload().unwrap();
         let answer = catalog
@@ -2445,7 +2445,9 @@ mod tests {
         let catalog = catalog();
         let store = catalog.store();
         let zone = store.find_zone_by_name("example.com").unwrap().unwrap();
-        store.set_zone_enabled(&zone.id, false).unwrap();
+        store
+            .set_zone_enabled(&zone.id, false, &crate::store::any)
+            .unwrap();
         let rename = |from: &str, to: &str| {
             store
                 .with_conn(|db| {
@@ -2489,7 +2491,11 @@ mod tests {
         assert!(catalog.contains(&lower));
         assert!(catalog.transfer_records("example.com").unwrap().is_some());
 
-        assert!(catalog.store().set_zone_enabled(&zone.id, false).unwrap());
+        assert!(catalog
+            .store()
+            .set_zone_enabled(&zone.id, false, &crate::store::any)
+            .unwrap()
+            .is_some());
         catalog.reload().unwrap();
 
         assert!(!catalog.contains(&lower));
@@ -2500,7 +2506,11 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        assert!(catalog.store().set_zone_enabled(&zone.id, true).unwrap());
+        assert!(catalog
+            .store()
+            .set_zone_enabled(&zone.id, true, &crate::store::any)
+            .unwrap()
+            .is_some());
         catalog.reload().unwrap();
         assert!(catalog.contains(&lower));
         assert!(catalog.transfer_records("example.com").unwrap().is_some());

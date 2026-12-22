@@ -26,6 +26,7 @@ Request and response *bodies* are named for every operation, and the groups
 below carry full JSON Schemas:
 
 - **Zones** - `GET`/`POST /api/zones`, `GET /api/zones/defaults`,
+  `GET /api/zones/{id}`,
   `PUT /api/zones/{id}/enabled`, `PUT /api/zones/{id}/soa`,
   `POST /api/zones/import`, `GET /api/zones/{id}/export`,
   `POST /api/zones/{id}/sign` and `/unsign`, plus `/api/zone-aliases` and
@@ -152,6 +153,7 @@ Additional endpoints:
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /api/auth/me` | identity of the presented session or API token (`username`, `role`, `expires_at_secs`, `api_token`), the account's own date/time `preferences` and the server's `display_defaults` |
+| `GET /api/auth/preferences` | the signed-in user's own display preferences: `{"preferences": {...}}`, with an `ETag` (`409` for an account defined in the config file, which has none) |
 | `PUT /api/auth/preferences` | signed-in user sets their own `{time_zone, date_format, time_format, theme}`; an empty field means the server default (viewers may use it too) |
 | `GET /api/auth/columns` | the signed-in user's hidden table columns: `{"columns": {"<table>": ["<column>", ...]}}` |
 | `PUT /api/auth/columns` | signed-in user hides columns of one table: `{"table": "query-log", "hidden": ["took"]}` (an empty list shows them all again); names are lowercase letters, digits, `-` and `_`, at most 50 columns and 100 tables (viewers may use it too) |
@@ -526,8 +528,27 @@ PUT /api/config  If-Match: "5c0e..."  -> 200, or 412 if changed since
 
 A successful `PUT` of `/api/config`, `/api/ha` or `/api/acme` answers with
 the new version. `If-Match` is optional: without it the save always goes
-ahead. Versions do not outlive a restart of the server. A single DNS record
-and a console account have versions too: see their sections.
+ahead. Versions do not outlive a restart of the server.
+
+Items that are not part of those settings have a version of their own. Read
+one item, then send its `ETag` with any of its saves:
+
+| Read | Saves |
+|---|---|
+| `GET /api/zones/{id}` | `PUT /api/zones/{id}/soa`, `/enabled` and `/aliases` |
+| `GET /api/zones/{id}/records/{rid}` | `PUT` of the record, its `/disabled`, `/weight` and `/health`; `DELETE .../health` |
+| `GET /api/policy/blocking/{id}` | `POST /api/policy/blocking` with that `id` |
+| `GET /api/networks/{name}` | `POST /api/networks` with that `original_name` |
+| `GET /api/split-horizon/entries/{id}` | `PUT` of the entry |
+| `GET /api/accounts/{id}` | `PUT` of the DNS account |
+| `GET /api/devices/name?address=&mac=` | `PUT /api/devices/name` |
+| `GET /api/users/{username}` | `PATCH` of the console account |
+| `GET /api/auth/preferences` | `PUT /api/auth/preferences` |
+
+Only what a save would undo makes a new version. Being used does not (a
+record's or an entry's `last_used_at`, an account's `last_seen_at`, a user's
+last login), nor does moving a group or an entry, nor the serial of a zone
+when one of its records changes.
 
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's
@@ -924,6 +945,7 @@ configuration when a new one cannot be applied.
 ```
 GET    /api/zones
 POST   /api/zones
+GET    /api/zones/{id}
 DELETE /api/zones/{id}
 POST   /api/zones/import
 PUT    /api/zones/{id}/soa
@@ -1087,7 +1109,11 @@ instead).
 `PUT /api/zones/{id}/soa` edits a primary zone's SOA metadata. Every field is
 optional; omitted fields keep their current value. `bump_serial` increments
 the serial automatically (so secondaries pick up the change); it wins over
-an explicit `serial`.
+an explicit `serial`. With neither, the serial stays as it is.
+
+`GET /api/zones/{id}` answers one zone with its `aliases`, and an `ETag` that
+the saves of its SOA, state and aliases take as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 `GET /api/zones/{id}/export` returns the zone as a BIND-style zone file
 (`text/plain`) - SOA plus every record, with disabled records included as
@@ -1242,6 +1268,7 @@ its weight or its health check was changed in the meantime (see
 
 ```
 GET    /api/networks
+GET    /api/networks/{name}
 POST   /api/networks
 DELETE /api/networks/{name}
 ```
@@ -1282,6 +1309,9 @@ different `name` renames it and every reference to it:
 A name must not look like an address and must not be taken (`409`); every
 address must be a CIDR or a single address (`400`). `DELETE` removes a
 network nothing uses; a network still in use is `409` with `used_by`.
+`GET /api/networks/{name}` answers one configured network with an `ETag`,
+which `POST` takes as `If-Match` when it changes that network
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 ### Split horizon
 
@@ -1290,6 +1320,7 @@ GET    /api/split-horizon
 POST   /api/split-horizon/networks
 DELETE /api/split-horizon/networks/{name}
 POST   /api/split-horizon/entries
+GET    /api/split-horizon/entries/{id}
 PUT    /api/split-horizon/entries/{id}
 POST   /api/split-horizon/entries/{id}/move
 DELETE /api/split-horizon/entries/{id}
@@ -1368,6 +1399,9 @@ POST /api/split-horizon/entries
 For compatibility, `ips` alone is also accepted and converted to A/AAAA
 records; when both are present `records` wins.
 
+`GET /api/split-horizon/entries/{id}` answers one entry with an `ETag`, which
+its `PUT` takes as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 `PUT /api/split-horizon/entries/{id}` updates an entry in place (keeping its
 ordering position). Entries are evaluated in order; the first one whose domain
 matches and whose networks contain the client wins, so a catch-all entry with
@@ -2403,6 +2437,7 @@ All of these return `404` when the AI subsystem is disabled.
 
 ```
 GET    /api/policy/blocking
+GET    /api/policy/blocking/{id}
 POST   /api/policy/blocking
 DELETE /api/policy/blocking/{id}
 POST   /api/policy/blocking/{id}/move
@@ -2562,6 +2597,10 @@ dispatcher's blocking engine is rebuilt immediately. Group objects carry
 `last_modified_at` (RFC 3339): the time of the last create or edit.
 Reordering with `move` does not change it, and rows written before the
 field existed read `null` until their next edit.
+`GET /api/policy/blocking/{id}` answers one group with an `ETag`, which
+`POST` takes as `If-Match` when it updates that group
+(see [Configuration](#saving-without-undoing-someone-elses-change)). The
+Default group (`default`) can be read before its first save.
 `DELETE /api/policy/blocking/{id}` removes a group.
 `POST /api/policy/blocking/{id}/allow` with `{"domain": "example.com"}` adds
 one domain to the group's own allow entries and returns the saved group; the
@@ -2733,6 +2772,7 @@ self-signed certificate is usually not taken up.
 ```
 GET    /api/accounts
 POST   /api/accounts
+GET    /api/accounts/{id}
 PUT    /api/accounts/{id}
 POST   /api/accounts/{id}/new-id
 DELETE /api/accounts/{id}
@@ -2762,7 +2802,10 @@ while no domain is set) and `doh_path`. `POST` takes `{ "name",
 "client_id"?, "enabled"? }` (an empty `client_id` gets 12 random
 characters); `PUT` the same, an empty `client_id` keeping the current one;
 `new-id` replaces the client ID with a random one (the old host name stops
-working). A client ID is an identifier, not a password: it travels in the
+working). `GET /api/accounts/{id}` answers one account with an `ETag`, which
+`PUT` takes as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
+A client ID is an identifier, not a password: it travels in the
 clear in the TLS handshake.
 
 Filtering groups name an account with an `account:<name>` client entry
@@ -2937,6 +2980,7 @@ One report goes out per period, also across restarts. `POST
 
 ```
 GET    /api/devices?hours=168
+GET    /api/devices/name?address=192.0.2.10&mac=
 PUT    /api/devices/name
 ```
 
@@ -2954,7 +2998,10 @@ hour). `mac` comes from an IPv4 DHCP lease.
 for its MAC address when `mac` is given (the name then follows the device
 to a new address), else for its IP address. An empty `name` clears it.
 Names are at most 63 characters (`400` otherwise, or for a bad address or
-MAC); `204` on success. The scheduled report shows devices as
+MAC); `204` on success. `GET /api/devices/name` answers the name given by
+hand (empty when there is none) with an `ETag`, which `PUT` takes as
+`If-Match` (see [Configuration](#saving-without-undoing-someone-elses-change)).
+The scheduled report shows devices as
 `name (address)`.
 
 ### DHCP

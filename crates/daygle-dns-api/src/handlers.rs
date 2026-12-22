@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Datelike;
 use daygle_dns_authoritative::model::{
-    MoveDirection, RecordInput, RecordState, SplitHorizonEntryInput, SplitHorizonNetworkInput,
-    ZoneInput,
+    MoveDirection, RecordInput, RecordState, SoaEdit, SplitHorizonEntry, SplitHorizonEntryInput,
+    SplitHorizonNetworkInput, ZoneInput, ZoneState,
 };
 use daygle_dns_authoritative::store::{MoveResult, ZoneStore};
 use daygle_dns_core::VERSION;
@@ -412,21 +412,62 @@ pub struct DeviceNameInput {
     pub name: String,
 }
 
+/// The address of a device and the key its name is kept under.
+fn named_device<'a>(address: &'a str, mac: &str) -> Result<(&'a str, String), Response> {
+    let bad = |message| Err(error_response(StatusCode::BAD_REQUEST, message));
+    let (address, mac) = (address.trim(), mac.trim());
+    if address.parse::<std::net::IpAddr>().is_err() {
+        return bad("not an IP address");
+    }
+    if !mac.is_empty() && daygle_dns_core::dhcp::normalize_mac(mac).is_none() {
+        return bad("not a MAC address");
+    }
+    Ok((address, crate::devices::name_key(address, mac)))
+}
+
+/// Query of `GET /api/devices/name`.
+#[derive(Deserialize)]
+pub struct DeviceNameQuery {
+    pub address: String,
+    #[serde(default)]
+    pub mac: String,
+}
+
+/// `GET /api/devices/name` - the name given to a device by hand (empty when
+/// it has none), with the version `PUT` takes as `If-Match`.
+pub async fn get_device_name(
+    State(state): State<AppState>,
+    Query(q): Query<DeviceNameQuery>,
+) -> Response {
+    run_blocking(move || {
+        let (address, key) = match named_device(&q.address, &q.mac) {
+            Ok(device) => device,
+            Err(response) => return response,
+        };
+        match state.catalog.store().device_name(address, &key) {
+            Ok(name) => version::tagged(
+                Json(serde_json::json!({ "address": address, "mac": q.mac.trim(), "name": name }))
+                    .into_response(),
+                &name,
+            ),
+            Err(e) => map_err(e),
+        }
+    })
+    .await
+}
+
 /// `PUT /api/devices/name` - name a device (by its MAC address when one is
 /// given, else by its IP address), or forget its name.
 pub async fn set_device_name(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<DeviceNameInput>,
 ) -> Response {
     run_blocking(move || {
-        let address = input.address.trim();
-        if address.parse::<std::net::IpAddr>().is_err() {
-            return error_response(StatusCode::BAD_REQUEST, "not an IP address");
-        }
-        let mac = input.mac.trim();
-        if !mac.is_empty() && daygle_dns_core::dhcp::normalize_mac(mac).is_none() {
-            return error_response(StatusCode::BAD_REQUEST, "not a MAC address");
-        }
+        let (address, key) = match named_device(&input.address, &input.mac) {
+            Ok(device) => device,
+            Err(response) => return response,
+        };
         let name = input.name.trim();
         if name.chars().count() > crate::devices::MAX_NAME || name.chars().any(char::is_control) {
             return error_response(
@@ -437,19 +478,14 @@ pub async fn set_device_name(
                 ),
             );
         }
-        let store = state.catalog.store();
-        let key = crate::devices::name_key(address, mac);
-        // A name kept for the address gives way to one kept for the device.
-        let result = if key != address {
-            store
-                .set_device_name(address, "")
-                .and_then(|_| store.set_device_name(&key, name))
-        } else {
-            store.set_device_name(&key, name)
-        };
-        match result {
+        let check = version::guard(&headers, String::clone);
+        match state
+            .catalog
+            .store()
+            .set_device_name(address, &key, name, &check)
+        {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            Err(e) => map_err(e),
         }
     })
     .await
@@ -5098,29 +5134,51 @@ pub struct ZoneEnabledInput {
     enabled: bool,
 }
 
+/// `GET /api/zones/{id}` - one zone with its aliases, and with the version
+/// that the saves of its settings take as `If-Match`.
+pub async fn get_zone(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    run_blocking(move || match state.catalog.store().zone_state(&id) {
+        Ok(Some(zone)) => version::tagged(Json(&zone).into_response(), &zone_version(&zone)),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
+        Err(e) => map_err(e),
+    })
+    .await
+}
+
+/// What the version of a zone's settings is made of. A record change
+/// advances the serial, but changes none of them.
+fn zone_version(state: &ZoneState) -> ZoneState {
+    let mut state = state.clone();
+    state.zone.serial = 0;
+    state.zone.last_modified_at.clear();
+    state
+}
+
 /// `PUT /api/zones/{id}/enabled` - stop or resume serving a zone while
 /// retaining its records and metadata.
 pub async fn set_zone_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<ZoneEnabledInput>,
 ) -> Response {
-    run_blocking(
-        move || match state.catalog.store().set_zone_enabled(&id, input.enabled) {
-            Ok(true) => {
+    run_blocking(move || {
+        let check = version::guard(&headers, zone_version);
+        match state
+            .catalog
+            .store()
+            .set_zone_enabled(&id, input.enabled, &check)
+        {
+            Ok(Some(saved)) => {
                 if let Err(e) = state.catalog.reload() {
                     return map_err(e);
                 }
-                match state.catalog.store().get_zone(&id) {
-                    Ok(Some(zone)) => Json(zone).into_response(),
-                    Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
-                    Err(e) => map_err(e),
-                }
+                version::tagged(Json(&saved.zone).into_response(), &zone_version(&saved))
             }
-            Ok(false) => error_response(StatusCode::NOT_FOUND, "zone not found"),
+            Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
             Err(e) => map_err(e),
-        },
-    )
+        }
+    })
     .await
 }
 
@@ -5274,100 +5332,59 @@ pub struct UpdateZoneSoaInput {
 pub async fn update_zone_soa(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<UpdateZoneSoaInput>,
 ) -> Response {
     run_blocking(move || {
-        let current = match state.catalog.store().get_zone(&id) {
-            Ok(Some(zone)) => zone,
+        let store = state.catalog.store();
+        match store.get_zone(&id) {
+            Ok(Some(_)) => {}
             Ok(None) => return error_response(StatusCode::NOT_FOUND, "zone not found"),
             Err(e) => return map_err(e),
-        };
-        if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
+        }
+        if let Some(response) = reject_secondary_mutation(store, &id) {
             return response;
         }
-
-        // SOA values are only meaningful when non-empty / non-zero.
-        let require_non_empty = |raw: Option<String>, label: &str| match raw {
-            Some(value) => {
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() {
-                    Err(format!("{label} cannot be empty"))
-                } else {
-                    Ok(trimmed)
-                }
+        let edit = match soa_edit(input) {
+            Ok(edit) => edit,
+            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+        };
+        let check = version::guard(&headers, zone_version);
+        match store.edit_zone_soa(&id, &edit, &check) {
+            Ok(Some(saved)) => {
+                let _ = state.catalog.reload();
+                version::tagged(Json(&saved.zone).into_response(), &zone_version(&saved))
             }
-            None => Ok(String::new()),
-        };
-        let require_positive = |value: Option<u32>, label: &str| match value {
-            Some(v) if v > 0 => Ok(v),
-            Some(_) => Err(format!("{label} must be greater than zero")),
-            None => Ok(0),
-        };
-        let primary_ns = match require_non_empty(input.primary_ns, "primary nameserver") {
-            Ok(v) if v.is_empty() => current.primary_ns,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-        let admin_mailbox = match require_non_empty(input.admin_mailbox, "administrator mailbox")
-            .and_then(|v| daygle_dns_core::config::mailbox_to_rname(&v))
-        {
-            Ok(v) if v.is_empty() => current.admin_mailbox,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-        let refresh = match require_positive(input.refresh, "refresh") {
-            Ok(0) => current.refresh,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-        let retry = match require_positive(input.retry, "retry") {
-            Ok(0) => current.retry,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-        let expire = match require_positive(input.expire, "expire") {
-            Ok(0) => current.expire,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-        let minimum = match require_positive(input.minimum, "minimum TTL") {
-            Ok(0) => current.minimum,
-            Ok(v) => v,
-            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
-        };
-
-        let serial = if input.bump_serial {
-            current.serial // rewritten by bump_serial below
-        } else {
-            input.serial.unwrap_or(current.serial)
-        };
-
-        if let Err(e) = state.catalog.store().set_zone_soa(
-            &id,
-            &primary_ns,
-            &admin_mailbox,
-            serial,
-            refresh,
-            retry,
-            expire,
-            minimum,
-        ) {
-            return map_err(e);
-        }
-        if input.bump_serial {
-            if let Err(e) = state.catalog.store().bump_serial(&id) {
-                return map_err(e);
-            }
-        }
-
-        let _ = state.catalog.reload();
-        match state.catalog.store().get_zone(&id) {
-            Ok(Some(zone)) => Json(zone).into_response(),
             Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
             Err(e) => map_err(e),
         }
     })
     .await
+}
+
+/// The change asked for. SOA values are only meaningful when non-empty and
+/// non-zero.
+fn soa_edit(input: UpdateZoneSoaInput) -> Result<SoaEdit, String> {
+    let text = |value: Option<String>, label: &str| match value.map(|v| v.trim().to_string()) {
+        Some(v) if v.is_empty() => Err(format!("{label} cannot be empty")),
+        value => Ok(value),
+    };
+    let positive = |value: Option<u32>, label: &str| match value {
+        Some(0) => Err(format!("{label} must be greater than zero")),
+        value => Ok(value),
+    };
+    Ok(SoaEdit {
+        primary_ns: text(input.primary_ns, "primary nameserver")?,
+        admin_mailbox: text(input.admin_mailbox, "administrator mailbox")?
+            .map(|v| daygle_dns_core::config::mailbox_to_rname(&v))
+            .transpose()?,
+        serial: input.serial,
+        bump_serial: input.bump_serial,
+        refresh: positive(input.refresh, "refresh")?,
+        retry: positive(input.retry, "retry")?,
+        expire: positive(input.expire, "expire")?,
+        minimum: positive(input.minimum, "minimum TTL")?,
+    })
 }
 
 pub async fn list_records(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -5487,7 +5504,7 @@ pub async fn replace_record(
             return response;
         }
         let before = state.catalog.store().get_record(&rid).ok().flatten();
-        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let check = version::guard(&headers, record_version);
         match state
             .catalog
             .store()
@@ -5579,7 +5596,7 @@ pub async fn set_record_disabled(
             Ok(_) => return error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => return map_err(e),
         }
-        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let check = version::guard(&headers, record_version);
         match state
             .catalog
             .store()
@@ -5673,7 +5690,7 @@ pub async fn set_health_check(
         if let Err(msg) = health_check.validate() {
             return error_response(StatusCode::BAD_REQUEST, msg);
         }
-        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let check = version::guard(&headers, record_version);
         let saved = match state
             .catalog
             .store()
@@ -5708,7 +5725,7 @@ pub async fn delete_health_check(
             Ok(_) => return error_response(StatusCode::NOT_FOUND, "record not found"),
             Err(e) => return map_err(e),
         }
-        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let check = version::guard(&headers, record_version);
         match state.catalog.store().delete_health_check(&rid, &check) {
             Ok(true) => {
                 let mut unhealthy = (*state.catalog.unhealthy()).clone();
@@ -5768,7 +5785,7 @@ pub async fn set_record_weight(
                 "only A and AAAA records can be load-balanced",
             );
         }
-        let check = |now: &RecordState| version::matches(&headers, &record_version(now));
+        let check = version::guard(&headers, record_version);
         let saved = match state
             .catalog
             .store()
@@ -5809,6 +5826,7 @@ pub async fn list_zone_aliases(State(state): State<AppState>) -> Response {
 pub async fn set_zone_aliases(
     State(state): State<AppState>,
     Path(zone_id): Path<String>,
+    headers: HeaderMap,
     axum::Json(input): axum::Json<ZoneAliasesInput>,
 ) -> Response {
     run_blocking(move || {
@@ -5824,14 +5842,15 @@ pub async fn set_zone_aliases(
                 format!("{catalog_zone} is the published catalog zone"),
             );
         }
+        let check = version::guard(&headers, zone_version);
         match state
             .catalog
             .store()
-            .set_zone_aliases(&zone_id, &input.aliases)
+            .set_zone_aliases(&zone_id, &input.aliases, &check)
         {
-            Ok(aliases) => {
+            Ok(saved) => {
                 let _ = state.catalog.reload();
-                Json(aliases).into_response()
+                version::tagged(Json(&saved.aliases).into_response(), &zone_version(&saved))
             }
             Err(e) => map_err(e),
         }
@@ -6122,10 +6141,45 @@ pub async fn list_blocking_groups(State(state): State<AppState>) -> Response {
     .await
 }
 
+/// `GET /api/policy/blocking/{id}` - one group, with the version `POST` takes
+/// as `If-Match`. The Default group is there before its first save too.
+pub async fn get_blocking_group(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    use daygle_dns_core::blocking::{BlockingGroup, DEFAULT_GROUP_ID};
+    run_blocking(
+        move || match state.catalog.store().get_blocking_group(&id) {
+            Ok(Some(group)) => group_response(group),
+            Ok(None) if id == DEFAULT_GROUP_ID => group_response(BlockingGroup::unsaved_default()),
+            Ok(None) => error_response(StatusCode::NOT_FOUND, "filtering group not found"),
+            Err(e) => map_err(e),
+        },
+    )
+    .await
+}
+
+fn group_response(group: daygle_dns_core::blocking::BlockingGroup) -> Response {
+    let version = group_version(&group);
+    version::tagged(
+        Json(listed_groups(vec![group]).pop()).into_response(),
+        &version,
+    )
+}
+
+/// What a group's version is made of: moving it makes no new one.
+fn group_version(
+    group: &daygle_dns_core::blocking::BlockingGroup,
+) -> daygle_dns_core::blocking::BlockingGroup {
+    daygle_dns_core::blocking::BlockingGroup {
+        position: 0,
+        last_modified_at: None,
+        ..group.clone()
+    }
+}
+
 /// `POST /api/policy/blocking` - create a group, or update the one with the
 /// same name. The dispatcher's blocking engine is rebuilt immediately.
 pub async fn upsert_blocking_group(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut input): Json<daygle_dns_core::blocking::BlockingGroupInput>,
 ) -> Response {
     run_blocking(move || {
@@ -6312,10 +6366,15 @@ pub async fn upsert_blocking_group(
             }
         }
         input.blocklists = blocklists;
-        match state.catalog.store().upsert_blocking_group(&input) {
+        let check = version::guard(&headers, group_version);
+        match state
+            .catalog
+            .store()
+            .upsert_blocking_group_if(&input, &check)
+        {
             Ok(group) => {
                 rebuild_advanced_blocking(&state);
-                Json(listed_groups(vec![group]).pop()).into_response()
+                group_response(group)
             }
             Err(e) => map_err(e),
         }
@@ -6346,42 +6405,55 @@ pub async fn allow_in_blocking_group(
         if domain.is_empty() || domain.contains(char::is_whitespace) {
             return error_response(StatusCode::BAD_REQUEST, "domain must be a domain name");
         }
-        let group = match state.catalog.store().get_blocking_group(&id) {
-            Ok(Some(group)) => group,
-            Ok(None) => return error_response(StatusCode::NOT_FOUND, "filtering group not found"),
-            Err(e) => return map_err(e),
-        };
-        let held = group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain));
-        let inherits_rules = !group.is_default()
-            && daygle_dns_policy::defaults::section_mode(&group, GroupSection::Rules)
-                == SectionMode::Default;
-        // Already allowed and in effect: nothing to change. A group that
-        // inherits the Default's rules ignores its own entries, so one it
-        // already holds still needs the section switched on.
-        if held && !inherits_rules {
-            return Json(listed_groups(vec![group]).pop()).into_response();
-        }
-        let mut next = group.to_input();
-        // Spell out every section's mode before the change: a section with
-        // no stored mode follows whether the group's own entries are empty,
-        // and adding one would otherwise silently swap the Default's rules
-        // for the group's.
-        let mut sections = daygle_dns_policy::defaults::explicit_sections(&group);
-        if let Some(sections) = sections.as_mut() {
-            if sections.get(&GroupSection::Rules) == Some(&SectionMode::Default) {
-                sections.insert(GroupSection::Rules, SectionMode::Add);
+        loop {
+            let group = match state.catalog.store().get_blocking_group(&id) {
+                Ok(Some(group)) => group,
+                Ok(None) => {
+                    return error_response(StatusCode::NOT_FOUND, "filtering group not found")
+                }
+                Err(e) => return map_err(e),
+            };
+            let held = group.allow.iter().any(|d| d.eq_ignore_ascii_case(&domain));
+            let inherits_rules = !group.is_default()
+                && daygle_dns_policy::defaults::section_mode(&group, GroupSection::Rules)
+                    == SectionMode::Default;
+            // Already allowed and in effect: nothing to change. A group that
+            // inherits the Default's rules ignores its own entries, so one it
+            // already holds still needs the section switched on.
+            if held && !inherits_rules {
+                return Json(listed_groups(vec![group]).pop()).into_response();
             }
-        }
-        next.sections = sections;
-        if !held {
-            next.allow.push(domain);
-        }
-        match state.catalog.store().upsert_blocking_group(&next) {
-            Ok(group) => {
-                rebuild_advanced_blocking(&state);
-                Json(listed_groups(vec![group]).pop()).into_response()
+            let mut next = group.to_input();
+            // Spell out every section's mode before the change: a section with
+            // no stored mode follows whether the group's own entries are empty,
+            // and adding one would otherwise silently swap the Default's rules
+            // for the group's.
+            let mut sections = daygle_dns_policy::defaults::explicit_sections(&group);
+            if let Some(sections) = sections.as_mut() {
+                if sections.get(&GroupSection::Rules) == Some(&SectionMode::Default) {
+                    sections.insert(GroupSection::Rules, SectionMode::Add);
+                }
             }
-            Err(e) => map_err(e),
+            next.sections = sections;
+            if !held {
+                next.allow.push(domain.clone());
+            }
+            let unchanged = |now: &daygle_dns_core::blocking::BlockingGroup| {
+                group_version(now) == group_version(&group)
+            };
+            match state
+                .catalog
+                .store()
+                .upsert_blocking_group_if(&next, &unchanged)
+            {
+                Ok(group) => {
+                    rebuild_advanced_blocking(&state);
+                    return Json(listed_groups(vec![group]).pop()).into_response();
+                }
+                // Someone else saved the group in between: add to theirs.
+                Err(daygle_dns_core::error::DaygleError::Changed(_)) => {}
+                Err(e) => return map_err(e),
+            }
         }
     })
     .await
@@ -6910,6 +6982,7 @@ pub async fn upsert_split_horizon_network(
         .cloned();
     crate::networks::save_network(
         State(state),
+        HeaderMap::new(),
         Json(crate::networks::NetworkInput {
             original_name: existing.as_ref().map(|n| n.name.clone()),
             name: input.name,
@@ -6960,23 +7033,54 @@ pub async fn create_split_horizon_entry(
     .await
 }
 
+/// `GET /api/split-horizon/entries/{id}` - one entry, with the version `PUT`
+/// takes as `If-Match`.
+pub async fn get_split_horizon_entry(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    run_blocking(
+        move || match state.catalog.store().get_split_horizon_entry(&id) {
+            Ok(Some(entry)) => {
+                version::tagged(Json(&entry).into_response(), &entry_version(&entry))
+            }
+            Ok(None) => error_response(StatusCode::NOT_FOUND, "entry not found"),
+            Err(e) => map_err(e),
+        },
+    )
+    .await
+}
+
+/// What an entry's version is made of: answering a query with it, or moving
+/// it, makes no new one.
+fn entry_version(entry: &SplitHorizonEntry) -> SplitHorizonEntry {
+    SplitHorizonEntry {
+        position: 0,
+        last_modified_at: None,
+        last_used_at: None,
+        ..entry.clone()
+    }
+}
+
 pub async fn update_split_horizon_entry(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<SplitHorizonEntryInput>,
 ) -> Response {
     run_blocking(move || {
         if let Some(response) = check_entry_networks(&state, &input) {
             return response;
         }
+        let check = version::guard(&headers, entry_version);
         match state
             .catalog
             .store()
-            .update_split_horizon_entry(&id, &input)
+            .update_split_horizon_entry(&id, &input, &check)
         {
             Ok(Some(entry)) => {
                 let _ = state.catalog.reload();
-                Json(entry).into_response()
+                version::tagged(Json(&entry).into_response(), &entry_version(&entry))
             }
             Ok(None) => error_response(StatusCode::NOT_FOUND, "entry not found"),
             Err(e) => map_err(e),
@@ -7562,6 +7666,35 @@ pub async fn auth_me(State(state): State<AppState>, headers: axum::http::HeaderM
     .await
 }
 
+/// `GET /api/auth/preferences` - the signed-in user's own display
+/// preferences, with the version `PUT` takes as `If-Match`.
+pub async fn auth_preferences(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    run_blocking(move || {
+        let token = bearer_token(&headers).unwrap_or_default();
+        let Some(session) = state.sessions.verify(&token) else {
+            return error_response(StatusCode::UNAUTHORIZED, "not authenticated");
+        };
+        match state.catalog.store().get_console_user(&session.username) {
+            Ok(Some(user)) => preferences_response(&user.preferences),
+            Ok(None) => no_stored_preferences(),
+            Err(e) => map_err(e),
+        }
+    })
+    .await
+}
+
+fn preferences_response(preferences: &daygle_dns_core::config::DisplaySettings) -> Response {
+    let body = serde_json::json!({ "preferences": preferences });
+    version::tagged(Json(body).into_response(), preferences)
+}
+
+fn no_stored_preferences() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "accounts defined in the configuration file cannot store preferences",
+    )
+}
+
 /// `PUT /api/auth/preferences` - the signed-in user sets their own date,
 /// time and theme display preferences. An empty field means "use the server default".
 /// Available to `viewer` accounts too (it only affects their own view).
@@ -7584,18 +7717,14 @@ pub async fn auth_set_preferences(
         let store = state.catalog.store();
         match store.get_console_user(&session.username) {
             Ok(Some(_)) => {}
-            Ok(None) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "accounts defined in the configuration file cannot store preferences",
-                )
-            }
+            Ok(None) => return no_stored_preferences(),
             Err(e) => return map_err(e),
         }
-        if let Err(e) = store.set_console_user_preferences(&session.username, &preferences) {
-            return map_err(e);
+        let check = version::guard(&headers, Clone::clone);
+        match store.set_console_user_preferences(&session.username, &preferences, &check) {
+            Ok(()) => preferences_response(&preferences),
+            Err(e) => map_err(e),
         }
-        Json(serde_json::json!({ "preferences": preferences })).into_response()
     })
     .await
 }
@@ -11200,6 +11329,7 @@ mod storage_worker_tests {
 
         let mut request = Box::pin(set_device_name(
             State(state),
+            HeaderMap::new(),
             Json(DeviceNameInput {
                 address: "192.0.2.10".into(),
                 mac: String::new(),

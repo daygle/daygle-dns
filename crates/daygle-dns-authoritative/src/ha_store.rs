@@ -1053,7 +1053,7 @@ mod tests {
         let a = add(&primary, &zone.id, "www", "A", "192.0.2.1", 5);
         add(&primary, &zone.id, "plain", "A", "192.0.2.9", 0);
         primary
-            .set_record_weight(&a.id, 7, crate::store::ANY_RECORD)
+            .set_record_weight(&a.id, 7, &crate::store::any)
             .unwrap();
         primary
             .set_health_check(
@@ -1065,11 +1065,11 @@ mod tests {
                     host: String::new(),
                     interval_secs: 10,
                 },
-                crate::store::ANY_RECORD,
+                &crate::store::any,
             )
             .unwrap();
         primary
-            .set_zone_aliases(&zone.id, &["alias.test".to_string()])
+            .set_zone_aliases(&zone.id, &["alias.test".to_string()], &crate::store::any)
             .unwrap();
         let extras = primary.export_zone_extras().unwrap();
         // The plain record has nothing beside it: not sent.
