@@ -21,7 +21,7 @@
   let updating = $state(false); // we started (or resumed polling) a run
   let serverDown = $state(false); // the API went away mid-run (restarting)
   let startError = $state('');
-  let iStarted = $state(false); // this session triggered the current run
+  let followed = false; // this page watched the current release run in progress
 
   // Pre-flight health check state
   let preflightResult = $state(null);
@@ -65,29 +65,17 @@
 
   // A successful rollback is a terminal state recorded with phase "done"
   // (archived update.sh versions) even though the update failed. Treat it as
-  // a failure so the console offers Dismiss/retry instead of a dead-end
-  // "Complete" view with only a Reload button.
+  // a failure rather than reporting the update as complete.
   function isRollback(run) {
     return run?.phase === 'done' && /successfully rolled back/i.test(run.message || '');
   }
 
-  let autoDismissTimer = null;
-
-  // Give the completion card a few seconds on screen after a successful
-  // update, then clear the recorded run so the console falls back to the
-  // actionable state (Update Now / banner). Rollbacks and errors keep
-  // waiting for the user to act. Only an admin can clear the state (the
-  // server refuses viewers), and not while this page is about to reload
-  // onto the restarted service - the reloaded page counts down afresh.
-  $effect(() => {
-    if (isAdmin && !waitingForServer && releaseRun?.phase === 'done' && !isRollback(releaseRun)) {
-      if (autoDismissTimer) return;
-      autoDismissTimer = setTimeout(() => {
-        autoDismissTimer = null;
-        dismissRun();
-      }, 12000);
-    }
-  });
+  // A finished run is only a note beside the normal view, never a state to
+  // acknowledge first. A failure stops mattering once the host is up to date
+  // (say, after running the installer by hand).
+  const runSucceeded = $derived(releaseRun?.phase === 'done' && !isRollback(releaseRun));
+  const runFailed = $derived(releaseRun?.phase === 'error' || isRollback(releaseRun));
+  const showFailure = $derived(runFailed && info?.updater_outdated !== false);
 
   let pollTimer = null;
   let reloadTimer = null;
@@ -98,7 +86,6 @@
     waitingForServer = false;
     clearTimeout(pollTimer);
     clearTimeout(reloadTimer);
-    clearTimeout(autoDismissTimer);
     clearTimeout(checkNoteTimer);
   });
 
@@ -111,15 +98,19 @@
         run = st.state;
         logTail = st.log || '';
         if (runRunning()) {
+          if (releaseRunning()) followed = true;
           pollTimer = setTimeout(poll, 1500);
         } else {
           updating = false;
-          // The run we triggered finished; the helper restarts the service
-          // right after installing, so wait for it to answer before
-          // reloading instead of landing on a connection-refused page.
-          if (iStarted && run?.phase === 'done' && !isRollback(run)) {
+          // The run this page followed finished on a restarted service: wait
+          // for it to answer, then reload onto the new console. Otherwise
+          // re-read the page data, which the run may have changed.
+          if (followed && runSucceeded) {
             scheduleReload();
+          } else {
+            load();
           }
+          followed = false;
         }
       })
       .catch((e) => {
@@ -236,7 +227,9 @@
     updating = true; // guard against double-clicks while the request is out
     try {
       await api.updateStart();
-      iStarted = true;
+      followed = true;
+      run = null; // the previous run's result no longer applies
+      logTail = '';
       serverDown = false;
       preflightResult = null; // Clear pre-flight results on successful start
       poll();
@@ -246,12 +239,10 @@
     }
   }
 
-  // Clear the recorded run state on the server so the last done/error
-  // result stops being shown. A dismiss while a run is active is refused
-  // (409) and surfaces through startError.
+  // Clear the recorded run state on the server so the last failure stops
+  // being shown. A dismiss while a run is active is refused (409) and
+  // surfaces through startError.
   async function dismissRun() {
-    clearTimeout(autoDismissTimer);
-    autoDismissTimer = null;
     startError = '';
     try {
       await api.updateDismiss();
@@ -414,11 +405,9 @@
             <span class="pill" title={runTooltip()}
               ><span class="spin" aria-hidden="true"></span> Updating...</span
             >
-          {:else if releaseRun?.phase === 'done' && isRollback(releaseRun)}
-            <span class="pill err" title={runTooltip()}>Failed</span>
-          {:else if releaseRun?.phase === 'done'}
+          {:else if waitingForServer}
             <span class="pill ok" title={runTooltip()}>Complete</span>
-          {:else if releaseRun?.phase === 'error'}
+          {:else if showFailure}
             <span class="pill err" title={runTooltip()}>Failed</span>
           {:else if info.updater_outdated === false}
             <span class="pill ok" title={releaseTooltip()}>Up to date</span>
@@ -478,7 +467,26 @@
         <div class="form-error" style="margin-bottom: 10px">{preflightError}</div>
       {/if}
 
-      {#if info.updater_bootstrap_required}
+      {#if showFailure && !updating}
+        <div style="margin: 8px 0">
+          <p style="margin: 0; color: var(--danger)">
+            The last update failed: {releaseRun.message}
+          </p>
+          {#if logTail}
+            <details class="small" style="margin-top: 8px">
+              <summary>Update log</summary>
+              <pre class="log">{logTail}</pre>
+            </details>
+          {/if}
+          {#if isAdmin}
+            <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if waitingForServer}
+        <!-- The details below describe the version that was just replaced. -->
+      {:else if info.updater_bootstrap_required}
         <div class="bootstrap">
           <p style="margin: 0">
             <strong>One-time bootstrap needed:</strong> the installed updater
@@ -518,35 +526,13 @@
           <pre class="log">{logTail}</pre>
         {/if}
 
-      {:else if releaseRun?.phase === 'done'}
-        {#if isRollback(releaseRun)}
-          <p style="margin: 8px 0; color: var(--danger)">The update failed: {releaseRun.message}</p>
-          {#if isAdmin}
-            <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
-          {/if}
-        {:else}
-          <p style="margin: 8px 0">
-            <span style="color: var(--ok)">✓</span> {releaseRun?.message || 'Update complete.'}
-          </p>
-          {#if waitingForServer}
-            <p class="muted small" style="margin-top: 10px">
-              Waiting for the restarted service to come back, then reloading automatically...
-            </p>
-          {:else if isAdmin}
-            <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
-          {/if}
-        {/if}
-
-      {:else if releaseRun?.phase === 'error'}
-        <p style="margin: 8px 0; color: var(--danger)">
-          The update failed: {releaseRun.message}
+      {:else if waitingForServer}
+        <p style="margin: 8px 0">
+          <span style="color: var(--ok)">✓</span> {releaseRun?.message || 'Update complete.'}
         </p>
-        {#if logTail}
-          <pre class="log">{logTail}</pre>
-        {/if}
-        {#if isAdmin}
-          <button class="secondary" onclick={dismissRun} style="margin-top: 8px">Dismiss</button>
-        {/if}
+        <p class="muted small" style="margin-top: 10px">
+          Reloading the console automatically...
+        </p>
 
       {:else if otherRunActive}
         <p class="muted small" style="margin: 8px 0 0">
@@ -581,7 +567,13 @@
 
       {#if releaseRun?.started_at}
         <p class="muted small" style="margin-top: 10px" title="Process {releaseRun.pid}{releaseRun.phase === 'done' || releaseRun.phase === 'error' ? `, exit code ${releaseRun.exit_code}` : ''}">
-          Last update started {formatDateTime(releaseRun.started_at)}.
+          {#if runSucceeded}
+            <span style="color: var(--ok)">✓</span> Last update completed (started {formatDateTime(releaseRun.started_at)}).
+          {:else if runFailed}
+            Last update failed (started {formatDateTime(releaseRun.started_at)}).
+          {:else}
+            Update started {formatDateTime(releaseRun.started_at)}.
+          {/if}
         </p>
       {/if}
 
