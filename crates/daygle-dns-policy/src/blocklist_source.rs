@@ -31,6 +31,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// The shortest refresh interval honoured, whatever `refresh_secs` says: a
 /// list host must not be asked for its list every few seconds.
 pub const MIN_REFRESH: Duration = Duration::from_secs(5 * 60);
+/// The longest: past any useful interval, and short enough to add to a clock
+/// reading (which panics on overflow, ending the refresh loop for good).
+const MAX_REFRESH: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// After a failed download, try again this soon (or at the source's own
 /// interval, if shorter) rather than a whole interval later: downloads are
@@ -48,7 +51,7 @@ const IDLE_REFRESH: Duration = Duration::from_secs(24 * 3600);
 
 /// A source's refresh interval, with the [`MIN_REFRESH`] floor.
 fn interval(source: &BlocklistSourceConfig) -> Duration {
-    Duration::from_secs(source.refresh_secs).max(MIN_REFRESH)
+    Duration::from_secs(source.refresh_secs).clamp(MIN_REFRESH, MAX_REFRESH)
 }
 
 /// When `source`, whose status is `st`, is next due for a download: at once
@@ -1380,6 +1383,17 @@ ads.tracker.com.rpz.local. 300 IN CNAME .
             }
         });
         (url, hits)
+    }
+
+    /// An interval too long for the clock must not panic the refresh loop.
+    #[test]
+    fn a_huge_refresh_interval_is_capped() {
+        let source = source("https://lists.example/a", u64::MAX);
+        let now = Instant::now();
+        let manager = BlocklistSourceManager::new(vec![source.clone()], Arc::default()).unwrap();
+        let mut st = manager.status().remove(0);
+        st.last_fetch = Some(now);
+        assert_eq!(due_at(&st, &source, now), now + MAX_REFRESH);
     }
 
     fn source(url: &str, refresh_secs: u64) -> BlocklistSourceConfig {

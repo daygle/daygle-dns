@@ -624,7 +624,8 @@ impl AuthorityCatalog {
         self.weighted.store(Arc::new(built.weighted));
         self.auto_ptr.store(Arc::new(built.auto_ptr));
         if built.catalog_zone_changed {
-            self.catalog_zone_changed.notify_waiters();
+            // Kept when its one listener is busy sending an earlier NOTIFY.
+            self.catalog_zone_changed.notify_one();
         }
         self.split_horizon.store(split_horizon);
 

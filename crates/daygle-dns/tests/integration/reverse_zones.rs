@@ -145,6 +145,12 @@ async fn rfc6303_empty_zones_answer_locally() {
     assert!(msg.authoritative);
     assert_eq!(msg.response_code, ResponseCode::NoError);
     assert!(msg.answers.is_empty(), "apex NODATA expected");
+    assert!(
+        msg.authorities
+            .iter()
+            .any(|r| r.record_type() == RecordType::SOA),
+        "NODATA carries the SOA for negative caching"
+    );
 
     // Outside the empty zones, a query is not answered authoritatively:
     // with recursion off it is REFUSED, so the local claim stays exact.

@@ -2427,12 +2427,6 @@ fn threat_block_entry<'a>(
     })
 }
 
-/// `GET /api/ai/explain?domain=` - why a domain is blocked, or why it is not:
-/// both channels' verdicts, the operator's overrides, the category blocking
-/// applies to and the groups that block it, with plain-language reasons.
-/// A confidence as the console shows it: one decimal only when it has one
-/// (0.995 -> "99.5", 0.99 -> "99"), so an explanation never rounds a 99.5%
-/// detection up to "100%" beside a table that says 99.5%.
 /// When a verdict was first found a threat, in RFC 3339; null when it is
 /// not one (the column reads 0).
 fn first_detected(epoch: i64) -> Option<String> {
@@ -2442,6 +2436,9 @@ fn first_detected(epoch: i64) -> Option<String> {
         .map(|t| t.to_rfc3339())
 }
 
+/// A confidence as the console shows it: one decimal only when it has one
+/// (0.995 -> "99.5", 0.99 -> "99"), so an explanation never rounds a 99.5%
+/// detection up to "100%" beside a table that says 99.5%.
 fn explain_pct(value: f32) -> String {
     let pct = (f64::from(value) * 1000.0).round() / 10.0;
     if pct.fract() == 0.0 {
@@ -2451,6 +2448,9 @@ fn explain_pct(value: f32) -> String {
     }
 }
 
+/// `GET /api/ai/explain?domain=` - why a domain is blocked, or why it is not:
+/// both channels' verdicts, the operator's overrides, the category blocking
+/// applies to and the groups that block it, with plain-language reasons.
 pub async fn ai_explain(
     State(state): State<AppState>,
     Query(query): Query<AiExplainQuery>,
@@ -8698,8 +8698,9 @@ pub async fn delete_user(State(state): State<AppState>, Path(username): Path<Str
 /// Partial update of the editable settings. `None` fields are left unchanged.
 /// Applied to the live config, validated, persisted to the database, and
 /// (when listeners are affected) DNS listeners are rebound.
-/// serde serialize on it lets the settings-persistence test enumerate the
-/// sections the API accepts; it is not an accepted request format.
+///
+/// `Serialize` is only there for the settings-persistence test, which
+/// enumerates the sections the API accepts with it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsUpdate {
@@ -9115,8 +9116,8 @@ fn stamp_client_policies(
 /// `PUT /api/config` - apply a partial settings update.
 ///
 /// The merged configuration is validated first (invalid input is rejected
-/// with 400 and nothing changes), stored in the live `ArcSwap`, persisted to
-/// the config file, and the DNS listeners are rebuilt when needed.
+/// with 400 and nothing changes), persisted to the database, stored in the
+/// live `ArcSwap`, and the DNS listeners are rebuilt when needed.
 pub async fn update_settings(
     State(state): State<AppState>,
     axum::Json(update): axum::Json<SettingsUpdate>,
@@ -10102,17 +10103,6 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         }
     }
 
-    // Move the web listeners first: a port that cannot be bound or a
-    // certificate that does not load rejects the whole update, so the
-    // console is never left unreachable by a save.
-    if old_config.web != config.web {
-        if let Some(apply) = &state.web_apply {
-            if let Err(msg) = apply(config.web.clone()).await {
-                return error_response(StatusCode::BAD_REQUEST, msg);
-            }
-        }
-    }
-
     // Scheduled reports go to the alert destinations: one must exist.
     if config.reports.enabled
         && config.alerts.webhook_url.trim().is_empty()
@@ -10156,12 +10146,32 @@ async fn apply_settings_update(state: AppState, update: SettingsUpdate) -> Respo
         None
     };
 
+    // Move the web listeners before the settings are stored: a port that
+    // cannot be bound or a certificate that does not load rejects the whole
+    // update, so the console is never left unreachable by a save. Last of
+    // the checks, so an update refused for another reason never moves them.
+    let web_moved = match &state.web_apply {
+        Some(apply) if old_config.web != config.web => {
+            if let Err(msg) = apply(config.web.clone()).await {
+                return error_response(StatusCode::BAD_REQUEST, msg);
+            }
+            Some(apply)
+        }
+        _ => None,
+    };
+
     // Persist the DB-owned runtime settings to the database, then publish
     // live. (The config file is no longer rewritten: it holds bootstrap
     // values only, and the DB overlay wins over it on every boot.)
     let store = state.catalog.store().clone();
     let overlay = daygle_dns_core::config::RuntimeSettings::capture(&config);
     if let Err(e) = run_blocking(move || store.put_runtime_settings(&overlay)).await {
+        // Nothing was saved: the console goes back to where it was.
+        if let Some(apply) = web_moved {
+            if let Err(undo) = apply(old_config.web.clone()).await {
+                tracing::warn!("could not put the web listeners back: {undo}");
+            }
+        }
         return map_err(e);
     }
 

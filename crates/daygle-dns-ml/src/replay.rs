@@ -21,7 +21,7 @@ use daygle_dns_core::error::Result;
 
 use crate::assessment;
 use crate::authority;
-use crate::backend::{self, DomainClassifier, Severity, Verdict};
+use crate::backend::{Severity, Verdict};
 use crate::calibration::CalibrationMap;
 use crate::fusion::{self, SignalWeights};
 use crate::store::AiStore;
@@ -331,20 +331,6 @@ impl<'a> ReplayContext<'a> {
             "calibration": self.calibration.map(|map| map.version.clone()),
         })
     }
-}
-
-/// Classify `domain` with `backend` and replay the gate's decision.
-pub fn replay_with(
-    context: &ReplayContext<'_>,
-    backend: &dyn DomainClassifier,
-    domain: &str,
-    intel: &crate::intel::IntelIndex,
-    now: i64,
-) -> ReplayOutcome {
-    let verdict = backend.classify(&backend::ClassificationInput::domain_only(
-        domain.to_string(),
-    ));
-    context.replay(domain, verdict.as_ref(), intel, now)
 }
 
 #[cfg(test)]

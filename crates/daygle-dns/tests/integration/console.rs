@@ -119,8 +119,6 @@ fn api_url(addr: std::net::SocketAddr, path: &str) -> String {
     format!("http://{addr}{path}")
 }
 
-/// Probe a free TCP port (bind + drop). Used so the settings test's config
-/// passes full validation, mirroring a production-loaded config.
 /// An account whose hash predates today's PBKDF2 iteration count is
 /// re-hashed at the default on its next successful login, without signing
 /// out its sessions; a wrong password leaves the hash alone.

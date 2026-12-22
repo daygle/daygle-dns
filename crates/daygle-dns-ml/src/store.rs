@@ -818,10 +818,6 @@ impl AiStore {
     /// cycle and kept the old model's labels. A row is overwritten only
     /// while it is still the one picked (classified or skipped, and not
     /// re-classified since the round began).
-    pub fn save_rechecked_verdicts(&self, verdicts: &[NewVerdict], before: i64) -> Result<()> {
-        self.save_versioned_rechecks(verdicts, before, "")
-    }
-
     pub(crate) fn save_versioned_rechecks(
         &self,
         verdicts: &[NewVerdict],

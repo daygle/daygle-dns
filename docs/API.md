@@ -646,7 +646,8 @@ in, re-read every minute from `/proc/net/if_inet6`), `"allow"`, `"custom"` (the 
 server's own zones are answered for everyone. `rebinding_protection`
 (both modes) blocks answers that give a public name a private, loopback,
 link-local or unspecified address, including IPv4-mapped IPv6 forms such as
-`::ffff:192.168.1.1`, with an empty `NOERROR` answer and EDE 15; local
+`::ffff:192.168.1.1` and the address hints of `HTTPS` and `SVCB` records,
+with an empty `NOERROR` answer and EDE 15; local
 names (single labels and names under `home.arpa`, `local`, `lan`,
 `internal`, `localdomain`, `localhost`, `home`, `corp`, `intranet`,
 `private` and `fritz.box`), conditional forwarders, stub zones and

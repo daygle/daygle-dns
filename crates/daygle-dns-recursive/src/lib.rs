@@ -493,7 +493,7 @@ impl RecursiveResolver {
 
         let mut conditional = Vec::with_capacity(settings.conditional_zones.len());
         for zone in &settings.conditional_zones {
-            let zone_name = normalize_zone(&zone.name);
+            let zone_name = routed_zone(&zone.name);
             let (zconfig, zopts) = build_zone_config(zone, settings)?;
             let resolver = Forwarder::build(zconfig, zopts, &metrics).map_err(|e| {
                 DaygleError::Config(format!(
@@ -517,7 +517,7 @@ impl RecursiveResolver {
             if !stub.enabled || stub.nss.is_empty() {
                 continue;
             }
-            let zone_name = normalize_zone(&stub.name);
+            let zone_name = routed_zone(&stub.name);
             let nss = upstream::parse_stub_nss(&stub.nss, settings.outbound_ip_versions);
             if nss.is_empty() {
                 warn!(
@@ -1343,11 +1343,6 @@ fn allowed_clients(settings: &RecursiveSettings) -> Option<Vec<ipnet::IpNet>> {
     }
 }
 
-/// Extract the DNS response code for a negative-answer error from Hickory's
-/// resolver: a no-records answer keeps its own code (`NXDomain` when the name
-/// does not exist, `NoError` for NODATA - the name exists without records of
-/// the asked type), explicit upstream error codes are passed through, and
-/// everything else (timeouts, transport failures) has no code.
 /// The SOA a negative answer from Hickory's resolver came with.
 pub(crate) fn negative_soa(
     e: &hickory_resolver::net::NetError,
@@ -1363,6 +1358,11 @@ pub(crate) fn negative_soa(
     }
 }
 
+/// Extract the DNS response code for a negative-answer error from Hickory's
+/// resolver: a no-records answer keeps its own code (`NXDomain` when the name
+/// does not exist, `NoError` for NODATA - the name exists without records of
+/// the asked type), explicit upstream error codes are passed through, and
+/// everything else (timeouts, transport failures) has no code.
 fn negative_response_code(e: &hickory_resolver::net::NetError) -> Option<u16> {
     match e {
         hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(
@@ -1384,6 +1384,16 @@ fn normalize_zone(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// A configured conditional or stub zone's name, normalized and in the
+/// ASCII (punycode) form query names are matched in, however it was typed.
+fn routed_zone(name: &str) -> String {
+    let zone = normalize_zone(name);
+    match Name::from_utf8(&zone) {
+        Ok(name) => normalize_zone(&name.to_ascii()),
+        Err(_) => zone,
+    }
+}
+
 /// Pick the conditional zone whose normalized suffix matches the query name
 /// (label-aligned). The most specific (deepest) match wins; returns the index
 /// into `conditional`, or `None` to fall through to the default resolver.
@@ -1397,7 +1407,9 @@ fn match_conditional_zones_by_name<'a, I>(zones: I, name: &Name) -> Option<usize
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let qname = normalize_zone(&name.to_string());
+    // ASCII (punycode), as the zones are: `Name`'s display form turns
+    // punycode labels into Unicode.
+    let qname = normalize_zone(&name.to_ascii());
     zones
         .into_iter()
         .enumerate()
@@ -1733,5 +1745,24 @@ mod tests {
             ),
             Some(0)
         );
+    }
+
+    /// International names: a query name arrives in punycode, and a zone may
+    /// be configured in either form.
+    #[test]
+    fn matches_international_zones() {
+        let zones = [
+            routed_zone("xn--bcher-kva.example"),
+            routed_zone("m\u{fc}nchen.example."),
+        ];
+        let m = |name: &str| {
+            match_conditional_zones_by_name(
+                zones.iter().map(String::as_str),
+                &parse_name(name).unwrap(),
+            )
+        };
+        assert_eq!(m("www.xn--bcher-kva.example."), Some(0));
+        assert_eq!(m("xn--mnchen-3ya.example."), Some(1));
+        assert_eq!(m("xn--other-kva.example."), None);
     }
 }

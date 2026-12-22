@@ -127,6 +127,18 @@ async fn console_moves_between_http_and_https() {
     assert!(resp.text().await.unwrap().contains("cannot listen"));
     let resp = put_web(&client, &https, json!({ "https_certificate": "missing" })).await;
     assert_eq!(resp.status(), 400);
+    // Refused for something else in the same save: the listeners stay put.
+    let resp = client
+        .put(format!("{https}/api/config"))
+        .json(&json!({
+            "web": { "https_port": free_port() },
+            "reports": { "enabled": true },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("reports"));
     assert_eq!(server.web_addrs().await, addrs);
     assert_eq!(
         client

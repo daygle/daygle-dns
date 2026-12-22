@@ -1130,10 +1130,11 @@ async fn forwarded_client(
 }
 
 /// The client behind `peer` when `peer` is a trusted proxy: the rightmost
-/// `X-Forwarded-For` address that is not itself trusted (entries further
-/// left are written by the client and cannot be believed). `None` keeps
-/// the peer: it is not trusted, sent no header, or sent one that does not
-/// parse.
+/// `X-Forwarded-For` address that is not itself trusted. Entries further
+/// left are written by the client: they are never believed, nor even read,
+/// so junk there cannot hide the client behind the proxy's address. `None`
+/// keeps the peer: it is not trusted, sent no header, or passed on an
+/// address that does not parse.
 fn forwarded_client_ip(
     peer: std::net::IpAddr,
     headers: &axum::http::HeaderMap,
@@ -1142,13 +1143,16 @@ fn forwarded_client_ip(
     if !is_trusted(&peer.to_canonical()) {
         return None;
     }
-    let mut hops = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        for hop in value.to_str().ok()?.split(',') {
-            hops.push(hop.trim().parse::<std::net::IpAddr>().ok()?.to_canonical());
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        for hop in value.as_bytes().rsplit(|b| *b == b',') {
+            let hop = std::str::from_utf8(hop).ok()?.trim();
+            let ip = hop.parse::<std::net::IpAddr>().ok()?.to_canonical();
+            if !is_trusted(&ip) {
+                return Some(ip);
+            }
         }
     }
-    hops.into_iter().rev().find(|ip| !is_trusted(ip))
+    None
 }
 
 /// CORS for `api.cors_origins`. The allow-list is read from the live config
@@ -1500,7 +1504,10 @@ mod forwarded_tests {
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for v in values {
-            h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
+            h.append(
+                "x-forwarded-for",
+                HeaderValue::from_bytes(v.as_bytes()).unwrap(),
+            );
         }
         h
     }
@@ -1544,6 +1551,15 @@ mod forwarded_tests {
         );
         let bad = headers(&["198.51.100.7, unknown"]);
         assert_eq!(forwarded_client_ip(ip("10.0.0.1"), &bad, trusted), None);
+        // Junk a client put in front does not hide the address the proxy
+        // saw it at.
+        for junk in ["garbage, 198.51.100.7", "\u{e9}, 198.51.100.7, 10.0.0.2"] {
+            assert_eq!(
+                forwarded_client_ip(ip("10.0.0.1"), &headers(&[junk]), trusted),
+                Some(ip("198.51.100.7")),
+                "{junk}"
+            );
+        }
         let only_proxies = headers(&["10.0.0.3"]);
         assert_eq!(
             forwarded_client_ip(ip("10.0.0.1"), &only_proxies, trusted),

@@ -2625,8 +2625,6 @@ pub fn candidate_json(candidate: &store::CandidateVersion) -> serde_json::Value 
     })
 }
 
-/// Whether going from `old` to `new` changes what is loaded at startup: a
-/// model or the database.
 /// The model file the threat channel runs: the binary threat detector while
 /// it is on, else the classifier. A detector that cannot be prepared leaves
 /// the classifier on threats, and says so.
@@ -2664,6 +2662,8 @@ fn classifier_identity(shared: &str, threat: &str) -> String {
     }
 }
 
+/// Whether going from `old` to `new` changes what is loaded at startup: a
+/// model or the database.
 fn needs_restart(old: &AiSettings, new: &AiSettings) -> bool {
     old.model_path != new.model_path || old.database != new.database
 }

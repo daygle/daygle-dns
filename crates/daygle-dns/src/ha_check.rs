@@ -18,9 +18,6 @@ use daygle_dns_core::config::DaygleConfig;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 
-/// How long one check waits for the answer.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
-
 /// Where the check sends its query: loopback when the server listens on a
 /// wildcard (or on loopback itself), else the first configured address.
 ///

@@ -893,28 +893,39 @@ impl ZoneStore {
         expire: u32,
         minimum: u32,
     ) -> Result<()> {
-        validate_soa_names(primary_ns, admin_mailbox)?;
-        let conn = self.lock_conn()?;
-        let changed = conn.execute(
-            "UPDATE zones SET primary_ns = ?2, admin_mailbox = ?3, serial = ?4,
-                             refresh = ?5, retry = ?6, expire = ?7, minimum = ?8,
-                             last_modified_at = ?9
-             WHERE id = ?1",
-            params![
-                id,
-                primary_ns,
-                admin_mailbox,
-                serial,
-                refresh,
-                retry,
-                expire,
-                minimum,
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
-        if changed == 0 {
-            return Err(DaygleError::NotFound(format!("zone {id}")));
-        }
+        let soa = (
+            primary_ns.to_string(),
+            admin_mailbox.to_string(),
+            serial,
+            refresh,
+            retry,
+            expire,
+            minimum,
+        );
+        set_zone_soa_in(&*self.lock_conn()?, id, &soa)
+    }
+
+    /// Store a secondary zone's transfer: its SOA, its records (one that
+    /// breaks the zone's rules is left out, not refused: the primary's data
+    /// is taken as it came), the transfer itself in wire form, and the time.
+    /// All of it or, on any error, none.
+    pub(crate) fn store_transfer(
+        &self,
+        zone_id: &str,
+        soa: &crate::secondary::SoaFields,
+        records: &[RecordInput],
+        wire: &[u8],
+    ) -> Result<()> {
+        let zone = self
+            .get_zone(zone_id)?
+            .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        set_zone_soa_in(&tx, zone_id, soa)?;
+        replace_records_in(&tx, &zone, records, AddMode::Lenient)?;
+        set_transfer_data_in(&tx, zone_id, wire)?;
+        touch_secondary_in(&tx, zone_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -989,12 +1000,7 @@ impl ZoneStore {
 
     /// Record a successful transfer timestamp for a secondary zone.
     pub fn touch_secondary(&self, zone_id: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE secondary_zones SET last_transfer = ?2 WHERE zone_id = ?1",
-            params![zone_id, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+        touch_secondary_in(&*self.lock_conn()?, zone_id)
     }
 
     // ---- Advanced blocking groups ----------------------------------------
@@ -1677,13 +1683,7 @@ impl ZoneStore {
 
     /// Keep a secondary zone's transferred records (wire format).
     pub fn set_transfer_data(&self, zone_id: &str, records: &[u8]) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO zone_transfers (zone_id, records) VALUES (?1, ?2)
-             ON CONFLICT(zone_id) DO UPDATE SET records = excluded.records",
-            params![zone_id, records],
-        )?;
-        Ok(())
+        set_transfer_data_in(&*self.lock_conn()?, zone_id, records)
     }
 
     /// Bulk import: replace all records of a zone (keeping the zone row).
@@ -1700,14 +1700,7 @@ impl ZoneStore {
             .ok_or_else(|| DaygleError::NotFound(format!("zone {zone_id}")))?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM records WHERE zone_id = ?1", [zone_id])?;
-        for record in records {
-            insert_record_in_tx(&tx, zone_id, &zone.name, record, mode)?;
-        }
-        tx.execute(
-            "UPDATE zones SET last_modified_at = ?2 WHERE id = ?1",
-            params![zone_id, Utc::now().to_rfc3339()],
-        )?;
+        replace_records_in(&tx, &zone, records, mode)?;
         tx.commit()?;
         Ok(())
     }
@@ -4938,6 +4931,70 @@ fn journal_commit(
              SELECT rowid FROM zone_changes WHERE zone_id = ?1
              ORDER BY rowid DESC LIMIT ?2)",
         params![zone_id, depth as i64],
+    )?;
+    Ok(())
+}
+
+/// [`ZoneStore::set_zone_soa`] on a connection (or in a transaction).
+fn set_zone_soa_in(conn: &Connection, id: &str, soa: &crate::secondary::SoaFields) -> Result<()> {
+    let (primary_ns, admin_mailbox, serial, refresh, retry, expire, minimum) = soa;
+    validate_soa_names(primary_ns, admin_mailbox)?;
+    let changed = conn.execute(
+        "UPDATE zones SET primary_ns = ?2, admin_mailbox = ?3, serial = ?4,
+                         refresh = ?5, retry = ?6, expire = ?7, minimum = ?8,
+                         last_modified_at = ?9
+         WHERE id = ?1",
+        params![
+            id,
+            primary_ns,
+            admin_mailbox,
+            serial,
+            refresh,
+            retry,
+            expire,
+            minimum,
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    if changed == 0 {
+        return Err(DaygleError::NotFound(format!("zone {id}")));
+    }
+    Ok(())
+}
+
+/// [`ZoneStore::replace_records`] in a transaction.
+fn replace_records_in(
+    tx: &rusqlite::Transaction<'_>,
+    zone: &Zone,
+    records: &[RecordInput],
+    mode: AddMode,
+) -> Result<()> {
+    tx.execute("DELETE FROM records WHERE zone_id = ?1", [&zone.id])?;
+    for record in records {
+        insert_record_in_tx(tx, &zone.id, &zone.name, record, mode)?;
+    }
+    tx.execute(
+        "UPDATE zones SET last_modified_at = ?2 WHERE id = ?1",
+        params![zone.id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// [`ZoneStore::set_transfer_data`] on a connection (or in a transaction).
+fn set_transfer_data_in(conn: &Connection, zone_id: &str, records: &[u8]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO zone_transfers (zone_id, records) VALUES (?1, ?2)
+         ON CONFLICT(zone_id) DO UPDATE SET records = excluded.records",
+        params![zone_id, records],
+    )?;
+    Ok(())
+}
+
+/// [`ZoneStore::touch_secondary`] on a connection (or in a transaction).
+fn touch_secondary_in(conn: &Connection, zone_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE secondary_zones SET last_transfer = ?2 WHERE zone_id = ?1",
+        params![zone_id, Utc::now().to_rfc3339()],
     )?;
     Ok(())
 }
@@ -8557,6 +8614,55 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    /// A transfer that fails part way leaves the zone as it was: a new
+    /// serial over the old records would look up to date from then on.
+    #[test]
+    fn a_failed_transfer_stores_nothing() {
+        let s = ZoneStore::open(":memory:").unwrap();
+        let zone = zone_in(&s, "copy.test");
+        s.upsert_record(&zone.id, &rec("www", "A", "192.0.2.1"))
+            .unwrap();
+        let before = s.get_zone(&zone.id).unwrap().unwrap().serial;
+        s.lock_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON zone_transfers
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        let soa = (
+            "ns.copy.test.".to_string(),
+            "admin.copy.test.".to_string(),
+            before + 10,
+            3600,
+            600,
+            86400,
+            300,
+        );
+        let records = [rec("www", "A", "192.0.2.2")];
+        let contents = |s: &ZoneStore| {
+            s.list_records(&zone.id)
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.rtype == "A")
+                .map(|r| r.content)
+                .collect::<Vec<_>>()
+        };
+
+        s.store_transfer(&zone.id, &soa, &records, b"wire")
+            .unwrap_err();
+        assert_eq!(s.get_zone(&zone.id).unwrap().unwrap().serial, before);
+        assert_eq!(contents(&s), ["192.0.2.1"]);
+
+        s.lock_conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER full")
+            .unwrap();
+        s.store_transfer(&zone.id, &soa, &records, b"wire").unwrap();
+        assert_eq!(s.get_zone(&zone.id).unwrap().unwrap().serial, before + 10);
+        assert_eq!(contents(&s), ["192.0.2.2"]);
     }
 
     #[test]

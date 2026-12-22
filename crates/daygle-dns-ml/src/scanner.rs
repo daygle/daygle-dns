@@ -2128,6 +2128,20 @@ impl Scanner {
         Ok(())
     }
 
+    /// Whether `domain` is a hostname of its own (not the site's name or its
+    /// `www`), not established here, under a site that is popular or
+    /// established on this network: the hostnames page discovery leaves to
+    /// [`Self::trusted_parent_discovery`]. A failed history read counts as no.
+    fn under_trusted_parent(&self, domain: &str, intel: &crate::intel::IntelIndex) -> bool {
+        let site = crate::assessment::registrable(domain);
+        if domain == site || domain == format!("www.{site}") {
+            return false;
+        }
+        let established =
+            |name: &str| matches!(self.store.sighting(name), Ok(Some(seen)) if seen.established());
+        !established(domain) && (intel.is_popular(domain) || established(&site))
+    }
+
     /// Look for phishing on new hostnames under sites that are popular or
     /// established on this network (a hacked or taken-over subdomain), which
     /// the name model cannot see and the rest of page discovery skips. Monitor
@@ -2147,20 +2161,6 @@ impl Scanner {
     ///
     /// At most [`TRUSTED_PARENT_PER_SCAN`] hostnames a scan, one per site, in
     /// whatever time the page stages left.
-    /// Whether `domain` is a hostname of its own (not the site's name or its
-    /// `www`), not established here, under a site that is popular or
-    /// established on this network: the hostnames page discovery leaves to
-    /// [`Self::trusted_parent_discovery`]. A failed history read counts as no.
-    fn under_trusted_parent(&self, domain: &str, intel: &crate::intel::IntelIndex) -> bool {
-        let site = crate::assessment::registrable(domain);
-        if domain == site || domain == format!("www.{site}") {
-            return false;
-        }
-        let established =
-            |name: &str| matches!(self.store.sighting(name), Ok(Some(seen)) if seen.established());
-        !established(domain) && (intel.is_popular(domain) || established(&site))
-    }
-
     fn trusted_parent_discovery(
         &self,
         cfg: &AiSettings,

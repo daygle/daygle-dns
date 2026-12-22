@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use daygle_dns_core::config::SecondaryZoneConfig;
 use daygle_dns_core::error::{DaygleError, Result};
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, MessageType, Metadata, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
@@ -294,11 +294,9 @@ async fn send_notify_reply<R: ResponseHandler>(
     code: ResponseCode,
     soa: Option<hickory_proto::rr::Record>,
 ) -> ResponseInfo {
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = code;
     metadata.authoritative = code == ResponseCode::NoError;
-    metadata.recursion_available = false;
     metadata.recursion_desired = false;
 
     let soa_buf = soa.into_iter().collect::<Vec<_>>();
@@ -323,7 +321,7 @@ async fn send_notify_reply<R: ResponseHandler>(
 /// A minimal `ResponseInfo` used when the transport failed entirely.
 fn fallback_response() -> ResponseInfo {
     ResponseInfo::from(hickory_proto::op::Header {
-        metadata: hickory_proto::op::Metadata::new(0, MessageType::Response, OpCode::Notify),
+        metadata: Metadata::new(0, MessageType::Response, OpCode::Notify),
         counts: hickory_proto::op::HeaderCounts::default(),
     })
 }
