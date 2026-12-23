@@ -1329,7 +1329,12 @@ for (const [name, tab, change, [save, heading], mine, theirs] of [
       for (const [section, fields] of Object.entries(changes)) config[section] = {...config[section], ...fields};
     };
     const {page, errors} = await open('admin', 1280, {routes:{
-      '/config':(method, body) => { if (method === 'PUT') put(body); return config; },
+      // Slow enough that a form shown before its settings would be used.
+      '/config':async (method, body) => {
+        if (method === 'PUT') put(body);
+        else await new Promise(resolve => setTimeout(resolve, 200));
+        return config;
+      },
       '/accounts':() => ({accounts:[], settings:config.accounts}),
       '/update':() => ({version:'1.0.0', can_update:true, gates:[], checks_enabled:true, state:{phase:''}}),
       '/zones':() => [], '/networks':() => ({networks:[]}),
