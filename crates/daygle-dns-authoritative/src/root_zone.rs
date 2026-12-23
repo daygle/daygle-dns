@@ -990,6 +990,66 @@ mod tests {
         assert!(matches!(root.anchor(), TrustAnchor::BuiltinRoot));
     }
 
+    /// A TCP client that stops part way is dropped after ten seconds, whether
+    /// it stops sending or stops reading.
+    #[tokio::test]
+    async fn a_stalled_tcp_client_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Long enough for what was sent to arrive.
+        const SETTLE: Duration = Duration::from_millis(300);
+        /// Move the clock without waiting.
+        async fn pass(time: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(time).await;
+            tokio::time::resume();
+        }
+        let root = Arc::new(LocalRoot::new(LocalRootSettings::default(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Little room for answers nobody reads.
+        socket2::SockRef::from(&listener)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        tokio::spawn(serve_tcp(Arc::downgrade(&root), listener));
+        let bytes = query(".", RecordType::SOA, false).to_vec().unwrap();
+        let mut asked = (bytes.len() as u16).to_be_bytes().to_vec();
+        asked.extend_from_slice(&bytes);
+
+        for (what, sent) in [
+            ("nothing", 0),
+            ("half a length", 1),
+            ("half a query", asked.len() / 2),
+        ] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // One whole query first: the limit is for each step.
+            client.write_all(&asked).await.unwrap();
+            let mut answer = vec![0u8; usize::from(client.read_u16().await.unwrap())];
+            client.read_exact(&mut answer).await.unwrap();
+            client.write_all(&asked[..sent]).await.unwrap();
+            let mut end = [0u8; 1];
+            let mut end = Box::pin(client.read(&mut end));
+            assert!(tokio::time::timeout(SETTLE, &mut end).await.is_err());
+            pass(Duration::from_secs(5)).await;
+            let early = tokio::time::timeout(SETTLE, &mut end).await;
+            assert!(early.is_err(), "{what}: dropped too soon");
+            pass(Duration::from_secs(5)).await;
+            let end = tokio::time::timeout(RESPONDER_TIMEOUT * 2, end).await;
+            assert_eq!(end.expect(what).unwrap(), 0, "{what}");
+        }
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        socket2::SockRef::from(&client)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        // Ask without reading the answers until no more can be sent.
+        let mut asking = Box::pin(async { while client.write_all(&asked).await.is_ok() {} });
+        let early = tokio::time::timeout(SETTLE, &mut asking).await;
+        assert!(early.is_err(), "dropped too soon");
+        pass(RESPONDER_TIMEOUT).await;
+        let end = tokio::time::timeout(RESPONDER_TIMEOUT * 2, asking).await;
+        assert!(end.is_ok(), "a client that reads no answers is kept");
+    }
+
     /// The responder outlives a failed receive or accept: the resolver goes on
     /// sending its root queries there.
     #[tokio::test]

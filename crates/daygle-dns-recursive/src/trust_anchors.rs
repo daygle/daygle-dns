@@ -1043,6 +1043,25 @@ mod tests {
         }
     }
 
+    fn manager(
+        path: Option<PathBuf>,
+        state: AnchorState,
+        servers: Vec<SocketAddr>,
+    ) -> TrustAnchorManager {
+        TrustAnchorManager {
+            path,
+            state: parking_lot::Mutex::new(state),
+            settings: parking_lot::Mutex::new(ProbeSettings {
+                enabled: true,
+                servers,
+            }),
+            next_refresh: AtomicU64::new(0),
+            wake: tokio::sync::Notify::new(),
+            changed: tokio::sync::Notify::new(),
+            running: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn state_of(state: &AnchorState, key: &Key) -> Option<KeyState> {
         state
             .keys
@@ -1388,18 +1407,7 @@ mod tests {
         let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let server = closed.local_addr().unwrap();
         drop(closed);
-        let manager = |state: AnchorState| TrustAnchorManager {
-            path: None,
-            state: parking_lot::Mutex::new(state),
-            settings: parking_lot::Mutex::new(ProbeSettings {
-                enabled: true,
-                servers: vec![server],
-            }),
-            next_refresh: AtomicU64::new(0),
-            wake: tokio::sync::Notify::new(),
-            changed: tokio::sync::Notify::new(),
-            running: std::sync::atomic::AtomicBool::new(false),
-        };
+        let manager = |state| manager(None, state, vec![server]);
 
         // Failing for over a week.
         let key = Key::new();
@@ -1421,6 +1429,29 @@ mod tests {
         let titles = std::mem::take(&mut *raised.lock());
         assert_eq!(titles.len(), 1, "{titles:?}");
         assert!(titles[0].contains("No root DNSSEC key"), "{titles:?}");
+    }
+
+    /// Saving puts a whole new file in place of the old one, which stays
+    /// complete for whoever has it open, and touches no other file.
+    #[test]
+    fn the_state_is_saved_in_one_step() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trust-anchors.json");
+        let other = dir.path().join("trust-anchors.json.tmp");
+        std::fs::write(&other, "another file").unwrap();
+        let (old, new) = (AnchorState::seeded(START), AnchorState::seeded(START + DAY));
+        manager(Some(path.clone()), old.clone(), Vec::new()).save();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        manager(Some(path.clone()), new.clone(), Vec::new()).save();
+
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(serde_json::from_str::<AnchorState>(&read).unwrap(), old);
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<AnchorState>(&saved).unwrap(), new);
+        assert_eq!(std::fs::read(&other).unwrap(), b"another file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
