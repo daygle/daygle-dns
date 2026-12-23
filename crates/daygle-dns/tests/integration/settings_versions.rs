@@ -811,7 +811,8 @@ async fn certificates_shared_at_the_same_moment_all_count() {
     let (server, api) = open_api(&dir).await;
     let store = server.catalog.store();
     let mut saves = tokio::task::JoinSet::new();
-    for n in 0..8 {
+    // Enough at once that, without the lock, some are all but sure to be lost.
+    for n in 0..64 {
         let name = format!("cert{n}");
         store
             .put_tls_certificate(&daygle_dns_authoritative::TlsCertificate {
@@ -834,7 +835,7 @@ async fn certificates_shared_at_the_same_moment_all_count() {
         .get_named_setting("ha_shared_certificates")
         .unwrap()
         .unwrap();
-    assert_eq!(shared.len(), 8, "{shared:?}");
+    assert_eq!(shared.len(), 64, "{shared:?}");
 }
 
 /// A stored secret reads back the same whichever it is; its version tells
