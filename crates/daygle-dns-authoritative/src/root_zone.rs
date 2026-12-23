@@ -990,6 +990,48 @@ mod tests {
         assert!(matches!(root.anchor(), TrustAnchor::BuiltinRoot));
     }
 
+    /// The responder outlives a failed receive or accept: the resolver goes on
+    /// sending its root queries there.
+    #[tokio::test]
+    async fn the_responder_survives_socket_errors() {
+        let root = Arc::new(LocalRoot::new(LocalRootSettings::default(), None));
+        let asked = query(".", RecordType::SOA, false).to_vec().unwrap();
+        let wait = Duration::from_secs(5);
+
+        // UDP: what was sent to a closed port comes back as an error on the
+        // next receive.
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let closed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server.connect(closed.local_addr().unwrap()).await.unwrap();
+        drop(closed);
+        server.send(b"x").await.unwrap();
+        server.connect(client.local_addr().unwrap()).await.unwrap();
+        tokio::spawn(serve_udp(Arc::downgrade(&root), server));
+        client.send_to(&asked, addr).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (len, _) = tokio::time::timeout(wait, client.recv_from(&mut buf))
+            .await
+            .expect("answered after a failed receive")
+            .unwrap();
+        // It holds no zone yet, and says so.
+        let answer = Message::from_vec(&buf[..len]).unwrap();
+        assert_eq!(answer.metadata.response_code, ResponseCode::ServFail);
+
+        // TCP: a listener that was shut down fails every accept.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        socket2::SockRef::from(&listener)
+            .shutdown(std::net::Shutdown::Read)
+            .unwrap();
+        let serving = tokio::spawn(serve_tcp(Arc::downgrade(&root), listener));
+        tokio::time::sleep(RESPONDER_RETRY * 3).await;
+        assert!(!serving.is_finished(), "ended by a failed accept");
+        // It does end with the zone it serves.
+        drop(root);
+        tokio::time::timeout(wait, serving).await.unwrap().unwrap();
+    }
+
     #[test]
     fn expired_copy_is_not_served() {
         let now = unix_now();

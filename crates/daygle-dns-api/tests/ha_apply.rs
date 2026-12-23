@@ -215,6 +215,10 @@ fn a_valid_request_installs_the_configuration() {
     ));
     assert!(conf.contains("notify \"/usr/local/lib/daygle-dns/ha-notify.sh\""));
     assert!(conf.contains("weight -60"));
+    // It holds the VRRP password.
+    use std::os::unix::fs::PermissionsExt;
+    let file = fs::metadata(host.keepalived.join("keepalived.conf")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
     // The request is consumed and no error is left behind.
     assert!(!host.ha.join("request").exists());
     assert!(host.last_error().is_none());

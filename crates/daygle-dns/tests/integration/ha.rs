@@ -269,6 +269,41 @@ async fn backup_follows_the_primary() {
     shutdown(pair.backup).await;
 }
 
+/// What is staged for the root helper holds the VRRP password: only the
+/// server's own account can read it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_staged_keepalived_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ha = dir.path().join("ha");
+    std::fs::create_dir(&ha).unwrap();
+    let server = spawn(base_config(&dir.path().join("daygle-dns.db"))).await;
+    let (status, body) = send(
+        client()
+            .put(format!("http://{}/api/ha", server.api_addr))
+            .json(&json!({
+                "enabled": true,
+                "role": "primary",
+                "node_name": "dns1",
+                "interface": "lo",
+                "virtual_address": VIP,
+                "peer_address": "127.0.0.1",
+                "vrrp_password": "s3cret-p",
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for name in ["keepalived.conf.staged", "request"] {
+        let path = ha.join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("s3cret-p"), "{name}: {text}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{name} is {mode:o}");
+    }
+    shutdown(server).await;
+}
+
 #[tokio::test]
 async fn sync_endpoints_need_the_peer_token() {
     let pair = pair().await;

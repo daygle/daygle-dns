@@ -7,7 +7,7 @@
 //! checkout (for its test certificates), e.g.
 //! `go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.7.0` and
 //! `PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.7.0`.
-//! Skipped otherwise.
+//! Skipped otherwise; CI sets both.
 
 use crate::common;
 
@@ -544,5 +544,106 @@ async fn failed_validation_reports_the_cas_reason() {
         "{error}"
     );
 
+    shutdown(server).await;
+}
+
+/// A resolver for Pebble that passes questions on to `ours` once it is let go.
+async fn held_resolver(
+    ours: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::Receiver<()>,
+    std::sync::Arc<tokio::sync::Semaphore>,
+) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (asked, first) = tokio::sync::mpsc::channel(1);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let held = gate.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let _ = asked.try_send(());
+            drop(held.acquire().await.unwrap());
+            if let Some(reply) = exchange(ours, &buf[..n]).await {
+                let _ = socket.send_to(&reply.to_vec().unwrap(), peer).await;
+            }
+        }
+    });
+    (addr, first, gate)
+}
+
+/// A certificate deleted while the CA is checking its names stays deleted when
+/// the CA issues it.
+#[tokio::test]
+async fn a_certificate_deleted_while_it_is_issued_stays_deleted() {
+    let (Ok(pebble), Ok(pebble_dir)) = (std::env::var("PEBBLE"), std::env::var("PEBBLE_DIR"))
+    else {
+        eprintln!("PEBBLE / PEBBLE_DIR not set: ACME test skipped");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
+    cfg.api.port = free_port();
+    let server = spawn(cfg).await;
+    let store = server.catalog.store();
+    store
+        .create_zone(&ZoneInput {
+            name: "acme.test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    server.catalog.reload().unwrap();
+    let (resolver, mut asked, gate) = held_resolver(server.udp_addr.unwrap()).await;
+    let ca = start_pebble(
+        &pebble,
+        &pebble_dir,
+        dir.path(),
+        server.api_addr.port(),
+        resolver,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let api = format!("http://{}/api", server.api_addr);
+    let resp = client
+        .put(format!("{api}/acme"))
+        .json(&json!({
+            "directory": ca.directory,
+            "agree_terms": true,
+            "ca_certificate": ca.root,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let resp = client
+        .post(format!("{api}/certificates/acme"))
+        .json(&json!({ "name": "gone", "domains": ["acme.test"], "challenge": "dns" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+
+    tokio::time::timeout(Duration::from_secs(20), asked.recv())
+        .await
+        .expect("the CA looks the name up");
+    let delete = client.delete(format!("{api}/certificates/gone"));
+    assert_eq!(delete.send().await.unwrap().status(), 204);
+    gate.add_permits(1);
+
+    // The log says how the request ended.
+    let mut ended = None;
+    for _ in 0..240 {
+        let logs = client.get(format!("{api}/logs?limit=200")).send().await;
+        let logs = logs.unwrap().text().await.unwrap();
+        if logs.contains("Certificate 'gone' could") || logs.contains("Certificate 'gone' issued") {
+            ended = Some(logs);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let logs = ended.expect("the request ends");
+    assert!(logs.contains("it was deleted"), "{logs}");
+    assert!(store.certificate_state("gone").unwrap().is_none());
     shutdown(server).await;
 }
