@@ -32,6 +32,7 @@ use daygle_dns_core::ha::{HaRole, HaSettings, KeepalivedParams};
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::{error_response, map_err, run_blocking};
+use crate::version::{By, Pair};
 use crate::AppState;
 
 /// Stored beside the runtime settings: the HA secrets (never in
@@ -812,6 +813,7 @@ pub async fn get_synced_ai(
 pub async fn get_settings(State(state): State<AppState>) -> Response {
     let config = state.config.load_full();
     let settings = config.ha.clone();
+    let version = ha_version(&state, &config).await;
     let preview = preview(&state, &settings);
     let secrets = run_blocking({
         let state = state.clone();
@@ -855,7 +857,33 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         "status": status_json(&state).await,
     }))
     .into_response();
-    crate::version::tagged(response, &settings)
+    version.tagged(response)
+}
+
+/// The version of `GET /api/ha`: the settings, and what pairing, promoting and
+/// publishing the zones go by besides them.
+async fn ha_version(
+    state: &AppState,
+    config: &DaygleConfig,
+) -> Pair<HaSettings, (HaSecrets, String)> {
+    let secrets = run_blocking({
+        let state = state.clone();
+        move || secrets(&state)
+    })
+    .await;
+    let catalog_zone = config.authoritative.catalog_zone.clone();
+    Pair(config.ha.clone(), (secrets, catalog_zone))
+}
+
+/// Refuse an action when the page is no longer the version in `If-Match`.
+/// Call it with the lock that the action holds.
+#[allow(clippy::result_large_err)]
+async fn check_page(
+    state: &AppState,
+    config: &DaygleConfig,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    ha_version(state, config).await.check(headers, By::Both)
 }
 
 /// Save `[ha]` (persisted with the runtime settings, published live), then
@@ -870,7 +898,7 @@ async fn save_ha(
 ) -> Result<(), Response> {
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
-    crate::version::check(headers, &old.ha)?;
+    ha_version(state, &old).await.check(headers, By::First)?;
     if settings.vrrp_password == crate::handlers::REDACTED_VALUE {
         settings.vrrp_password = old.ha.vrrp_password.clone();
     }
@@ -986,9 +1014,12 @@ pub async fn put_settings(
 
 /// `POST /api/ha/pairing-token` (primary): a new HA peer token, shown
 /// once. The backup pastes it; it can only call `/api/ha/sync/*`.
-pub async fn new_pairing_token(State(state): State<AppState>) -> Response {
+pub async fn new_pairing_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_primary() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1054,9 +1085,16 @@ pub struct PairInput {
 /// `POST /api/ha/pair` (backup): store the token and the pinned
 /// certificate, sync everything once, then follow the primary's catalog
 /// zone so its zones appear here as secondaries.
-pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -> Response {
+pub async fn pair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<PairInput>,
+) -> Response {
     let sync_guard = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_backup() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1170,9 +1208,12 @@ pub async fn sync_now(State(state): State<AppState>) -> Response {
 /// node becomes the primary: it stops pulling, the certificates copied
 /// from the old primary become its own (renewed by its own ACME), and the
 /// synced AI results are dropped.
-pub async fn promote(State(state): State<AppState>) -> Response {
+pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_backup() {
         return error_response(StatusCode::CONFLICT, "this node is not a backup");
     }
@@ -1374,11 +1415,15 @@ pub struct ZonesInput {
 /// so zones made later appear on the backup too.
 pub async fn setup_zones(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<ZonesInput>>,
 ) -> Response {
     let input = body.map(|Json(i)| i).unwrap_or_default();
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
+    if let Err(response) = check_page(&state, &old, &headers).await {
+        return response;
+    }
     if !old.ha.is_primary() {
         return error_response(StatusCode::CONFLICT, "only the primary publishes zones");
     }
@@ -1451,11 +1496,28 @@ pub struct SharedInput {
     pub shared: bool,
 }
 
+/// Refuse when the certificate is no longer the version in `If-Match`.
+fn check_certificate(
+    store: &daygle_dns_authoritative::ZoneStore,
+    name: &str,
+    headers: &HeaderMap,
+) -> daygle_dns_core::Result<()> {
+    let found = store.certificate_state(name)?;
+    let version = found.as_ref().map(crate::handlers::certificate_version);
+    if version.is_none_or(|now| crate::version::matches(headers, &now)) {
+        return Ok(());
+    }
+    Err(daygle_dns_core::DaygleError::Changed(
+        "the certificate".to_string(),
+    ))
+}
+
 /// `PUT /api/ha/certificates/{name}/shared` (primary): share a
 /// certificate with the backup (with its private key), or stop.
 pub async fn set_certificate_shared(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
     Json(input): Json<SharedInput>,
 ) -> Response {
     if state.config.load().ha.is_backup() {
@@ -1469,6 +1531,7 @@ pub async fn set_certificate_shared(
             if store.get_tls_certificate(&name)?.is_none() {
                 return Ok(false);
             }
+            check_certificate(store, &name, &headers)?;
             store.update_named_setting(SHARED_CERTS_KEY, |shared: &mut BTreeSet<String>| {
                 if input.shared {
                     shared.insert(name);
@@ -1500,7 +1563,9 @@ pub async fn set_certificate_shared(
 pub async fn localize_certificate(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
 ) -> Response {
+    let _sync = state.ha.sync_lock.lock().await;
     let result = run_blocking({
         let state = state.clone();
         let name = name.clone();
@@ -1510,6 +1575,7 @@ pub async fn localize_certificate(
             let Some(meta) = synced.remove(&name) else {
                 return Ok(None);
             };
+            check_certificate(store, &name, &headers)?;
             let acme = match meta.acme {
                 Some(mut cert) => {
                     cert.name = name.clone();

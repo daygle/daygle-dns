@@ -8,6 +8,7 @@
   // The language-model reader (a local Ollama server): connection, models
   // and the Ollama server itself.
   let llm = $state(null);
+  let seen = null; // the answer it came with, for its version
   let error = $state(null);
   let notice = $state(null);
   let busy = $state(false);
@@ -85,7 +86,7 @@
     try {
       const data = await api.aiLlm();
       if (destroyed || version !== loadVersion) return;
-      llm = data;
+      llm = seen = data;
       const saved = formOf(data);
       if (!keepForm || !form) {
         form = { ...saved };
@@ -181,11 +182,12 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmPull(name);
+      await api.aiLlmPull(seen, name);
       notice = `Downloading ${name}...`;
       downloadName = '';
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;
@@ -199,10 +201,11 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmDelete(model);
+      await api.aiLlmDelete(seen, model);
       notice = `Deleted ${model}.`;
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;
@@ -254,9 +257,10 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmService(action);
+      await api.aiLlmService(seen, action);
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;

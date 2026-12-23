@@ -4,6 +4,7 @@
   import { blockSourceLabel } from '../blockSources.js';
   import AiFeedback from './AiFeedback.svelte';
   import IconButton from '../IconButton.svelte';
+  import { markAsShown } from '../shownItems.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
@@ -251,6 +252,8 @@
     load();
   }
 
+  const shown = (domain) => markAsShown(rows.find((r) => r.domain === domain));
+
   function setExempt(domain, exempt) {
     if (exempt) {
       exemptionDomain = domain;
@@ -266,12 +269,13 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, exempt ? 'allow' : 'clear', reason);
+      await api.aiOverride(domain, exempt ? 'allow' : 'clear', { reason, check: shown(domain) });
       notice = exempt
         ? `${domain} and its subdomains are now exempt from AI blocking.`
         : `${domain} is no longer exempt.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }
@@ -371,7 +375,7 @@
     notice = null;
     error = null;
     try {
-      const result = await correctFinding(api.aiOverride, domain, reason, category);
+      const result = await correctFinding(api.aiOverride, domain, reason, category, shown(domain));
       if (result.partial) {
         await load();
         correctionError = `${domain} was marked not a threat, but the category change failed: ${formatApiError(result.error)}`;
@@ -380,6 +384,7 @@
       notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. This threat detection no longer auto-blocks.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       correctionDomain = null;
@@ -395,10 +400,11 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, 'clear_category');
+      await api.aiOverride(domain, 'clear_category', { check: shown(domain) });
       notice = `${domain} no longer carries your label; the AI decides again.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }
@@ -410,10 +416,11 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, 'clear');
+      await api.aiOverride(domain, 'clear', { check: shown(domain) });
       notice = `${domain} is treated as a threat again.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }

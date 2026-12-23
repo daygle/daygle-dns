@@ -276,6 +276,9 @@ pub async fn bind_with(
 
     // Authoritative.
     let store = daygle_dns_authoritative::ZoneStore::open(&config.authoritative.database)?;
+    if let Err(e) = daygle_dns_api::use_kept_key(&store) {
+        warn!("versions of settings will not outlive a restart: {e}");
+    }
 
     // DB-backed runtime settings: the TOML file supplies bootstrap values
     // (listeners, addresses, ports, paths); everything the console edits

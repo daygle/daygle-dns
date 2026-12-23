@@ -166,6 +166,8 @@ pub struct AiEngine {
     /// The model file the threat channel loaded: the classifier's, or the
     /// detector's while it is on.
     threat_model: Arc<ArcSwap<String>>,
+    /// Held while what the operator said about a domain is changed.
+    marks: std::sync::Mutex<()>,
 }
 
 /// Loads a model path into both live channels: what a candidate promotion and a
@@ -820,6 +822,7 @@ impl AiEngine {
             install_model,
             detector,
             threat_model,
+            marks: std::sync::Mutex::new(()),
         });
         // A scheduled promotion records what it validated through the same
         // candidate ledger a manual promotion uses. The hook is installed
@@ -983,6 +986,30 @@ impl AiEngine {
             &self.shared.model.load_full(),
             &self.threat_model.load_full(),
         )
+    }
+
+    /// What decides the scores now: the models, the calibration, the
+    /// candidate and the block threshold.
+    pub fn in_force(&self) -> Result<Vec<String>> {
+        // Neither model file need be the one that scores threats now, so both
+        // are told by their time and size.
+        let file = |path: &Path| {
+            let found = std::fs::metadata(path).ok();
+            let changed = found.as_ref().and_then(|m| m.modified().ok());
+            format!("{changed:?} {:?}", found.map(|m| m.len()))
+        };
+        let calibration = self.store.active_calibration()?;
+        let trial = self.store.applied_threshold_trial()?;
+        let candidate = self.store.active_candidate()?;
+        Ok(vec![
+            self.scoring_model(),
+            file(self.shared.retrainer.learned_model()),
+            file(self.detector.learned_model()),
+            calibration.map(|c| c.version).unwrap_or_default(),
+            trial.map(|t| t.id.to_string()).unwrap_or_default(),
+            candidate.map(|c| c.id.to_string()).unwrap_or_default(),
+            self.settings.load().block_threshold.to_string(),
+        ])
     }
 
     /// Whether the threat channel runs the binary threat detector now.
@@ -1319,6 +1346,23 @@ impl AiEngine {
         self.store.set_category_override(domain, category)?;
         self.refresh_snapshot_now();
         Ok(())
+    }
+
+    /// Change what the operator said about `domain` with `change`, if what
+    /// they said so far passes `check`. Returns what `change` does, and the
+    /// mark as it is then.
+    pub fn change_mark(
+        &self,
+        domain: &str,
+        check: impl Fn(&store::DomainMark) -> bool,
+        change: impl FnOnce(&Self) -> Result<bool>,
+    ) -> Result<(bool, store::DomainMark)> {
+        let _marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        if !check(&self.store.domain_mark(domain)?) {
+            return Err(DaygleError::Changed("what was said about it".to_string()));
+        }
+        let changed = change(self)?;
+        Ok((changed, self.store.domain_mark(domain)?))
     }
 
     /// Drop a category relabel, so the model's label applies again.

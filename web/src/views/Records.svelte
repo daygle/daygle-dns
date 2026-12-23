@@ -311,9 +311,13 @@
   async function addRecord() {
     const savedRecord = await api.upsertRecord(selected.id, typedRecord(), ptrQuery());
     let staged = null;
-    if (edit.disabled) staged = await api.setRecordDisabled(selected.id, savedRecord.id, true, stagedQuery());
+    const steps = [];
+    if (edit.disabled) {
+      steps.push({ path: '/disabled', query: stagedQuery(), body: { disabled: true }, done: (answer) => { staged = answer; } });
+    }
     // The weight is kept beside the record (like its health check).
-    if (isAddress(edit.rtype) && typedWeight()) await api.setRecordWeight(selected.id, savedRecord.id, typedWeight());
+    if (isAddress(edit.rtype) && typedWeight()) steps.push({ path: '/weight', body: { weight: typedWeight() } });
+    if (steps.length) await api.changeRecord(selected.id, savedRecord.id, () => steps);
     return { savedRecord, staged };
   }
 

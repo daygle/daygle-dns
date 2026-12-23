@@ -225,7 +225,8 @@ itself a listed proxy - for the throttle and the audit log.
 
 `api.cors_origins` lists browser origins (e.g. `https://ops.example`, or `*`)
 allowed to call the API cross-origin; it is read live, so a console edit
-applies immediately. Empty (the default) means same-origin only. Every
+applies immediately. Such a page can read a response's `ETag` and send
+`If-Match` and `If-None-Match`. Empty (the default) means same-origin only. Every
 response carries `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`
 and `Referrer-Policy: same-origin`.
 
@@ -527,8 +528,14 @@ PUT /api/config  If-Match: "5c0e..."  -> 200, or 412 if changed since
 ```
 
 A successful `PUT` of `/api/config`, `/api/ha` or `/api/acme` answers with
-the new version. `If-Match` is optional: without it the save always goes
-ahead. Versions do not outlive a restart of the server.
+the new version. Versions stay the same over a restart of the server.
+
+`If-Match` is optional: without it a change always goes ahead, so a script
+that does not send it can still undo someone else's. Set `require_versions =
+true` in the `[api]` section to refuse such requests with `428`; the message
+names what to read. It applies to everything on this page that takes a
+version, the console included (which always sends one). `If-Match: *` then says
+that any version will do.
 
 Items that are not part of those settings have a version of their own. Read
 one item, then send its `ETag` with whatever changes or deletes it:
@@ -545,7 +552,14 @@ one item, then send its `ETag` with whatever changes or deletes it:
 | `GET /api/accounts/{id}` | `PUT` and `DELETE` of the DNS account; `POST .../new-id` |
 | `GET /api/devices/name?address=&mac=` | `PUT /api/devices/name` |
 | `GET /api/users/{username}` | `PATCH` and `DELETE` of the console account; `DELETE .../two-factor` |
-| `GET /api/certificates/{name}` | `POST /api/certificates` with that `name`; `DELETE` |
+| `GET /api/certificates/{name}` | `POST /api/certificates` with that `name`; `DELETE`; `PUT /api/ha/certificates/{name}/shared` and `POST .../localize` |
+| `GET /api/ha` | besides `PUT /api/ha`: `POST /api/ha/pairing-token`, `/pair`, `/promote` and `/zones` |
+| `GET /api/ai/status` | `POST /api/ai/rollback` and `/api/ai/detector/rollback` |
+| `GET /api/ai/threshold` | `POST /api/ai/threshold/apply` and `/rollback`; `DELETE /api/ai/threshold/evidence/{domain}` and `/trials` |
+| `GET /api/ai/calibration` | `POST /api/ai/calibration/apply` and `/disable` |
+| `GET /api/ai/candidates` | `POST /api/ai/candidates/promote` and `/rollback` |
+| `GET /api/ai/llm` | `POST /api/ai/llm/pull`, `/delete` and `/service` |
+| `GET /api/ai/overrides/{domain}` | `POST /api/ai/override` |
 | `GET /api/dhcp/leases/{address}` | `DELETE` |
 | `GET /api/backup/restore` | `POST` and `DELETE` |
 | `GET /api/auth/preferences` | `PUT /api/auth/preferences` |
@@ -553,13 +567,27 @@ one item, then send its `ETag` with whatever changes or deletes it:
 
 Only what a save would undo makes a new version. Being used does not (a
 record's or an entry's `last_used_at`, an account's `last_seen_at`, a user's
-last login), nor does renewing a lease, moving a group or an entry, or
-changing one of a zone's records: a zone can be deleted with the version from
-before such a change. The two lists have the version of their order only.
+last login), nor does renewing a lease, or moving a group or an entry. The
+two lists have the version of their order only.
+
+Some versions have two parts, and a change is refused only when the part it
+touches is no longer the same:
+
+- A zone: its settings and signing, and its records. Only deleting the zone
+  goes by its records too, because they are deleted with it.
+- A console account: its profile, and its password and two-factor login. A
+  password reset goes ahead when only the profile was changed, and the other
+  way round. Deleting the account goes by both.
+- High availability: the settings, and the pairing and catalog zone. `PUT
+  /api/ha` goes by the settings only.
+- The AI: the models, calibration, candidate and threshold in use, and the
+  evidence and trials. Only deleting evidence or trials goes by the second.
 
 `POST /api/policy/blocking` and `POST /api/certificates` with
 `If-None-Match: *` only add a group or a certificate: they answer `412` when
-there is one with the same name, instead of replacing it.
+there is one with the same name, instead of replacing it. `POST /api/networks`
+takes it too; without `original_name` it never replaces a network anyway, and
+answers `409`.
 
 A secret reads back as `[redacted]` whichever it is, so `GET /api/config` also
 has `secret_versions`: a version of each one that is set, by `section.field`
@@ -567,8 +595,7 @@ has `secret_versions`: a version of each one that is set, by `section.field`
 `log_export.authorization`, `telemetry.headers`, `ha.vrrp_password`,
 `ha.witness_secret`). `GET /api/ha` and `GET /api/acme` have them too, by
 field (`vrrp_password`, `witness_secret`, `cloudflare_api_token`). A new
-version means that the secret was replaced. They are left out for read-only accounts, are not accepted by `PUT`, and do not
-outlive a restart either.
+version means that the secret was replaced. They are left out for read-only accounts and are not accepted by `PUT`.
 
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's
@@ -1904,6 +1931,7 @@ POST /api/ai/candidates/promote  {"id": 4}
 POST /api/ai/candidates/rollback
 GET  /api/ai/authority
 GET  /api/ai/overrides
+GET  /api/ai/overrides/{domain}
 POST /api/ai/override          {"domain": "x.example", "action": "allow|not_threat|clear|category|clear_category", "category": "gambling", "reason": "..."}
 POST /api/ai/rescan
 POST /api/ai/threat-feeds/update
@@ -2215,6 +2243,9 @@ naming both counts. A probe that is unavailable never blocks an update.
 `POST /api/ai/override` with `action: "allow"` exempts a domain and its
 subdomains from AI blocking; `clear` removes the exemption (`404` when there
 is none). `GET /api/ai/overrides` lists the exemptions, newest first.
+`GET /api/ai/overrides/{domain}` returns what was said about that domain
+itself (`{"domain", "action", "reason", "created_at", "category"}`, `null`
+where nothing was), with the `ETag` that the `POST` takes as `If-Match`.
 `action: "not_threat"` records a correction instead: the detection stops
 blocking and leaves the export, but the verdict is kept so the mistake stays
 visible, and `clear` (or the console's Restore) brings it back. Both `allow`

@@ -116,6 +116,7 @@ pub mod reports;
 pub mod reverse;
 mod update;
 mod version;
+pub use version::use_kept_key;
 
 // The release-cache warmer is spawned by the binary next to the ACME
 // renewals; `update` itself stays internal.
@@ -798,6 +799,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ai/override", post(handlers::ai_override))
         .route("/ai/overrides", get(handlers::ai_overrides))
+        .route("/ai/overrides/{domain}", get(handlers::ai_domain_override))
         .route("/ai/rescan", post(handlers::ai_rescan))
         .route(
             "/ai/threat-feeds/update",
@@ -1073,6 +1075,10 @@ pub fn router(state: AppState) -> Router {
             get(ha_sync::get_dhcp_leases).post(ha_sync::post_dhcp_leases),
         )
         .route("/ha/sync/notify", post(ha_sync::notify))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            version::required,
+        ))
         // Inside the authorization layer: refused requests are not recorded.
         .layer(middleware::from_fn_with_state(state.clone(), audit::audit))
         // A backup refuses writes to synced data; a primary notes changes.
@@ -1214,7 +1220,11 @@ fn cors_layer(config: Arc<ArcSwap<DaygleConfig>>) -> tower_http::cors::CorsLayer
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
+            axum::http::header::IF_MATCH,
+            axum::http::header::IF_NONE_MATCH,
         ])
+        // The version that `If-Match` sends back.
+        .expose_headers([axum::http::header::ETAG])
 }
 
 /// Content Security Policy for the console: everything from this origin

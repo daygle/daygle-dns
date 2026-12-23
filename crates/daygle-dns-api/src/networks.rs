@@ -111,6 +111,12 @@ pub async fn save_network(
     };
     let mut config = (*old).clone();
     let original = input.original_name.as_deref().map(str::trim);
+    if original.is_some() && version::only_new(&headers) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "`If-None-Match: *` adds a network: leave out `original_name`",
+        );
+    }
     // A filtering group reads `dot`, `doh`, `doq` and `account:<name>` as
     // listener and account selectors, so a network may not take one of
     // those names. A network saved before this check keeps its name.

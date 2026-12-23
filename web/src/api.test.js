@@ -115,6 +115,8 @@ for (const [name, args, read, method, path, body, rest = []] of [
   ['deleteUser', ['sam'], '/users/sam', 'DELETE', '/users/sam'],
   ['deleteCertificate', ['web'], '/certificates/web', 'DELETE', '/certificates/web'],
   ['replaceCertificate', [{ name: 'web' }], '/certificates/web', 'POST', '/certificates', { name: 'web' }],
+  ['haShareCertificate', ['web', true], '/certificates/web', 'PUT', '/ha/certificates/web/shared', { shared: true }],
+  ['haLocalizeCertificate', ['web'], '/certificates/web', 'POST', '/ha/certificates/web/localize', {}],
   ['deleteDhcpLease', ['fd00::1'], '/dhcp/leases/fd00%3A%3A1', 'DELETE', '/dhcp/leases/fd00%3A%3A1'],
 ]) {
   test(`${name} is for the item as it was shown`, async () => {
@@ -160,7 +162,66 @@ test('a password reset is for the account as it was read, and is not repeated', 
   assert.deepEqual(calls, [['GET', undefined], ['PATCH', '"1"'], ['DELETE', '"2"']]);
 });
 
-test('new groups and certificates never replace one of the same name', async () => {
+// Each of these goes by the answer the page shows, without reading it again.
+for (const [name, args, read, method, path, body] of [
+  ['haPairingToken', [], 'ha', 'POST', '/ha/pairing-token', {}],
+  ['haPair', ['https://a', 't', 'f'], 'ha', 'POST', '/ha/pair', { url: 'https://a', token: 't', fingerprint: 'f' }],
+  ['haSetupZones', ['c.test'], 'ha', 'POST', '/ha/zones', { catalog_zone: 'c.test' }],
+  ['haPromote', [], 'ha', 'POST', '/ha/promote', {}],
+  ['aiRollback', [], 'aiStatus', 'POST', '/ai/rollback'],
+  ['aiDetectorRollback', [], 'aiStatus', 'POST', '/ai/detector/rollback'],
+  ['aiThresholdApply', [3], 'aiThreshold', 'POST', '/ai/threshold/apply', { id: 3 }],
+  ['aiThresholdRollback', [3], 'aiThreshold', 'POST', '/ai/threshold/rollback', { id: 3 }],
+  ['aiThresholdDeleteUnsuccessful', [], 'aiThreshold', 'DELETE', '/ai/threshold/trials'],
+  ['aiCalibrationApply', ['cal-1'], 'aiCalibration', 'POST', '/ai/calibration/apply', { version: 'cal-1' }],
+  ['aiCalibrationDisable', [], 'aiCalibration', 'POST', '/ai/calibration/disable'],
+  ['aiLlmPull', ['m:1'], 'aiLlm', 'POST', '/ai/llm/pull', { model: 'm:1' }],
+  ['aiLlmDelete', ['m:1'], 'aiLlm', 'POST', '/ai/llm/delete', { model: 'm:1' }],
+  ['aiLlmService', ['update'], 'aiLlm', 'POST', '/ai/llm/service', { action: 'update' }],
+]) {
+  test(`${name} is for the page as it was shown`, async () => {
+    const calls = [];
+    let status = 200;
+    globalThis.fetch = async (url, init) => {
+      calls.push([init.method, url, init.headers['If-Match'], init.body && JSON.parse(init.body)]);
+      return new Response('{}', { status, headers: { ETag: '"5"' } });
+    };
+    const seen = await api[read]();
+    calls.length = 0;
+    await api[name](seen, ...args);
+    status = 412;
+    await assert.rejects(api[name](seen, ...args), { status: 412, message: /changed elsewhere.*nothing was done/ });
+    status = 400;
+    await assert.rejects(api[name](seen, ...args), { status: 400 });
+    assert.deepEqual(calls, Array(3).fill([method, `/api${path}`, '"5"', body]));
+  });
+}
+
+test('a decision on a domain, and evidence, go by what was there', async () => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url, init.headers['If-Match'], init.body && JSON.parse(init.body)]);
+    const answer = { domain: 'a.test', action: 'allow', verified_domains: [{ domain: 'a.test', threat: true }] };
+    return new Response(JSON.stringify(answer), { status: 200, headers: { ETag: '"5"' } });
+  };
+  const seen = [];
+  const check = (now) => seen.push(now.action ?? now.threat);
+  await api.aiOverride('a.test', 'clear', { check });
+  await api.aiThresholdRemoveEvidence('a.test', check);
+  assert.deepEqual(seen, ['allow', true]);
+  assert.deepEqual(calls.splice(0), [
+    ['GET', '/api/ai/overrides/a.test', undefined, undefined],
+    ['POST', '/api/ai/override', '"5"', { domain: 'a.test', action: 'clear', reason: '', category: '' }],
+    ['GET', '/api/ai/threshold', undefined, undefined],
+    ['DELETE', '/api/ai/threshold/evidence/a.test', '"5"', undefined],
+  ]);
+  const no = () => { throw new Error('no'); };
+  await assert.rejects(api.aiOverride('a.test', 'clear', { check: no }), /^Error: no$/);
+  await assert.rejects(api.aiThresholdRemoveEvidence('a.test', no), /^Error: no$/);
+  assert.deepEqual(calls.map(([method]) => method), ['GET', 'GET']);
+});
+
+test('new groups, certificates and networks never replace one of the same name', async () => {
   const sent = [];
   globalThis.fetch = async (url, init) => {
     sent.push([url, init.headers['If-None-Match']]);
@@ -168,7 +229,8 @@ test('new groups and certificates never replace one of the same name', async () 
   };
   await api.addBlockingGroup({ name: 'a' });
   await api.createCertificate({ name: 'a' });
-  assert.deepEqual(sent, [['/api/policy/blocking', '*'], ['/api/certificates', '*']]);
+  await api.createNetwork({ name: 'a' });
+  assert.deepEqual(sent, [['/api/policy/blocking', '*'], ['/api/certificates', '*'], ['/api/networks', '*']]);
 });
 
 // Each of these dialogs reads the one item it changes and saves it with the

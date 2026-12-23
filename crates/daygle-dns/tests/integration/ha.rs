@@ -863,6 +863,13 @@ async fn backup_dot_serves_the_renewed_shared_certificate() {
         "the backup serves the shared certificate"
     );
 
+    let copy = format!("{}/certificates/service", pair.backup_http);
+    let version = || async {
+        let resp = client.get(&copy).send().await.unwrap();
+        resp.headers()[reqwest::header::ETAG].clone()
+    };
+    let copied = version().await;
+
     // The primary renews it; the backup picks the new one up on sync.
     let renewed = daygle_dns_dot::generate_self_signed_pem("dns.daygle.test").unwrap();
     put_cert(&renewed);
@@ -882,6 +889,16 @@ async fn backup_dot_serves_the_renewed_shared_certificate() {
         "the renewed certificate is served without a restart"
     );
     assert!(!dot_answers(pair.backup.addrs().dot.unwrap(), &first_path).await);
+
+    // The backup keeps the copy it was shown, not one that came since.
+    let renewed_copy = version().await;
+    for (version, expected) in [(copied, 412), (renewed_copy, 200)] {
+        let path = "ha/certificates/service/localize";
+        let request = client.post(format!("{}/{path}", pair.backup_http));
+        let request = request.header("if-match", version);
+        let (status, body) = send(request).await;
+        assert_eq!(status, expected, "{body}");
+    }
 
     // The backup's console certificate is its own.
     let after =

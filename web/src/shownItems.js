@@ -29,6 +29,21 @@ export function asShown(what, shown) {
   };
 }
 
+// `asShown` for what the operator said about a domain, by its row in one of the
+// AI's lists. Without a row there is nothing to compare with.
+export function markAsShown(row) {
+  const shown = {};
+  // Only the list of decisions has theirs: `reason` in the others is the model's.
+  const fields = row && 'action' in row ? ['action', 'reason', 'created_at'] : ['overridden', 'not_threat'];
+  for (const key of fields) {
+    if (row && key in row) shown[key] = row[key];
+  }
+  if (row && 'category_override' in row) shown.category = row.category_override ?? null;
+  else if (row && 'category_overridden' in row) shown.category = row.category_overridden ? row.category : null;
+  const check = asShown('decision on this domain', shown);
+  return (now) => check({ ...now, overridden: now.action === 'allow', not_threat: now.action === 'not_threat' });
+}
+
 // Throws when the item with this `id` does not have the same neighbour in
 // `now` as in `shown`, on the side it is to be moved to.
 export function sameNeighbour(shown, now, id, direction) {

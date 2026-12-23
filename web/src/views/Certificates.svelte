@@ -46,7 +46,7 @@
     error = null;
     notice = null;
     try {
-      await api.haShareCertificate(cert.name, shared);
+      await api.haShareCertificate(cert.name, shared, asShown('certificate', cert));
       notice = shared
         ? `${cert.name} is shared: the backup gets it on its next sync.`
         : `${cert.name} is no longer shared. The backup keeps its copy until it is replaced there.`;
@@ -65,10 +65,11 @@
     error = null;
     notice = null;
     try {
-      await api.haLocalizeCertificate(cert.name);
+      await api.haLocalizeCertificate(cert.name, asShown('certificate', cert));
       notice = `${cert.name} is now this node's own certificate.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       busy = false;

@@ -1,3 +1,5 @@
+import { markAsShown } from '../shownItems.js';
+
 // Shared async and presentation rules for the AI console. Each mounted view
 // owns its own request gate; closing a view invalidates all outstanding reads.
 export function latestRequest() {
@@ -61,11 +63,13 @@ export function binaryPreference(status) {
 
 // The correction and optional relabel are two distinct API writes. Never
 // present a partial success as a failed correction, or retry the first write.
-export async function correctFinding(override, domain, reason, category) {
-  await override(domain, 'not_threat', reason);
+// `check` (see `api.aiOverride`) is for the first of the two changes; the
+// second goes ahead only on top of it.
+export async function correctFinding(override, domain, reason, category, check) {
+  await override(domain, 'not_threat', { reason, check });
   if (category) {
     try {
-      await override(domain, 'category', '', category);
+      await override(domain, 'category', { category, check: markAsShown({ not_threat: true }) });
     } catch (error) {
       return { partial: true, error };
     }

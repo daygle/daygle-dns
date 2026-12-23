@@ -32,6 +32,7 @@
   // secrets in them.
   let base = {};
   let versions = {};
+  let seen = null; // the answer the page shows, for its version
   const ai = $derived(form?.sync_ai);
   const RECOVERY_FIELDS = ['sync_models', 'ai_failover_delay_secs'];
   const AI_FIELDS = ['sync_ai'];
@@ -74,7 +75,7 @@
         base = saved;
         versions = next.secret_versions;
       }
-      data = next;
+      data = seen = next;
       if (!pair.url) pair.url = form.peer_url || '';
     } catch (e) {
       error = formatApiError(e);
@@ -97,6 +98,8 @@
       refreshHa();
       return result;
     } catch (e) {
+      // Changed elsewhere: show that, keeping what was typed.
+      if (e.status === 412) await load(without([]));
       error = formatApiError(e);
       return null;
     } finally {
@@ -119,7 +122,7 @@
       mine = only(merged);
       base = saved;
       versions = now.secret_versions;
-      data = now;
+      data = seen = now;
       if (conflict) throw conflict;
       return { ...now.settings, ...mine };
     }), () => notice, names);
@@ -151,7 +154,7 @@
   }
 
   async function createToken() {
-    const result = await run(() => api.haPairingToken());
+    const result = await run(() => api.haPairingToken(seen));
     if (result) newToken = result;
   }
 
@@ -163,7 +166,7 @@
 
   async function doPair() {
     const result = await run(
-      () => api.haPair(pair.url.trim(), pair.token.trim(), pair.fingerprint.trim()),
+      () => api.haPair(seen, pair.url.trim(), pair.token.trim(), pair.fingerprint.trim()),
       (r) => r.status?.runtime_error || `Paired with ${r.primary || 'the primary'}: revision ${r.revision} applied.`,
     );
     if (result) pair = { url: pair.url, token: '', fingerprint: '' };
@@ -175,7 +178,7 @@
 
   function setupZones() {
     return run(
-      () => api.haSetupZones(catalogZone.trim()),
+      () => api.haSetupZones(seen, catalogZone.trim()),
       (r) =>
         `Zones replicate through the catalog zone ${r.catalog_zone}.` +
         (r.restart_needed ? ' Restart Daygle DNS on this node to start sending NOTIFY.' : ''),
@@ -185,7 +188,7 @@
   async function promote() {
     confirmPromote = false;
     await run(
-      () => api.haPromote(),
+      () => api.haPromote(seen),
       (r) => {
         const adopted = r.zones_adopted ?? [];
         const signed = r.zones_signed ?? [];

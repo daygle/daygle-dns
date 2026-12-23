@@ -58,6 +58,11 @@
     error = null;
     notice = null;
     try {
+      if (!staged) {
+        // It could not be read when the page was opened.
+        show(await api.pendingRestore());
+        if (pending) throw Object.assign(new Error(), { status: 412 });
+      }
       show(await api.stageRestore(file, staged));
       notice = 'Backup checked and ready. Restart Daygle DNS to finish restoring it.';
       file = null;

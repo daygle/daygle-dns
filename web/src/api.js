@@ -86,6 +86,38 @@ const deleteAsShown = (path, check, query = '') => ifAsShown(
   (opts) => request('DELETE', `${path}${query ? `?${query}` : ''}`, undefined, opts),
 );
 
+// Do something at once for what the page shows: `seen` is the answer it shows,
+// as `api` returned it (a `$state` copy has no version). The server refuses
+// when that changed since.
+async function ifStillSeen(what, seen, act) {
+  try {
+    return await act(ifStill(seen));
+  } catch (e) {
+    if (e.status !== 412) throw e;
+    throw Object.assign(new Error(`${what} changed elsewhere in the meantime. `
+      + 'The page now shows what is there and nothing was done: try again to go ahead.'), { status: 412 });
+  }
+}
+
+const onHaPage = (path, seen, body = {}) => ifStillSeen(
+  'High Availability was',
+  seen,
+  (opts) => request('POST', `/ha${path}`, body, opts),
+);
+
+// Replace what the AI scores with.
+const onScoring = (path, seen, body) => ifStillSeen(
+  'The model, calibration or threshold in use was',
+  seen,
+  (opts) => request('POST', `/ai${path}`, body, opts),
+);
+
+const onOllama = (path, seen, body) => ifStillSeen(
+  'The Ollama address or model was',
+  seen,
+  (opts) => request('POST', `/ai/llm${path}`, body, opts),
+);
+
 // Only add an item: the server refuses to replace one of the same name.
 const ONLY_NEW = { headers: { 'If-None-Match': '*' } };
 
@@ -228,7 +260,6 @@ export const api = {
     (body, opts) => request('PUT', '/auth/preferences', body, opts),
     ({ preferences }) => change(preferences),
   ),
-  savePreferences: (prefs) => request('PUT', '/auth/preferences', prefs),
   columns: () => request('GET', '/auth/columns'),
   // `change` gets the columns of `table` hidden now and returns those to hide.
   changeColumns: (table, change) => onTop(
@@ -320,12 +351,8 @@ export const api = {
   },
   deleteRecord: (zoneId, recordId, check, query = '') =>
     deleteAsShown(`/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`, check, query),
-  setRecordDisabled: (zoneId, recordId, disabled, query = '') =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/disabled${query ? `?${query}` : ''}`, { disabled }),
   healthChecks: () => request('GET', '/health-checks'),
   recordWeights: () => request('GET', '/record-weights'),
-  setRecordWeight: (zoneId, recordId, weight) =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/weight`, { weight }),
   zoneAliases: () => request('GET', '/zone-aliases'),
   downloadBackup: (queryLogs) =>
     request('GET', `/backup${queryLogs ? '?query_logs=true' : ''}`, undefined, { blob: true }),
@@ -408,16 +435,23 @@ export const api = {
   // A backup's AI results copied from the primary (query: kind, q, limit).
   haSyncedAi: (query) => request('GET', `/ha/synced-ai?${query}`),
   changeHa: (change) => onTop(api.ha, (body, opts) => request('PUT', '/ha', body, opts), change),
-  haPairingToken: () => request('POST', '/ha/pairing-token', {}),
+  // `seen` is the page's answer of `ha()`: a new token ends the one before.
+  haPairingToken: (seen) => onHaPage('/pairing-token', seen),
   haProbe: (url) => request('POST', '/ha/pair/probe', { url }),
-  haPair: (url, token, fingerprint) => request('POST', '/ha/pair', { url, token, fingerprint }),
+  haPair: (seen, url, token, fingerprint) => onHaPage('/pair', seen, { url, token, fingerprint }),
   haSyncNow: () => request('POST', '/ha/sync/now', {}),
-  haSetupZones: (catalog_zone) => request('POST', '/ha/zones', catalog_zone ? { catalog_zone } : {}),
-  haPromote: () => request('POST', '/ha/promote', {}),
-  haShareCertificate: (name, shared) =>
-    request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }),
-  haLocalizeCertificate: (name) =>
-    request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}),
+  haSetupZones: (seen, catalog_zone) => onHaPage('/zones', seen, catalog_zone ? { catalog_zone } : {}),
+  haPromote: (seen) => onHaPage('/promote', seen),
+  haShareCertificate: (name, shared, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(name)}`,
+    check,
+    (opts) => request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }, opts),
+  ),
+  haLocalizeCertificate: (name, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(name)}`,
+    check,
+    (opts) => request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}, opts),
+  ),
   devices: (hours) => request('GET', `/devices?hours=${hours}`),
   // `change` gets the name given by hand now ('' when none) and returns the
   // new one.
@@ -451,7 +485,7 @@ export const api = {
   testBlocking: (client, domain, listener, account) =>
     request('POST', '/policy/blocking/test', { client, domain, listener, account }),
   networks: () => request('GET', '/networks'),
-  createNetwork: (body) => request('POST', '/networks', body),
+  createNetwork: (body) => request('POST', '/networks', body, ONLY_NEW),
   // `name`: what the network is called now.
   changeNetwork: (name, change) => onTop(
     () => request('GET', `/networks/${encodeURIComponent(name)}`),
@@ -479,8 +513,12 @@ export const api = {
   // Every row the list's filters match, as CSV text (`qs` carries format=csv).
   aiVerdictsCsv: (qs) => request('GET', `/ai/verdicts?${qs}`, undefined, { text: true }),
   aiThreatsCsv: (qs) => request('GET', `/ai/threats?${qs}`, undefined, { text: true }),
-  aiOverride: (domain, action, reason = '', category = '') =>
-    request('POST', '/ai/override', { domain, action, reason, category }),
+  // `check` gets what was said about the domain so far.
+  aiOverride: (domain, action, { reason = '', category = '', check = () => {} } = {}) => ifAsShown(
+    `/ai/overrides/${encodeURIComponent(domain)}`,
+    check,
+    (opts) => request('POST', '/ai/override', { domain, action, reason, category }, opts),
+  ),
   aiOverrides: () => request('GET', '/ai/overrides'),
   aiExplain: (domain) => request('GET', `/ai/explain?domain=${encodeURIComponent(domain)}`),
   aiThreatsExport: (format) =>
@@ -495,28 +533,42 @@ export const api = {
   aiRescan: () => request('POST', '/ai/rescan'),
   aiUpdateThreatFeeds: () => request('POST', '/ai/threat-feeds/update'),
   aiRetrain: () => request('POST', '/ai/retrain'),
+  // In what follows, `seen` is the answer of the GET that the page shows.
   aiThreshold: () => request('GET', '/ai/threshold'),
   aiThresholdAddEvidence: (domains, threat) => request('POST', '/ai/threshold/evidence', { domains, threat }),
-  aiThresholdRemoveEvidence: (domain) => request('DELETE', `/ai/threshold/evidence/${encodeURIComponent(domain)}`),
+  // `check` gets the evidence as it is now.
+  aiThresholdRemoveEvidence: (domain, check) => onTop(
+    api.aiThreshold,
+    (_, opts) => request('DELETE', `/ai/threshold/evidence/${encodeURIComponent(domain)}`, undefined, opts),
+    ({ verified_domains }) => {
+      check(verified_domains.find((e) => e.domain === domain) || {});
+      return {};
+    },
+  ),
   aiThresholdTrial: () => request('POST', '/ai/threshold/trial'),
-  aiThresholdApply: (id) => request('POST', '/ai/threshold/apply', { id }),
-  aiThresholdRollback: (id) => request('POST', '/ai/threshold/rollback', { id }),
+  aiThresholdApply: (seen, id) => onScoring('/threshold/apply', seen, { id }),
+  aiThresholdRollback: (seen, id) => onScoring('/threshold/rollback', seen, { id }),
   aiThresholdDeleteTrial: (id) => request('DELETE', `/ai/threshold/trials/${id}`),
-  aiThresholdDeleteUnsuccessful: () => request('DELETE', '/ai/threshold/trials'),
+  aiThresholdDeleteUnsuccessful: (seen) => ifStillSeen(
+    'The list of trials or evidence was',
+    seen,
+    (opts) => request('DELETE', '/ai/threshold/trials', undefined, opts),
+  ),
   aiCalibration: () => request('GET', '/ai/calibration'),
   aiCalibrationFit: () => request('POST', '/ai/calibration/fit'),
-  aiCalibrationApply: (version) => request('POST', '/ai/calibration/apply', { version }),
-  aiCalibrationDisable: () => request('POST', '/ai/calibration/disable'),
-  aiRollback: () => request('POST', '/ai/rollback'),
+  aiCalibrationApply: (seen, version) => onScoring('/calibration/apply', seen, { version }),
+  aiCalibrationDisable: (seen) => onScoring('/calibration/disable', seen),
+  // Both swap two models, so doing it twice brings back the one replaced.
+  aiRollback: (seen) => onScoring('/rollback', seen),
   aiDetectorRetrain: () => request('POST', '/ai/detector/retrain'),
-  aiDetectorRollback: () => request('POST', '/ai/detector/rollback'),
+  aiDetectorRollback: (seen) => onScoring('/detector/rollback', seen),
   aiModelStatus: () => request('GET', '/ai/model-status'),
   aiUpdateModels: () => request('POST', '/ai/update-models'),
   aiLlm: () => request('GET', '/ai/llm'),
   aiLlmTest: (body) => request('POST', '/ai/llm/test', body),
-  aiLlmPull: (model) => request('POST', '/ai/llm/pull', { model }),
-  aiLlmDelete: (model) => request('POST', '/ai/llm/delete', { model }),
-  aiLlmService: (action) => request('POST', '/ai/llm/service', { action }),
+  aiLlmPull: (seen, model) => onOllama('/pull', seen, { model }),
+  aiLlmDelete: (seen, model) => onOllama('/delete', seen, { model }),
+  aiLlmService: (seen, action) => onOllama('/service', seen, { action }),
 };
 
  

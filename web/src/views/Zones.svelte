@@ -543,7 +543,14 @@
     try {
       const names = (list) => [...list].sort();
       const check = asShown('zone', { ...zone, aliases: names(aliases[zone.id] || []) });
-      await api.deleteZone(zone.id, (now) => check({ ...now, aliases: names(now.aliases.map((a) => a.name)) }));
+      await api.deleteZone(zone.id, (now) => {
+        check({ ...now, aliases: names(now.aliases.map((a) => a.name)) });
+        // Every record change advances the serial; a copy's follows its primary.
+        if (zone.zone_type === 'primary' && now.serial !== zone.serial) {
+          throw new Error(`Records of ${zone.name} were changed elsewhere in the meantime. `
+            + 'Nothing was deleted: look at them, then delete the zone again to go ahead.');
+        }
+      });
       notice = `Zone ${zone.name} deleted.`;
       await loadZones();
     } catch (e) {

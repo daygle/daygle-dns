@@ -737,6 +737,23 @@ async fn responses_carry_security_headers_and_configured_cors() {
         resp.headers()["access-control-allow-origin"],
         "https://ops.example"
     );
+    // A page there can read a version, and send it back with a change.
+    assert_eq!(resp.headers()["access-control-expose-headers"], "etag");
+    let preflight = client
+        .request(
+            reqwest::Method::OPTIONS,
+            api_url(server.api_addr, "/api/config"),
+        )
+        .header("Origin", "https://ops.example")
+        .header("Access-Control-Request-Method", "PUT")
+        .header("Access-Control-Request-Headers", "if-match")
+        .send()
+        .await
+        .unwrap();
+    let allowed = preflight.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    assert!(allowed.contains("if-match"), "{allowed}");
 
     // An origin outside the allow-list gets no CORS grant.
     let resp = client

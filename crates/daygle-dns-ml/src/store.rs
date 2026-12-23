@@ -231,6 +231,17 @@ pub struct OverrideRow {
     pub created_at: i64,
 }
 
+/// What the operator said about one domain itself: at most one override and
+/// one category.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DomainMark {
+    /// `allow` or `not_threat`.
+    pub action: Option<String>,
+    pub reason: String,
+    pub created_at: i64,
+    pub category: Option<String>,
+}
+
 fn now_epoch() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -1228,6 +1239,34 @@ impl AiStore {
             "DELETE FROM ai_overrides WHERE domain = ?1",
             params![domain],
         )? > 0)
+    }
+
+    /// What the operator said about `domain`.
+    pub fn domain_mark(&self, domain: &str) -> Result<DomainMark> {
+        let conn = self.lock()?;
+        let mut mark = conn
+            .query_row(
+                "SELECT action, reason, created_at FROM ai_overrides WHERE domain = ?1",
+                params![domain],
+                |r| {
+                    Ok(DomainMark {
+                        action: Some(r.get(0)?),
+                        reason: r.get(1)?,
+                        created_at: r.get(2)?,
+                        category: None,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        mark.category = conn
+            .query_row(
+                "SELECT category FROM ai_category_overrides WHERE domain = ?1",
+                params![domain],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(mark)
     }
 
     /// Every override, newest first.

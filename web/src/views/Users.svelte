@@ -190,7 +190,7 @@
   async function resetFailed(err) {
     if (err.status !== 412) return formatApiError(err);
     const problem = await reread();
-    return problem || 'This account was changed elsewhere since you opened it, perhaps its password or its two-factor login. '
+    return problem || 'The password or two-factor login of this account was changed elsewhere since you opened it. '
       + 'Nothing was done here: try again to go ahead.';
   }
 

@@ -18,7 +18,8 @@ use daygle_dns_authoritative::store::{MoveResult, ZoneStore};
 use daygle_dns_core::VERSION;
 use serde::{Deserialize, Serialize};
 
-use crate::{version, AppState};
+use crate::version::{self, By, Pair};
+use crate::AppState;
 
 /// A uniform error response body.
 #[derive(Serialize)]
@@ -1743,6 +1744,11 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
     let settings = ai.settings.load_full();
     // SQLite work (and a wait on the store lock while a scan cycle commits)
     // stays off the async workers that also serve DNS-over-HTTPS and the API.
+    let version = run_blocking({
+        let ai = ai.clone();
+        move || scoring_version(&ai)
+    })
+    .await;
     let counts = run_blocking({
         let ai = ai.clone();
         let settings = settings.clone();
@@ -1787,7 +1793,7 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
     };
     let snapshot = ai.snapshot().load();
     let threat_backend = ai.threat_backend_name();
-    Json(serde_json::json!({
+    let response = Json(serde_json::json!({
         "enabled": settings.enabled,
         "mode": match settings.mode {
             daygle_dns_core::config::AiMode::Train => "train",
@@ -1927,7 +1933,8 @@ pub async fn ai_status(State(state): State<AppState>) -> Response {
         ),
         "snapshot_len": snapshot.len(),
     }))
-    .into_response()
+    .into_response();
+    scoring_tagged(response, version)
 }
 
 /// `GET /api/ai/verdicts?page=&per_page=&status=` - paginated verdict list.
@@ -2246,6 +2253,7 @@ pub async fn ai_threats(
 /// `POST /api/ai/override` - `{"domain": "x", "action": "allow" | "clear"}`.
 pub async fn ai_override(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<AiOverrideBody>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
@@ -2314,12 +2322,15 @@ pub async fn ai_override(
         let domain = domain.clone();
         let reason = body.reason.clone();
         let category = category.clone();
-        move || match action.as_str() {
-            "allow" => ai.set_allow_override(&domain, &reason).map(|()| true),
-            "not_threat" => ai.set_not_threat_override(&domain, &reason).map(|()| true),
-            "category" => ai.set_category_override(&domain, &category).map(|()| true),
-            "clear_category" => ai.clear_category_override(&domain),
-            _ => ai.clear_override(&domain),
+        move || {
+            let unchanged = |now: &_| version::matches(&headers, now);
+            ai.change_mark(&domain, unchanged, |ai| match action.as_str() {
+                "allow" => ai.set_allow_override(&domain, &reason).map(|()| true),
+                "not_threat" => ai.set_not_threat_override(&domain, &reason).map(|()| true),
+                "category" => ai.set_category_override(&domain, &category).map(|()| true),
+                "clear_category" => ai.clear_category_override(&domain),
+                _ => ai.clear_override(&domain),
+            })
         }
     })
     .await;
@@ -2343,7 +2354,7 @@ pub async fn ai_override(
         ),
     };
     match applied {
-        Ok(true) => {
+        Ok((true, mark)) => {
             state
                 .logs
                 .push(daygle_dns_core::LogLevel::Info, "api", message);
@@ -2351,9 +2362,9 @@ pub async fn ai_override(
             if action == "category" {
                 reply["category"] = serde_json::Value::from(category);
             }
-            Json(reply).into_response()
+            version::tagged(Json(reply).into_response(), &mark)
         }
-        Ok(false) => (
+        Ok((false, _)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": missing})),
         )
@@ -2913,14 +2924,68 @@ pub async fn ai_corrections(
     .into_response()
 }
 
+/// The version of what the AI scores with (see `AiEngine::in_force`), and of
+/// the evidence and trials a threshold is chosen by.
+fn scoring_version(
+    ai: &daygle_dns_ml::AiEngine,
+) -> daygle_dns_core::Result<Pair<Vec<String>, serde_json::Value>> {
+    let trials = ai.threshold_status(LISTED_TRIALS)?.1;
+    let trials: Vec<_> = trials
+        .iter()
+        .map(|t| (t.id, t.applied_at, t.rolled_back_at))
+        .collect();
+    let evidence: Vec<_> = ai
+        .store
+        .threshold_verified_domains()?
+        .into_iter()
+        .map(|e| (e.domain, e.threat))
+        .collect();
+    Ok(Pair(ai.in_force()?, serde_json::json!([evidence, trials])))
+}
+
+/// Refuse to replace what the AI scores with when that is no longer the
+/// version in `If-Match`. Call it with the scoring lock held.
+#[allow(clippy::result_large_err)]
+async fn check_in_force(
+    ai: &Arc<daygle_dns_ml::AiEngine>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    check_scoring(ai, headers, By::First).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn check_scoring(
+    ai: &Arc<daygle_dns_ml::AiEngine>,
+    headers: &HeaderMap,
+    by: By,
+) -> Result<(), Response> {
+    let ai = ai.clone();
+    let now = run_blocking(move || scoring_version(&ai)).await;
+    now.map_err(map_err)?.check(headers, by)
+}
+
+/// Mark `response`, worked out after `version` was, as carrying it.
+fn scoring_tagged(
+    response: Response,
+    version: daygle_dns_core::Result<Pair<Vec<String>, serde_json::Value>>,
+) -> Response {
+    match version {
+        Ok(version) => version.tagged(response),
+        Err(e) => map_err(e),
+    }
+}
+
 /// `POST /api/ai/rollback` - restore the model the last
 /// promotion or retrain replaced,
 /// live. The model it replaces is kept, so a rollback can itself be undone.
-pub async fn ai_rollback(State(state): State<AppState>) -> Response {
+pub async fn ai_rollback(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let outcome = run_blocking({
         let ai = ai.clone();
         move || ai.rollback_learned_model()
@@ -2987,11 +3052,14 @@ pub async fn ai_detector_retrain(State(state): State<AppState>) -> Response {
 
 /// `POST /api/ai/detector/rollback` - put back the binary threat detector the
 /// last retrain replaced. The one it replaces is kept, so this can be undone.
-pub async fn ai_detector_rollback(State(state): State<AppState>) -> Response {
+pub async fn ai_detector_rollback(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let outcome = run_blocking({
         let ai = ai.clone();
         move || ai.rollback_detector()
@@ -3041,6 +3109,9 @@ fn threshold_trial_json(t: &daygle_dns_ml::store::ThresholdTrial) -> serde_json:
     })
 }
 
+/// How many threshold trials the page lists, newest first.
+const LISTED_TRIALS: u32 = 20;
+
 /// `GET /api/ai/threshold` - the false-positive target, the threshold in
 /// force, and the trials recorded so far. Nothing here changes a setting.
 pub async fn ai_threshold(State(state): State<AppState>) -> Response {
@@ -3048,10 +3119,15 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let settings = ai.settings.load_full();
+    let version = run_blocking({
+        let ai = ai.clone();
+        move || scoring_version(&ai)
+    })
+    .await;
     let status = run_blocking({
         let ai = ai.clone();
         move || {
-            let (in_force, trials) = ai.threshold_status(20)?;
+            let (in_force, trials) = ai.threshold_status(LISTED_TRIALS)?;
             let (readiness, verified_domains) = ai.threshold_evidence()?;
             Ok((in_force, trials, readiness, verified_domains))
         }
@@ -3061,7 +3137,7 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
         Ok(status) => status,
         Err(e) => return map_err(e),
     };
-    Json(serde_json::json!({
+    let response = Json(serde_json::json!({
         "block_threshold": settings.block_threshold,
         "fpr_target": settings.threshold_fpr_target,
         // The live model's identity: a candidate is only meaningful next to
@@ -3072,7 +3148,8 @@ pub async fn ai_threshold(State(state): State<AppState>) -> Response {
         "readiness": readiness,
         "verified_domains": verified_domains,
     }))
-    .into_response()
+    .into_response();
+    scoring_tagged(response, version)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3101,12 +3178,16 @@ pub async fn ai_threshold_add_evidence(
 
 pub async fn ai_threshold_remove_evidence(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(domain): Path<String>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_scoring(&ai, &headers, By::Second).await {
+        return response;
+    }
     let engine = ai.clone();
     match run_blocking(move || engine.store.remove_threshold_verified_domain(&domain)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -3147,11 +3228,17 @@ pub async fn ai_threshold_delete_trial(
 
 /// `DELETE /api/ai/threshold/trials` - delete every trial that did not pass
 /// (failed, or too little evidence), apart from the one in force.
-pub async fn ai_threshold_delete_unsuccessful_trials(State(state): State<AppState>) -> Response {
+pub async fn ai_threshold_delete_unsuccessful_trials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_scoring(&ai, &headers, By::Second).await {
+        return response;
+    }
     let engine = ai.clone();
     match run_blocking(move || engine.store.delete_unsuccessful_threshold_trials()).await {
         Ok(deleted) => {
@@ -3355,6 +3442,7 @@ fn failed_change_response(
 /// the model is not touched.
 pub async fn ai_threshold_apply(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<ThresholdTrialInput>,
 ) -> Response {
     let _config_write = state.config_write.lock().await;
@@ -3362,6 +3450,9 @@ pub async fn ai_threshold_apply(
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let found = run_blocking({
         let ai = ai.clone();
         move || ai.store.threshold_trial(input.id)
@@ -3464,6 +3555,7 @@ pub async fn ai_threshold_apply(
 /// any model since, stays live.
 pub async fn ai_threshold_rollback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<ThresholdTrialInput>,
 ) -> Response {
     let _config_write = state.config_write.lock().await;
@@ -3471,6 +3563,9 @@ pub async fn ai_threshold_rollback(
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let rolled = run_blocking({
         let ai = ai.clone();
         move || ai.store.mark_threshold_rolled_back(input.id)
@@ -3565,13 +3660,18 @@ pub async fn ai_calibration(State(state): State<AppState>) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
+    let version = run_blocking({
+        let ai = ai.clone();
+        move || scoring_version(&ai)
+    })
+    .await;
     let status = run_blocking({
         let ai = ai.clone();
         move || ai.calibration_status()
     })
     .await;
     match status {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => scoring_tagged(Json(status).into_response(), version),
         Err(e) => map_err(e),
     }
 }
@@ -3606,6 +3706,7 @@ pub struct CalibrationInput {
 /// refused with the numbers that refused it.
 pub async fn ai_calibration_apply(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<CalibrationInput>,
 ) -> Response {
     let _config_write = state.config_write.lock().await;
@@ -3613,6 +3714,9 @@ pub async fn ai_calibration_apply(
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let outcome = run_blocking({
         let ai = ai.clone();
         let version = input.version.clone();
@@ -3639,12 +3743,15 @@ pub async fn ai_calibration_apply(
 }
 
 /// `POST /api/ai/calibration/disable` - go back to the uncalibrated score.
-pub async fn ai_calibration_disable(State(state): State<AppState>) -> Response {
+pub async fn ai_calibration_disable(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _config_write = state.config_write.lock().await;
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let outcome = run_blocking({
         let ai = ai.clone();
         move || ai.disable_calibration()
@@ -3698,13 +3805,18 @@ pub async fn ai_candidates(State(state): State<AppState>) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
+    let version = run_blocking({
+        let ai = ai.clone();
+        move || scoring_version(&ai)
+    })
+    .await;
     let status = run_blocking({
         let ai = ai.clone();
         move || ai.candidates_status()
     })
     .await;
     match status {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => scoring_tagged(Json(status).into_response(), version),
         Err(e) => map_err(e),
     }
 }
@@ -3744,6 +3856,7 @@ pub struct CandidateInput {
 /// settings path.
 pub async fn ai_candidates_promote(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<CandidateInput>,
 ) -> Response {
     let _config_write = state.config_write.lock().await;
@@ -3751,6 +3864,9 @@ pub async fn ai_candidates_promote(
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let outcome = run_blocking({
         let ai = ai.clone();
         move || ai.promote_candidate_with_undo(input.id)
@@ -3802,12 +3918,15 @@ pub async fn ai_candidates_promote(
 
 /// `POST /api/ai/candidates/rollback` - restore the complete previous
 /// version: its model artifact, threshold, calibration and signal weights.
-pub async fn ai_candidates_rollback(State(state): State<AppState>) -> Response {
+pub async fn ai_candidates_rollback(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _config_write = state.config_write.lock().await;
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    if let Err(response) = check_in_force(&ai, &headers).await {
+        return response;
+    }
     let rolled = run_blocking({
         let ai = ai.clone();
         move || {
@@ -3933,6 +4052,37 @@ pub async fn ai_retrain(State(state): State<AppState>) -> Response {
                 },
             }))
             .into_response()
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `GET /api/ai/overrides/{domain}` - what the operator said about the domain
+/// itself, with its version for `POST /api/ai/override`.
+pub async fn ai_domain_override(
+    State(state): State<AppState>,
+    Path(domain): Path<String>,
+) -> Response {
+    let Some(ai) = ai_engine(&state) else {
+        return map_err(daygle_dns_ml::ai_disabled_error());
+    };
+    let domain = domain.trim().trim_matches('.').to_ascii_lowercase();
+    let found = run_blocking({
+        let domain = domain.clone();
+        move || ai.store.domain_mark(&domain)
+    })
+    .await;
+    match found {
+        Ok(mark) => {
+            let made = chrono::DateTime::<chrono::Utc>::from_timestamp(mark.created_at, 0);
+            let body = serde_json::json!({
+                "domain": domain,
+                "action": mark.action,
+                "reason": mark.reason,
+                "created_at": mark.action.is_some().then(|| made.map(|t| t.to_rfc3339())),
+                "category": mark.category,
+            });
+            version::tagged(Json(body).into_response(), &mark)
         }
         Err(e) => map_err(e),
     }
@@ -4485,7 +4635,7 @@ pub async fn ai_llm_status(State(state): State<AppState>) -> Response {
     let model_present = models
         .as_ref()
         .is_ok_and(|list| list.iter().any(|m| m.name == settings.llm_model));
-    Json(serde_json::json!({
+    let response = Json(serde_json::json!({
         "enabled": settings.llm_enabled,
         "url": settings.llm_url,
         "model": settings.llm_model,
@@ -4519,7 +4669,8 @@ pub async fn ai_llm_status(State(state): State<AppState>) -> Response {
             { "name": "llama3.2:3b", "note": "About 2 GB. Slow on older CPUs." }
         ],
     }))
-    .into_response()
+    .into_response();
+    version::tagged(response, &llm_version(&settings))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4607,6 +4758,7 @@ pub struct LlmModelRequest {
 /// the background; `GET /api/ai/llm` reports `pull`.
 pub async fn ai_llm_pull(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<LlmModelRequest>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
@@ -4616,7 +4768,12 @@ pub async fn ai_llm_pull(
     if !daygle_dns_core::config::valid_llm_model(&model) {
         return error_response(StatusCode::BAD_REQUEST, "not an Ollama model name");
     }
-    let url = ai.settings.load().llm_url.clone();
+    // Models are managed on the server that the page showed.
+    let settings = ai.settings.load_full();
+    if let Err(response) = version::check(&headers, &llm_version(&settings)) {
+        return response;
+    }
+    let url = settings.llm_url.clone();
     match ai.llm().start_pull(&url, &model) {
         Ok(()) => {
             state.logs.push(
@@ -4634,9 +4791,15 @@ pub async fn ai_llm_pull(
     }
 }
 
+/// The version of `GET /api/ai/llm`: which server and model the settings name.
+fn llm_version(settings: &daygle_dns_core::config::AiSettings) -> [String; 2] {
+    [settings.llm_url.clone(), settings.llm_model.clone()]
+}
+
 /// `POST /api/ai/llm/delete` - remove a model from the Ollama server.
 pub async fn ai_llm_delete(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<LlmModelRequest>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
@@ -4646,7 +4809,12 @@ pub async fn ai_llm_delete(
     if !daygle_dns_core::config::valid_llm_model(&model) {
         return error_response(StatusCode::BAD_REQUEST, "not an Ollama model name");
     }
-    let url = ai.settings.load().llm_url.clone();
+    // Models are managed on the server that the page showed.
+    let settings = ai.settings.load_full();
+    if let Err(response) = version::check(&headers, &llm_version(&settings)) {
+        return response;
+    }
+    let url = settings.llm_url.clone();
     match ai.llm().delete(&url, &model).await {
         Ok(()) => {
             state.logs.push(
@@ -4671,6 +4839,7 @@ pub struct LlmServiceRequest {
 /// `service.operation`.
 pub async fn ai_llm_service(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<LlmServiceRequest>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
@@ -4683,7 +4852,11 @@ pub async fn ai_llm_service(
             "action must be install, update or remove",
         );
     }
-    if !llm_url_is_local(&ai.settings.load().llm_url) {
+    let settings = ai.settings.load_full();
+    if let Err(response) = version::check(&headers, &llm_version(&settings)) {
+        return response;
+    }
+    if !llm_url_is_local(&settings.llm_url) {
         return error_response(
             StatusCode::CONFLICT,
             "the language model address is not on this machine; manage that Ollama where it runs",
@@ -5144,7 +5317,7 @@ pub async fn get_zone(State(state): State<AppState>, Path(id): Path<String>) -> 
             let ds = state.catalog.ds_records(&id).unwrap_or_default();
             let mut body = serde_json::to_value(&zone).unwrap_or_default();
             body["ds"] = serde_json::json!(ds);
-            version::tagged(Json(body).into_response(), &zone_version(&zone))
+            zone_version(&zone).tagged(Json(body).into_response())
         }
         Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
         Err(e) => map_err(e),
@@ -5152,14 +5325,15 @@ pub async fn get_zone(State(state): State<AppState>, Path(id): Path<String>) -> 
     .await
 }
 
-/// What the version of a zone's settings and its signing is made of. A
-/// record change advances the serial, but changes none of them.
-fn zone_version(state: &ZoneState) -> (ZoneState, Vec<(String, String)>) {
+/// What a zone's version is made of: its settings and its signing, and its
+/// serial, which every record change advances. Only deleting the zone goes by
+/// the serial too.
+fn zone_version(state: &ZoneState) -> Pair<(ZoneState, Vec<(String, String)>), u32> {
     let mut state = state.clone();
-    state.zone.serial = 0;
+    let serial = std::mem::take(&mut state.zone.serial);
     state.zone.last_modified_at.clear();
     let keys = std::mem::take(&mut state.keys);
-    (state, keys)
+    Pair((state, keys), serial)
 }
 
 /// `PUT /api/zones/{id}/enabled` - stop or resume serving a zone while
@@ -5171,7 +5345,7 @@ pub async fn set_zone_enabled(
     axum::Json(input): axum::Json<ZoneEnabledInput>,
 ) -> Response {
     run_blocking(move || {
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::First, zone_version);
         match state
             .catalog
             .store()
@@ -5181,7 +5355,7 @@ pub async fn set_zone_enabled(
                 if let Err(e) = state.catalog.reload() {
                     return map_err(e);
                 }
-                version::tagged(Json(&saved.zone).into_response(), &zone_version(&saved))
+                zone_version(&saved).tagged(Json(&saved.zone).into_response())
             }
             Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
             Err(e) => map_err(e),
@@ -5235,7 +5409,7 @@ pub async fn delete_zone(
             }
         }
 
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::Both, zone_version);
         match state.catalog.store().delete_zone_if(&id, &check) {
             Ok(true) => {
                 if secondary.is_some() {
@@ -5362,11 +5536,11 @@ pub async fn update_zone_soa(
             Ok(edit) => edit,
             Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
         };
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::First, zone_version);
         match store.edit_zone_soa(&id, &edit, &check) {
             Ok(Some(saved)) => {
                 let _ = state.catalog.reload();
-                version::tagged(Json(&saved.zone).into_response(), &zone_version(&saved))
+                zone_version(&saved).tagged(Json(&saved.zone).into_response())
             }
             Ok(None) => error_response(StatusCode::NOT_FOUND, "zone not found"),
             Err(e) => map_err(e),
@@ -5857,7 +6031,7 @@ pub async fn set_zone_aliases(
                 format!("{catalog_zone} is the published catalog zone"),
             );
         }
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::First, zone_version);
         match state
             .catalog
             .store()
@@ -5865,7 +6039,7 @@ pub async fn set_zone_aliases(
         {
             Ok(saved) => {
                 let _ = state.catalog.reload();
-                version::tagged(Json(&saved.aliases).into_response(), &zone_version(&saved))
+                zone_version(&saved).tagged(Json(&saved.aliases).into_response())
             }
             Err(e) => map_err(e),
         }
@@ -6985,7 +7159,7 @@ pub async fn sign_zone(
             return response;
         }
         let nsec3 = body.and_then(|Json(b)| b.nsec3);
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::First, zone_version);
         match state.catalog.sign_zone_with(&id, nsec3, &check) {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => map_err(e),
@@ -7006,7 +7180,7 @@ pub async fn unsign_zone(
         if let Some(response) = reject_secondary_mutation(state.catalog.store(), &id) {
             return response;
         }
-        let check = version::guard(&headers, zone_version);
+        let check = version::guard_pair(&headers, By::First, zone_version);
         match state.catalog.unsign_zone(&id, &check) {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => map_err(e),
@@ -8557,7 +8731,7 @@ pub async fn reset_user_two_factor(
         let _credential = guard;
         state.sessions.invalidate_login_attempts();
         let store = state.catalog.store();
-        if let Err(response) = check_user(store, &username, &headers) {
+        if let Err(response) = check_user(store, &username, &headers, By::Second) {
             return response;
         }
         let was_on = match store.get_two_factor(&username) {
@@ -8816,39 +8990,43 @@ pub async fn get_user(State(state): State<AppState>, Path(username): Path<String
 
 fn user_response(store: &ZoneStore, user: &daygle_dns_authoritative::ConsoleUser) -> Response {
     match user_version(store, user) {
-        Ok(version) => version::tagged(Json(user.redacted()).into_response(), &version),
+        Ok(version) => version.tagged(Json(user.redacted()).into_response()),
         Err(e) => map_err(e),
     }
 }
 
-/// What an account's version is made of: its settings and credentials,
-/// two-factor login included. Signing in, or its own display choices, make no
-/// new one.
+/// What an account's version is made of: its profile, and its credentials
+/// (password and two-factor login). Signing in, or its own display choices,
+/// make no new one.
 fn user_version(
     store: &ZoneStore,
     user: &daygle_dns_authoritative::ConsoleUser,
-) -> daygle_dns_core::Result<(daygle_dns_authoritative::ConsoleUser, String)> {
+) -> daygle_dns_core::Result<Pair<daygle_dns_authoritative::ConsoleUser, [String; 2]>> {
     let two_factor = store.get_two_factor(&user.username)?.unwrap_or_default();
-    let user = daygle_dns_authoritative::ConsoleUser {
+    let mut user = daygle_dns_authoritative::ConsoleUser {
         last_login_at: None,
         preferences: Default::default(),
         ..user.clone()
     };
-    Ok((user, two_factor.secret))
+    let password = std::mem::take(&mut user.password_hash);
+    Ok(Pair(user, [password, two_factor.secret]))
 }
 
-/// Refuse to change an account that is no longer the version in `If-Match`,
-/// or is not there. Call it with the credential lock held.
+/// Refuse to change an account when what the change goes `by` is no longer the
+/// version in `If-Match`, or it is not there. Call it with the credential lock held.
 #[allow(clippy::result_large_err)]
 fn check_user(
     store: &ZoneStore,
     username: &str,
     headers: &HeaderMap,
+    by: By,
 ) -> Result<daygle_dns_authoritative::ConsoleUser, Response> {
     let Some(user) = store.get_console_user(username).map_err(map_err)? else {
         return Err(error_response(StatusCode::NOT_FOUND, "user not found"));
     };
-    version::check(headers, &user_version(store, &user).map_err(map_err)?)?;
+    user_version(store, &user)
+        .map_err(map_err)?
+        .check(headers, by)?;
     Ok(user)
 }
 
@@ -8936,7 +9114,17 @@ pub async fn update_user(
     state.sessions.invalidate_login_attempts();
     let username = username.trim().to_string();
     let store = state.catalog.store();
-    if let Err(response) = check_user(store, &username, &headers) {
+    let profile = input.role.is_some()
+        || input.enabled.is_some()
+        || input.first_name.is_some()
+        || input.last_name.is_some()
+        || input.email.is_some();
+    let by = match (&input.password, profile) {
+        (Some(_), true) => By::Both,
+        (Some(_), false) => By::Second,
+        (None, _) => By::First,
+    };
+    if let Err(response) = check_user(store, &username, &headers, by) {
         return response;
     }
 
@@ -9009,7 +9197,7 @@ pub async fn delete_user(
         state.sessions.invalidate_login_attempts();
         let username = username.trim().to_string();
         let store = state.catalog.store();
-        if let Err(resp) = check_user(store, &username, &headers) {
+        if let Err(resp) = check_user(store, &username, &headers, By::Both) {
             return resp;
         }
         if let Err(resp) = last_admin_guard(store, &username) {
@@ -10845,7 +11033,7 @@ pub async fn get_certificate(State(state): State<AppState>, Path(name): Path<Str
 
 /// What a certificate's version is made of. How its renewal goes makes no new
 /// one; the certificate that comes of it does.
-fn certificate_version(
+pub(crate) fn certificate_version(
     found: &daygle_dns_authoritative::store::CertificateState,
 ) -> [Option<Vec<String>>; 2] {
     let cert = found.cert.as_ref().map(|c| {

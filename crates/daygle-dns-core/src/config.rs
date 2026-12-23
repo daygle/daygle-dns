@@ -6506,6 +6506,11 @@ pub struct ApiSettings {
     /// log; `X-Forwarded-Proto: https` from one makes the session cookie
     /// `Secure`. Empty (the default) believes no forwarding header.
     pub trusted_proxies: Vec<String>,
+    /// Refuse, with `428`, a change to something that has a version when the
+    /// request does not name it with `If-Match`. Off by default: scripts
+    /// written before versions existed do not send one. The console always
+    /// does.
+    pub require_versions: bool,
 }
 
 impl Default for ApiSettings {
@@ -6521,6 +6526,7 @@ impl Default for ApiSettings {
             gui_enabled: true,
             cors_origins: vec![],
             trusted_proxies: vec![],
+            require_versions: false,
         }
     }
 }

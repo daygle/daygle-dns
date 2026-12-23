@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use daygle_dns_authoritative::store::AcmeCertificate;
-use daygle_dns_authoritative::{RecordInput, TlsCertificate};
+use daygle_dns_authoritative::{RecordInput, TlsCertificate, ZoneStore};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
     NewOrder, OrderStatus, RetryPolicy,
@@ -279,7 +279,6 @@ pub async fn issue_claimed(state: &AppState, name: &str) -> Result<(), String> {
 }
 
 async fn issue_locked(state: &AppState, name: &str) -> Result<(), String> {
-    use daygle_dns_core::error::DaygleError;
     let store = state.catalog.store();
     let cert = store
         .get_acme_certificate(name)
@@ -325,22 +324,30 @@ async fn issue_locked(state: &AppState, name: &str) -> Result<(), String> {
         key_pem,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
+    store_issued(store, &cert.domains, &issued)?;
+    crate::handlers::certificate_stored(state, name).await;
+    Ok(())
+}
+
+/// Store what the CA issued for `domains`, unless the certificate was deleted
+/// or requested again while the CA was at work: it stays as it is then.
+fn store_issued(
+    store: &ZoneStore,
+    domains: &[String],
+    issued: &TlsCertificate,
+) -> Result<(), String> {
+    use daygle_dns_core::error::DaygleError;
     store
-        .put_tls_certificate_if(&issued, |now| {
-            // Deleted while the CA was at work: it stays deleted.
-            match now.and_then(|now| now.acme.as_ref()) {
-                Some(acme) if acme.domains == cert.domains => Ok(()),
-                _ => Err(DaygleError::Changed(name.to_string())),
-            }
+        .put_tls_certificate_if(issued, |now| match now.and_then(|now| now.acme.as_ref()) {
+            Some(acme) if acme.domains == domains => Ok(()),
+            _ => Err(DaygleError::Changed(issued.name.clone())),
         })
         .map_err(|e| match e {
             DaygleError::Changed(_) => {
                 "it was deleted, or requested again, in the meantime".to_string()
             }
             e => e.to_string(),
-        })?;
-    crate::handlers::certificate_stored(state, name).await;
-    Ok(())
+        })
 }
 
 /// Challenge answers put in place for one order, removed afterwards.
@@ -920,6 +927,47 @@ mod tests {
             assert!(check_domains(&list(&[bad]), "http").is_err(), "{bad}");
         }
         assert!(check_domains(&list(&["", " "]), "http").is_err());
+    }
+
+    /// What was deleted, or requested again for other names, while the CA was
+    /// at work is not brought back by what it issued.
+    #[test]
+    fn a_certificate_deleted_while_it_is_issued_stays_deleted() {
+        let store = ZoneStore::open(":memory:").unwrap();
+        let domains = vec!["a.example.com".to_string()];
+        let requested = AcmeCertificate {
+            name: "web".to_string(),
+            domains: domains.clone(),
+            challenge: "http".to_string(),
+            status: "pending".to_string(),
+            last_error: String::new(),
+            last_attempt: 0,
+        };
+        let issued = TlsCertificate {
+            name: "web".to_string(),
+            server_name: domains[0].clone(),
+            cert_pem: "issued".to_string(),
+            key_pem: "key".to_string(),
+            created_at: String::new(),
+        };
+        store.put_acme_certificate(&requested).unwrap();
+        store_issued(&store, &domains, &issued).unwrap();
+        let stored = store.get_tls_certificate("web").unwrap().unwrap();
+        assert_eq!(stored.cert_pem, "issued");
+
+        assert!(store.delete_tls_certificate("web", &|_| true).unwrap());
+        let refused = store_issued(&store, &domains, &issued).unwrap_err();
+        assert!(refused.contains("deleted"), "{refused}");
+        assert!(store.certificate_state("web").unwrap().is_none());
+
+        let other = AcmeCertificate {
+            domains: vec!["b.example.com".to_string()],
+            ..requested
+        };
+        store.put_acme_certificate(&other).unwrap();
+        assert!(store_issued(&store, &domains, &issued).is_err());
+        assert!(store.get_tls_certificate("web").unwrap().is_none());
+        assert_eq!(store.get_acme_certificate("web").unwrap(), Some(other));
     }
 
     #[test]

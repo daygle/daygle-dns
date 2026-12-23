@@ -5,6 +5,7 @@
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { stampTime } from '../aiLabels.js';
+  import { markAsShown } from '../shownItems.js';
 
   let rows = $state([]);
   let removing = $state(false);
@@ -49,17 +50,19 @@
     }
   }
 
-  async function removeExemption(domain) {
+  async function removeExemption(row) {
+    const { domain } = row;
     if (removing) return;
     if (!confirm(`Remove the exemption for ${domain}? The AI may block it again.`)) return;
     notice = null;
     error = null;
     removing = true;
     try {
-      await api.aiOverride(domain, 'clear');
+      await api.aiOverride(domain, 'clear', { check: markAsShown(row) });
       notice = `${domain} is no longer exempt.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       removing = false;
@@ -122,7 +125,7 @@
               <td class="muted nowrap"><span class="stack-label">Added</span>{stampTime(row.created_at, formatDateTime)}</td>
               {#if isAdmin}
                 <td class="num actions-cell">
-                  <IconButton icon="disallow" label={`Remove AI exemption for ${row.domain}`} disabled={removing} onclick={() => removeExemption(row.domain)} />
+                  <IconButton icon="disallow" label={`Remove AI exemption for ${row.domain}`} disabled={removing} onclick={() => removeExemption(row)} />
                 </td>
               {/if}
             </tr>

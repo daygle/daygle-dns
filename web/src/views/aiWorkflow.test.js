@@ -36,6 +36,9 @@ test('correction reports partial success only when the second write fails', asyn
     if (args[1] === 'category') throw failure;
   }, 'example.com', 'safe', 'news');
   assert.deepEqual(calls.map(c => c[1]), ['not_threat','category']);
+  // The second goes only on top of the first.
+  calls[1][2].check({action:'not_threat'});
+  assert.throws(() => calls[1][2].check({action:'allow'}), /changed elsewhere/);
   assert.deepEqual(result, {partial:true,error:failure});
   await assert.rejects(correctFinding(async () => {throw failure}, 'example.com', '', 'news'), failure);
   assert.deepEqual(await correctFinding(async () => {}, 'example.com', '', ''), {partial:false});

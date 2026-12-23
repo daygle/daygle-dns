@@ -102,6 +102,7 @@ const PATHS: &[(&str, &[Operation])] = &[
     ),
     ("/ai/override", &[("post", "Ai override")]),
     ("/ai/overrides", &[("get", "Ai overrides")]),
+    ("/ai/overrides/{domain}", &[("get", "Ai domain override")]),
     ("/ai/rescan", &[("post", "Ai rescan")]),
     (
         "/ai/threat-feeds/update",
@@ -4156,6 +4157,28 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                 })
             }
         })),
+        ("get", "/ai/overrides/{domain}") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "What was said about this domain itself: an override, a category, both or neither.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "domain": { "type": "string" },
+                            "action": {
+                                "type": ["string", "null"],
+                                "enum": ["allow", "not_threat", null]
+                            },
+                            "reason": { "type": "string" },
+                            "created_at": { "type": ["string", "null"], "format": "date-time" },
+                            "category": { "type": ["string", "null"] }
+                        },
+                        "required": ["domain", "action", "reason", "created_at", "category"]
+                    }),
+                ),
+                "404": ai_unavailable
+            }
+        })),
         ("get", "/ai/overrides") => Some(json!({
             "responses": {
                 "200": json_response(
@@ -6698,7 +6721,55 @@ const VERSIONED: &[Versioned] = &[
             ("put", "/policy/blocklist/sources", false),
         ],
     ),
-    ("/ha", &[("put", "/ha", true)]),
+    (
+        "/ha",
+        &[
+            ("put", "/ha", true),
+            ("post", "/ha/pairing-token", false),
+            ("post", "/ha/pair", false),
+            ("post", "/ha/promote", false),
+            ("post", "/ha/zones", false),
+        ],
+    ),
+    (
+        "/ai/status",
+        &[
+            ("post", "/ai/rollback", false),
+            ("post", "/ai/detector/rollback", false),
+        ],
+    ),
+    (
+        "/ai/threshold",
+        &[
+            ("post", "/ai/threshold/apply", false),
+            ("post", "/ai/threshold/rollback", false),
+            ("delete", "/ai/threshold/evidence/{domain}", false),
+            ("delete", "/ai/threshold/trials", false),
+        ],
+    ),
+    (
+        "/ai/calibration",
+        &[
+            ("post", "/ai/calibration/apply", false),
+            ("post", "/ai/calibration/disable", false),
+        ],
+    ),
+    (
+        "/ai/candidates",
+        &[
+            ("post", "/ai/candidates/promote", false),
+            ("post", "/ai/candidates/rollback", false),
+        ],
+    ),
+    (
+        "/ai/llm",
+        &[
+            ("post", "/ai/llm/pull", false),
+            ("post", "/ai/llm/delete", false),
+            ("post", "/ai/llm/service", false),
+        ],
+    ),
+    ("/ai/overrides/{domain}", &[("post", "/ai/override", true)]),
     ("/acme", &[("put", "/acme", true)]),
     (
         "/users/{username}",
@@ -6721,6 +6792,8 @@ const VERSIONED: &[Versioned] = &[
         &[
             ("post", "/certificates", false),
             ("delete", "/certificates/{name}", false),
+            ("put", "/ha/certificates/{name}/shared", false),
+            ("post", "/ha/certificates/{name}/localize", false),
         ],
     ),
     (
@@ -6790,6 +6863,18 @@ const VERSIONED: &[Versioned] = &[
     ),
 ];
 
+/// The saves that take `If-None-Match: *`, to add an item and not replace one.
+pub(crate) const ADDS: &[&str] = &["/policy/blocking", "/certificates", "/networks"];
+
+/// Where the version is read that this save goes by, if it goes by one.
+pub(crate) fn version_of(method: &str, path: &str) -> Option<&'static str> {
+    let is_save = |(m, p, _): &(&str, &str, bool)| (*m, *p) == (method, path);
+    let found = VERSIONED
+        .iter()
+        .find(|(_, saves)| saves.iter().any(is_save));
+    found.map(|(read, _)| *read)
+}
+
 /// Describe on `op` the `ETag` it answers with and the `If-Match` it takes.
 fn describe_version(op: &mut Value, path: &str, method: &str) {
     let save = VERSIONED.iter().find_map(|(read, saves)| {
@@ -6823,7 +6908,11 @@ fn describe_version(op: &mut Value, path: &str, method: &str) {
         ),
         "schema": { "type": "string" }
     }));
-    if matches!(path, "/policy/blocking" | "/certificates") {
+    op["responses"]["428"] = json!({
+        "description": "`api.require_versions` is on and `If-Match` is not there.",
+        "content": { "application/json": { "schema": schema_ref("Error") } }
+    });
+    if ADDS.contains(&path) {
         parameters.push(json!({
             "name": "If-None-Match",
             "in": "header",
@@ -7204,6 +7293,8 @@ mod tests {
             for (method, path, tagged) in *saves {
                 let op = &document["paths"][path][method];
                 assert!(op["responses"]["412"].is_object(), "{method} {path}");
+                assert!(op["responses"]["428"].is_object(), "{method} {path}");
+                assert_eq!(version_of(method, path), Some(*read));
                 assert_eq!(etag(path, method), *tagged, "{method} {path}");
             }
         }

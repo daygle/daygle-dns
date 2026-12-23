@@ -352,12 +352,26 @@ async fn an_account_is_not_saved_over_a_newer_one() {
         async move { api.send(Method::PATCH, path, &body, Some(&version)).await }
     };
     let second = version(&patch(json!({ "email": "a@example.com" }), first.clone()).await);
-    let third = version(&patch(json!({ "password": "password2" }), second.clone()).await);
-    assert_ne!(second, third);
-    for old in [first, second] {
-        let refused = patch(json!({ "email": "b@example.com" }), old).await;
-        assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED);
+    // The profile and the password change apart: each is only in the way of
+    // its own kind, and of a change to both.
+    let third = version(&patch(json!({ "password": "password2" }), first.clone()).await);
+    let (email, password) = (
+        json!({ "email": "b@example.com" }),
+        json!({ "password": "password3" }),
+    );
+    let both = json!({ "email": "b@example.com", "password": "password3" });
+    for (body, old) in [
+        (&email, &first),
+        (&password, &first),
+        (&password, &second),
+        (&both, &first),
+        (&both, &second),
+    ] {
+        let refused = patch(body.clone(), old.clone()).await;
+        assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED, "{body}");
     }
+    let same = json!({ "email": "a@example.com" });
+    assert_eq!(version(&patch(same, second).await), third);
     let (user, current) = api.read(path).await;
     assert_eq!((&user["email"], current), (&json!("a@example.com"), third));
     let missing = api
@@ -429,8 +443,9 @@ async fn refuses_old_versions(api: &Api, path: &str, saves: &[(Method, String, V
     second
 }
 
-/// A zone's version covers its SOA, state and aliases, and not the serial
-/// that a record change advances. That serial is never set back.
+/// A zone's version covers its SOA, state and aliases. A record change
+/// advances the serial, which is only in the way of deleting the zone, and
+/// which is never set back.
 #[tokio::test]
 async fn a_zones_settings_are_not_saved_over_newer_ones() {
     let dir = tempfile::tempdir().unwrap();
@@ -450,9 +465,12 @@ async fn a_zones_settings_are_not_saved_over_newer_ones() {
     let (before, _) = api.read(&path).await;
     let record = json!({ "name": "www", "rtype": "A", "content": "192.0.2.1", "ttl": 60 });
     api.put(&format!("{path}/records"), &record, None).await;
-    let (bumped, unchanged) = api.read(&path).await;
+    let (bumped, with_record) = api.read(&path).await;
     assert!(bumped["serial"].as_u64() > before["serial"].as_u64());
-    assert_eq!(unchanged, version_now, "a record is not a setting");
+    let nothing = Value::Null;
+    let delete = api.send(Method::DELETE, &path, &nothing, Some(&version_now));
+    assert_eq!(delete.await.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(api.read(&path).await.1, with_record);
 
     let soa = json!({ "retry": 222 });
     let saved = api
@@ -474,6 +492,138 @@ async fn a_zones_settings_are_not_saved_over_newer_ones() {
     assert_eq!(zone["aliases"][0]["name"], "other.test");
     let missing = api.send(Method::GET, "/zones/none", &json!({}), None).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let delete = api.send(Method::DELETE, &path, &nothing, Some(&current));
+    assert!(delete.await.status().is_success());
+    drop(server);
+}
+
+/// A second pairing token would end the first, so it is refused to whoever
+/// has not seen that one. So are the other actions on that page once its
+/// settings changed, and what is done to a certificate that was replaced.
+#[tokio::test]
+async fn ha_actions_go_by_the_page_as_it_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, api) = open_api(&dir).await;
+    let settings = |node: &str| {
+        json!({
+            "enabled": true, "role": "primary", "node_name": node, "interface": "lo",
+            "virtual_address": "192.0.2.53/24", "peer_address": "127.0.0.1",
+        })
+    };
+    let saved = api.put("/ha", &settings("dns1"), None).await;
+    assert!(saved.status().is_success(), "{:?}", saved.text().await);
+
+    let (_, first) = api.read("/ha").await;
+    let token = |version: String| {
+        let api = api.clone();
+        async move {
+            let path = "/ha/pairing-token";
+            api.send(Method::POST, path, &json!({}), Some(&version))
+                .await
+        }
+    };
+    let (one, two) = tokio::join!(token(first.clone()), token(first.clone()));
+    let mut statuses = [one.status(), two.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::PRECONDITION_FAILED]);
+
+    // A token is not a setting, so it is not in the way of saving them.
+    let saved = api.put("/ha", &settings("dns2"), Some(&first)).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let second = version(&saved);
+    assert_eq!(api.read("/ha").await.1, second);
+    let pair = json!({ "url": "https://127.0.0.1:9", "token": "x", "fingerprint": "x" });
+    for (path, body) in [
+        ("/ha/pairing-token", json!({})),
+        ("/ha/pair", pair),
+        ("/ha/promote", json!({})),
+        ("/ha/zones", json!({})),
+    ] {
+        let refused = api.send(Method::POST, path, &body, Some(&first)).await;
+        assert_eq!(refused.status(), StatusCode::PRECONDITION_FAILED, "{path}");
+    }
+    assert_eq!(api.read("/ha").await.1, second);
+    let zones = json!({ "catalog_zone": "catalog.test" });
+    let path = "/ha/zones";
+    let zones = api.send(Method::POST, path, &zones, Some(&second)).await;
+    // Not saved here: a test server has no fixed DNS port to publish with.
+    assert_eq!(zones.status(), StatusCode::BAD_REQUEST);
+
+    let cert = json!({ "name": "lan", "server_name": "a.test" });
+    api.send(Method::POST, "/certificates", &cert, None).await;
+    let replace = (Method::POST, "/certificates", cert);
+    let path = "/ha/certificates/lan/shared";
+    let share = (Method::PUT, path, json!({ "shared": true }));
+    acts_on_what_was_read(&api, "/certificates/lan", replace, share).await;
+    drop(server);
+}
+
+/// With `api.require_versions`, a change that has a version must name it.
+#[tokio::test]
+async fn versions_can_be_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.api.require_versions = true;
+    let server = spawn(config).await;
+    let api = Api {
+        client: Client::new(),
+        base: format!("http://{}/api", server.api_addr),
+    };
+    let body = json!({ "policy": { "blocklist": ["one.test"] } });
+    let refused = api.put("/config", &body, None).await;
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    let error: Value = refused.json().await.unwrap();
+    let error = error["error"].as_str().unwrap();
+    assert!(error.contains("GET /api/config as If-Match"), "{error}");
+    let (config, version) = api.read("/config").await;
+    assert_eq!(config["policy"]["blocklist"], json!([]));
+    for version in [version.as_str(), "*"] {
+        let saved = api.put("/config", &body, Some(version)).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+    }
+
+    // Adding is not changing: a new zone needs none, and a group (or a
+    // network) only has to say that it is new.
+    let zone = json!({ "name": "versions.test" });
+    let zone = api.send(Method::POST, "/zones", &zone, None).await;
+    let zone: Value = zone.json().await.unwrap();
+    let path = format!("/zones/{}", zone["id"].as_str().unwrap());
+    let refused = api.send(Method::DELETE, &path, &Value::Null, None).await;
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    for (path, body, taken) in [
+        (
+            "/policy/blocking",
+            json!({ "name": "Kids" }),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            "/networks",
+            json!({ "name": "Kids", "cidrs": ["10.0.0.0/24"] }),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let refused = api.send(Method::POST, path, &body, None).await;
+        assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+        let error: Value = refused.json().await.unwrap();
+        assert!(error["error"].as_str().unwrap().contains("If-None-Match"));
+        for expected in [StatusCode::OK, taken] {
+            let url = format!("{}{path}", api.base);
+            let request = api.client.post(url).json(&body);
+            let added = request.header("if-none-match", "*").send().await.unwrap();
+            assert_eq!(added.status(), expected, "{path}");
+        }
+    }
+    // Saying so does not get a change to an existing one past the check.
+    let rename = json!({ "original_name": "Kids", "name": "Guests", "cidrs": ["10.0.0.0/24"] });
+    let url = format!("{}/networks", api.base);
+    let request = api.client.post(url).json(&rename);
+    let refused = request.header("if-none-match", "*").send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let kids = json!({ "name": "Kids", "allow": ["a.test"] });
+    let refused = api
+        .send(Method::POST, "/policy/blocking", &kids, None)
+        .await;
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
     drop(server);
 }
 

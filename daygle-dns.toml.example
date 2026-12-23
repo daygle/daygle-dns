@@ -501,6 +501,11 @@ cors_origins = []
 # throttle and the audit log. Leave empty unless a proxy sets the header:
 # a listed proxy is trusted to name any client.
 trusted_proxies = []
+# Refuse (428) an API request that would change something without saying which
+# version of it was read (the If-Match header, see docs/API.md), so that a
+# script cannot undo a change made in the meantime. Off by default: scripts
+# that do not send the header would stop working. The console always sends it.
+require_versions = false
 
 # Policy engine: trusted domains, blocklists, ACLs and per-client rules.
 [policy]

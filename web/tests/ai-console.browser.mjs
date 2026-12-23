@@ -101,6 +101,8 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
       case '/ai/overrides': data = []; break;
       case '/ai/threshold': data = {block_threshold:.9,model:'test-model',fpr_target:.01,trials:[],readiness:{ready:true}}; break;
       case '/ai/calibration': data = {candidates:[],live_model:'test-model',calibration_active:false}; break;
+      case `/ai/overrides/${domain}`: data = {domain,
+        action:writes.filter(w => w.path === '/ai/override').at(-1)?.body.action || null, reason:'', created_at:null, category:null}; break;
       case '/ai/override':
         if (route.request().postDataJSON().action === 'category') {code=500;data={error:'relabel rejected'};}
         else data={};
@@ -638,6 +640,111 @@ test('an item changed or moved elsewhere is shown again before it is deleted or 
   } finally { await page.close(); }
 });
 
+test('an action on a page that is out of date is not carried out, and the page is shown again', async () => {
+  // What each page shows, with its version, and what was done to it.
+  const settings = {role:'primary', enabled:true, sync_interval_secs:60, sync_ai:{enabled:true, threats:true, labels:true, exemptions:true},
+    sync_models:false, ai_failover_delay_secs:0, node_name:'dns1', interface:'eth0', virtual_address:'192.0.2.5/24',
+    virtual_router_id:51, peer_address:'192.0.2.7', preempt_delay_secs:60, vrrp_password:'[redacted]', peer_url:'',
+    witness_address:'', witness_secret:''};
+  const pages = {
+    '/ha':{n:1, data:{settings, secret_versions:{}, paired:false, status:{role:'primary', enabled:true, warnings:[], peer:{}, sync:{}, node_name:'dns1'}}},
+    '/ai/status':{n:1, data:{...status, learned_model:{active:true, previous:true, last:null}}},
+    '/ai/llm':{n:1, data:{enabled:true, url:'http://one:11434', model:'a', candidates_per_scan:6, timeout_secs:60, release_after_scan:true,
+      reachable:true, version:'1', models:['a','b'].map(name => ({name, size:1})), model_present:true, service:{}}},
+    '/ai/overrides/site.test':{n:1, data:{domain:'site.test', action:'allow', reason:'ours', created_at:'2026-12-17T23:00:00Z', category:null}},
+  };
+  const actions = {'/ha/pairing-token':'/ha', '/ai/rollback':'/ai/status', '/ai/llm/delete':'/ai/llm', '/ai/override':'/ai/overrides/site.test'};
+  const done = [];
+  const {page, errors} = await open('admin', 1280, {routes:{
+    '/ai/overrides':() => ({overrides:pages['/ai/overrides/site.test'].data.action ? [pages['/ai/overrides/site.test'].data] : []}),
+  }});
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname.slice(4);
+    const at = pages[path];
+    if (at) return route.fulfill({json:at.data, headers:{etag:`"${at.n}"`}});
+    const of = pages[actions[path]];
+    if (!of) return route.fallback();
+    if (route.request().headers()['if-match'] !== `"${of.n}"`) return route.fulfill({status:412, json:{error:'was changed'}});
+    of.n += 1;
+    done.push(path);
+    if (path === '/ai/override') of.data = {...of.data, action:null};
+    return route.fulfill({json:{token:'dgl_ha_mine', console_fingerprint:'AB', message:'The previous model is in use again.'}});
+  });
+  page.on('dialog', d => d.accept());
+  const button = (name) => page.getByRole('button',{name, exact:true});
+  // Changed elsewhere: refused once, and carried out when asked again.
+  const twice = async (path, press, says, then) => {
+    pages[path].n += 1;
+    const before = done.length;
+    await press();
+    await page.getByText(says).waitFor();
+    assert.equal(done.length, before);
+    await press();
+    await page.getByText(then).waitFor();
+    assert.equal(done.length, before + 1);
+    assert.equal(await page.getByText(says).count(), 0);
+  };
+  try {
+    await button('High Availability').first().click();
+    await page.getByRole('tab',{name:/Pairing|Config Sync/}).first().click();
+    await button('New Pairing Token').waitFor();
+    pages['/ha'].data = {...pages['/ha'].data, paired:true};
+    await twice('/ha', () => page.getByRole('button',{name:/^(New|Replace) Pairing Token$/}).click(),
+      /High Availability was changed elsewhere .* nothing was done/, 'dgl_ha_mine');
+
+    await button('AI').click();
+    await page.getByRole('tab',{name:'Engineering',exact:true}).click();
+    await page.getByRole('tab',{name:'Primary Models'}).click();
+    await button('Restore Previous Model').waitFor();
+    await twice('/ai/status', () => button('Restore Previous Model').click(),
+      /model, calibration or threshold in use was changed elsewhere/, 'The previous model is in use again.');
+
+    await page.getByRole('tab',{name:'Ollama (Optional)'}).click();
+    await button('Delete b').waitFor();
+    pages['/ai/llm'].data = {...pages['/ai/llm'].data, url:'http://two:11434'};
+    await twice('/ai/llm', () => button('Delete b').click(), /Ollama address or model was changed elsewhere/, 'Deleted b.');
+
+    // An exemption that became another decision stays.
+    await page.getByRole('tab',{name:'Threats'}).click();
+    const remove = button('Remove AI exemption for site.test');
+    await remove.waitFor();
+    pages['/ai/overrides/site.test'].data = {...pages['/ai/overrides/site.test'].data, action:'not_threat', reason:'reviewed'};
+    await twice('/ai/overrides/site.test', () => remove.click(), /decision on this domain was changed elsewhere/, 'site.test is no longer exempt.');
+    assert.deepEqual(done, Object.keys(actions));
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a zone whose records were changed elsewhere is not deleted unnoticed', async () => {
+  const zone = {id:'z', name:'example.com', zone_type:'primary', enabled:true, serial:5};
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/zones':() => [{...zone}], '/zone-aliases':() => [],
+    '/zones/z':() => { const { zone_type, ...one } = zone; return {...one, aliases:[]}; },
+  }});
+  page.on('dialog', d => d.accept());
+  try {
+    await page.getByRole('button',{name:'Zones',exact:true}).first().click();
+    const remove = page.locator('tr',{hasText:'example.com'}).getByRole('button',{name:/^Delete/});
+    await remove.waitFor();
+    zone.serial = 6;
+    await remove.click();
+    await page.getByText(/Records of example\.com were changed elsewhere .* Nothing was deleted/).waitFor();
+    assert.equal(writes.length, 0);
+    await remove.click();
+    await page.getByText('Zone example.com deleted.').waitFor();
+    // A copy follows its primary: that is not a change made here.
+    zone.zone_type = 'secondary';
+    await page.getByRole('button',{name:'Status',exact:true}).click();
+    await page.getByRole('button',{name:'Zones',exact:true}).first().click();
+    await remove.waitFor();
+    zone.serial = 7;
+    await remove.click();
+    await page.getByText('Zone example.com deleted.').waitFor();
+    assert.deepEqual(writes.map(w => `${w.method} ${w.path}`), ['DELETE /zones/z', 'DELETE /zones/z']);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
 test('networks are listed when a text in their row repeats', async () => {
   const network = {name:'LAN', cidrs:['10.0.0.0/24','10.0.0.0/24'], description:'', builtin:false, used_by:['Split horizon: a','Split horizon: a']};
   const {page, errors} = await open('admin', 1280, {routes:{'/networks':() => ({networks:[network]})}});
@@ -669,7 +776,7 @@ test('a password reset does not follow one made elsewhere unnoticed', async () =
     await dialog.getByLabel('New password').fill('correct horse');
     other.first_name = 'Theirs';
     await reset.click();
-    await dialog.getByText(/This account was changed elsewhere since you opened it.*Nothing was done/).waitFor();
+    await dialog.getByText(/two-factor login of this account was changed elsewhere since you opened it.*Nothing was done/).waitFor();
     // What was typed is still there, next to what changed.
     assert.equal(await dialog.getByLabel('Email').inputValue(), 'typed@example.com');
     assert.equal(await dialog.getByLabel('First Name').inputValue(), 'Theirs');
@@ -680,7 +787,7 @@ test('a password reset does not follow one made elsewhere unnoticed', async () =
     refuse = true;
     const off = dialog.getByRole('button', {name:'Reset Two-Factor Login'});
     await off.click();
-    await dialog.getByText(/This account was changed elsewhere/).waitFor();
+    await dialog.getByText(/two-factor login of this account was changed elsewhere/).waitFor();
     await off.click();
     await dialog.getByText(/^Two-factor login turned off/).waitFor();
     assert.equal(await off.count(), 0);
