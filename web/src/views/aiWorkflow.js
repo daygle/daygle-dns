@@ -61,6 +61,17 @@ export function binaryPreference(status) {
   };
 }
 
+// The evidence in `saved` that adding `names` with this label would give the
+// other one. Names are compared as the server stores them.
+export function relabelled(saved, names, threat) {
+  const stored = (name) => {
+    const bare = name.trim().replace(/\.+$/, '').toLowerCase();
+    try { return new URL(`http://${bare}`).hostname; } catch { return bare; }
+  };
+  const typed = new Set(names.map(stored));
+  return saved.filter((e) => e.threat !== threat && typed.has(e.domain)).map((e) => e.domain);
+}
+
 // The correction and optional relabel are two distinct API writes. Never
 // present a partial success as a failed correction, or retry the first write.
 // `check` (see `api.aiOverride`) is for the first of the two changes; the

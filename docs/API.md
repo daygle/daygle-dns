@@ -555,7 +555,7 @@ one item, then send its `ETag` with whatever changes or deletes it:
 | `GET /api/certificates/{name}` | `POST /api/certificates` with that `name`; `DELETE`; `PUT /api/ha/certificates/{name}/shared` and `POST .../localize` |
 | `GET /api/ha` | besides `PUT /api/ha`: `POST /api/ha/pairing-token`, `/pair`, `/promote` and `/zones` |
 | `GET /api/ai/status` | `POST /api/ai/rollback` and `/api/ai/detector/rollback` |
-| `GET /api/ai/threshold` | `POST /api/ai/threshold/apply` and `/rollback`; `DELETE /api/ai/threshold/evidence/{domain}` and `/trials` |
+| `GET /api/ai/threshold` | `POST /api/ai/threshold/apply` and `/rollback`; `POST /api/ai/threshold/evidence`; `DELETE /api/ai/threshold/evidence/{domain}` and `/trials` |
 | `GET /api/ai/calibration` | `POST /api/ai/calibration/apply` and `/disable` |
 | `GET /api/ai/candidates` | `POST /api/ai/candidates/promote` and `/rollback` |
 | `GET /api/ai/llm` | `POST /api/ai/llm/pull`, `/delete` and `/service` |
@@ -581,7 +581,8 @@ touches is no longer the same:
 - High availability: the settings, and the pairing and catalog zone. `PUT
   /api/ha` goes by the settings only.
 - The AI: the models, calibration, candidate and threshold in use, and the
-  evidence and trials. Only deleting evidence or trials goes by the second.
+  evidence and trials. Only adding or deleting evidence and deleting trials
+  go by the second.
 
 `POST /api/policy/blocking` and `POST /api/certificates` with
 `If-None-Match: *` only add a group or a certificate: they answer `412` when
@@ -2010,6 +2011,8 @@ on either) and whether both sets meet it.
 `verified_domains` lists evaluation-only labels. Administrators can add or
 replace labels in one batch with `POST /api/ai/threshold/evidence` and remove
 an exact saved hostname with `DELETE /api/ai/threshold/evidence/{domain}`.
+A label replaces the one the domain had, so send the `ETag` of `GET
+/api/ai/threshold` as `If-Match` to be sure which that is.
 Both mutations return `204` on success and leave the live threshold alone.
 `POST /api/ai/threshold/trial` runs one: it scores the
 store's threat verdicts by the score `ai.block_threshold` compares,

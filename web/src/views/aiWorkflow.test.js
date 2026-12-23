@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { latestRequest, canManageAi, activeThreatLabels, changedThreatLabels, binaryPreference, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+import { latestRequest, canManageAi, activeThreatLabels, changedThreatLabels, binaryPreference, correctFinding, relabelled, explainEligibility, latestExactQuery } from './aiWorkflow.js';
 
 test('latest response wins, even after invalidation or teardown', () => {
   const gate = latestRequest();
@@ -42,6 +42,13 @@ test('correction reports partial success only when the second write fails', asyn
   assert.deepEqual(result, {partial:true,error:failure});
   await assert.rejects(correctFinding(async () => {throw failure}, 'example.com', '', 'news'), failure);
   assert.deepEqual(await correctFinding(async () => {}, 'example.com', '', ''), {partial:false});
+});
+
+test('evidence given the other label is told, however its name is typed', () => {
+  const saved = [{domain:'a.test',threat:true},{domain:'b.test',threat:false},{domain:'xn--bcher-kva.example',threat:true}];
+  assert.deepEqual(relabelled(saved, [' A.Test. ','b.test','new.test','Bücher.example'], false), ['a.test','xn--bcher-kva.example']);
+  assert.deepEqual(relabelled(saved, ['a.test','b.test'], true), ['b.test']);
+  assert.deepEqual(relabelled(saved, ['not a name'], true), []);
 });
 
 test('eligibility never implies a client DNS outcome', () => {

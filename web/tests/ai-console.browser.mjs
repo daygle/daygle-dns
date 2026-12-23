@@ -715,6 +715,46 @@ test('an action on a page that is out of date is not carried out, and the page i
   } finally { await page.close(); }
 });
 
+test('evidence is not given the other label without asking', async () => {
+  let evidence = [{domain:'a.test', threat:true}];
+  let race = null;
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/ai/threshold':() => ({block_threshold:.9, model:'m', fpr_target:.01, trials:[], readiness:{ready:true}, verified_domains:evidence}),
+    '/ai/threshold/evidence':(method, {domains, threat}) => {
+      if (race) { race(); race = null; return {refused:412, error:'was changed'}; }
+      evidence = [...evidence.filter(e => !domains.includes(e.domain)), ...domains.map(domain => ({domain, threat}))];
+      return {};
+    },
+  }});
+  const asked = [];
+  let answer = false;
+  page.on('dialog', d => { asked.push(d.message()); return answer ? d.accept() : d.dismiss(); });
+  try {
+    await page.getByRole('button',{name:'AI',exact:true}).click();
+    await page.getByRole('tab',{name:'Engineering',exact:true}).click();
+    await page.getByText(/^Verified domains/).click();
+    const box = page.getByLabel('Hostnames, one per line');
+    const save = page.getByRole('button',{name:'Save Verified Domains'});
+    await box.fill('a.test\nb.test');
+    await save.click();
+    await page.waitForFunction(() => !document.querySelector('#ai-threshold-domains').disabled);
+    assert.deepEqual(asked.splice(0), ['a.test is listed as Threat. Change to Benign?']);
+    assert.equal(writes.length, 0);
+    assert.equal(await box.inputValue(), 'a.test\nb.test');
+
+    // Another one was added while the save was on its way: only that is asked.
+    answer = true;
+    race = () => evidence.push({domain:'b.test', threat:true});
+    await save.click();
+    await page.getByRole('button',{name:'Remove b.test'}).waitFor();
+    assert.deepEqual(asked, ['a.test is listed as Threat. Change to Benign?', 'b.test is listed as Threat. Change to Benign?']);
+    assert.equal(writes.length, 2);
+    assert.equal(await box.inputValue(), '');
+    assert.deepEqual(evidence, [{domain:'a.test', threat:false}, {domain:'b.test', threat:false}]);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
 test('a zone whose records were changed elsewhere is not deleted unnoticed', async () => {
   const zone = {id:'z', name:'example.com', zone_type:'primary', enabled:true, serial:5};
   const {page, writes, errors} = await open('admin', 1280, {routes:{

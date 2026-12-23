@@ -208,12 +208,17 @@ test('a decision on a domain, and evidence, go by what was there', async () => {
   const check = (now) => seen.push(now.action ?? now.threat);
   await api.aiOverride('a.test', 'clear', { check });
   await api.aiThresholdRemoveEvidence('a.test', check);
-  assert.deepEqual(seen, ['allow', true]);
+  assert.equal(await api.aiThresholdAddEvidence(['b.test'], false, (now) => seen.push(now[0].domain)), true);
+  assert.equal(await api.aiThresholdAddEvidence(['b.test'], false, () => false), null);
+  assert.deepEqual(seen, ['allow', true, 'a.test']);
   assert.deepEqual(calls.splice(0), [
     ['GET', '/api/ai/overrides/a.test', undefined, undefined],
     ['POST', '/api/ai/override', '"5"', { domain: 'a.test', action: 'clear', reason: '', category: '' }],
     ['GET', '/api/ai/threshold', undefined, undefined],
     ['DELETE', '/api/ai/threshold/evidence/a.test', '"5"', undefined],
+    ['GET', '/api/ai/threshold', undefined, undefined],
+    ['POST', '/api/ai/threshold/evidence', '"5"', { domains: ['b.test'], threat: false }],
+    ['GET', '/api/ai/threshold', undefined, undefined],
   ]);
   const no = () => { throw new Error('no'); };
   await assert.rejects(api.aiOverride('a.test', 'clear', { check: no }), /^Error: no$/);

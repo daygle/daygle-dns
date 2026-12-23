@@ -4414,7 +4414,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "domains": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500},
                     "threat": {"type": "boolean", "description": "True for verified threats, false for verified benign domains."}
                 }
-            }), "Verified labels for threshold trials.", true),
+            }), "Verified labels for threshold trials. A domain that has a label already gets this one.", true),
             "responses": {
                 "204": {"description": "Saved the evidence without applying a threshold."},
                 "400": {"description": "Invalid hostnames or too many verified domains."},
@@ -6743,6 +6743,7 @@ const VERSIONED: &[Versioned] = &[
         &[
             ("post", "/ai/threshold/apply", false),
             ("post", "/ai/threshold/rollback", false),
+            ("post", "/ai/threshold/evidence", false),
             ("delete", "/ai/threshold/evidence/{domain}", false),
             ("delete", "/ai/threshold/trials", false),
         ],

@@ -1,6 +1,6 @@
 <script>
   import { onDestroy } from "svelte";
-  import { latestRequest, canManageAi } from "./aiWorkflow.js";
+  import { latestRequest, canManageAi, relabelled } from "./aiWorkflow.js";
   import AiFeedback from "./AiFeedback.svelte";
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDate } from '../datetime.svelte.js';
@@ -41,6 +41,12 @@
     return trial.report?.tuning?.enough_benign === false || trial.report?.holdout?.enough_benign === false;
   }
 
+  function relabelQuestion(names, threat) {
+    const [was, now] = threat ? ['Benign', 'Threat'] : ['Threat', 'Benign'];
+    const listed = names.slice(0, 5).join(', ') + (names.length > 5 ? ` and ${fmt(names.length - 5)} more` : '');
+    return `${listed} ${names.length === 1 ? 'is' : 'are'} listed as ${was}. Change to ${now}?`;
+  }
+
   // Without an `entry`, adds the domains typed; with one, removes it.
   async function saveEvidence(entry) {
     if (!isAdmin || evidenceBusy || trialBusy) return;
@@ -51,8 +57,15 @@
         await api.aiThresholdRemoveEvidence(entry.domain, asShown('evidence', entry));
       } else {
         const domains = verifiedInput.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-        await api.aiThresholdAddEvidence(domains, verifiedLabel === 'threat');
-        verifiedInput = '';
+        const threat = verifiedLabel === 'threat';
+        const agreed = new Set();
+        const saved = await api.aiThresholdAddEvidence(domains, threat, (now) => {
+          const others = relabelled(now, domains, threat).filter((name) => !agreed.has(name));
+          if (others.length && !confirm(relabelQuestion(others, threat))) return false;
+          others.forEach((name) => agreed.add(name));
+          return true;
+        });
+        if (saved) verifiedInput = '';
       }
       await loadThreshold();
     } catch (e) {

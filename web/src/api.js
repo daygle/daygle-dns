@@ -535,7 +535,13 @@ export const api = {
   aiRetrain: () => request('POST', '/ai/retrain'),
   // In what follows, `seen` is the answer of the GET that the page shows.
   aiThreshold: () => request('GET', '/ai/threshold'),
-  aiThresholdAddEvidence: (domains, threat) => request('POST', '/ai/threshold/evidence', { domains, threat }),
+  // `check` gets the evidence as it is now, and returns whether to go ahead.
+  // Resolves to null when it says not to.
+  aiThresholdAddEvidence: (domains, threat, check) => onTop(
+    api.aiThreshold,
+    (body, opts) => request('POST', '/ai/threshold/evidence', body, opts).then(() => true),
+    ({ verified_domains }) => (check(verified_domains) ? { domains, threat } : null),
+  ),
   // `check` gets the evidence as it is now.
   aiThresholdRemoveEvidence: (domain, check) => onTop(
     api.aiThreshold,

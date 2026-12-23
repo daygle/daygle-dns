@@ -2526,9 +2526,17 @@ async fn ai_actions_go_by_what_was_read() {
     assert_eq!(label(false).await.0, StatusCode::NO_CONTENT);
     let benign = version(&state, page).await;
     assert_eq!(label(true).await.0, StatusCode::NO_CONTENT);
+    let relabel = Some(serde_json::json!({ "domains": ["a.example"], "threat": false }));
+    assert_eq!(send("POST", evidence, relabel, &benign).await, refused);
+    let kept = ai.store.threshold_verified_domains().unwrap();
+    assert!(kept[0].threat, "the newer label stays");
+    let more = Some(serde_json::json!({ "domains": ["b.example"], "threat": false }));
+    let seen = version(&state, page).await;
+    let added = send("POST", evidence, more, &seen).await;
+    assert_eq!(added, StatusCode::NO_CONTENT);
     let delete = "/api/ai/threshold/evidence/a.example";
     assert_eq!(send("DELETE", delete, None, &benign).await, refused);
-    assert_eq!(ai.store.threshold_verified_domains().unwrap().len(), 1);
+    assert_eq!(ai.store.threshold_verified_domains().unwrap().len(), 2);
     // The threshold did not change: undoing the trial can go ahead.
     let undo = "/api/ai/threshold/rollback";
     assert_eq!(send("POST", undo, id(0), &benign).await, StatusCode::OK);

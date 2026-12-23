@@ -3161,12 +3161,17 @@ pub struct ThresholdEvidenceInput {
 
 pub async fn ai_threshold_add_evidence(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ThresholdEvidenceInput>,
 ) -> Response {
     let Some(ai) = ai_engine(&state) else {
         return map_err(daygle_dns_ml::ai_disabled_error());
     };
     let _scoring_change = ai.lock_scoring_change().await;
+    // A domain that is there already gets the label given here.
+    if let Err(response) = check_scoring(&ai, &headers, By::Second).await {
+        return response;
+    }
     let engine = ai.clone();
     match run_blocking(move || engine.add_threshold_verified_domains(&body.domains, body.threat))
         .await
