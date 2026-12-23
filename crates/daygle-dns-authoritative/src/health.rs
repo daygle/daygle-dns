@@ -259,3 +259,72 @@ async fn probe(check: &HealthCheck, record: &Record) -> Result<(), String> {
         Err(format!("HTTP {status}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Set in the copy of this test program that runs with a proxy.
+    const PROXIED: &str = "DAYGLE_TEST_HEALTH_PROXIED";
+
+    /// A probe goes straight to the record's address, whatever proxy the
+    /// server's environment names. The variables are read by the whole
+    /// process, so a copy of it runs the probe.
+    #[tokio::test]
+    async fn a_probe_ignores_the_proxy_of_the_environment() {
+        if std::env::var_os(PROXIED).is_none() {
+            // Nothing answers there.
+            let proxy = "http://127.0.0.1:1";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "health::tests::a_probe_ignores_the_proxy_of_the_environment",
+                ])
+                .env(PROXIED, "1")
+                .envs(["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].map(|v| (v, proxy)))
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = service.accept().await {
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(ok).await;
+            }
+        });
+        // The client this server would otherwise use does go by the variables.
+        let url = format!("http://127.0.0.1:{port}/");
+        assert!(reqwest::Client::new().get(&url).send().await.is_err());
+
+        let check = HealthCheck {
+            record_id: "r".to_string(),
+            kind: "http".to_string(),
+            port,
+            path: "/".to_string(),
+            host: String::new(),
+            interval_secs: 5,
+        };
+        let record = Record {
+            id: "r".to_string(),
+            zone_id: "z".to_string(),
+            name: "www.health.test".to_string(),
+            rtype: "A".to_string(),
+            content: "127.0.0.1".to_string(),
+            ttl: 30,
+            priority: 0,
+            disabled: false,
+            last_modified_at: String::new(),
+            last_used_at: None,
+        };
+        assert_eq!(probe(&check, &record).await, Ok(()));
+    }
+}

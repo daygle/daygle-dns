@@ -34,3 +34,4 @@ reqwest.workspace = true
 [dev-dependencies]
 socket2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

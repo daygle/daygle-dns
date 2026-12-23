@@ -72,6 +72,7 @@ mod reverse_zones;
 mod rpz;
 mod rrl;
 mod secondary_oversized;
+mod seed_ai_settings;
 mod settings_versions;
 mod split_horizon;
 mod split_horizon_oversized;

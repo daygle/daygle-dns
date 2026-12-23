@@ -189,3 +189,52 @@ async fn tsig_transfers_and_notify_survive_listener_reload() {
 
     shutdown(server).await;
 }
+
+/// Listeners that cannot move after a settings save go back to where they
+/// were, and the server log says why: the save was answered before that.
+#[tokio::test]
+async fn a_failed_rebind_after_a_save_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn(base_config(&dir.path().join("daygle-dns.db"))).await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let resp = reqwest::Client::new()
+        .put(format!("http://{}/api/config", server.api_addr))
+        .json(&serde_json::json!({
+            "dot": {
+                "enabled": true,
+                "port": taken.local_addr().unwrap().port(),
+                // Not the default /etc/daygle-dns: see console.rs.
+                "cert_path": dir.path().join("dot.crt"),
+                "key_path": dir.path().join("dot.key"),
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+
+    let logged = || {
+        server
+            .logs
+            .entries()
+            .into_iter()
+            .find(|e| e.component == "dns" && e.message.contains("previous listeners restored"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let entry = loop {
+        if let Some(entry) = logged() {
+            break entry;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing was logged");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        entry.message.contains("listener reload failed"),
+        "{}",
+        entry.message
+    );
+    let udp = server.addrs().udp.unwrap();
+    let reply = udp_query(udp, "www.example.test.", RecordType::A).await;
+    assert_eq!(reply.message_type, MessageType::Response);
+    shutdown(server).await;
+}
