@@ -2094,12 +2094,12 @@ pub fn start_ollama(action: &str, config_dir: Option<&Path>) -> Result<(), Start
     if !can_update(config_dir) {
         return Err(StartError::NotUpdateable);
     }
-    let Some(updates) = resolved_updates_dir() else {
-        return Err(StartError::NotUpdateable);
-    };
     let _launching = LAUNCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(updates) = resolved_updates_dir() else {
+        return Err(StartError::NotUpdateable);
+    };
     if update_in_progress() {
         return Err(StartError::AlreadyRunning);
     }
@@ -2828,6 +2828,39 @@ mod tests {
     }
 
     static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Ollama work waits while an update is being started, so it sees that one
+    /// is running. (Only the Ollama side is called: it has nothing to launch
+    /// where the update service is not installed, and the state says an update
+    /// is running where it is.)
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "only Linux installs update themselves"
+    )]
+    fn ollama_work_waits_for_an_update_being_started() {
+        let _guard = STATE_LOCK.lock().unwrap();
+        let dir = workspace_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let updating = LAUNCH.lock().unwrap();
+        let running = UpdateState {
+            phase: "preparing".to_string(),
+            started_at: now_rfc3339(),
+            ..Default::default()
+        };
+        write_state_atomic(&dir.join("state.json"), &running).unwrap();
+        assert!(update_in_progress());
+        let (done, result) = std::sync::mpsc::channel();
+        let ollama = std::thread::spawn(move || {
+            let _ = done.send(start_ollama("update", Some(Path::new("/etc/daygle-dns"))));
+        });
+        let early = result.recv_timeout(std::time::Duration::from_millis(300));
+        drop(updating);
+        ollama.join().unwrap();
+        let _ = std::fs::remove_file(dir.join("state.json"));
+        assert!(early.is_err(), "it did not wait");
+        assert!(result.recv().unwrap().is_err());
+    }
 
     #[test]
     fn clear_state_removes_terminal_snapshot() {

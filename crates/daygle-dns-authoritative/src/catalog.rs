@@ -2433,6 +2433,33 @@ mod tests {
         assert!(catalog.signed_zones.lock().unwrap().is_empty());
     }
 
+    /// The catalog zone changing while the task that sends its NOTIFYs is busy
+    /// with an earlier one still wakes that task afterwards.
+    #[tokio::test]
+    async fn a_catalog_zone_change_waits_for_a_busy_listener() {
+        let store = ZoneStore::open(":memory:").unwrap();
+        let settings = AuthoritativeSettings {
+            catalog_zone: "catalog.test".to_string(),
+            ..Default::default()
+        };
+        let catalog = AuthorityCatalog::new(store.clone(), settings).unwrap();
+        let changed = catalog.catalog_zone_changed();
+        // Leave no wake-up behind from the first build.
+        let _ = tokio::time::timeout(Duration::from_millis(10), changed.notified()).await;
+
+        // Nobody is listening at this moment.
+        store
+            .create_zone(&ZoneInput {
+                name: "member.test".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        catalog.reload().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .expect("the change is still there to be sent");
+    }
+
     #[test]
     fn builds_catalog_with_zones() {
         let catalog = catalog();

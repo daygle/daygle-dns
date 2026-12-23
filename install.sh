@@ -126,7 +126,10 @@ download_url() {
         curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
             --connect-timeout 15 --max-time 120 "$1"
     elif have_cmd wget; then
-        wget --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=3 -qO- "$1"
+        # wget follows a redirect to HTTP whatever its options say: send
+        # plain HTTP to a proxy that is not there.
+        http_proxy=http://127.0.0.1:1 no_proxy='' \
+            wget --https-only --secure-protocol=TLSv1_2 --timeout=30 --tries=3 -qO- "$1"
     else
         return 1
     fi
@@ -257,13 +260,8 @@ install_dns_tools() {
 
 install_rust() {
     log "Installing Rust via rustup (minimal profile)..."
-    if have_cmd curl; then
-        curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
-    elif have_cmd wget; then
-        wget --https-only -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
-    else
-        return 1
-    fi
+    need_downloader && return 1
+    download_url https://sh.rustup.rs | sh -s -- -y --profile minimal || return 1
     export PATH="$HOME/.cargo/bin:$PATH"
 }
 

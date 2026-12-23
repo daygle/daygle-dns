@@ -74,50 +74,52 @@
   <div class="card" style="border-color: var(--danger); color: var(--danger); margin-bottom: 14px">{error}</div>
 {/if}
 
-<div class="card" style="margin-bottom: 14px">
-  <h3 style="margin: 0 0 10px">Recursion Access</h3>
-  <label class="stacked">
-    <span>Who May Use Recursion</span>
-    <select bind:value={form.access} style="max-width: 320px">
-      <option value="private_networks">Private Networks Only</option>
-      <option value="allow">Everyone</option>
-      <option value="custom">Custom Networks</option>
-      <option value="deny">Nobody</option>
-    </select>
-  </label>
-  {#if form.access === 'custom'}
-    <div class="stacked" style="margin-top: 12px">
-      <span>Allowed Networks</span>
-      <NetworkPicker {networks} bind:value={form.recursion} />
-    </div>
-  {/if}
-  <p class="muted help">
-    Applies to everything this server resolves rather than answers from its own
-    zones; refused clients get REFUSED. Private Networks Only covers loopback,
-    10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT), link-local, IPv6 ULA and
-    the IPv6 networks this server is on (most LANs give devices addresses from
-    the ISP's prefix rather than ULA), so the server is not an open resolver
-    if it is reachable from the internet. Your own zones are answered for
-    everyone. Clients allowed on a DoT, DoH or DoQ listener (Settings →
-    Encrypted DNS) may also use recursion over that listener.
-  </p>
-</div>
+{#if loaded}
+  <div class="card" style="margin-bottom: 14px">
+    <h3 style="margin: 0 0 10px">Recursion Access</h3>
+    <label class="stacked">
+      <span>Who May Use Recursion</span>
+      <select bind:value={form.access} style="max-width: 320px">
+        <option value="private_networks">Private Networks Only</option>
+        <option value="allow">Everyone</option>
+        <option value="custom">Custom Networks</option>
+        <option value="deny">Nobody</option>
+      </select>
+    </label>
+    {#if form.access === 'custom'}
+      <div class="stacked" style="margin-top: 12px">
+        <span>Allowed Networks</span>
+        <NetworkPicker {networks} bind:value={form.recursion} />
+      </div>
+    {/if}
+    <p class="muted help">
+      Applies to everything this server resolves rather than answers from its own
+      zones; refused clients get REFUSED. Private Networks Only covers loopback,
+      10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT), link-local, IPv6 ULA and
+      the IPv6 networks this server is on (most LANs give devices addresses from
+      the ISP's prefix rather than ULA), so the server is not an open resolver
+      if it is reachable from the internet. Your own zones are answered for
+      everyone. Clients allowed on a DoT, DoH or DoQ listener (Settings →
+      Encrypted DNS) may also use recursion over that listener.
+    </p>
+  </div>
 
-<div class="card" style="margin-bottom: 14px">
-  <h3 style="margin: 0 0 10px">Refused Networks</h3>
-  <div class="stacked">
-    <span>Always Refused (Denied)</span>
-    <NetworkPicker {networks} bind:value={form.denied} />
+  <div class="card" style="margin-bottom: 14px">
+    <h3 style="margin: 0 0 10px">Refused Networks</h3>
+    <div class="stacked">
+      <span>Always Refused (Denied)</span>
+      <NetworkPicker {networks} bind:value={form.denied} />
+    </div>
+    <div class="stacked" style="margin-top: 12px">
+      <span>Exempt From the Denied List (Allowed)</span>
+      <NetworkPicker {networks} bind:value={form.allowed} />
+    </div>
+    <p class="muted help">
+      Clients in a denied network get REFUSED for every query, your own zones
+      included, unless they are also in an allowed network.
+    </p>
   </div>
-  <div class="stacked" style="margin-top: 12px">
-    <span>Exempt From the Denied List (Allowed)</span>
-    <NetworkPicker {networks} bind:value={form.allowed} />
-  </div>
-  <p class="muted help">
-    Clients in a denied network get REFUSED for every query, your own zones
-    included, unless they are also in an allowed network.
-  </p>
-</div>
+{/if}
 
 <div class="row actions">
   <button onclick={save} disabled={saving || !dirty}>{saving ? 'Saving...' : 'Save Access'}</button>

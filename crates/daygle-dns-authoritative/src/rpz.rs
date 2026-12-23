@@ -1054,6 +1054,39 @@ ns.evil.rpz-nsdname     CNAME .
         set.check_query(ip(client), qname).map(|h| h.action.label())
     }
 
+    /// The longest interval a config can hold does not overflow the clock when
+    /// the next refresh is worked out.
+    #[tokio::test]
+    async fn a_huge_refresh_interval_is_capped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let feed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/rpz.zone", feed.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = feed.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 2048]).await;
+            let body = format!("$ORIGIN rpz.local.\n{ZONE}");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all((head + &body).as_bytes()).await;
+        });
+        let store = crate::ZoneStore::open(":memory:").unwrap();
+        let catalog = Arc::new(AuthorityCatalog::new(store, Default::default()).unwrap());
+        let manager = RpzManager::new(Arc::new(ArcSwap::from_pointee(RpzSet::default())), catalog);
+        manager.set_zones(&[RpzZoneConfig {
+            name: "rpz.local".to_string(),
+            enabled: true,
+            source: RpzSource::Url,
+            url,
+            refresh_secs: u64::MAX,
+            ..Default::default()
+        }]);
+        assert_eq!(manager.refresh_due().await, 1);
+        // It is not due again for a long time.
+        assert_eq!(manager.refresh_due().await, 0);
+    }
+
     #[test]
     fn triggers_and_actions_are_parsed() {
         let z = zone();

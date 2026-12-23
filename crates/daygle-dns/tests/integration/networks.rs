@@ -232,3 +232,34 @@ async fn split_horizon_networks_become_shared_networks() {
     assert_eq!(list["networks"].as_array().unwrap().len(), 4);
     shutdown(server).await;
 }
+
+/// A network is not deleted when the server cannot tell whether it is used.
+#[tokio::test]
+async fn a_network_whose_uses_cannot_be_read_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daygle-dns.db");
+    let server = spawn(base_config(&db)).await;
+    let networks = format!("http://{}/api/networks", server.api_addr);
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&networks)
+        .json(&json!({ "name": "LAN", "cidrs": ["192.0.2.0/24"] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let sql = |sql: &str| {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    sql("ALTER TABLE split_horizon_entries RENAME TO hidden");
+    let delete = || client.delete(format!("{networks}/LAN")).send();
+    assert_eq!(delete().await.unwrap().status(), 500);
+    // The list still works, and still has it.
+    assert!(network(&get(&client, &networks).await, "LAN").is_some());
+
+    sql("ALTER TABLE hidden RENAME TO split_horizon_entries");
+    assert!(delete().await.unwrap().status().is_success());
+    assert!(network(&get(&client, &networks).await, "LAN").is_none());
+    shutdown(server).await;
+}

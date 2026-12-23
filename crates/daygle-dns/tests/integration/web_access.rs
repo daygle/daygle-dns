@@ -210,3 +210,34 @@ async fn console_moves_between_http_and_https() {
     drop(blocker);
     shutdown(server).await;
 }
+
+/// Settings that move the console but cannot be stored leave it where it was.
+#[tokio::test]
+async fn the_console_moves_back_when_its_settings_cannot_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daygle-dns.db");
+    let server = spawn(base_config(&db)).await;
+    let client = client();
+    let http = format!("http://{}", server.api_addr);
+    let before = server.web_addrs().await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON runtime_settings WHEN NEW.name = 'runtime'
+             BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+        )
+        .unwrap();
+
+    let resp = put_web(
+        &client,
+        &http,
+        json!({ "https_enabled": true, "https_port": free_port() }),
+    )
+    .await;
+    assert_eq!(resp.status(), 500, "{}", resp.text().await.unwrap());
+    let after = server.web_addrs().await;
+    assert_eq!((after.http, after.https), (before.http, before.https));
+    let status = client.get(format!("{http}/api/status")).send().await;
+    assert_eq!(status.unwrap().status(), 200);
+    shutdown(server).await;
+}

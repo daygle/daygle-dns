@@ -556,6 +556,44 @@ mod tests {
         (addr, rx)
     }
 
+    /// An interval of 0 (from a config file) polls once a second instead of
+    /// in a tight loop.
+    #[tokio::test]
+    async fn an_interval_of_zero_does_not_spin() {
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = SecondaryZoneConfig {
+            name: "zero.test".to_string(),
+            masters: vec![primary.local_addr().unwrap().to_string()],
+            refresh_secs: 0,
+            enabled: true,
+            tsig_key: String::new(),
+        };
+        let store = ZoneStore::open(":memory:").unwrap();
+        let catalog = Arc::new(AuthorityCatalog::new(store.clone(), Default::default()).unwrap());
+        let refresher = Arc::new(SecondaryRefresher::new(
+            store,
+            catalog,
+            vec![config],
+            XfrClient::default(),
+        ));
+        let running = tokio::spawn({
+            let refresher = refresher.clone();
+            async move { refresher.run_forever(CancellationToken::new()).await }
+        });
+
+        // Every round fails at once: the connection is closed unanswered.
+        primary.accept().await.unwrap();
+        let mut more = 0;
+        let end = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while let Ok(accepted) = tokio::time::timeout_at(end, primary.accept()).await {
+            accepted.unwrap();
+            more += 1;
+        }
+        running.abort();
+        // One round may connect more than once, but no second round starts.
+        assert!(more <= 3, "asked {more} more times in half a second");
+    }
+
     /// A zone added while a round is running is pulled right after it, not
     /// an interval later.
     #[tokio::test]

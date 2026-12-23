@@ -145,10 +145,12 @@ elif command -v wget >/dev/null 2>&1; then
   DOWNLOADER="wget"
 fi
 
+# Over HTTPS only, redirects included. wget follows a redirect to HTTP
+# whatever its options say: plain HTTP is sent to a proxy that is not there.
 fetch() { # url dest
   case "$DOWNLOADER" in
-    curl) curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1" ;;
-    wget) wget -q --tries=3 -O "$2" "$1" ;;
+    curl) curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 -o "$2" "$1" ;;
+    wget) http_proxy=http://127.0.0.1:1 no_proxy='' wget -q --https-only --tries=3 -O "$2" "$1" ;;
     *) return 1 ;;
   esac
 }

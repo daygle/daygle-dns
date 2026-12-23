@@ -46,6 +46,7 @@ mod linux {
     use std::io::{self, IoSlice, IoSliceMut};
     use std::net::{SocketAddrV4, SocketAddrV6};
     use std::os::fd::AsRawFd;
+    use std::time::Duration;
 
     use nix::libc;
     use nix::sys::socket::{
@@ -92,6 +93,10 @@ mod linux {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
+
+    /// The wait after a failed receive, so an error that keeps coming back (an
+    /// interface that is gone, say) does not spin.
+    const RECEIVE_RETRY: Duration = Duration::from_millis(100);
 
     /// A UDP socket that reports the interface and local address of what
     /// it receives.
@@ -144,9 +149,9 @@ mod linux {
             })
         }
 
-        pub async fn recv_v4(&self, buf: &mut [u8]) -> io::Result<Received<SocketAddrV4>> {
+        /// The next request. A failed receive is waited out, not returned.
+        pub async fn recv_v4(&self, buf: &mut [u8]) -> Received<SocketAddrV4> {
             loop {
-                self.sock.readable().await?;
                 let result = self.sock.try_io(Interest::READABLE, || {
                     let mut iov = [IoSliceMut::new(buf)];
                     let mut cmsg = nix::cmsg_space!(libc::in_pktinfo);
@@ -177,15 +182,18 @@ mod linux {
                     })
                 });
                 match result {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    r => return r,
+                    Ok(received) => return received,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let _ = self.sock.readable().await;
+                    }
+                    Err(_) => tokio::time::sleep(RECEIVE_RETRY).await,
                 }
             }
         }
 
-        pub async fn recv_v6(&self, buf: &mut [u8]) -> io::Result<Received<SocketAddrV6>> {
+        /// The next request, like [`Self::recv_v4`].
+        pub async fn recv_v6(&self, buf: &mut [u8]) -> Received<SocketAddrV6> {
             loop {
-                self.sock.readable().await?;
                 let result = self.sock.try_io(Interest::READABLE, || {
                     let mut iov = [IoSliceMut::new(buf)];
                     let mut cmsg = nix::cmsg_space!(libc::in6_pktinfo);
@@ -216,8 +224,11 @@ mod linux {
                     })
                 });
                 match result {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    r => return r,
+                    Ok(received) => return received,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let _ = self.sock.readable().await;
+                    }
+                    Err(_) => tokio::time::sleep(RECEIVE_RETRY).await,
                 }
             }
         }
@@ -279,6 +290,45 @@ mod linux {
                     r => return r.map(|_| ()),
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A failed receive is waited out, and the socket goes on receiving.
+        #[tokio::test]
+        async fn receiving_waits_after_an_error_and_goes_on() {
+            // What was sent to a closed port comes back as an error on the
+            // next receive.
+            async fn fail_next(socket: &UdpSocket, client: &UdpSocket, ip: &str) {
+                let closed = UdpSocket::bind((ip, 0)).await.unwrap();
+                socket.connect(closed.local_addr().unwrap()).await.unwrap();
+                drop(closed);
+                socket.send(b"x").await.unwrap();
+                socket.connect(client.local_addr().unwrap()).await.unwrap();
+                let to = (ip, socket.local_addr().unwrap().port());
+                client.send_to(b"hello", to).await.unwrap();
+            }
+            let mut buf = [0u8; 64];
+
+            let server = PktSocket::v4(0).unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            fail_next(&server.sock, &client, "127.0.0.1").await;
+            let started = std::time::Instant::now();
+            assert_eq!(server.recv_v4(&mut buf).await.len, 5);
+            assert!(started.elapsed() >= RECEIVE_RETRY);
+
+            // Not every machine has IPv6.
+            let Ok(client) = UdpSocket::bind("[::1]:0").await else {
+                return;
+            };
+            let server = PktSocket::v6(0).unwrap();
+            fail_next(&server.sock, &client, "::1").await;
+            let started = std::time::Instant::now();
+            assert_eq!(server.recv_v6(&mut buf).await.len, 5);
+            assert!(started.elapsed() >= RECEIVE_RETRY);
         }
     }
 }

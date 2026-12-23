@@ -26,6 +26,50 @@ async fn a_node_asks_the_witness_over_udp() {
     shutdown.cancel();
 }
 
+/// A failed receive is waited out, so an error that keeps coming back does not
+/// spin, and the witness goes on answering.
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "goes by how Linux reports socket errors"
+)]
+async fn the_witness_waits_after_a_failed_receive() {
+    let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    // What was sent to a closed port comes back as an error on the next
+    // receive.
+    let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(closed.local_addr().unwrap()).await.unwrap();
+    drop(closed);
+    socket.send(b"x").await.unwrap();
+    socket.connect(node.local_addr().unwrap()).await.unwrap();
+
+    let request = Request {
+        group: "192.0.2.5/24".to_string(),
+        node: "dns1".to_string(),
+        action: Action::Acquire,
+        ts: chrono::Utc::now().timestamp(),
+        nonce: witness::nonce(),
+    };
+    let asked = witness::seal_request(SECRET, &request);
+    node.send_to(&asked, addr).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let started = Instant::now();
+    tokio::spawn(serve(socket, SECRET.to_string(), shutdown.clone()));
+    let mut buf = vec![0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(5), node.recv_from(&mut buf))
+        .await
+        .expect("answered after the error")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "no wait after the error: {:?}",
+        started.elapsed()
+    );
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn the_peer_probe_needs_a_dns_answer() {
     // Nothing listening: no answer.
