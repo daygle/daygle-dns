@@ -413,8 +413,18 @@ answers (with a local stub upstream, so no internet is needed), zone
 transfers, dynamic updates and NOTIFY, filtering and RPZ, rate limiting,
 live reload, console login and roles, DoT, DoH and DoQ, TSIG, DDR and more
 (see `crates/daygle-dns/tests/`). The ACME tests run against Pebble, Let's
-Encrypt's test CA, when `PEBBLE` and `PEBBLE_DIR` are set, and are skipped
-otherwise.
+Encrypt's test CA, when `PEBBLE` and `PEBBLE_DIR` are set (as CI does), and
+are skipped otherwise.
+
+The console has unit tests, and tests that run the built GUI in Chromium:
+
+```bash
+cd web
+npm ci
+npm test
+npx playwright install chromium
+npm run test:browser
+```
 
 ### Benchmarks
 

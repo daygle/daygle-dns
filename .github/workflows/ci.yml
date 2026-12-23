@@ -60,6 +60,11 @@ jobs:
         working-directory: web
         run: npm test
 
+      # The bundle just built, in a real browser against made-up answers.
+      - name: Test the console in a browser
+        working-directory: web
+        run: npx playwright install --with-deps --only-shell chromium && npm run test:browser
+
       - name: Fail when the committed bundle is stale
         run: |
           if [ -n "$(git status --porcelain -- web/dist)" ]; then
@@ -165,6 +170,7 @@ jobs:
           scripts/test-signed-release.sh
           scripts/check-main-ci.sh
           scripts/test-main-ci.sh
+          scripts/test-installer.sh
 
       - name: Parse the scripts as POSIX sh
         run: |
@@ -179,6 +185,9 @@ jobs:
           bash scripts/test-manual-release.sh
           bash scripts/test-release-readiness.sh
           bash scripts/test-main-ci.sh
+
+      - name: Test the installer's downloads and password handling
+        run: bash scripts/test-installer.sh
 
       - name: Verify signed release apply and rejection paths
         run: sh scripts/test-signed-release.sh
@@ -218,6 +227,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends keepalived krb5-kdc krb5-admin-server krb5-user
+
+      # Let's Encrypt's own test CA: the ACME tests (tests/integration/acme.rs)
+      # get real certificates from it, and are skipped without it.
+      - name: Install the Pebble test CA
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.7.0
+          echo "PEBBLE=$(go env GOPATH)/bin/pebble" >> "$GITHUB_ENV"
+          echo "PEBBLE_DIR=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.7.0" >> "$GITHUB_ENV"
 
       - name: Run tests
         env:

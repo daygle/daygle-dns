@@ -33,6 +33,8 @@ const domain = 'suspect.example.com';
 const row = {domain, category:'phishing', backend:'fasttext-binary', severity:'threat', decision:'block', blocked:true, confidence:.97, threat_score:.95, observations:7, signals:[{signal:'model',direction:'threat',value:.95,detail:'Model score'}], reason:'model finding', evidence:'Model flagged the domain'};
 const status = {enabled:true,mode:'enforce',workers:2,backend:'fasttext',threat_backend:'fasttext-binary',block_threshold:.9,confidence_floor:.5,scan_interval_secs:300,expire_check_secs:300,category_ttl_secs:86400,threat_ttl_secs:86400,active_threat_labels:['phishing','binary-threat'],backend_categories:['news','phishing','binary-threat'],threat_counts:{phishing:1},snapshot_len:1,authority:{enabled:true,effective_stages:{feed:'enforce',model:'propose'},feed_stage:'enforce',model_stage:'enforce'}};
 const explain = {domain,blocked:true,mode:'enforce',block_threshold:.9,gate_score:.96,threat:{...row,over_threshold:true},reasons:['Current snapshot contains this name.'],signals:row.signals,category_blocking_groups:['Kids']};
+// The console signed in as `role`. `overrides.routes` answers a path in place
+// of the fixture: `(method, body, headers, url) => data`, or a promise of it.
 async function open(role = 'admin', width = 1280, overrides = {}) {
   const live = {...status, ...overrides};
   const acme = {email:'old@example.com', directory:'', agree_terms:false, ca_certificate:'', renew_days:30,
@@ -71,8 +73,8 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
     if (method !== 'GET') writes.push({path,method,body:route.request().postDataJSON()});
     const custom = overrides.routes?.[path];
     if (custom) {
-      data = custom(method, method === 'GET' ? null : route.request().postDataJSON(), route.request().headers());
-      if (data?.refused) { code = data.refused; data = {error:data.error}; }
+      data = await custom(method, method === 'GET' ? null : route.request().postDataJSON(), route.request().headers(), url);
+      if (data?.refused) { code = data.refused; data = {error:data.error, login:data.login}; }
     }
     else switch (path) {
       case '/auth/me': data = {username:'operator',role}; break;
@@ -115,7 +117,7 @@ async function open(role = 'admin', width = 1280, overrides = {}) {
   });
   await page.goto(base);
   if (width < 900) await page.getByRole('button',{name:'Menu'}).click();
-  await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
+  if (!overrides.signedOut) await page.getByRole('button',{name: role === 'viewer' ? 'Logs' : 'AI',exact:true}).waitFor();
   return {page,live,acme,haSettings,errors,writes,queries,requests};
 }
 
@@ -1136,3 +1138,217 @@ test('a failed update can be retried without dismissing it', async () => {
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 });
+
+test('an update page that was left stops asking, even when an answer is still on its way', async () => {
+  const {page,errors,show} = await openUpdate({version:'1.0.0', state:run('building')});
+  let asked = 0;
+  const answer = later();
+  await page.route('**/api/update/status', async route => {
+    asked += 1;
+    await answer.given;
+    await route.fulfill({status:200, json:{version:'1.0.0', can_update:true, gates:[], state:run('building'), log:''}});
+  });
+  try {
+    await show();
+    await page.waitForFunction(() => document.body.innerText.includes('Updating...'));
+    while (!asked) await page.waitForTimeout(50);
+    await page.getByRole('button',{name:'About',exact:true}).click();
+    await page.getByText('Updating...').waitFor({state:'detached'});
+    answer.give();
+    // It would ask again after a second and a half.
+    await page.waitForTimeout(2500);
+    assert.equal(asked, 1);
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+// A promise and the function that keeps it.
+function later() {
+  let give;
+  const given = new Promise(resolve => { give = resolve; });
+  return {given, give};
+}
+
+test('a browser that was signed in before the server was set up again is shown the setup page', async () => {
+  const {page, errors} = await open('admin', 1280, {signedOut:true, routes:{
+    '/auth/me':() => ({refused:401, error:'sign in', login:true}),
+    '/auth/setup':() => ({setup_pending:true}),
+  }});
+  try {
+    await page.getByRole('heading',{name:'Create your administrator account'}).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+test('a new stub or forwarder zone does not replace one of the same name', async () => {
+  const config = {
+    authoritative:{stub_zones:[{name:'branch.test', nss:['192.0.2.1'], refresh_secs:3600, enabled:true}]},
+    recursive:{conditional_zones:[{name:'corp.test', upstreams:['192.0.2.2']}]},
+  };
+  const {page, writes, errors} = await open('admin', 1280, {routes:{
+    '/zones':() => [], '/config':(method, body) => {
+      for (const [section, values] of Object.entries(body || {})) Object.assign(config[section], values);
+      return config;
+    },
+  }});
+  const dialog = page.getByRole('dialog');
+  const create = dialog.getByRole('button',{name:'Create Zone'});
+  try {
+    await page.getByRole('button',{name:'Zones',exact:true}).click();
+    for (const [type, name, servers, already] of [
+      ['stub', 'Branch.test.', 'Nameservers', /A stub zone named .* already exists/],
+      ['forwarder', 'CORP.test', 'Upstream Servers', /A conditional forwarder for .* already exists/],
+    ]) {
+      await page.getByRole('button',{name:'Add Zone',exact:true}).click();
+      await dialog.getByLabel('Zone Type').selectOption(type);
+      await dialog.getByLabel('Zone Name').fill(name);
+      await dialog.getByLabel(servers).fill('198.51.100.9');
+      await create.click();
+      await dialog.getByText(already).waitFor();
+      assert.equal(writes.length, 0);
+      await dialog.getByLabel('Zone Name').fill('other.test');
+      await create.click();
+      await dialog.waitFor({state:'detached'});
+      const [{body}] = writes.splice(0);
+      const names = Object.values(Object.values(body)[0])[0].map(z => z.name);
+      assert.deepEqual(names, [type === 'stub' ? 'branch.test' : 'corp.test', 'other.test']);
+    }
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+// On each page, an older question is answered after a newer one: `routes` get
+// `held`, which answers when `ask` is done and the newer answer is shown.
+const zonesOf = names => names.map((name, i) => ({id:`z${i}`, name, zone_type:'primary', enabled:true, serial:1}));
+const recordOf = (id, content) => ({id, name:'www', rtype:'A', content, ttl:60, priority:0, disabled:false});
+const deviceOf = address => ({address, name:'', mac:'', queries:1, blocked:0, last_seen:null});
+const auditOf = (id, action) => ({id, ts:1, username:'operator', via:'session', action, method:'PUT', path:'/x', status:200, client:'192.0.2.9'});
+for (const [what, routes, ask, older, newer] of [
+  ['devices', held => ({
+    '/devices':(...[,,, url]) => url.searchParams.get('hours') === '168'
+      ? held({devices:[deviceOf('192.0.2.7')]}) : {devices:[deviceOf('192.0.2.24')]},
+  }), async page => {
+    await page.getByRole('button',{name:'Clients',exact:true}).click();
+    await page.getByRole('tab',{name:'Devices',exact:true}).click();
+    await page.getByLabel('Period').selectOption({index:0});
+  }, '192.0.2.7', '192.0.2.24'],
+  ['audit entries', held => ({
+    '/audit':(...[,,, url]) => ({old:() => held([auditOf(1, 'Old action')]), new:() => [auditOf(2, 'New action')]})[
+      url.searchParams.get('q')]?.() || [],
+  }), async page => {
+    await page.getByRole('button',{name:'Logs',exact:true}).click();
+    await page.getByRole('tab',{name:/Audit/}).click();
+    const search = page.getByLabel('Search audit actions');
+    for (const text of ['old', 'new']) {
+      await search.fill(text);
+      await search.press('Enter');
+    }
+  }, 'Old action', 'New action'],
+  ['records', held => ({
+    '/zones':() => zonesOf(['first.test', 'second.test']), '/health-checks':() => [], '/record-weights':() => ({}),
+    '/zones/z0/records':() => held([recordOf('r0', '198.51.100.1')]),
+    '/zones/z1/records':() => [recordOf('r1', '198.51.100.2')],
+  }), async page => {
+    await page.getByRole('button',{name:'Zones',exact:true}).click();
+    await page.locator('tr',{hasText:'first.test'}).getByRole('button',{name:'Records',exact:true}).click();
+    await page.getByRole('combobox').fill('second');
+    await page.getByRole('option',{name:/second\.test/}).click();
+  }, '198.51.100.1', '198.51.100.2'],
+]) {
+  test(`${what} asked for earlier do not replace newer ones`, async () => {
+    const slow = later();
+    let answered = false;
+    const {page, errors} = await open('admin', 1280, {routes:routes(async old => {
+      await slow.given;
+      answered = true;
+      return old;
+    })});
+    const shown = text => page.locator('td',{hasText:text});
+    try {
+      await ask(page);
+      await shown(newer).waitFor();
+      slow.give();
+      while (!answered) await page.waitForTimeout(20);
+      await page.waitForTimeout(300);
+      assert.equal(await shown(older).count(), 0);
+      assert.equal(await shown(newer).count(), 1);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+}
+
+test('the live query log shows something on a server slower than its interval', async () => {
+  let live = false;
+  const {page, errors} = await open('admin', 1280, {routes:{
+    '/querylogs':async () => {
+      if (!live) return {entries:[], total:0};
+      await new Promise(resolve => setTimeout(resolve, 3600));
+      return {entries:[{id:1, qname:'slow.example.com', ts:'2026-12-17T23:00:00Z', client:'192.0.2.9', qtype:'A',
+        protocol:'udp', outcome:'recursive', rcode:'NOERROR', elapsed_us:1500}], total:1};
+    },
+  }});
+  try {
+    await page.getByRole('button',{name:'Logs',exact:true}).click();
+    await page.getByRole('tab',{name:'Query Log'}).click();
+    await page.getByText(/No (matching )?queries/i).first().waitFor();
+    live = true;
+    await page.getByLabel('Live Update').check();
+    await page.getByText('slow.example.com').first().waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
+// The page and its tab, what is changed there, the button that saves it (the
+// first one in the card with that heading, if one is given), the settings that
+// changes, and those changed elsewhere in the meantime.
+for (const [name, tab, change, [save, heading], mine, theirs] of [
+  ['Settings', 'General', page => page.getByLabel('Time Format').selectOption('24h'), ['Save Changes'],
+    {display:{time_format:'24h'}}, {display:{date_format:'iso'}, syslog:{server:'192.0.2.5:514'}}],
+  ['Zones', 'Settings', page => page.getByLabel('Default Record TTL').fill('120'), ['Save Changes'],
+    {authoritative:{default_record_ttl:120}}, {authoritative:{default_admin_mailbox:'dns@example.com', axfr_networks:['192.0.2.0/24']}}],
+  ['Cache', 'Settings', page => page.getByLabel('Minimum Cache TTL').fill('30'), ['Save Changes'],
+    {recursive:{min_cache_ttl:30}}, {recursive:{max_cache_ttl:7200}}],
+  ['Update', null, page => page.getByLabel('Keep AI Models up to Date').check(), ['Save'],
+    {updates:{auto_refresh_models:true}}, {updates:{check_interval_secs:86400}}],
+  ['Clients', 'Access', page => page.getByLabel('Who May Use Recursion').selectOption('deny'), ['Save Access'],
+    {recursive:{recursion_access:'deny'}}, {policy:{denied_networks:['198.51.100.0/24']}}],
+  ['Clients', 'DNS Accounts', page => page.getByLabel('Account Domain').fill('dns.example.com'), ['Save', 'How Devices Connect'],
+    {accounts:{domain:'dns.example.com'}}, {accounts:{exempt_networks:['192.0.2.0/24']}}],
+  ['Filtering', 'Response Filters', page => page.getByLabel(/Force Safe Search/).check(), ['Save', 'Safe Search'],
+    {policy:{safe_search:true}}, {policy:{youtube_restricted:true}}],
+]) {
+  test(`settings changed elsewhere survive a save under ${[name, tab].filter(Boolean).join(' → ')}`, async () => {
+    const config = {server:{}, web:{http_enabled:true, http_port:5380}, dot:{}, doh:{}, doq:{}, api:{}, updates:{}, syslog:{},
+      display:{time_format:'system', date_format:'system'},
+      authoritative:{default_record_ttl:3600, default_admin_mailbox:'', axfr_networks:[]},
+      recursive:{mode:'recursive', min_cache_ttl:0, max_cache_ttl:86400, recursion_access:'allow'},
+      policy:{denied_networks:[], safe_search:false, youtube_restricted:false},
+      accounts:{domain:'', require:false, exempt_networks:[], log_refusals:false}};
+    // As the server does: the fields sent for a section replace those it has.
+    const put = changes => {
+      for (const [section, fields] of Object.entries(changes)) config[section] = {...config[section], ...fields};
+    };
+    const {page, errors} = await open('admin', 1280, {routes:{
+      '/config':(method, body) => { if (method === 'PUT') put(body); return config; },
+      '/accounts':() => ({accounts:[], settings:config.accounts}),
+      '/update':() => ({version:'1.0.0', can_update:true, gates:[], checks_enabled:true, state:{phase:''}}),
+      '/zones':() => [], '/networks':() => ({networks:[]}),
+    }});
+    try {
+      await page.locator('nav').getByRole('button',{name,exact:true}).click();
+      if (tab) await page.getByRole('tab',{name:tab,exact:true}).click();
+      await change(page);
+      put(theirs);
+      const saved = page.waitForResponse(r => r.url().endsWith('/api/config') && r.request().method() === 'PUT');
+      const card = heading ? page.locator('.card',{has:page.getByRole('heading',{name:heading,exact:true})}) : page;
+      await card.getByRole('button',{name:save,exact:true}).click();
+      await saved;
+      for (const expected of [mine, theirs]) {
+        for (const [section, fields] of Object.entries(expected)) {
+          for (const [field, value] of Object.entries(fields)) assert.deepEqual(config[section][field], value, `${section}.${field}`);
+        }
+      }
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+}
