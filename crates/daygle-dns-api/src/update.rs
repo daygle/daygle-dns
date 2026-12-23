@@ -2834,6 +2834,10 @@ mod tests {
     /// where the update service is not installed, and the state says an update
     /// is running where it is.)
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "only Linux installs update themselves"
+    )]
     fn ollama_work_waits_for_an_update_being_started() {
         let _guard = STATE_LOCK.lock().unwrap();
         let dir = workspace_dir();

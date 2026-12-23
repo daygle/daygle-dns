@@ -993,6 +993,10 @@ mod tests {
     /// The responder outlives a failed receive or accept: the resolver goes on
     /// sending its root queries there.
     #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "goes by how Linux reports socket errors"
+    )]
     async fn the_responder_survives_socket_errors() {
         let root = Arc::new(LocalRoot::new(LocalRootSettings::default(), None));
         let asked = query(".", RecordType::SOA, false).to_vec().unwrap();

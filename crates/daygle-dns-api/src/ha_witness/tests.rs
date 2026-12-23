@@ -29,6 +29,10 @@ async fn a_node_asks_the_witness_over_udp() {
 /// A failed receive is waited out, so an error that keeps coming back does not
 /// spin, and the witness goes on answering.
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "goes by how Linux reports socket errors"
+)]
 async fn the_witness_waits_after_a_failed_receive() {
     let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
