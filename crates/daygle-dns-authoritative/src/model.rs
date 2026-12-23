@@ -114,6 +114,16 @@ pub struct Record {
     pub last_used_at: Option<String>,
 }
 
+/// A record with what is kept beside it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordState {
+    #[serde(flatten)]
+    pub record: Record,
+    /// Load-balancing weight; 0 when it has none.
+    pub weight: u32,
+    pub health_check: Option<HealthCheck>,
+}
+
 /// Payload used to upsert a record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordInput {
@@ -246,6 +256,34 @@ pub struct ZoneAlias {
     pub zone_id: String,
     /// RFC 3339 creation timestamp.
     pub created_at: String,
+}
+
+/// A zone with the names it is also served under.
+#[derive(Debug, Clone, Serialize)]
+pub struct ZoneState {
+    #[serde(flatten)]
+    pub zone: Zone,
+    pub aliases: Vec<ZoneAlias>,
+    /// Whether it is signed, and if so with NSEC3 rather than NSEC.
+    pub dnssec: bool,
+    pub nsec3: bool,
+    /// The ids of its signing keys, each with the key's state.
+    #[serde(skip)]
+    pub keys: Vec<(String, String)>,
+}
+
+/// A change to a primary zone's SOA; what is `None` stays as it is.
+#[derive(Debug, Clone, Default)]
+pub struct SoaEdit {
+    pub primary_ns: Option<String>,
+    pub admin_mailbox: Option<String>,
+    pub serial: Option<u32>,
+    /// Advance the serial by one instead of setting it.
+    pub bump_serial: bool,
+    pub refresh: Option<u32>,
+    pub retry: Option<u32>,
+    pub expire: Option<u32>,
+    pub minimum: Option<u32>,
 }
 
 /// One deletion in an RFC 2136 dynamic update: an RRset (name + type), a
@@ -389,10 +427,13 @@ fn default_split_horizon_ttl() -> u32 {
 
 /// Direction to move a split-horizon entry within its domain's ordering.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum MoveDirection {
     /// Move earlier (higher precedence).
+    #[serde(alias = "Up")]
     Up,
     /// Move later (lower precedence).
+    #[serde(alias = "Down")]
     Down,
 }
 

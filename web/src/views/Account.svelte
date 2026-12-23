@@ -3,6 +3,7 @@
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { api } from '../api.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
   import TwoFactor from './TwoFactor.svelte';
   import { THEME_OPTIONS, previewTheme } from '../theme.svelte.js';
   import ApiTokens from './ApiTokens.svelte';
@@ -55,6 +56,8 @@
   // Preferences.
   const zoneChoices = timeZoneOptions();
   let prefsDraft = $state({ time_zone: '', date_format: '', time_format: '', theme: '', ...display.mine });
+  // As the form was filled in, to tell a change here from one made elsewhere.
+  let prefsSaved = $state.snapshot(prefsDraft);
 
   // Show the theme being chosen straight away; leaving the page without
   // saving goes back to the saved one.
@@ -72,7 +75,15 @@
     prefsNotice = null;
     savingPrefs = true;
     try {
-      await api.savePreferences(prefsDraft);
+      await api.changePreferences((now) => {
+        const mine = $state.snapshot(prefsDraft);
+        const conflict = conflictOf(now, prefsSaved, mine);
+        prefsDraft = withChanges(now, prefsSaved, mine);
+        prefsSaved = now;
+        if (conflict) throw conflict;
+        return prefsDraft;
+      });
+      prefsSaved = $state.snapshot(prefsDraft);
       setMyPreferences(prefsDraft);
       prefsNotice = 'Preferences saved.';
     } catch (err) {

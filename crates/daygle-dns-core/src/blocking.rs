@@ -244,6 +244,35 @@ pub struct BlockingGroupInput {
 }
 
 impl BlockingGroup {
+    /// The Default group as it is until it is first saved: it sets nothing.
+    pub fn unsaved_default() -> Self {
+        Self {
+            id: DEFAULT_GROUP_ID.to_string(),
+            name: DEFAULT_GROUP_NAME.to_string(),
+            enabled: true,
+            clients: Vec::new(),
+            allow: Vec::new(),
+            block: Vec::new(),
+            allow_regex: Vec::new(),
+            block_regex: Vec::new(),
+            blocklists: Vec::new(),
+            response: BlockResponse::default(),
+            ai_mode: None,
+            safe_search: false,
+            youtube_restricted: false,
+            schedule: Vec::new(),
+            blocked_services: Vec::new(),
+            blocked_categories: Vec::new(),
+            blocked_security: Vec::new(),
+            blocked_tlds: Vec::new(),
+            block_local_addresses: false,
+            limit_payloads: false,
+            sections: None,
+            position: 0,
+            last_modified_at: None,
+        }
+    }
+
     /// Whether this is the Default group.
     pub fn is_default(&self) -> bool {
         self.id == DEFAULT_GROUP_ID

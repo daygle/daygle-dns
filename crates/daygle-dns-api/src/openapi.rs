@@ -102,6 +102,7 @@ const PATHS: &[(&str, &[Operation])] = &[
     ),
     ("/ai/override", &[("post", "Ai override")]),
     ("/ai/overrides", &[("get", "Ai overrides")]),
+    ("/ai/overrides/{domain}", &[("get", "Ai domain override")]),
     ("/ai/rescan", &[("post", "Ai rescan")]),
     (
         "/ai/threat-feeds/update",
@@ -133,7 +134,10 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/auth/login", &[("post", "Auth login")]),
     ("/auth/logout", &[("post", "Auth logout")]),
     ("/auth/me", &[("get", "Auth me")]),
-    ("/auth/preferences", &[("put", "Auth set preferences")]),
+    (
+        "/auth/preferences",
+        &[("get", "Auth preferences"), ("put", "Auth set preferences")],
+    ),
     (
         "/auth/columns",
         &[("get", "Auth columns"), ("put", "Auth set columns")],
@@ -162,7 +166,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/users", &[("get", "List users"), ("post", "Create user")]),
     (
         "/users/{username}",
-        &[("patch", "Update user"), ("delete", "Delete user")],
+        &[
+            ("get", "Get user"),
+            ("patch", "Update user"),
+            ("delete", "Delete user"),
+        ],
     ),
     (
         "/users/{username}/two-factor",
@@ -172,7 +180,10 @@ const PATHS: &[(&str, &[Operation])] = &[
         "/certificates",
         &[("get", "List certificates"), ("post", "Create certificate")],
     ),
-    ("/certificates/{name}", &[("delete", "Delete certificate")]),
+    (
+        "/certificates/{name}",
+        &[("get", "Get certificate"), ("delete", "Delete certificate")],
+    ),
     (
         "/certificates/acme",
         &[("post", "Request acme certificate")],
@@ -188,7 +199,10 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/zones", &[("get", "List zones"), ("post", "Create zone")]),
     ("/zones/import", &[("post", "Import zone")]),
     ("/zones/defaults", &[("get", "Zone defaults")]),
-    ("/zones/{id}", &[("delete", "Delete zone")]),
+    (
+        "/zones/{id}",
+        &[("get", "Get zone"), ("delete", "Delete zone")],
+    ),
     ("/zones/{id}/enabled", &[("put", "Set zone enabled")]),
     ("/zones/{id}/soa", &[("put", "Update zone soa")]),
     (
@@ -217,7 +231,11 @@ const PATHS: &[(&str, &[Operation])] = &[
     ("/zones/{id}/export", &[("get", "Export zone")]),
     (
         "/zones/{id}/records/{rid}",
-        &[("put", "Replace record"), ("delete", "Delete record")],
+        &[
+            ("get", "Get record"),
+            ("put", "Replace record"),
+            ("delete", "Delete record"),
+        ],
     ),
     ("/zones/{id}/sign", &[("post", "Sign zone")]),
     ("/zones/{id}/unsign", &[("post", "Unsign zone")]),
@@ -237,7 +255,10 @@ const PATHS: &[(&str, &[Operation])] = &[
         "/networks",
         &[("get", "List networks"), ("post", "Save network")],
     ),
-    ("/networks/{name}", &[("delete", "Delete network")]),
+    (
+        "/networks/{name}",
+        &[("get", "Get network"), ("delete", "Delete network")],
+    ),
     ("/split-horizon", &[("get", "Get split horizon")]),
     (
         "/split-horizon/networks",
@@ -254,6 +275,7 @@ const PATHS: &[(&str, &[Operation])] = &[
     (
         "/split-horizon/entries/{id}",
         &[
+            ("get", "Get split horizon entry"),
             ("put", "Update split horizon entry"),
             ("delete", "Delete split horizon entry"),
         ],
@@ -293,13 +315,23 @@ const PATHS: &[(&str, &[Operation])] = &[
     ),
     (
         "/accounts/{id}",
-        &[("put", "Update account"), ("delete", "Delete account")],
+        &[
+            ("get", "Get account"),
+            ("put", "Update account"),
+            ("delete", "Delete account"),
+        ],
     ),
     ("/accounts/{id}/new-id", &[("post", "New client id")]),
     ("/devices", &[("get", "List devices")]),
-    ("/devices/name", &[("put", "Set device name")]),
+    (
+        "/devices/name",
+        &[("get", "Get device name"), ("put", "Set device name")],
+    ),
     ("/dhcp", &[("get", "Dhcp status")]),
-    ("/dhcp/leases/{address}", &[("delete", "Delete dhcp lease")]),
+    (
+        "/dhcp/leases/{address}",
+        &[("get", "Get dhcp lease"), ("delete", "Delete dhcp lease")],
+    ),
     (
         "/policy/blocking",
         &[
@@ -309,7 +341,10 @@ const PATHS: &[(&str, &[Operation])] = &[
     ),
     (
         "/policy/blocking/{id}",
-        &[("delete", "Delete blocking group")],
+        &[
+            ("get", "Get blocking group"),
+            ("delete", "Delete blocking group"),
+        ],
     ),
     (
         "/policy/blocking/{id}/move",
@@ -893,6 +928,32 @@ fn zone_schemas() -> Value {
                 "created_at": { "type": "string", "description": "RFC 3339 timestamp." }
             }
         },
+        "ZoneState": {
+            "description": "A zone with the names it is also served under and how it is signed.",
+            "allOf": [
+                { "$ref": "#/components/schemas/Zone" },
+                {
+                    "type": "object",
+                    "required": ["aliases", "dnssec", "nsec3", "ds"],
+                    "properties": {
+                        "aliases": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/ZoneAlias" }
+                        },
+                        "dnssec": { "type": "boolean", "description": "Whether the zone is signed." },
+                        "nsec3": {
+                            "type": "boolean",
+                            "description": "Whether a signed zone uses NSEC3 rather than NSEC."
+                        },
+                        "ds": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "DS records the parent must publish."
+                        }
+                    }
+                }
+            ]
+        },
         "ZoneAliasesInput": {
             "type": "object",
             "description": "Replaces every alias of the zone; an empty list removes them all.",
@@ -1101,6 +1162,28 @@ fn record_schemas() -> Value {
                 }
             }
         },
+        "RecordState": {
+            "description": "A record with its load-balancing weight and health check.",
+            "allOf": [
+                { "$ref": "#/components/schemas/Record" },
+                {
+                    "type": "object",
+                    "required": ["weight", "health_check"],
+                    "properties": {
+                        "weight": {
+                            "type": "integer",
+                            "description": "0 when the record is not load-balanced."
+                        },
+                        "health_check": {
+                            "oneOf": [
+                                { "$ref": "#/components/schemas/HealthCheck" },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        },
         "RecordWithReverse": {
             "description": "The saved record, plus what happened to its PTR record when \
                 `update_ptr=true` was given (the `reverse` member is absent otherwise).",
@@ -1185,6 +1268,17 @@ fn settings_schemas() -> Value {
             "type": "array",
             "description": "Response policy zones, in match order.",
             "items": { "type": "object" }
+        }),
+    );
+    config.insert(
+        "secret_versions".to_string(),
+        json!({
+            "type": "object",
+            "description": "A version of each secret that is set and reads back as \
+                `[redacted]`, by `section.field`: a new one means that it was replaced. \
+                Not for read-only accounts.",
+            "readOnly": true,
+            "additionalProperties": { "type": "string" }
         }),
     );
     let mut update = sections(true);
@@ -1290,6 +1384,15 @@ fn zones_operation(path: &str, method: &str) -> Option<Value> {
                     "The SOA values a new zone would get, with where each came from.",
                     schema_ref("ZoneDefaults"),
                 )
+            }
+        })),
+        ("get", "/zones/{id}") => Some(json!({
+            "responses": {
+                "200": json_response("The zone, its aliases and how it is signed.", schema_ref("ZoneState")),
+                "404": json!({
+                    "description": "No such zone.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
             }
         })),
         ("delete", "/zones/{id}") => Some(json!({
@@ -1429,6 +1532,12 @@ fn records_operation(path: &str, method: &str) -> Option<Value> {
                 "200": json_response("The record as stored.", schema_ref("RecordWithReverse")),
                 "400": { "$ref": "#/components/responses/BadRequest" },
                 "409": secondary
+            }
+        })),
+        ("get", "/zones/{id}/records/{rid}") => Some(json!({
+            "responses": {
+                "200": json_response("The record.", schema_ref("RecordState")),
+                "404": not_found
             }
         })),
         ("put", "/zones/{id}/records/{rid}") => Some(json!({
@@ -1995,6 +2104,17 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
                 "401": not_authenticated
             }
         })),
+        ("get", "/auth/preferences") => Some(json!({
+            "responses": {
+                "200": json_response("The user's own preferences.", schema_ref("Preferences")),
+                "401": not_authenticated,
+                "409": json!({
+                    "description": "Accounts defined in the configuration file have no \
+                        preferences.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
         ("put", "/auth/preferences") => Some(json!({
             "requestBody": request_body(
                 schema_ref("DisplaySettings"),
@@ -2208,6 +2328,18 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
                 "400": { "$ref": "#/components/responses/BadRequest" },
                 "409": json!({
                     "description": "The username already exists.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
+        ("get", "/users/{username}") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "The account, with password material redacted.",
+                    schema_ref("ConsoleUser"),
+                ),
+                "404": json!({
+                    "description": "No such account.",
                     "content": { "application/json": { "schema": schema_ref("Error") } }
                 })
             }
@@ -3707,6 +3839,15 @@ fn policy_operation(path: &str, method: &str) -> Option<Value> {
                 "400": { "$ref": "#/components/responses/BadRequest" }
             }
         })),
+        ("get", "/policy/blocking/{id}") => Some(json!({
+            "responses": {
+                "200": json_response("The group. The Default group (`default`) is there before its first save.", schema_ref("BlockingGroup")),
+                "404": json!({
+                    "description": "No such group.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
         ("delete", "/policy/blocking/{id}") => Some(json!({
             "responses": {
                 "204": empty_response("The group is gone and the engine rebuilt."),
@@ -4016,6 +4157,28 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                 })
             }
         })),
+        ("get", "/ai/overrides/{domain}") => Some(json!({
+            "responses": {
+                "200": json_response(
+                    "What was said about this domain itself: an override, a category, both or neither.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "domain": { "type": "string" },
+                            "action": {
+                                "type": ["string", "null"],
+                                "enum": ["allow", "not_threat", null]
+                            },
+                            "reason": { "type": "string" },
+                            "created_at": { "type": ["string", "null"], "format": "date-time" },
+                            "category": { "type": ["string", "null"] }
+                        },
+                        "required": ["domain", "action", "reason", "created_at", "category"]
+                    }),
+                ),
+                "404": ai_unavailable
+            }
+        })),
         ("get", "/ai/overrides") => Some(json!({
             "responses": {
                 "200": json_response(
@@ -4251,7 +4414,7 @@ fn ai_operation(path: &str, method: &str) -> Option<Value> {
                     "domains": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500},
                     "threat": {"type": "boolean", "description": "True for verified threats, false for verified benign domains."}
                 }
-            }), "Verified labels for threshold trials.", true),
+            }), "Verified labels for threshold trials. A domain that has a label already gets this one.", true),
             "responses": {
                 "204": {"description": "Saved the evidence without applying a threshold."},
                 "400": {"description": "Invalid hostnames or too many verified domains."},
@@ -4776,7 +4939,13 @@ fn admin_schemas() -> Value {
                 "settings": { "$ref": "#/components/schemas/AcmeSettings" },
                 "directory_url": { "type": "string", "description": "The directory in effect." },
                 "lets_encrypt": { "type": "string", "description": "The production directory URL." },
-                "lets_encrypt_staging": { "type": "string", "description": "The staging URL." }
+                "lets_encrypt_staging": { "type": "string", "description": "The staging URL." },
+                "secret_versions": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "A version of each secret that is set, by field; a new one \
+                        means that it was replaced. Left out for read-only accounts."
+                }
             }
         },
         "NamedNetwork": {
@@ -5111,6 +5280,15 @@ fn admin_schemas() -> Value {
                 }
             }
         },
+        "DeviceName": {
+            "type": "object",
+            "required": ["address", "mac", "name"],
+            "properties": {
+                "address": { "type": "string" },
+                "mac": { "type": "string" },
+                "name": { "type": "string", "description": "Empty when it has none." }
+            }
+        },
         "DeviceNameInput": {
             "type": "object",
             "description": "Name a device (by its MAC address when one is given, else by its \
@@ -5242,6 +5420,12 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 })
             }
         })),
+        ("get", "/certificates/{name}") => Some(json!({
+            "responses": {
+                "200": json_response("The certificate, as listed.", schema_ref("Certificate")),
+                "404": not_found("Certificate not found.")
+            }
+        })),
         ("delete", "/certificates/{name}") => Some(json!({
             "responses": {
                 "204": empty_response("The certificate is gone."),
@@ -5355,6 +5539,15 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 "400": { "$ref": "#/components/responses/BadRequest" }
             }
         })),
+        ("get", "/split-horizon/entries/{id}") => Some(json!({
+            "responses": {
+                "200": json_response("The entry.", schema_ref("SplitHorizonEntry")),
+                "404": json!({
+                    "description": "Entry not found.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
         ("put", "/split-horizon/entries/{id}") => Some(json!({
             "requestBody": request_body(
                 schema_ref("SplitHorizonEntryInput"),
@@ -5414,6 +5607,15 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 })
             }
         })),
+        ("get", "/networks/{name}") => Some(json!({
+            "responses": {
+                "200": json_response("The network.", schema_ref("NamedNetwork")),
+                "404": json!({
+                    "description": "No such network; a built-in one cannot be changed.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
+            }
+        })),
         ("delete", "/networks/{name}") => Some(json!({
             "responses": {
                 "204": empty_response("The network is gone."),
@@ -5449,6 +5651,15 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 "201": json_response("The account as stored.",
                     schema_ref("AccountView")),
                 "400": { "$ref": "#/components/responses/BadRequest" }
+            }
+        })),
+        ("get", "/accounts/{id}") => Some(json!({
+            "responses": {
+                "200": json_response("The account.", schema_ref("AccountView")),
+                "404": json!({
+                    "description": "No such account.",
+                    "content": { "application/json": { "schema": schema_ref("Error") } }
+                })
             }
         })),
         ("put", "/accounts/{id}") => Some(json!({
@@ -5500,6 +5711,31 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 })
             }
         })),
+        ("get", "/devices/name") => Some(json!({
+            "parameters": [
+                {
+                    "name": "address",
+                    "in": "query",
+                    "required": true,
+                    "schema": { "type": "string" },
+                    "description": "The device's IP address."
+                },
+                {
+                    "name": "mac",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "string" },
+                    "description": "Its MAC address, when known."
+                }
+            ],
+            "responses": {
+                "200": json_response(
+                    "The name given to the device by hand; empty when it has none.",
+                    schema_ref("DeviceName"),
+                ),
+                "400": { "$ref": "#/components/responses/BadRequest" }
+            }
+        })),
         ("put", "/devices/name") => Some(json!({
             "requestBody": request_body(
                 schema_ref("DeviceNameInput"),
@@ -5519,6 +5755,15 @@ fn admin_operation(path: &str, method: &str) -> Option<Value> {
                 ),
                 "404": json!({
                     "description": "DHCP is not available on this deployment.",
+                    "content": { "application/json": { "schema": error } }
+                })
+            }
+        })),
+        ("get", "/dhcp/leases/{address}") => Some(json!({
+            "responses": {
+                "200": json_response("The lease.", schema_ref("DhcpLease")),
+                "404": json!({
+                    "description": "No lease for that address, or DHCP is not available.",
                     "content": { "application/json": { "schema": error } }
                 })
             }
@@ -6464,6 +6709,222 @@ fn path_parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
+/// What can be saved on condition that it is still what was read (see
+/// `version`): where it is read, and the saves, with whether they answer with
+/// the new version.
+type Versioned = (&'static str, &'static [(&'static str, &'static str, bool)]);
+const VERSIONED: &[Versioned] = &[
+    (
+        "/config",
+        &[
+            ("put", "/config", true),
+            ("put", "/policy/blocklist/sources", false),
+        ],
+    ),
+    (
+        "/ha",
+        &[
+            ("put", "/ha", true),
+            ("post", "/ha/pairing-token", false),
+            ("post", "/ha/pair", false),
+            ("post", "/ha/promote", false),
+            ("post", "/ha/zones", false),
+        ],
+    ),
+    (
+        "/ai/status",
+        &[
+            ("post", "/ai/rollback", false),
+            ("post", "/ai/detector/rollback", false),
+        ],
+    ),
+    (
+        "/ai/threshold",
+        &[
+            ("post", "/ai/threshold/apply", false),
+            ("post", "/ai/threshold/rollback", false),
+            ("post", "/ai/threshold/evidence", false),
+            ("delete", "/ai/threshold/evidence/{domain}", false),
+            ("delete", "/ai/threshold/trials", false),
+        ],
+    ),
+    (
+        "/ai/calibration",
+        &[
+            ("post", "/ai/calibration/apply", false),
+            ("post", "/ai/calibration/disable", false),
+        ],
+    ),
+    (
+        "/ai/candidates",
+        &[
+            ("post", "/ai/candidates/promote", false),
+            ("post", "/ai/candidates/rollback", false),
+        ],
+    ),
+    (
+        "/ai/llm",
+        &[
+            ("post", "/ai/llm/pull", false),
+            ("post", "/ai/llm/delete", false),
+            ("post", "/ai/llm/service", false),
+        ],
+    ),
+    ("/ai/overrides/{domain}", &[("post", "/ai/override", true)]),
+    ("/acme", &[("put", "/acme", true)]),
+    (
+        "/users/{username}",
+        &[
+            ("patch", "/users/{username}", true),
+            ("delete", "/users/{username}", false),
+            ("delete", "/users/{username}/two-factor", false),
+        ],
+    ),
+    (
+        "/accounts/{id}",
+        &[
+            ("put", "/accounts/{id}", true),
+            ("post", "/accounts/{id}/new-id", true),
+            ("delete", "/accounts/{id}", false),
+        ],
+    ),
+    (
+        "/certificates/{name}",
+        &[
+            ("post", "/certificates", false),
+            ("delete", "/certificates/{name}", false),
+            ("put", "/ha/certificates/{name}/shared", false),
+            ("post", "/ha/certificates/{name}/localize", false),
+        ],
+    ),
+    (
+        "/dhcp/leases/{address}",
+        &[("delete", "/dhcp/leases/{address}", false)],
+    ),
+    (
+        "/backup/restore",
+        &[
+            ("post", "/backup/restore", true),
+            ("delete", "/backup/restore", false),
+        ],
+    ),
+    ("/devices/name", &[("put", "/devices/name", false)]),
+    (
+        "/networks/{name}",
+        &[
+            ("post", "/networks", true),
+            ("delete", "/networks/{name}", false),
+        ],
+    ),
+    (
+        "/policy/blocking/{id}",
+        &[
+            ("post", "/policy/blocking", true),
+            ("delete", "/policy/blocking/{id}", false),
+        ],
+    ),
+    (
+        "/policy/blocking",
+        &[("post", "/policy/blocking/{id}/move", true)],
+    ),
+    (
+        "/split-horizon",
+        &[("post", "/split-horizon/entries/{id}/move", false)],
+    ),
+    ("/auth/preferences", &[("put", "/auth/preferences", true)]),
+    ("/auth/columns", &[("put", "/auth/columns", true)]),
+    (
+        "/split-horizon/entries/{id}",
+        &[
+            ("put", "/split-horizon/entries/{id}", true),
+            ("delete", "/split-horizon/entries/{id}", false),
+        ],
+    ),
+    (
+        "/zones/{id}",
+        &[
+            ("put", "/zones/{id}/soa", true),
+            ("put", "/zones/{id}/enabled", true),
+            ("put", "/zones/{id}/aliases", true),
+            ("post", "/zones/{id}/sign", false),
+            ("post", "/zones/{id}/unsign", false),
+            ("delete", "/zones/{id}", false),
+        ],
+    ),
+    (
+        "/zones/{id}/records/{rid}",
+        &[
+            ("put", "/zones/{id}/records/{rid}", true),
+            ("put", "/zones/{id}/records/{rid}/disabled", true),
+            ("put", "/zones/{id}/records/{rid}/weight", true),
+            ("put", "/zones/{id}/records/{rid}/health", true),
+            ("delete", "/zones/{id}/records/{rid}/health", false),
+            ("delete", "/zones/{id}/records/{rid}", false),
+        ],
+    ),
+];
+
+/// The saves that take `If-None-Match: *`, to add an item and not replace one.
+pub(crate) const ADDS: &[&str] = &["/policy/blocking", "/certificates", "/networks"];
+
+/// Where the version is read that this save goes by, if it goes by one.
+pub(crate) fn version_of(method: &str, path: &str) -> Option<&'static str> {
+    let is_save = |(m, p, _): &(&str, &str, bool)| (*m, *p) == (method, path);
+    let found = VERSIONED
+        .iter()
+        .find(|(_, saves)| saves.iter().any(is_save));
+    found.map(|(read, _)| *read)
+}
+
+/// Describe on `op` the `ETag` it answers with and the `If-Match` it takes.
+fn describe_version(op: &mut Value, path: &str, method: &str) {
+    let save = VERSIONED.iter().find_map(|(read, saves)| {
+        let (_, _, tagged) = saves.iter().find(|(m, p, _)| (*m, *p) == (method, path))?;
+        Some((read, *tagged))
+    });
+    let read = method == "get" && VERSIONED.iter().any(|(read, _)| *read == path);
+    if read || save.is_some_and(|(_, tagged)| tagged) {
+        op["responses"]["200"]["headers"] = json!({
+            "ETag": {
+                "description": "The version of what is returned, for the `If-Match` of a save.",
+                "schema": { "type": "string" }
+            }
+        });
+    }
+    let Some((read, _)) = save else {
+        return;
+    };
+    op["responses"]["412"] = json!({
+        "description": "What this changes is no longer the version in `If-Match`; \
+            nothing was changed.",
+        "content": { "application/json": { "schema": schema_ref("Error") } }
+    });
+    let mut parameters = op["parameters"].as_array().cloned().unwrap_or_default();
+    parameters.push(json!({
+        "name": "If-Match",
+        "in": "header",
+        "required": false,
+        "description": format!(
+            "Go ahead only if nothing changed since it was read: the `ETag` of `GET /api{read}`."
+        ),
+        "schema": { "type": "string" }
+    }));
+    op["responses"]["428"] = json!({
+        "description": "`api.require_versions` is on and `If-Match` is not there.",
+        "content": { "application/json": { "schema": schema_ref("Error") } }
+    });
+    if ADDS.contains(&path) {
+        parameters.push(json!({
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "`*` only creates one: one with the same name is left alone.",
+            "schema": { "type": "string", "enum": ["*"] }
+        }));
+    }
+    op["parameters"] = Value::Array(parameters);
+}
+
 /// One operation object: tag, summary, parameters, security and responses.
 fn operation(path: &str, method: &str, summary: &str) -> Value {
     let mut op = json!({
@@ -6510,6 +6971,7 @@ fn operation(path: &str, method: &str, summary: &str) -> Value {
     if !parameters.is_empty() {
         op["parameters"] = Value::Array(parameters);
     }
+    describe_version(&mut op, path, method);
     op
 }
 
@@ -6801,6 +7263,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn conditional_saves_are_described() {
+        let document = document();
+        for (path, read) in [
+            ("/config", true),
+            ("/ha", true),
+            ("/acme", true),
+            ("/policy/blocklist/sources", false),
+        ] {
+            let item = &document["paths"][path];
+            assert_eq!(
+                item["get"]["responses"]["200"]["headers"]["ETag"].is_object(),
+                read,
+                "{path}"
+            );
+            let put = &item["put"];
+            assert!(put["responses"]["412"].is_object(), "{path}");
+            assert_eq!(put["parameters"][0]["name"], "If-Match", "{path}");
+        }
+        assert!(document["paths"]["/config"]["post"]["responses"]["412"].is_null());
+
+        for (read, saves) in VERSIONED {
+            let etag = |path: &str, method: &str| {
+                document["paths"][path][method]["responses"]["200"]["headers"]["ETag"].is_object()
+            };
+            assert!(etag(read, "get"), "{read}");
+            for (method, path, tagged) in *saves {
+                let op = &document["paths"][path][method];
+                assert!(op["responses"]["412"].is_object(), "{method} {path}");
+                assert!(op["responses"]["428"].is_object(), "{method} {path}");
+                assert_eq!(version_of(method, path), Some(*read));
+                assert_eq!(etag(path, method), *tagged, "{method} {path}");
+            }
+        }
+        let zones = &document["paths"]["/zones"];
+        assert!(zones["post"]["responses"]["412"].is_null());
     }
 
     #[test]

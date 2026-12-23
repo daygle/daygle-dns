@@ -36,6 +36,7 @@ pub struct SecondaryRefresher {
 }
 
 impl SecondaryRefresher {
+    /// A refresher for `zones`.
     ///
     /// Secondary zones in the store that `zones` does not name (added in
     /// the console, or by a catalog zone) are refreshed too, from the
@@ -153,22 +154,26 @@ impl SecondaryRefresher {
     /// Run the refresh loop until `shutdown` is cancelled.
     pub async fn run_forever(&self, shutdown: CancellationToken) {
         loop {
+            // Armed before the zones are read, so a zone added or removed
+            // while this round runs starts the next one at once.
+            let zones_changed = self.changed.notified();
             let changed = self.refresh_all().await;
             if changed > 0 {
                 info!("secondary zones refreshed ({changed} changed)");
             }
-            // Sleep the smallest configured interval, but check for shutdown.
+            // Sleep the smallest configured interval (a config file may say
+            // 0, which must not spin), but check for shutdown.
             let delay = self
                 .zones_snapshot()
                 .iter()
                 .filter(|z| z.enabled)
                 .map(|z| z.refresh_secs)
                 .min()
-                .unwrap_or(3600);
-            let changed = self.changed.notified();
+                .unwrap_or(3600)
+                .max(1);
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = changed => {},
+                _ = zones_changed => {},
                 _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
         }
@@ -318,23 +323,16 @@ impl SecondaryRefresher {
         }
         let wire = crate::catalog::encode_transfer(&records[..records.len() - 1])?;
 
-        // Apply the transfer: extract SOA metadata, store the rest.
+        // Apply the transfer: extract SOA metadata, store the rest. All of
+        // it is stored at once: a serial saved ahead of its records would
+        // make a zone cut off in between look up to date.
         let (soa, inputs) = records_to_inputs(&records);
-        let Some((mname, rname, serial, refresh, retry, expire, minimum)) = soa else {
+        let Some(soa) = soa else {
             return Err(DaygleError::Proto(format!(
                 "the transfer of {zone_name} from {master} has no readable SOA"
             )));
         };
-        self.store.set_zone_soa(
-            zone_id, &mname, &rname, serial, refresh, retry, expire, minimum,
-        )?;
-
-        // A master's data is stored as it came: a record it should not have
-        // (beside a CNAME, say) is left out rather than failing the transfer.
-        self.store
-            .replace_records(zone_id, &inputs, crate::store::AddMode::Lenient)?;
-        self.store.set_transfer_data(zone_id, &wire)?;
-        self.store.touch_secondary(zone_id)?;
+        self.store.store_transfer(zone_id, &soa, &inputs, &wire)?;
         self.catalog.reload()?;
         info!(zone = %zone_name, records = inputs.len(), "secondary zone transferred from {master}");
         Ok(true)
@@ -451,13 +449,9 @@ impl SecondaryRefresher {
     }
 }
 
-/// Convert transfer records into store inputs (the zone's record list in
-/// the console), extracting the SOA separately. DNSSEC records (RRSIG,
-/// NSEC, DNSKEY, ...) and OPT are left out; they are served from the
-/// stored transfer.
 /// SOA fields extracted from a transferred zone: `(mname, rname, serial,
 /// refresh, retry, expire, minimum)`.
-type SoaFields = (String, String, u32, u32, u32, u32, u32);
+pub(crate) type SoaFields = (String, String, u32, u32, u32, u32, u32);
 
 /// Identity of a record for matching an IXFR deletion.
 fn record_key(record: &Record) -> (String, String, String, u32) {
@@ -473,6 +467,10 @@ fn record_key(record: &Record) -> (String, String, String, u32) {
     )
 }
 
+/// Convert transfer records into store inputs (the zone's record list in
+/// the console), extracting the SOA separately. DNSSEC records (RRSIG,
+/// NSEC, DNSKEY, ...) and OPT are left out; they are served from the
+/// stored transfer.
 fn records_to_inputs(records: &[Record]) -> (Option<SoaFields>, Vec<RecordInput>) {
     let mut soa = None;
     let mut inputs = Vec::with_capacity(records.len());
@@ -541,6 +539,58 @@ mod tests {
         assert!(!serial_newer(0xFFFF_FFFF, 2));
         // Exactly half the space apart is ambiguous and not "newer".
         assert!(!serial_newer(0x8000_0000, 0));
+    }
+
+    /// A primary that reports each connection made to it and answers none.
+    async fn silent_primary() -> (std::net::SocketAddr, tokio::sync::mpsc::Receiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+                let _ = tx.send(()).await;
+            }
+        });
+        (addr, rx)
+    }
+
+    /// A zone added while a round is running is pulled right after it, not
+    /// an interval later.
+    #[tokio::test]
+    async fn a_zone_added_during_a_round_is_not_missed() {
+        let (first, mut first_asked) = silent_primary().await;
+        let (second, mut second_asked) = silent_primary().await;
+        let config = |name: &str, primary: std::net::SocketAddr| SecondaryZoneConfig {
+            name: name.to_string(),
+            masters: vec![primary.to_string()],
+            refresh_secs: 3600,
+            enabled: true,
+            tsig_key: String::new(),
+        };
+        let store = ZoneStore::open(":memory:").unwrap();
+        let catalog = Arc::new(AuthorityCatalog::new(store.clone(), Default::default()).unwrap());
+        let refresher = Arc::new(SecondaryRefresher::new(
+            store,
+            catalog,
+            vec![config("first.test", first)],
+            XfrClient::new(std::time::Duration::from_millis(500)),
+        ));
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn({
+            let (refresher, shutdown) = (refresher.clone(), shutdown.clone());
+            async move { refresher.run_forever(shutdown).await }
+        });
+
+        first_asked.recv().await.unwrap();
+        refresher.set_zone(config("second.test", second));
+        tokio::time::timeout(std::time::Duration::from_secs(10), second_asked.recv())
+            .await
+            .expect("the added zone is refreshed without waiting an interval")
+            .unwrap();
+        shutdown.cancel();
+        running.abort();
     }
 
     #[test]

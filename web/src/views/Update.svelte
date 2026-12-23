@@ -82,7 +82,11 @@
   // Set while we are waiting for the restarted service to answer before
   // reloading the console.
   let waitingForServer = $state(false);
+  // Answers that arrive after the page was left must not start new timers,
+  // or the console would keep polling, and even reload, from another page.
+  let destroyed = false;
   onDestroy(() => {
+    destroyed = true;
     waitingForServer = false;
     clearTimeout(pollTimer);
     clearTimeout(reloadTimer);
@@ -91,9 +95,11 @@
 
   function poll() {
     clearTimeout(pollTimer);
+    if (destroyed) return;
     api
       .updateStatus()
       .then((st) => {
+        if (destroyed) return;
         serverDown = false;
         run = st.state;
         logTail = st.log || '';
@@ -114,6 +120,7 @@
         }
       })
       .catch((e) => {
+        if (destroyed) return;
         // Signed out or not allowed: polling again cannot succeed.
         if (e?.status === 401 || e?.status === 403) {
           updating = false;
@@ -139,7 +146,7 @@
     // Any HTTP response - even 401 - means the API is back up.
     fetch('/api/auth/setup', { cache: 'no-store' })
       .then(() => {
-        location.reload();
+        if (waitingForServer) location.reload();
       })
       .catch(() => {
         if (waitingForServer) reloadTimer = setTimeout(pingServer, 1500);
@@ -318,9 +325,11 @@
     } finally {
       checking = false;
       clearTimeout(checkNoteTimer);
-      checkNoteTimer = setTimeout(() => {
-        checkNote = '';
-      }, 8000);
+      if (!destroyed) {
+        checkNoteTimer = setTimeout(() => {
+          checkNote = '';
+        }, 8000);
+      }
     }
   }
 

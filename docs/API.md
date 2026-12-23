@@ -26,6 +26,7 @@ Request and response *bodies* are named for every operation, and the groups
 below carry full JSON Schemas:
 
 - **Zones** - `GET`/`POST /api/zones`, `GET /api/zones/defaults`,
+  `GET /api/zones/{id}`,
   `PUT /api/zones/{id}/enabled`, `PUT /api/zones/{id}/soa`,
   `POST /api/zones/import`, `GET /api/zones/{id}/export`,
   `POST /api/zones/{id}/sign` and `/unsign`, plus `/api/zone-aliases` and
@@ -152,6 +153,7 @@ Additional endpoints:
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /api/auth/me` | identity of the presented session or API token (`username`, `role`, `expires_at_secs`, `api_token`), the account's own date/time `preferences` and the server's `display_defaults` |
+| `GET /api/auth/preferences` | the signed-in user's own display preferences: `{"preferences": {...}}`, with an `ETag` (`409` for an account defined in the config file, which has none) |
 | `PUT /api/auth/preferences` | signed-in user sets their own `{time_zone, date_format, time_format, theme}`; an empty field means the server default (viewers may use it too) |
 | `GET /api/auth/columns` | the signed-in user's hidden table columns: `{"columns": {"<table>": ["<column>", ...]}}` |
 | `PUT /api/auth/columns` | signed-in user hides columns of one table: `{"table": "query-log", "hidden": ["took"]}` (an empty list shows them all again); names are lowercase letters, digits, `-` and `_`, at most 50 columns and 100 tables (viewers may use it too) |
@@ -169,7 +171,8 @@ Additional endpoints:
 | `POST /api/auth/setup` | one-time creation of the first admin account (returns a session); body: `{ "username", "password" }` plus optional `name` (first/last display name), `email` |
 | `GET /api/users` | list accounts (password hashes redacted) |
 | `POST /api/users` | create an account (`username`, `password`, optional `role`) |
-| `PATCH /api/users/{username}` | reset password / change role / enable-disable |
+| `GET /api/users/{username}` | one account, with an `ETag` (its version) |
+| `PATCH /api/users/{username}` | reset password / change role / enable-disable; with `If-Match`, refused with `412` when the account was changed since that version was read (see [Configuration](#saving-without-undoing-someone-elses-change)) |
 | `DELETE /api/users/{username}` | delete an account |
 | `DELETE /api/users/{username}/two-factor` | turn off two-factor login for an account that lost its app and recovery codes (signs its sessions out) |
 
@@ -222,7 +225,8 @@ itself a listed proxy - for the throttle and the audit log.
 
 `api.cors_origins` lists browser origins (e.g. `https://ops.example`, or `*`)
 allowed to call the API cross-origin; it is read live, so a console edit
-applies immediately. Empty (the default) means same-origin only. Every
+applies immediately. Such a page can read a response's `ETag` and send
+`If-Match` and `If-None-Match`. Empty (the default) means same-origin only. Every
 response carries `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`
 and `Referrer-Policy: same-origin`.
 
@@ -508,6 +512,92 @@ POST /api/config
 `GET` returns the effective `DaygleConfig` document (the TOML configuration,
 serialized as JSON) with secrets redacted (see [Console users and roles](#console-users-and-roles)).
 
+#### Saving without undoing someone else's change
+
+`GET /api/config`, `GET /api/ha` and `GET /api/acme` answer with an `ETag`:
+the version of the settings they return. Send it back as `If-Match` when
+saving them, and the save is refused with `412`, changing nothing, if they
+were changed in the meantime (by another user, another API client, an HA sync
+or the config file). Read them again, repeat the change on the new settings
+and save once more. `PUT /api/policy/blocklist/sources` takes the version of
+`GET /api/config`, which the sources are part of.
+
+```
+GET /api/config                      -> ETag: "5c0e..."
+PUT /api/config  If-Match: "5c0e..."  -> 200, or 412 if changed since
+```
+
+A successful `PUT` of `/api/config`, `/api/ha` or `/api/acme` answers with
+the new version. Versions stay the same over a restart of the server.
+
+`If-Match` is optional: without it a change always goes ahead, so a script
+that does not send it can still undo someone else's. Set `require_versions =
+true` in the `[api]` section to refuse such requests with `428`; the message
+names what to read. It applies to everything on this page that takes a
+version, the console included (which always sends one). `If-Match: *` then says
+that any version will do.
+
+Items that are not part of those settings have a version of their own. Read
+one item, then send its `ETag` with whatever changes or deletes it:
+
+| Read | Changes that take its `ETag` |
+|---|---|
+| `GET /api/zones/{id}` | `PUT /api/zones/{id}/soa`, `/enabled` and `/aliases`; `POST .../sign` and `/unsign`; `DELETE` |
+| `GET /api/zones/{id}/records/{rid}` | `PUT` of the record, its `/disabled`, `/weight` and `/health`; `DELETE` of the record or its `/health` |
+| `GET /api/policy/blocking/{id}` | `POST /api/policy/blocking` with that `id`; `DELETE` |
+| `GET /api/policy/blocking` | `POST /api/policy/blocking/{id}/move` |
+| `GET /api/networks/{name}` | `POST /api/networks` with that `original_name`; `DELETE` |
+| `GET /api/split-horizon/entries/{id}` | `PUT` and `DELETE` of the entry |
+| `GET /api/split-horizon` | `POST /api/split-horizon/entries/{id}/move` |
+| `GET /api/accounts/{id}` | `PUT` and `DELETE` of the DNS account; `POST .../new-id` |
+| `GET /api/devices/name?address=&mac=` | `PUT /api/devices/name` |
+| `GET /api/users/{username}` | `PATCH` and `DELETE` of the console account; `DELETE .../two-factor` |
+| `GET /api/certificates/{name}` | `POST /api/certificates` with that `name`; `DELETE`; `PUT /api/ha/certificates/{name}/shared` and `POST .../localize` |
+| `GET /api/ha` | besides `PUT /api/ha`: `POST /api/ha/pairing-token`, `/pair`, `/promote` and `/zones` |
+| `GET /api/ai/status` | `POST /api/ai/rollback` and `/api/ai/detector/rollback` |
+| `GET /api/ai/threshold` | `POST /api/ai/threshold/apply` and `/rollback`; `POST /api/ai/threshold/evidence`; `DELETE /api/ai/threshold/evidence/{domain}` and `/trials` |
+| `GET /api/ai/calibration` | `POST /api/ai/calibration/apply` and `/disable` |
+| `GET /api/ai/candidates` | `POST /api/ai/candidates/promote` and `/rollback` |
+| `GET /api/ai/llm` | `POST /api/ai/llm/pull`, `/delete` and `/service` |
+| `GET /api/ai/overrides/{domain}` | `POST /api/ai/override` |
+| `GET /api/dhcp/leases/{address}` | `DELETE` |
+| `GET /api/backup/restore` | `POST` and `DELETE` |
+| `GET /api/auth/preferences` | `PUT /api/auth/preferences` |
+| `GET /api/auth/columns` | `PUT /api/auth/columns` |
+
+Only what a save would undo makes a new version. Being used does not (a
+record's or an entry's `last_used_at`, an account's `last_seen_at`, a user's
+last login), nor does renewing a lease, or moving a group or an entry. The
+two lists have the version of their order only.
+
+Some versions have two parts, and a change is refused only when the part it
+touches is no longer the same:
+
+- A zone: its settings and signing, and its records. Only deleting the zone
+  goes by its records too, because they are deleted with it.
+- A console account: its profile, and its password and two-factor login. A
+  password reset goes ahead when only the profile was changed, and the other
+  way round. Deleting the account goes by both.
+- High availability: the settings, and the pairing and catalog zone. `PUT
+  /api/ha` goes by the settings only.
+- The AI: the models, calibration, candidate and threshold in use, and the
+  evidence and trials. Only adding or deleting evidence and deleting trials
+  go by the second.
+
+`POST /api/policy/blocking` and `POST /api/certificates` with
+`If-None-Match: *` only add a group or a certificate: they answer `412` when
+there is one with the same name, instead of replacing it. `POST /api/networks`
+takes it too; without `original_name` it never replaces a network anyway, and
+answers `409`.
+
+A secret reads back as `[redacted]` whichever it is, so `GET /api/config` also
+has `secret_versions`: a version of each one that is set, by `section.field`
+(`policy.safe_browsing_key`, `alerts.smtp_password`, `alerts.webhook_url`,
+`log_export.authorization`, `telemetry.headers`, `ha.vrrp_password`,
+`ha.witness_secret`). `GET /api/ha` and `GET /api/acme` have them too, by
+field (`vrrp_password`, `witness_secret`, `cloudflare_api_token`). A new
+version means that the secret was replaced. They are left out for read-only accounts and are not accepted by `PUT`.
+
 `GET /api/config/defaults` returns the built-in defaults in the same shape,
 which is what a key left out of the config file gets. The console's
 **Restore Defaults** buttons read it.
@@ -646,7 +736,8 @@ in, re-read every minute from `/proc/net/if_inet6`), `"allow"`, `"custom"` (the 
 server's own zones are answered for everyone. `rebinding_protection`
 (both modes) blocks answers that give a public name a private, loopback,
 link-local or unspecified address, including IPv4-mapped IPv6 forms such as
-`::ffff:192.168.1.1`, with an empty `NOERROR` answer and EDE 15; local
+`::ffff:192.168.1.1` and the address hints of `HTTPS` and `SVCB` records,
+with an empty `NOERROR` answer and EDE 15; local
 names (single labels and names under `home.arpa`, `local`, `lan`,
 `internal`, `localdomain`, `localhost`, `home`, `corp`, `intranet`,
 `private` and `fritz.box`), conditional forwarders, stub zones and
@@ -902,6 +993,7 @@ configuration when a new one cannot be applied.
 ```
 GET    /api/zones
 POST   /api/zones
+GET    /api/zones/{id}
 DELETE /api/zones/{id}
 POST   /api/zones/import
 PUT    /api/zones/{id}/soa
@@ -1065,7 +1157,11 @@ instead).
 `PUT /api/zones/{id}/soa` edits a primary zone's SOA metadata. Every field is
 optional; omitted fields keep their current value. `bump_serial` increments
 the serial automatically (so secondaries pick up the change); it wins over
-an explicit `serial`.
+an explicit `serial`. With neither, the serial stays as it is.
+
+`GET /api/zones/{id}` answers one zone with its `aliases`, and an `ETag` that
+the saves of its SOA, state and aliases take as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 `GET /api/zones/{id}/export` returns the zone as a BIND-style zone file
 (`text/plain`) - SOA plus every record, with disabled records included as
@@ -1077,6 +1173,8 @@ round-trips through `/api/zones/import`.
 ```
 GET    /api/zones/{id}/records
 PUT    /api/zones/{id}/records
+GET    /api/zones/{id}/records/{rid}
+PUT    /api/zones/{id}/records/{rid}
 PUT    /api/zones/{id}/records/{rid}/disabled
 DELETE /api/zones/{id}/records/{rid}
 ```
@@ -1206,10 +1304,19 @@ record without deleting it - a disabled record stays in the zone but stops
 being served. The serial is bumped and the catalog reloaded, so the change
 is live immediately.
 
+`GET /api/zones/{id}/records/{rid}` answers one record with its `weight` (0
+when it has none) and `health_check` (`null` when it has none), and with an
+`ETag`. Send that as `If-Match` with any `PUT` under the record's path, or
+with `DELETE .../health`, and the change is refused with `412` if the record,
+its weight or its health check was changed in the meantime (see
+[Configuration](#saving-without-undoing-someone-elses-change)). Each such
+`PUT` answers with the new version, so several can follow one another.
+
 ### Networks
 
 ```
 GET    /api/networks
+GET    /api/networks/{name}
 POST   /api/networks
 DELETE /api/networks/{name}
 ```
@@ -1250,6 +1357,9 @@ different `name` renames it and every reference to it:
 A name must not look like an address and must not be taken (`409`); every
 address must be a CIDR or a single address (`400`). `DELETE` removes a
 network nothing uses; a network still in use is `409` with `used_by`.
+`GET /api/networks/{name}` answers one configured network with an `ETag`,
+which `POST` takes as `If-Match` when it changes that network
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 ### Split horizon
 
@@ -1258,6 +1368,7 @@ GET    /api/split-horizon
 POST   /api/split-horizon/networks
 DELETE /api/split-horizon/networks/{name}
 POST   /api/split-horizon/entries
+GET    /api/split-horizon/entries/{id}
 PUT    /api/split-horizon/entries/{id}
 POST   /api/split-horizon/entries/{id}/move
 DELETE /api/split-horizon/entries/{id}
@@ -1336,6 +1447,9 @@ POST /api/split-horizon/entries
 For compatibility, `ips` alone is also accepted and converted to A/AAAA
 records; when both are present `records` wins.
 
+`GET /api/split-horizon/entries/{id}` answers one entry with an `ETag`, which
+its `PUT` takes as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 `PUT /api/split-horizon/entries/{id}` updates an entry in place (keeping its
 ordering position). Entries are evaluated in order; the first one whose domain
 matches and whose networks contain the client wins, so a catch-all entry with
@@ -1373,6 +1487,7 @@ normal resolution, so an entry holding only a TXT never swallows A queries.
 
 ```
 GET    /api/certificates
+GET    /api/certificates/{name}
 POST   /api/certificates
 DELETE /api/certificates/{name}
 ```
@@ -1415,7 +1530,8 @@ and the Let's Encrypt (`lets_encrypt`, `lets_encrypt_staging`) directories.
 An account with the CA is created on first use and kept in the database. On
 an HA backup that received the primary's settings
 (`sync.acme_synced` in `GET /api/ha`), `PUT /api/acme` answers `409`: they
-are managed on the primary.
+are managed on the primary. A save can be made conditional with `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
 
 `POST /api/certificates/acme` `{name, domains, challenge}` requests a
 certificate (`agree_terms` must be set). It answers `202` and runs in the
@@ -1816,6 +1932,7 @@ POST /api/ai/candidates/promote  {"id": 4}
 POST /api/ai/candidates/rollback
 GET  /api/ai/authority
 GET  /api/ai/overrides
+GET  /api/ai/overrides/{domain}
 POST /api/ai/override          {"domain": "x.example", "action": "allow|not_threat|clear|category|clear_category", "category": "gambling", "reason": "..."}
 POST /api/ai/rescan
 POST /api/ai/threat-feeds/update
@@ -1894,6 +2011,8 @@ on either) and whether both sets meet it.
 `verified_domains` lists evaluation-only labels. Administrators can add or
 replace labels in one batch with `POST /api/ai/threshold/evidence` and remove
 an exact saved hostname with `DELETE /api/ai/threshold/evidence/{domain}`.
+A label replaces the one the domain had, so send the `ETag` of `GET
+/api/ai/threshold` as `If-Match` to be sure which that is.
 Both mutations return `204` on success and leave the live threshold alone.
 `POST /api/ai/threshold/trial` runs one: it scores the
 store's threat verdicts by the score `ai.block_threshold` compares,
@@ -1925,7 +2044,8 @@ in force) and `POST /api/ai/calibration/disable` returns to the uncalibrated
 score. `GET /api/ai/candidates` lists the atomic candidate versions (model
 artifact hash, threshold, calibration, weights, scoring config, validation
 report); `snapshot` records the current system, `promote` activates one as a
-whole and `rollback` restores the complete previous one. `GET
+whole and `rollback` restores the complete previous one; the 20 most recent
+are kept besides the one in force and the one before it. `GET
 /api/ai/authority` reports each source's stage and measured false-positive
 record. Its `reviewed_sources` field counts explicit reviews for current feed and
 model findings. A matching operator label confirms a finding and a
@@ -2126,6 +2246,9 @@ naming both counts. A probe that is unavailable never blocks an update.
 `POST /api/ai/override` with `action: "allow"` exempts a domain and its
 subdomains from AI blocking; `clear` removes the exemption (`404` when there
 is none). `GET /api/ai/overrides` lists the exemptions, newest first.
+`GET /api/ai/overrides/{domain}` returns what was said about that domain
+itself (`{"domain", "action", "reason", "created_at", "category"}`, `null`
+where nothing was), with the `ETag` that the `POST` takes as `If-Match`.
 `action: "not_threat"` records a correction instead: the detection stops
 blocking and leaves the export, but the verdict is kept so the mistake stays
 visible, and `clear` (or the console's Restore) brings it back. Both `allow`
@@ -2369,6 +2492,7 @@ All of these return `404` when the AI subsystem is disabled.
 
 ```
 GET    /api/policy/blocking
+GET    /api/policy/blocking/{id}
 POST   /api/policy/blocking
 DELETE /api/policy/blocking/{id}
 POST   /api/policy/blocking/{id}/move
@@ -2528,6 +2652,10 @@ dispatcher's blocking engine is rebuilt immediately. Group objects carry
 `last_modified_at` (RFC 3339): the time of the last create or edit.
 Reordering with `move` does not change it, and rows written before the
 field existed read `null` until their next edit.
+`GET /api/policy/blocking/{id}` answers one group with an `ETag`, which
+`POST` takes as `If-Match` when it updates that group
+(see [Configuration](#saving-without-undoing-someone-elses-change)). The
+Default group (`default`) can be read before its first save.
 `DELETE /api/policy/blocking/{id}` removes a group.
 `POST /api/policy/blocking/{id}/allow` with `{"domain": "example.com"}` adds
 one domain to the group's own allow entries and returns the saved group; the
@@ -2699,6 +2827,7 @@ self-signed certificate is usually not taken up.
 ```
 GET    /api/accounts
 POST   /api/accounts
+GET    /api/accounts/{id}
 PUT    /api/accounts/{id}
 POST   /api/accounts/{id}/new-id
 DELETE /api/accounts/{id}
@@ -2728,7 +2857,10 @@ while no domain is set) and `doh_path`. `POST` takes `{ "name",
 "client_id"?, "enabled"? }` (an empty `client_id` gets 12 random
 characters); `PUT` the same, an empty `client_id` keeping the current one;
 `new-id` replaces the client ID with a random one (the old host name stops
-working). A client ID is an identifier, not a password: it travels in the
+working). `GET /api/accounts/{id}` answers one account with an `ETag`, which
+`PUT` takes as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)).
+A client ID is an identifier, not a password: it travels in the
 clear in the TLS handshake.
 
 Filtering groups name an account with an `account:<name>` client entry
@@ -2903,6 +3035,7 @@ One report goes out per period, also across restarts. `POST
 
 ```
 GET    /api/devices?hours=168
+GET    /api/devices/name?address=192.0.2.10&mac=
 PUT    /api/devices/name
 ```
 
@@ -2920,13 +3053,17 @@ hour). `mac` comes from an IPv4 DHCP lease.
 for its MAC address when `mac` is given (the name then follows the device
 to a new address), else for its IP address. An empty `name` clears it.
 Names are at most 63 characters (`400` otherwise, or for a bad address or
-MAC); `204` on success. The scheduled report shows devices as
+MAC); `204` on success. `GET /api/devices/name` answers the name given by
+hand (empty when there is none) with an `ETag`, which `PUT` takes as
+`If-Match` (see [Configuration](#saving-without-undoing-someone-elses-change)).
+The scheduled report shows devices as
 `name (address)`.
 
 ### DHCP
 
 ```
 GET    /api/dhcp
+GET    /api/dhcp/leases/{address}
 DELETE /api/dhcp/leases/{address}
 ```
 
@@ -2971,7 +3108,10 @@ by DUID (hex). With no range it is stateless: it answers
 Information-request with the DNS servers and search list only. Routers
 keep sending the router advertisements; their managed (M) and other (O)
 flags decide whether devices ask. Rapid Commit is supported; relayed
-DHCPv6 and prefix delegation are not.
+DHCPv6 and prefix delegation are not. Two IPv6 scopes may not hand out the
+same addresses, and two whose prefixes overlap must each name a different
+`interface`. Settings saved before this was checked still load, with a
+warning in the Server Log.
 
 ### Backup and restore
 
@@ -3090,7 +3230,9 @@ console's own certificate fingerprint (`console_fingerprint`), whether it is
 `paired`, the `pinned_fingerprint` on a backup, and `status`.
 
 `PUT /api/ha` saves the section (send the redacted password back unchanged
-to keep it), publishes it live and stages keepalived for the root helper:
+to keep it), publishes it live and stages keepalived for the root helper. It
+replaces the whole section, so read it first and send its `ETag` as `If-Match`
+(see [Configuration](#saving-without-undoing-someone-elses-change)):
 
 ```json
 { "enabled": true, "role": "primary", "node_name": "dns1",

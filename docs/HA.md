@@ -101,7 +101,7 @@ a root oneshot running `/usr/local/lib/daygle-dns/ha-apply.sh`. The helper:
    can add a directive or a script to a root configuration;
 3. installs keepalived if it is missing and allowed to;
 4. checks the configuration with `keepalived -t`;
-5. installs it as `/etc/keepalived/keepalived.conf` (root, 0644), keeping a
+5. installs it as `/etc/keepalived/keepalived.conf` (root, 0600), keeping a
    hand-written file as `keepalived.conf.before-daygle-dns`;
 6. sets `net.ipv4.ip_nonlocal_bind = 1` (and the IPv6 equivalent) in
    `/etc/sysctl.d/90-daygle-dns-ha.conf`, so the DNS server can bind the

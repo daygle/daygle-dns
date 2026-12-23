@@ -8,6 +8,8 @@
   import AiLlm from './AiLlm.svelte';
   let { tab = $bindable('threshold'), onOpenSettings = null } = $props();
   let llmPage = $state();
+  let trials = $state();
+  let calibration = $state();
   export function allowNavigation() {
     return llmPage?.allowNavigation() ?? true;
   }
@@ -25,8 +27,8 @@
 <PageTabs label="AI engineering" {tabs} active={tab} onSelect={selectTab}>
   {#if tab === 'threshold'}
     {#if onOpenSettings}<p class="muted small">Trials propose a threshold; <button class="link" onclick={onOpenSettings}>AI Settings</button> lets you set it manually.</p>{/if}
-    <AiThresholdTrials />
-    <AiCalibration />
+    <AiThresholdTrials bind:this={trials} onchanged={() => calibration?.loadCalibration()} />
+    <AiCalibration bind:this={calibration} onchanged={() => trials?.loadThreshold()} />
   {:else if tab === 'models'}
     <p class="muted small">These are the primary domain classification and threat detection models, not Ollama.</p>
     <AiModelMaintenance />

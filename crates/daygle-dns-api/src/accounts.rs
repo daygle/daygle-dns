@@ -7,12 +7,13 @@
 //! |----------|-------------------------------|---------|
 //! | `GET`    | `/api/accounts`               | settings, accounts and how to connect each |
 //! | `POST`   | `/api/accounts`               | create (`client_id` empty: generated) |
+//! | `GET`    | `/api/accounts/{id}`          | one account |
 //! | `PUT`    | `/api/accounts/{id}`          | rename, enable/disable, change the client ID |
 //! | `POST`   | `/api/accounts/{id}/new-id`   | replace the client ID with a new random one |
 //! | `DELETE` | `/api/accounts/{id}`          | delete (and drop it from filtering groups) |
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use daygle_dns_authoritative::accounts::{DnsAccount, DnsAccountInput};
@@ -21,7 +22,7 @@ use daygle_dns_policy::identity::AccountDirectory;
 use serde::Serialize;
 
 use crate::handlers::{error_response, map_err, run_blocking};
-use crate::AppState;
+use crate::{version, AppState};
 
 /// Load the enabled accounts into `directory` (at start-up and after every
 /// change).
@@ -125,41 +126,76 @@ pub async fn create(State(state): State<AppState>, Json(input): Json<DnsAccountI
     .await
 }
 
+/// `GET /api/accounts/{id}` - one account, with the version `PUT` takes as
+/// `If-Match`.
+pub async fn get(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    run_blocking(move || match state.catalog.store().get_dns_account(&id) {
+        Ok(Some(account)) => tagged_view(&state, account),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "no such account"),
+        Err(e) => map_err(e),
+    })
+    .await
+}
+
+fn tagged_view(state: &AppState, account: DnsAccount) -> Response {
+    let version = account_version(&account);
+    version::tagged(Json(view(state, account)).into_response(), &version)
+}
+
+/// What an account's version is made of: a query from it makes no new one.
+fn account_version(account: &DnsAccount) -> DnsAccount {
+    DnsAccount {
+        last_seen_at: None,
+        ..account.clone()
+    }
+}
+
 /// `PUT /api/accounts/{id}`
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(input): Json<DnsAccountInput>,
 ) -> Response {
-    run_blocking(
-        move || match state.catalog.store().update_dns_account(&id, &input) {
+    run_blocking(move || {
+        let check = version::guard(&headers, account_version);
+        match state
+            .catalog
+            .store()
+            .update_dns_account(&id, &input, &check)
+        {
             Ok(account) => {
                 reload(&state);
                 state.logs.info(
                     "accounts",
                     format!("DNS account '{}' changed", account.name),
                 );
-                Json(view(&state, account)).into_response()
+                tagged_view(&state, account)
             }
             Err(e) => map_err(e),
-        },
-    )
+        }
+    })
     .await
 }
 
 /// `POST /api/accounts/{id}/new-id` - a new random client ID (the old one
 /// stops working, e.g. after it leaked).
-pub async fn new_client_id(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+pub async fn new_client_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     run_blocking(move || {
         let store = state.catalog.store();
-        match store.rotate_dns_account_client_id(&id) {
+        let check = version::guard(&headers, account_version);
+        match store.rotate_dns_account_client_id(&id, &check) {
             Ok(account) => {
                 load(store, &state.accounts);
                 state.logs.info(
                     "accounts",
                     format!("DNS account '{}' given a new client ID", account.name),
                 );
-                Json(view(&state, account)).into_response()
+                tagged_view(&state, account)
             }
             Err(e) => map_err(e),
         }
@@ -168,9 +204,14 @@ pub async fn new_client_id(State(state): State<AppState>, Path(id): Path<String>
 }
 
 /// `DELETE /api/accounts/{id}`
-pub async fn delete(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    run_blocking(
-        move || match state.catalog.store().delete_dns_account(&id) {
+pub async fn delete(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    run_blocking(move || {
+        let check = version::guard(&headers, account_version);
+        match state.catalog.store().delete_dns_account(&id, &check) {
             Ok(true) => {
                 reload(&state);
                 state
@@ -180,7 +221,7 @@ pub async fn delete(State(state): State<AppState>, Path(id): Path<String>) -> Re
             }
             Ok(false) => error_response(StatusCode::NOT_FOUND, "no such account"),
             Err(e) => map_err(e),
-        },
-    )
+        }
+    })
     .await
 }

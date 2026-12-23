@@ -3,10 +3,12 @@
   import { onDestroy, onMount } from 'svelte';
   import { formatDateTime } from '../datetime.svelte.js';
   import { formatBytes, isRunning, percent, titleCase } from '../aiLabels.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
 
   // The language-model reader (a local Ollama server): connection, models
   // and the Ollama server itself.
   let llm = $state(null);
+  let seen = null; // the answer it came with, for its version
   let error = $state(null);
   let notice = $state(null);
   let busy = $state(false);
@@ -14,15 +16,13 @@
   let testing = $state(false);
   let testResult = $state(null);
   let form = $state(null);
+  let loaded = $state(null); // the settings the form was filled in from
   let downloadName = $state('');
   let pollTimer = null;
   let destroyed = false;
   let loadVersion = 0;
-  const dirty = $derived(!!form && !!llm && (
-    form.enabled !== !!llm.enabled || normUrl(form.url) !== normUrl(llm.url) ||
-    form.model.trim() !== (llm.model ?? '') || Number(form.perScan) !== llm.candidates_per_scan ||
-    Number(form.timeout) !== llm.timeout_secs || form.release !== (llm.release_after_scan !== false)
-  ));
+  const changed = $derived(form && loaded ? changedFields(settings(loaded), settings(form)) : {});
+  const dirty = $derived(Object.keys(changed).length > 0);
   export function allowNavigation() {
     return !busy && (!dirty || confirm('Discard unsaved Ollama settings?'));
   }
@@ -50,8 +50,8 @@
     return (url || '').trim().replace(/\/+$/, '');
   }
 
-  function fill(data) {
-    form = {
+  function formOf(data) {
+    return {
       enabled: !!data.enabled,
       url: data.url ?? '',
       model: data.model ?? '',
@@ -61,14 +61,40 @@
     };
   }
 
+  // The form as the settings API takes it.
+  function settings(form) {
+    return {
+      llm_enabled: form.enabled,
+      llm_url: normUrl(form.url),
+      llm_model: form.model.trim(),
+      llm_candidates_per_scan: Number(form.perScan),
+      llm_timeout_secs: Number(form.timeout),
+      llm_release_after_scan: form.release,
+    };
+  }
+
+  // The model is one on that server: they are saved together.
+  const SERVER = ['llm_url', 'llm_model'];
+  const conflictWith = (saved) => conflictOf(settings(saved), settings(loaded), settings(form), SERVER);
+
+  // `keepForm` keeps what was changed in the form; the rest of it follows
+  // the settings. One that was also changed elsewhere is left for saving to
+  // point out.
   async function load(keepForm = false) {
     clearTimeout(pollTimer);
     const version = ++loadVersion;
     try {
       const data = await api.aiLlm();
       if (destroyed || version !== loadVersion) return;
-      llm = data;
-      if (!keepForm || !form) fill(data);
+      llm = seen = data;
+      const saved = formOf(data);
+      if (!keepForm || !form) {
+        form = { ...saved };
+        loaded = saved;
+      } else if (!conflictWith(saved)) {
+        form = withChanges(saved, loaded, form);
+        loaded = saved;
+      }
       error = null;
     } catch (e) {
       if (destroyed || version !== loadVersion) return;
@@ -111,15 +137,17 @@
     if (error) return;
     busy = true;
     try {
-      await api.updateSettings({
-        ai: {
-          llm_enabled: form.enabled,
-          llm_url: form.url.trim(),
-          llm_model: form.model.trim(),
-          llm_candidates_per_scan: Number(form.perScan),
-          llm_timeout_secs: Number(form.timeout),
-          llm_release_after_scan: form.release,
-        },
+      await api.changeSettings(async () => {
+        const saved = formOf(await api.aiLlm());
+        const conflict = conflictWith(saved);
+        const next = withChanges(saved, loaded, form);
+        const ofServer = SERVER.some((k) => k in changed);
+        if (ofServer) Object.assign(next, { url: form.url, model: form.model });
+        form = next;
+        loaded = saved;
+        if (conflict) throw conflict;
+        const { llm_url, llm_model } = settings(form);
+        return { ai: { ...changed, ...(ofServer ? { llm_url, llm_model } : {}) } };
       });
       notice = 'Language model settings saved.';
       await load();
@@ -154,11 +182,12 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmPull(name);
+      await api.aiLlmPull(seen, name);
       notice = `Downloading ${name}...`;
       downloadName = '';
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;
@@ -172,10 +201,11 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmDelete(model);
+      await api.aiLlmDelete(seen, model);
       notice = `Deleted ${model}.`;
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;
@@ -188,12 +218,26 @@
     notice = null;
     error = null;
     try {
-      await api.updateSettings({ ai: { llm_model: model } });
+      await api.changeSettings(async () => {
+        const now = await api.aiLlm();
+        // The models listed here are the ones on the server at that address.
+        if (normUrl(now.url) !== normUrl(llm.url)) {
+          throw new Error('The Ollama address was changed elsewhere in the meantime. '
+            + 'The models below are now the ones on that server: choose one of them.');
+        }
+        if (now.model !== llm.model && now.model !== model) {
+          throw new Error(`The language model was changed to ${now.model} elsewhere in the meantime. `
+            + `Press Use again to use ${model} instead.`);
+        }
+        return { ai: { llm_model: model } };
+      });
       form.model = model;
       notice = 'Language model selected.';
       await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      const failed = formatApiError(e);
+      await load(true);
+      error = failed;
     } finally {
       busy = false;
     }
@@ -213,9 +257,10 @@
     error = null;
     managing = true;
     try {
-      await api.aiLlmService(action);
+      await api.aiLlmService(seen, action);
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       managing = false;

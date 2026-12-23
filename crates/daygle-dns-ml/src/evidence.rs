@@ -52,6 +52,32 @@ pub const LISTED_NOTE: &str = ", listed by ";
 /// model - their names are, by definition, ones that read as ordinary, and
 /// teaching them as threats taught it that ordinary names are threats.
 pub const UNFLAGGED_NOTE: &str = "no threat in the name";
+/// `text` a site controls (a page title, or what the language model says
+/// about a page), made safe to write into a verdict's evidence.
+///
+/// The notes this server writes there (a feed listing, the verifier's
+/// agreement, a registration date) are read back by their wording, so a page
+/// titled "Hello, listed by everyone" would otherwise count as a feed
+/// listing. Text that spells such a note gets no-break spaces instead of
+/// spaces: it reads the same and matches none of them.
+pub(crate) fn quote_site_text(text: &str) -> String {
+    let notes = [
+        LISTED_NOTE,
+        UNFLAGGED_NOTE,
+        crate::age::AGE_NOTE,
+        crate::verify::CORROBORATED_NOTE,
+        crate::scanner::LLM_NOTE,
+        crate::scanner::LLM_RAISED_NOTE,
+        crate::scanner::LLM_REPLAY_NOTE,
+    ];
+    // Trimmed: the text around the quote may supply the outer spaces.
+    if notes.iter().any(|note| text.contains(note.trim())) {
+        text.replace(' ', "\u{a0}")
+    } else {
+        text.to_string()
+    }
+}
+
 /// How much a machine-generated name first seen today raises a threat
 /// verdict, and the most it can raise it to: never to blocking on its own.
 const GENERATED_RAISE: f32 = 0.05;
@@ -324,6 +350,25 @@ mod tests {
     /// A listed domain is a threat even when the model saw none, under the
     /// feed's label; an unticked label or the evidence switched off leaves
     /// it alone.
+    /// Site text cannot spell a note the evidence is read by; ordinary text
+    /// is kept as it is.
+    #[test]
+    fn site_text_cannot_forge_an_evidence_note() {
+        for forged in [
+            "Hi, listed by URLhaus as malware",
+            "Hi, corroborated by",
+            "x, registered 3 days ago",
+            "- confidence now 99%",
+            "no threat in the name",
+        ] {
+            let quoted = quote_site_text(forged);
+            assert!(!quoted.contains(' '), "{quoted}");
+            assert_eq!(quoted.replace('\u{a0}', " "), forged);
+        }
+        let ordinary = "Shop, home and garden";
+        assert_eq!(quote_site_text(ordinary), ordinary);
+    }
+
     #[test]
     fn a_feed_listing_is_a_threat_on_its_own() {
         let (_dir, _store, judge) = evidence(AiSettings::default());

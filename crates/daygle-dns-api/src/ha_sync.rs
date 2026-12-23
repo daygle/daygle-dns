@@ -1911,7 +1911,9 @@ fn publish_settings(state: &AppState, old: &DaygleConfig, new: &DaygleConfig) {
 }
 
 /// Follow the primary's catalog zone (its zones become secondaries here),
-/// with the primary's own address as master. Returns the catalog followed.
+/// with the primary's own address as master. A catalog already followed only
+/// gains that address, first: the primary may have moved since the last
+/// pairing. Returns the catalog followed.
 pub(crate) async fn follow_primary_catalog(state: &AppState, catalog: &str) -> Option<String> {
     let catalog = daygle_dns_core::config::normalize_zone_name(catalog);
     if catalog.is_empty() {
@@ -1920,24 +1922,21 @@ pub(crate) async fn follow_primary_catalog(state: &AppState, catalog: &str) -> O
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
     let master = old.ha.peer_ip()?.to_string();
-    if old
-        .authoritative
-        .catalog_consumers
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(&catalog))
-    {
-        return Some(catalog);
-    }
-    let mut config = old.clone();
-    config
-        .authoritative
-        .catalog_consumers
-        .push(daygle_dns_core::config::CatalogConsumerConfig {
+    let mut config = old;
+    let consumers = &mut config.authoritative.catalog_consumers;
+    let existing = consumers
+        .iter_mut()
+        .find(|c| daygle_dns_core::config::normalize_zone_name(&c.name) == catalog);
+    match existing {
+        Some(consumer) if has_master(&consumer.masters, &master) => return Some(catalog),
+        Some(consumer) => consumer.masters.insert(0, master),
+        None => consumers.push(daygle_dns_core::config::CatalogConsumerConfig {
             name: catalog.clone(),
             masters: vec![master],
             refresh_secs: 300,
             enabled: true,
-        });
+        }),
+    }
     config.authoritative.notify_listen_enabled = true;
     let store = state.catalog.store().clone();
     let captured = RuntimeSettings::capture(&config);
@@ -1956,6 +1955,15 @@ pub(crate) async fn follow_primary_catalog(state: &AppState, catalog: &str) -> O
         ),
     );
     Some(catalog)
+}
+
+/// Whether `masters` (addresses, with or without a port) names the address
+/// `ip`.
+fn has_master(masters: &[String], ip: &str) -> bool {
+    let ip: Option<std::net::IpAddr> = ip.parse().ok();
+    masters.iter().any(|m| {
+        daygle_dns_core::config::parse_master_addr(m).is_ok_and(|addr| Some(addr.ip()) == ip)
+    })
 }
 
 /// Shared certificates near expiry while the primary has been silent a
@@ -2138,6 +2146,15 @@ async fn notify_backup(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_master_is_matched_by_address() {
+        let masters = ["192.0.2.1:5353".to_string(), "2001:db8::1".to_string()];
+        assert!(super::has_master(&masters, "192.0.2.1"));
+        assert!(super::has_master(&masters, "2001:db8:0::1"));
+        assert!(!super::has_master(&masters, "192.0.2.10"));
+        assert!(!super::has_master(&masters, "primary.example"));
+    }
 
     #[test]
     fn takeover_requires_a_confirmed_continuous_outage() {

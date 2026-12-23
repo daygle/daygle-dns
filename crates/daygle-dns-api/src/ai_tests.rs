@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use daygle_dns_authoritative::ZoneStore;
 use daygle_dns_core::config::{AiMode, AiSettings, PageRule};
 use daygle_dns_core::logs::LogStore;
@@ -103,7 +103,21 @@ async fn call(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, HeaderMap, String) {
+    call_if(state, method, uri, body, None).await
+}
+
+/// [`call`] with this version as `If-Match`.
+async fn call_if(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+    version: Option<&HeaderValue>,
+) -> (StatusCode, HeaderMap, String) {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(version) = version {
+        builder = builder.header(header::IF_MATCH, version);
+    }
     let body = match body {
         Some(value) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -125,6 +139,13 @@ async fn call(
         headers,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+/// The version that `uri` is read with.
+async fn version(state: &AppState, uri: &str) -> HeaderValue {
+    let (status, headers, body) = call(state.clone(), "GET", uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    headers[header::ETAG].clone()
 }
 
 async fn json(state: AppState, uri: &str) -> serde_json::Value {
@@ -734,9 +755,20 @@ async fn retrain_and_rollback_succeed_over_http() {
     assert_eq!(status_body["learned_model"]["previous"], true);
     assert_eq!(status_body["learned_model"]["last"]["verdicts"], 243);
 
-    let (status, _, body) = call(state.clone(), "POST", "/api/ai/rollback", None).await;
+    // It swaps the two models, so of two people restoring the previous one the
+    // second would bring back the one the first took out.
+    let seen = version(&state, "/api/ai/status").await;
+    let restore = || {
+        let (state, seen) = (state.clone(), seen.clone());
+        async move { call_if(state, "POST", "/api/ai/rollback", None, Some(&seen)).await }
+    };
+    let (status, _, body) = restore().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("previous model is in use"), "{body}");
+    let (status, _, body) = restore().await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    // Nor does the other page still show what is in use.
+    assert_ne!(version(&state, "/api/ai/status").await, seen);
     let status_body = json(state, "/api/ai/status").await;
     assert_eq!(
         status_body["learned_model"]["last"]["verdicts"], 240,
@@ -2418,5 +2450,196 @@ async fn a_failed_fusion_rescore_during_a_console_save_refuses_and_stores_nothin
     )
     .await;
     assert!(code.is_success(), "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the AI scores with, and the evidence a threshold is chosen by, are
+/// only replaced or deleted by whoever has seen them as they are.
+#[tokio::test]
+async fn ai_actions_go_by_what_was_read() {
+    let dir = scratch_dir("versions");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let page = "/api/ai/threshold";
+    let send = |method: &'static str, uri: &'static str, body, seen: &HeaderValue| {
+        let (state, seen) = (state.clone(), seen.clone());
+        async move { call_if(state, method, uri, body, Some(&seen)).await.0 }
+    };
+    let trials = [0.96, 0.97].map(|candidate| {
+        let trial = daygle_dns_ml::store::NewThresholdTrial {
+            model: "builtin".to_string(),
+            base_threshold: 0.99,
+            candidate,
+            fpr_target: 0.01,
+            passed: true,
+            report: "{}".to_string(),
+        };
+        ai.store.save_threshold_trial(&trial).unwrap().id
+    });
+    let id = |i: usize| Some(serde_json::json!({ "id": trials[i] }));
+
+    // Two people apply a trial each: the second is told about the first.
+    let first = version(&state, page).await;
+    let apply = "/api/ai/threshold/apply";
+    assert_eq!(send("POST", apply, id(0), &first).await, StatusCode::OK);
+    let refused = StatusCode::PRECONDITION_FAILED;
+    assert_eq!(send("POST", apply, id(1), &first).await, refused);
+    let in_force = ai.store.applied_threshold_trial().unwrap().unwrap();
+    assert_eq!(in_force.id, trials[0]);
+
+    // The other pages with the models, and evidence, notice it as well.
+    let cal = Some(serde_json::json!({ "version": "cal-missing" }));
+    for (uri, body) in [
+        ("/api/ai/rollback", None),
+        ("/api/ai/detector/rollback", None),
+        ("/api/ai/calibration/apply", cal.clone()),
+        ("/api/ai/calibration/disable", None),
+        ("/api/ai/candidates/promote", id(0)),
+        ("/api/ai/candidates/rollback", None),
+        ("/api/ai/threshold/rollback", id(0)),
+    ] {
+        assert_eq!(send("POST", uri, body, &first).await, refused, "{uri}");
+    }
+    for (read, uri, body) in [
+        (
+            "/api/ai/calibration",
+            "/api/ai/calibration/apply",
+            cal.clone(),
+        ),
+        ("/api/ai/candidates", "/api/ai/candidates/rollback", None),
+        ("/api/ai/status", "/api/ai/rollback", None),
+        ("/api/ai/status", "/api/ai/detector/rollback", None),
+    ] {
+        let seen = version(&state, read).await;
+        let status = send("POST", uri, body, &seen).await;
+        // There is nothing to restore or apply, which is another answer.
+        assert!(status.is_client_error() && status != refused, "{uri}");
+    }
+
+    // Evidence that was given the other label since is not deleted, and
+    // neither are trials that were added.
+    let evidence = "/api/ai/threshold/evidence";
+    let label = |threat: bool| {
+        let body = serde_json::json!({ "domains": ["a.example"], "threat": threat });
+        call(state.clone(), "POST", evidence, Some(body))
+    };
+    assert_eq!(label(false).await.0, StatusCode::NO_CONTENT);
+    let benign = version(&state, page).await;
+    assert_eq!(label(true).await.0, StatusCode::NO_CONTENT);
+    let relabel = Some(serde_json::json!({ "domains": ["a.example"], "threat": false }));
+    assert_eq!(send("POST", evidence, relabel, &benign).await, refused);
+    let kept = ai.store.threshold_verified_domains().unwrap();
+    assert!(kept[0].threat, "the newer label stays");
+    let more = Some(serde_json::json!({ "domains": ["b.example"], "threat": false }));
+    let seen = version(&state, page).await;
+    let added = send("POST", evidence, more, &seen).await;
+    assert_eq!(added, StatusCode::NO_CONTENT);
+    let delete = "/api/ai/threshold/evidence/a.example";
+    assert_eq!(send("DELETE", delete, None, &benign).await, refused);
+    assert_eq!(ai.store.threshold_verified_domains().unwrap().len(), 2);
+    // The threshold did not change: undoing the trial can go ahead.
+    let undo = "/api/ai/threshold/rollback";
+    assert_eq!(send("POST", undo, id(0), &benign).await, StatusCode::OK);
+
+    let before = version(&state, page).await;
+    let tried = call(state.clone(), "POST", "/api/ai/threshold/trial", None).await;
+    assert_eq!(tried.0, StatusCode::OK, "{}", tried.2);
+    let all = "/api/ai/threshold/trials";
+    assert_eq!(send("DELETE", all, None, &before).await, refused);
+    let now = version(&state, page).await;
+    assert_eq!(
+        send("DELETE", delete, None, &now).await,
+        StatusCode::NO_CONTENT
+    );
+    let now = version(&state, page).await;
+    assert!(send("DELETE", all, None, &now).await.is_success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clearing an exemption does not take along a decision made since.
+#[tokio::test]
+async fn a_mark_on_a_domain_goes_by_the_one_that_was_read() {
+    let dir = scratch_dir("marks");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let path = "/api/ai/overrides/Site.example";
+    let mark = |action: &'static str, seen: Option<HeaderValue>| {
+        let state = state.clone();
+        let body = serde_json::json!({
+            "domain": "site.example", "action": action, "reason": "ours", "category": "gambling",
+        });
+        async move {
+            let uri = "/api/ai/override";
+            call_if(state, "POST", uri, Some(body), seen.as_ref()).await
+        }
+    };
+    let none = json(state.clone(), path).await;
+    assert_eq!(none["domain"], "site.example");
+    assert!(none["action"].is_null() && none["category"].is_null());
+    assert!(none["created_at"].is_null());
+
+    let first = version(&state, path).await;
+    let (status, headers, body) = mark("allow", Some(first.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let exempt = version(&state, path).await;
+    assert_eq!(headers[header::ETAG], exempt);
+    let read = json(state.clone(), path).await;
+    let listed = json(state.clone(), "/api/ai/overrides").await;
+    for field in ["domain", "action", "reason", "created_at"] {
+        assert_eq!(read[field], listed["overrides"][0][field], "{field}");
+    }
+
+    assert_eq!(mark("not_threat", None).await.0, StatusCode::OK);
+    for seen in [first, exempt] {
+        let refused = mark("clear", Some(seen)).await;
+        assert_eq!(refused.0, StatusCode::PRECONDITION_FAILED);
+        assert!(refused.2.contains("was changed"), "{}", refused.2);
+    }
+    let now = json(state.clone(), path).await;
+    assert_eq!(now["action"], "not_threat");
+    let not_threat = version(&state, path).await;
+    let labelled = mark("category", Some(not_threat.clone())).await;
+    assert_eq!(labelled.0, StatusCode::OK, "{}", labelled.2);
+    assert_eq!(json(state.clone(), path).await["category"], "gambling");
+    let refused = mark("clear_category", Some(not_threat)).await;
+    assert_eq!(refused.0, StatusCode::PRECONDITION_FAILED);
+    let seen = version(&state, path).await;
+    assert_eq!(mark("clear", Some(seen)).await.0, StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model is deleted from the Ollama server that the page listed, not from
+/// one that was set since.
+#[tokio::test]
+async fn ollama_models_are_managed_where_they_were_listed() {
+    let dir = scratch_dir("llm-versions");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let mut settings = (*ai.settings.load_full()).clone();
+    settings.llm_url = "http://127.0.0.1:9".to_string();
+    ai.apply_settings(&settings);
+    let first = version(&state, "/api/ai/llm").await;
+    settings.llm_url = "http://127.0.0.1:19".to_string();
+    ai.apply_settings(&settings);
+    let second = version(&state, "/api/ai/llm").await;
+    for (uri, body) in [
+        ("/api/ai/llm/delete", serde_json::json!({ "model": "m:1" })),
+        ("/api/ai/llm/pull", serde_json::json!({ "model": "m:1" })),
+        (
+            "/api/ai/llm/service",
+            serde_json::json!({ "action": "remove" }),
+        ),
+    ] {
+        let act = |seen: &HeaderValue| {
+            let (state, body, seen) = (state.clone(), Some(body.clone()), seen.clone());
+            async move { call_if(state, "POST", uri, body, Some(&seen)).await.0 }
+        };
+        let refused = StatusCode::PRECONDITION_FAILED;
+        assert_eq!(act(&first).await, refused, "{uri}");
+        // Carried out, this one would really remove Ollama from this machine.
+        if uri != "/api/ai/llm/service" {
+            assert_ne!(act(&second).await, refused, "{uri}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -243,7 +243,11 @@ async fn reorder_changes_which_view_wins() {
     // Move the internal view to the front of its domain and reload.
     assert_eq!(
         store
-            .move_split_horizon_entry(&internal.id, MoveDirection::Up)
+            .move_split_horizon_entry(
+                &internal.id,
+                MoveDirection::Up,
+                &daygle_dns_authoritative::store::any
+            )
             .unwrap(),
         MoveResult::Moved
     );
@@ -256,7 +260,11 @@ async fn reorder_changes_which_view_wins() {
     // behaviour: the catch-all answers first again.
     assert_eq!(
         store
-            .move_split_horizon_entry(&public.id, MoveDirection::Up)
+            .move_split_horizon_entry(
+                &public.id,
+                MoveDirection::Up,
+                &daygle_dns_authoritative::store::any
+            )
             .unwrap(),
         MoveResult::Moved
     );
@@ -408,7 +416,11 @@ async fn entries_track_last_modified_and_last_used() {
 
     // Editing refreshes the modification time and keeps the use time.
     let edited = store
-        .update_split_horizon_entry(&entry.id, &SplitHorizonEntryInput { ttl: 120, ..input })
+        .update_split_horizon_entry(
+            &entry.id,
+            &SplitHorizonEntryInput { ttl: 120, ..input },
+            &daygle_dns_authoritative::store::any,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(edited.ttl, 120);

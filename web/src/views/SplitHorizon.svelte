@@ -3,6 +3,8 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown, sameNeighbour } from '../shownItems.js';
+  import { conflictOf, keepTogether, withChanges } from '../savedForms.js';
   import { duration } from '../aiLabels.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import NetworkPicker from '../NetworkPicker.svelte';
@@ -46,27 +48,44 @@
 
   // An entry's networks are named networks (ticked in the dialog) plus any
   // literal CIDRs (typed).
+  function formOf(entry) {
+    return {
+      domain: entry.domain,
+      networks: [...entry.networks],
+      // The store keeps ips and records in sync; fall back to deriving
+      // A/AAAA records for legacy entries that only carry ips.
+      records: (entry.records.length
+        ? entry.records
+        : entry.ips.map((ip) => ({
+            rtype: ip.includes(':') ? 'AAAA' : 'A',
+            content: ip,
+          }))
+      ).map((r) => ({ rtype: r.rtype, content: r.content })),
+      ttl: entry.ttl,
+      disabled: entry.disabled,
+    };
+  }
+
+  function bodyOf(form) {
+    return {
+      // Phone keyboards put a space after a dot; a name never has one.
+      domain: form.domain.replace(/\s+/g, ''),
+      networks: form.networks,
+      records: form.records
+        .filter((r) => r.rtype && r.content.trim())
+        .map((r) => ({ rtype: r.rtype, content: r.content.trim() })),
+      ttl: Number(form.ttl) || 60,
+      disabled: form.disabled,
+    };
+  }
+
+  // `base` is what the dialog was filled in with, to tell what was changed
+  // here from what was changed elsewhere.
   function startEdit(entry) {
     clearMessages();
     dialogError = null;
     edit = entry
-      ? {
-          id: entry.id,
-          domain: entry.domain,
-          networks: [...entry.networks],
-          // The store keeps ips and records in sync; fall back to deriving
-          // A/AAAA records for legacy entries that only carry ips.
-          records: (entry.records.length
-            ? entry.records
-            : entry.ips.map((ip) => ({
-                rtype: ip.includes(':') ? 'AAAA' : 'A',
-                content: ip,
-              }))
-          ).map((r) => ({ rtype: r.rtype, content: r.content })),
-          ttl: entry.ttl,
-          disabled: entry.disabled,
-          isNew: false,
-        }
+      ? { ...formOf(entry), id: entry.id, base: bodyOf(formOf(entry)), isNew: false }
       : {
           id: null,
           domain: '',
@@ -100,39 +119,46 @@
 
   async function saveEntry() {
     if (!edit) return;
-    const body = {
-      // Phone keyboards put a space after a dot; a name never has one.
-      domain: edit.domain.replace(/\s+/g, ''),
-      networks: edit.networks,
-      records: edit.records
-        .filter((r) => r.rtype && r.content.trim())
-        .map((r) => ({ rtype: r.rtype, content: r.content.trim() })),
-      ttl: Number(edit.ttl) || 60,
-      disabled: edit.disabled,
-    };
     saving = true;
     dialogError = null;
     try {
-      if (edit.isNew) await api.createSplitHorizonEntry(body);
-      else await api.updateSplitHorizonEntry(edit.id, body);
-      notice = edit.isNew ? `Entry for ${body.domain} added and applied live.` : `Entry for ${body.domain} saved and applied live.`;
+      if (edit.isNew) await api.createSplitHorizonEntry(bodyOf(edit));
+      else await changeEntry();
+      notice = `Entry for ${bodyOf(edit).domain} ${edit.isNew ? 'added' : 'saved'} and applied live.`;
       edit = null;
       await load();
     } catch (e) {
       dialogError = formatApiError(e);
+      await load(); // for when it is opened again
     } finally {
       saving = false;
     }
+  }
+
+  // An entry without networks covers every client, so two people each taking
+  // one out must not add up to that: the list is one of theirs, whole.
+  const WHOLE = [['networks']];
+
+  async function changeEntry() {
+    await api.changeSplitHorizonEntry(edit.id, (now) => {
+      const [saved, was, mine] = [bodyOf(formOf(now)), edit.base, bodyOf(edit)];
+      const conflict = conflictOf(saved, was, mine, ...WHOLE);
+      const next = keepTogether(withChanges(saved, was, mine), was, mine, ...WHOLE);
+      Object.assign(edit, formOf(next), { base: saved });
+      if (conflict) throw conflict;
+      return next;
+    });
   }
 
   async function removeEntry(entry) {
     if (!confirm(`Delete this entry for ${entry.domain}?`)) return;
     clearMessages();
     try {
-      await api.deleteSplitHorizonEntry(entry.id);
+      await api.deleteSplitHorizonEntry(entry.id, asShown('entry', entry));
       notice = `Entry for ${entry.domain} deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -140,9 +166,14 @@
   async function moveEntry(entry, direction) {
     clearMessages();
     try {
-      await api.moveSplitHorizonEntry(entry.id, direction);
+      const sameDomain = (list) => list.filter((e) => e.domain === entry.domain);
+      const shown = sameDomain(entries);
+      await api.moveSplitHorizonEntry(entry.id, direction, (now) => {
+        sameNeighbour(shown, sameDomain(now), entry.id, direction);
+      });
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -215,7 +246,7 @@
                     <span class="muted">All Clients</span>
                   {:else}
                     <div class="row" style="gap: 6px">
-                      {#each entry.networks as n (n)}
+                      {#each entry.networks as n}
                         <span class="pill">{n}</span>
                       {/each}
                     </div>

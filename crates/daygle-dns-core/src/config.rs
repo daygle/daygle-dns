@@ -4298,6 +4298,12 @@ impl DaygleConfig {
             .collect();
         both.sort();
         both.dedup();
+        let dhcp = self.dhcp.check_v6_overlap().err().map(|e| {
+            format!(
+                "dhcp: {e}. Change one of them: until they no longer overlap, other \
+                     changes to the DHCP settings are refused."
+            )
+        });
         both.into_iter()
             .map(|zone| {
                 format!(
@@ -4306,6 +4312,7 @@ impl DaygleConfig {
                      TSIG-signed updates only, so its GSS-TSIG entries have no effect."
                 )
             })
+            .chain(dhcp)
             .collect()
     }
 
@@ -6499,6 +6506,11 @@ pub struct ApiSettings {
     /// log; `X-Forwarded-Proto: https` from one makes the session cookie
     /// `Secure`. Empty (the default) believes no forwarding header.
     pub trusted_proxies: Vec<String>,
+    /// Refuse, with `428`, a change to something that has a version when the
+    /// request does not name it with `If-Match`. Off by default: scripts
+    /// written before versions existed do not send one. The console always
+    /// does.
+    pub require_versions: bool,
 }
 
 impl Default for ApiSettings {
@@ -6514,6 +6526,7 @@ impl Default for ApiSettings {
             gui_enabled: true,
             cors_origins: vec![],
             trusted_proxies: vec![],
+            require_versions: false,
         }
     }
 }
@@ -8865,11 +8878,6 @@ upstreams = ["192.0.2.20:5353"]
         );
     }
 
-    /// The recursor cannot wait longer than 5s for one name server (hickory
-    /// builds its pool from `ResolverOpts::default()`), so recursive mode
-    /// clamps the setting there and refuses to save more: the setting and
-    /// the Lookup trace then always name the same timeout. Forwarding keeps
-    /// the whole range, which its resolver honours.
     /// The recursor runs in recursive mode, and in forwarding mode only for
     /// an enabled client policy that resolves recursively.
     #[test]
@@ -8902,6 +8910,11 @@ upstreams = ["192.0.2.20:5353"]
         assert!(settings.runs_recursor());
     }
 
+    /// The recursor cannot wait longer than 5s for one name server (hickory
+    /// builds its pool from `ResolverOpts::default()`), so recursive mode
+    /// clamps the setting there and refuses to save more: the setting and
+    /// the Lookup trace then always name the same timeout. Forwarding keeps
+    /// the whole range, which its resolver honours.
     #[test]
     fn recursor_timeout_is_capped_at_what_the_recursor_can_wait() {
         let forwarding = DaygleConfig::parse(

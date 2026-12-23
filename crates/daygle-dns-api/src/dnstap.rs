@@ -50,6 +50,8 @@ const FSTRM_FIELD_CONTENT_TYPE: u32 = 0x01;
 /// First wait after a failed connection, doubled up to the maximum.
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often a connected sender checks that the settings still ask for it.
+const SETTINGS_CHECK: Duration = Duration::from_secs(1);
 /// How long the handshake may take before the collector is given up on.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -561,7 +563,7 @@ async fn run(
     shutdown: CancellationToken,
 ) {
     let mut backoff = RETRY_INITIAL;
-    loop {
+    'follow: loop {
         if shutdown.is_cancelled() {
             return;
         }
@@ -591,8 +593,22 @@ async fn run(
             Ok(mut collector) => {
                 backoff = RETRY_INITIAL;
                 info!(collector = ?target, "dnstap collector connected");
+                let mut settings_check = tokio::time::interval(SETTINGS_CHECK);
                 loop {
                     tokio::select! {
+                        _ = settings_check.tick() => {
+                            // Turned off, or pointed at another collector:
+                            // end this stream and follow the settings.
+                            let now = sender.config.load();
+                            let wanted = now.dnstap.enabled
+                                && now.dnstap.target().is_ok_and(|t| t.as_ref() == Some(&target));
+                            drop(now);
+                            if !wanted {
+                                let stop = control_frame(FSTRM_STOP, None);
+                                let _ = collector.write(&stop).await;
+                                continue 'follow;
+                            }
+                        }
                         _ = shutdown.cancelled() => {
                             let stop = control_frame(FSTRM_STOP, None);
                             let _ = collector.write(&stop).await;
@@ -912,6 +928,59 @@ mod tests {
         let message = fields(field(&fields(&frame), 14).expect("message"));
         assert_eq!(number(&message, 1), Some(u64::from(CLIENT_QUERY)));
         assert!(field(&message, 10).is_some(), "the sample query, verbatim");
+    }
+
+    /// Accept one collector connection and complete its handshake.
+    async fn accept_collector(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_control_frame(&mut stream).await.unwrap();
+        stream
+            .write_all(&control_frame(FSTRM_ACCEPT, Some(CONTENT_TYPE)))
+            .await
+            .unwrap();
+        read_control_frame(&mut stream).await.unwrap();
+        stream
+    }
+
+    /// Settings saved while a collector is connected take effect: its stream
+    /// is closed and the new collector gets the events.
+    #[tokio::test]
+    async fn a_connected_sender_follows_the_settings() {
+        let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = |l: &tokio::net::TcpListener| {
+            format!("tcp://127.0.0.1:{}", l.local_addr().unwrap().port())
+        };
+        let config = |server: String| DaygleConfig {
+            dnstap: DnstapSettings {
+                server,
+                ..settings()
+            },
+            ..Default::default()
+        };
+        let live = Arc::new(ArcSwap::from_pointee(config(server(&old))));
+        let (tx, rx) = mpsc::channel(4);
+        let sender = Arc::new(DnstapSender {
+            tx,
+            config: live.clone(),
+            dropped: AtomicU64::new(0),
+        });
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run(sender.clone(), rx, shutdown.clone()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = accept_collector(&old).await;
+            live.store(Arc::new(config(server(&new))));
+            let stop = read_control_frame(&mut stream).await.unwrap();
+            assert_eq!(
+                u32::from_be_bytes(stop[..4].try_into().unwrap()),
+                FSTRM_STOP
+            );
+            accept_collector(&new).await;
+        })
+        .await
+        .expect("the sender moved to the new collector");
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use daygle_dns_core::error::{DaygleError, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::store::ZoneStore;
+use crate::store::{checked, Check, ZoneStore};
 
 /// The client-list entry prefix that names an account in a filtering group.
 pub const ACCOUNT_ENTRY_PREFIX: &str = "account:";
@@ -263,7 +263,12 @@ impl ZoneStore {
 
     /// Change an account. A new name is carried into the filtering groups
     /// that name the account; an empty client ID keeps the current one.
-    pub fn update_dns_account(&self, id: &str, input: &DnsAccountInput) -> Result<DnsAccount> {
+    pub fn update_dns_account(
+        &self,
+        id: &str,
+        input: &DnsAccountInput,
+        check: Check<'_, DnsAccount>,
+    ) -> Result<DnsAccount> {
         let name = input.name.trim().to_string();
         validate_account_name(&name)?;
         let requested_id = input.client_id.trim().to_ascii_lowercase();
@@ -272,7 +277,7 @@ impl ZoneStore {
         }
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let current = account_by_id(&tx, id)?
+            let current = checked(account_by_id(&tx, id)?, "the account", check)?
                 .ok_or_else(|| DaygleError::NotFound(format!("account '{id}'")))?;
             ensure_name_free(&tx, &name, Some(id))?;
             let client_id = if requested_id.is_empty() {
@@ -300,10 +305,14 @@ impl ZoneStore {
 
     /// Replace only the client ID. In particular, a concurrent rename or
     /// disable cannot be overwritten by a rotation using an older account.
-    pub fn rotate_dns_account_client_id(&self, id: &str) -> Result<DnsAccount> {
+    pub fn rotate_dns_account_client_id(
+        &self,
+        id: &str,
+        check: Check<'_, DnsAccount>,
+    ) -> Result<DnsAccount> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let current = account_by_id(&tx, id)?
+            let current = checked(account_by_id(&tx, id)?, "the account", check)?
                 .ok_or_else(|| DaygleError::NotFound(format!("account '{id}'")))?;
             let client_id = loop {
                 let candidate = generate_client_id();
@@ -326,19 +335,14 @@ impl ZoneStore {
 
     /// Delete an account (and its entries in filtering groups). Returns
     /// whether it existed.
-    pub fn delete_dns_account(&self, id: &str) -> Result<bool> {
+    pub fn delete_dns_account(&self, id: &str, check: Check<'_, DnsAccount>) -> Result<bool> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let name: Option<String> = tx
-                .query_row("SELECT name FROM dns_accounts WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            let Some(name) = name else {
+            let Some(account) = checked(account_by_id(&tx, id)?, "the account", check)? else {
                 return Ok(false);
             };
             tx.execute("DELETE FROM dns_accounts WHERE id = ?1", [id])?;
-            rewrite_group_entries(&tx, &name, None)?;
+            rewrite_group_entries(&tx, &account.name, None)?;
             tx.commit()?;
             Ok(true)
         })
@@ -362,6 +366,7 @@ impl ZoneStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::any;
     use daygle_dns_core::blocking::BlockingGroupInput;
 
     fn input(name: &str, client_id: &str) -> DnsAccountInput {
@@ -403,10 +408,10 @@ mod tests {
         // Renaming onto another account's name is refused; changing the
         // case of its own name is not.
         assert!(store
-            .update_dns_account(&chosen.id, &input("ÉVA", ""))
+            .update_dns_account(&chosen.id, &input("ÉVA", ""), &crate::store::any)
             .is_err());
         store
-            .update_dns_account(&chosen.id, &input("PHONE", ""))
+            .update_dns_account(&chosen.id, &input("PHONE", ""), &crate::store::any)
             .unwrap();
     }
 
@@ -428,9 +433,12 @@ mod tests {
                     enabled: false,
                     ..input("Renamed", "")
                 },
+                &crate::store::any,
             )
             .unwrap();
-        let rotated = store.rotate_dns_account_client_id(&original.id).unwrap();
+        let rotated = store
+            .rotate_dns_account_client_id(&original.id, &any)
+            .unwrap();
         assert_ne!(rotated.client_id, original.client_id);
         assert_eq!(rotated.last_seen_at.as_deref(), Some(latest));
         assert_eq!(
@@ -442,7 +450,7 @@ mod tests {
         );
         assert_eq!(store.get_dns_account(&original.id).unwrap(), Some(rotated));
         assert!(matches!(
-            store.rotate_dns_account_client_id("missing"),
+            store.rotate_dns_account_client_id("missing", &any),
             Err(DaygleError::NotFound(_))
         ));
     }
@@ -462,7 +470,7 @@ mod tests {
             .unwrap();
 
         store
-            .update_dns_account(&kid.id, &input("Kid tablet", ""))
+            .update_dns_account(&kid.id, &input("Kid tablet", ""), &crate::store::any)
             .unwrap();
         let clients = store
             .get_blocking_group(&group.id)
@@ -471,7 +479,7 @@ mod tests {
             .clients;
         assert_eq!(clients, vec!["192.168.1.0/24", "account:Kid tablet"]);
 
-        assert!(store.delete_dns_account(&kid.id).unwrap());
+        assert!(store.delete_dns_account(&kid.id, &any).unwrap());
         let clients = store
             .get_blocking_group(&group.id)
             .unwrap()
@@ -485,7 +493,7 @@ mod tests {
                 .unwrap()
                 .enabled
         );
-        assert!(!store.delete_dns_account(&kid.id).unwrap());
+        assert!(!store.delete_dns_account(&kid.id, &any).unwrap());
 
         // A group that named only the deleted account is turned off rather
         // than left covering every client.
@@ -499,7 +507,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        store.delete_dns_account(&solo.id).unwrap();
+        store.delete_dns_account(&solo.id, &any).unwrap();
         let only = store.get_blocking_group(&only.id).unwrap().unwrap();
         assert!(only.clients.is_empty());
         assert!(!only.enabled);

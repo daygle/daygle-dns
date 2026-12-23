@@ -3,8 +3,10 @@
   import IconButton from '../IconButton.svelte';
   import NetworkPicker from '../NetworkPicker.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { copyText } from '../clipboard.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // DNS accounts, as NextDNS does them: each account has a client ID, and a
   // device set up with `<client id>.<domain>` as its DoT/DoQ host name (or
@@ -38,17 +40,27 @@
 
   onMount(load);
 
+  // Take in the settings as saved now, keeping the form's unsaved changes.
+  // One that was also changed elsewhere is left for saving to point out.
+  function adopt(now, saving = false) {
+    const fresh = {
+      domain: now?.domain || '',
+      require: !!now?.require,
+      exempt_networks: now?.exempt_networks || [],
+      log_refusals: !!now?.log_refusals,
+    };
+    const conflict = conflictOf(fresh, saved, settings);
+    if (conflict && !saving) return;
+    settings = withChanges(fresh, saved, settings);
+    saved = fresh;
+    if (conflict) throw conflict;
+  }
+
   async function load() {
     try {
       const data = await api.accounts();
       accounts = data.accounts || [];
-      saved = {
-        domain: data.settings?.domain || '',
-        require: !!data.settings?.require,
-        exempt_networks: [...(data.settings?.exempt_networks || [])],
-        log_refusals: !!data.settings?.log_refusals,
-      };
-      if (!loaded) settings = { ...saved, exempt_networks: [...saved.exempt_networks] };
+      adopt(data.settings);
       api.networks().then((d) => { networks = d.networks || []; }).catch(() => {});
       const config = await api.config().catch(() => null);
       if (config) {
@@ -73,6 +85,7 @@
       if (done) notice = done;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       busy = false;
@@ -81,17 +94,16 @@
 
   function saveSettings(e) {
     e.preventDefault();
-    const domainValue = settings.domain.trim().replace(/\.$/, '').toLowerCase();
+    settings.domain = settings.domain.trim().replace(/\.$/, '').toLowerCase();
     // Without a domain nothing can be recognised, so nothing is required.
-    const accountsSettings = {
-      domain: domainValue,
-      require: !!settings.require && !!domainValue,
-      exempt_networks: [...settings.exempt_networks],
-      log_refusals: !!settings.log_refusals,
-    };
+    if (!settings.domain) settings.require = false;
     run(async () => {
-      await api.updateSettings({ accounts: accountsSettings });
-      settings = { ...accountsSettings, exempt_networks: [...accountsSettings.exempt_networks] };
+      await api.changeSettings((config) => {
+        adopt(config.accounts, true);
+        return { accounts: settings };
+      });
+      // Nothing is unsaved any more: the reload shows what the server kept.
+      saved = $state.snapshot(settings);
     }, 'Account settings saved.');
   }
 
@@ -107,23 +119,31 @@
   function rename(account) {
     if (!editing?.value.trim()) return;
     run(async () => {
-      await api.updateAccount(account.id, { name: editing.value.trim(), enabled: account.enabled });
+      const mine = editing.value.trim();
+      await api.changeAccount(account.id, ({ name: now, enabled }) => {
+        const changed = now !== editing.base && now !== mine;
+        editing.base = now; // the name as last seen here
+        if (!changed) return { name: mine, enabled };
+        accounts = accounts.map((a) => (a.id === account.id ? { ...a, name: now } : a));
+        throw new Error(`This account was renamed to '${now}' elsewhere. `
+          + 'Your name is not saved yet: save again to keep yours, or cancel to leave it.');
+      });
       editing = null;
     });
   }
 
   function setEnabled(account, enabled) {
-    run(() => api.updateAccount(account.id, { name: account.name, enabled }));
+    run(() => api.changeAccount(account.id, ({ name: now }) => ({ name: now, enabled })));
   }
 
   function newId(account) {
     if (!confirm(`Give '${account.name}' a new client ID? Its devices stop being recognised until they are set up with the new host name.`)) return;
-    run(() => api.newAccountClientId(account.id), `'${account.name}' has a new client ID.`);
+    run(() => api.newAccountClientId(account.id, asShown('account', account)), `'${account.name}' has a new client ID.`);
   }
 
   function remove(account) {
     if (!confirm(`Delete the DNS account '${account.name}'? Its devices are no longer recognised, and filtering groups stop naming it.`)) return;
-    run(() => api.deleteAccount(account.id));
+    run(() => api.deleteAccount(account.id, asShown('account', account)));
   }
 
   const dohUrl = (a) =>
@@ -278,7 +298,7 @@
               {#if isAdmin}
                 <td class="num actions-cell">
                   <div class="row" style="gap: 6px; justify-content: flex-end">
-                    <IconButton icon="edit" label="Rename {a.name}" disabled={busy} onclick={() => (editing = { id: a.id, value: a.name })} />
+                    <IconButton icon="edit" label="Rename {a.name}" disabled={busy} onclick={() => (editing = { id: a.id, value: a.name, base: a.name })} />
                     {#if a.enabled}
                       <IconButton icon="disallow" label="Disable {a.name}: its devices are no longer recognised" disabled={busy} onclick={() => setEnabled(a, false)} />
                     {:else}

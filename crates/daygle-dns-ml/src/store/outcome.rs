@@ -316,8 +316,6 @@ impl AiStore {
         Ok(changed > 0)
     }
 
-    /// Drop open findings nothing settled in time, and decided ones past the
-    /// window, so the table stays bounded.
     /// Open findings whose domain is due a registry check, with when it was
     /// first seen active (0: never), checked longest ago first. Findings an
     /// operator reviewed are left to the review.
@@ -424,6 +422,8 @@ impl AiStore {
         Ok(changed > 0)
     }
 
+    /// Drop open findings nothing settled in time, and decided ones past the
+    /// window, so the table stays bounded.
     pub(crate) fn prune_finding_outcomes(&self, now: i64) -> Result<usize> {
         let conn = self.lock()?;
         let pruned = conn.execute(

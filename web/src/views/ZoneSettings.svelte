@@ -2,6 +2,7 @@
   import { api, formatApiError } from '../api.js';
   import SettingsForm from './SettingsForm.svelte';
   import NetworkPicker from '../NetworkPicker.svelte';
+  import { changedFields, rebase } from '../savedForms.js';
 
   // Zones -> Settings: defaults for new zones and records, DNSSEC signing,
   // zone transfers, dynamic updates, NOTIFY and catalog zones. Saved on its
@@ -30,6 +31,7 @@
   const detectedName = $derived(zoneDefaults?.server_name || null);
   const adminEmail = $derived(zoneDefaults?.first_admin_email || null);
 
+  let config = null; // the settings the form was filled in from
   let savedBody = $state('');
   let busy = $state(false);
   let notice = $state(null);
@@ -39,6 +41,8 @@
   function parseLines(text) {
     return text.split('\n').map((l) => l.trim()).filter(Boolean);
   }
+
+  const minutes = (secs) => Math.max(1, Math.round(secs / 60));
 
   function buildBody() {
     return {
@@ -66,7 +70,10 @@
         .map((c) => ({
           name: c.name.trim(),
           masters: c.masters.split(/[\s,]+/).filter(Boolean),
-          refresh_secs: Math.round(Number(c.refresh_minutes) * 60),
+          // Whole minutes are shown: keep the saved seconds unless edited.
+          refresh_secs: c.refresh_secs && minutes(c.refresh_secs) === Number(c.refresh_minutes)
+            ? c.refresh_secs
+            : Math.round(Number(c.refresh_minutes) * 60),
           enabled: !!c.enabled,
         })),
     };
@@ -77,22 +84,28 @@
     api.networks().then((data) => { networks = data.networks || []; }).catch(() => {});
     api.zoneDefaults().then((d) => { zoneDefaults = d; }).catch(() => {});
     try {
-      const config = await api.config();
-      const a = config.authoritative || {};
-      authoritative = { ...a };
-      axfrNetworks = [...(a.axfr_networks || [])];
-      updateNetworks = [...(a.update_networks || [])];
-      notifyTargetsText = (a.notify_targets || []).join('\n');
-      catalogConsumers = (a.catalog_consumers || []).map((c) => ({
-        name: c.name,
-        masters: (c.masters || []).join(', '),
-        refresh_minutes: Math.max(1, Math.round((c.refresh_secs || 3600) / 60)),
-        enabled: c.enabled !== false,
-      }));
+      config = await api.config();
+      fill(config);
       savedBody = JSON.stringify(buildBody());
     } catch (e) {
       error = formatApiError(e);
     }
+  }
+
+  // Put settings in the form.
+  function fill(config) {
+    const a = config.authoritative || {};
+    authoritative = { ...a };
+    axfrNetworks = [...(a.axfr_networks || [])];
+    updateNetworks = [...(a.update_networks || [])];
+    notifyTargetsText = (a.notify_targets || []).join('\n');
+    catalogConsumers = (a.catalog_consumers || []).map((c) => ({
+      name: c.name,
+      masters: (c.masters || []).join(', '),
+      refresh_secs: c.refresh_secs || 3600,
+      refresh_minutes: minutes(c.refresh_secs || 3600),
+      enabled: c.enabled !== false,
+    }));
   }
 
   function reload() {
@@ -106,7 +119,15 @@
     notice = null;
     error = null;
     try {
-      await api.updateSettings({ authoritative: buildBody() });
+      await api.changeSettings((fresh) => {
+        const { saved, next, conflict } = rebase(
+          { read: () => ({ authoritative: buildBody() }), fill }, config, { authoritative: JSON.parse(savedBody) }, fresh,
+        );
+        config = fresh;
+        savedBody = JSON.stringify(saved.authoritative);
+        if (conflict) throw conflict;
+        return { authoritative: changedFields(saved.authoritative, next.authoritative) };
+      });
       notice = 'Zone settings saved and applied.';
       await load();
     } catch (e) {

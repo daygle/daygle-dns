@@ -826,23 +826,20 @@ impl RpzManager {
                     state.data = Some(Arc::new(data));
                     state.last_loaded = Some(now);
                     state.last_error = None;
-                    state.next_due =
-                        Instant::now() + Duration::from_secs(config.refresh_secs.max(60));
+                    state.next_due = Instant::now() + refresh_interval(&config);
                     loaded += 1;
                     daygle_dns_core::alerts::resolve(&key);
                 }
                 Ok(None) => {
                     // Unchanged (same serial).
                     state.last_error = None;
-                    state.next_due =
-                        Instant::now() + Duration::from_secs(config.refresh_secs.max(60));
+                    state.next_due = Instant::now() + refresh_interval(&config);
                     daygle_dns_core::alerts::resolve(&key);
                 }
                 Err(e) => {
                     warn!(zone = %config.name, error = %e, "response policy zone cannot be loaded");
                     state.last_error = Some(e.clone());
-                    state.next_due = Instant::now()
-                        + RETRY_AFTER.min(Duration::from_secs(config.refresh_secs.max(60)));
+                    state.next_due = Instant::now() + RETRY_AFTER.min(refresh_interval(&config));
                     let kind = if config.source == RpzSource::Transfer {
                         daygle_dns_core::alerts::AlertKind::ZoneTransferFailure
                     } else {
@@ -983,6 +980,12 @@ impl RpzManager {
             }
         }
     }
+}
+
+/// How often `config`'s source is checked: a minute to a year. The upper
+/// bound keeps a huge setting from overflowing the clock it is added to.
+fn refresh_interval(config: &RpzZoneConfig) -> Duration {
+    Duration::from_secs(config.refresh_secs.clamp(60, 365 * 24 * 3600))
 }
 
 /// Whether two configurations load the same rules.

@@ -7,13 +7,14 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import { deviceName, loadDeviceNames } from '../devices.svelte.js';
   import { titleCase } from '../aiLabels.js';
+  import { asShown, sameNeighbour } from '../shownItems.js';
+  import { DEFAULT_ID, SECTIONS, bodyOf, formOf, groupMode, onTopOf } from '../groupForm.js';
 
   let groups = $state([]);
 
   // The Default group: the settings every other group uses, adds to or
   // overrides section by section, and the policy for clients no group
   // covers. It is stored like a group (id 'default') once first saved.
-  const DEFAULT_ID = 'default';
   const BLANK_DEFAULT = {
     id: DEFAULT_ID, name: 'Default', enabled: true, clients: [],
     allow: [], block: [], allow_regex: [], block_regex: [], blocklists: [],
@@ -23,22 +24,12 @@
     block_local_addresses: false, limit_payloads: false, sections: null,
     last_modified_at: null,
   };
+  // A new group starts from the Default everywhere; its own domain rules add
+  // to the Default's.
+  const BLANK_GROUP = { ...BLANK_DEFAULT, id: null, name: '', sections: { rules: 'add' } };
   const defaultGroup = $derived(groups.find((g) => g.id === DEFAULT_ID) || BLANK_DEFAULT);
   const otherGroups = $derived(groups.filter((g) => g.id !== DEFAULT_ID));
 
-  // The sections a group can take from the Default group, in the editor's
-  // order. List sections can also add their own entries to the Default's.
-  const SECTIONS = [
-    { key: 'response', label: 'Blocked Response', list: false },
-    { key: 'security', label: 'Security', list: true },
-    { key: 'privacy', label: 'Privacy', list: true },
-    { key: 'services', label: 'Blocked Services', list: true },
-    { key: 'categories', label: 'Blocked Categories', list: true },
-    { key: 'blocklists', label: 'Blocklists', list: true },
-    { key: 'ai', label: 'AI Threat Blocking', list: false },
-    { key: 'safe_search', label: 'Safe Search', list: false },
-    { key: 'rules', label: 'Custom Rules', list: true },
-  ];
   const MODE_LABELS = { default: 'Use Default', add: 'Add to Default', override: 'Override' };
   // Named networks (Clients -> Networks) for the client picker.
   let networks = $state([]);
@@ -121,14 +112,6 @@
 
   function isPrivacy(id) {
     return securityCategories.find((c) => c.id === id)?.section === 'privacy';
-  }
-
-  // How a stored group uses a section (the API spells every mode out).
-  function groupMode(g, key) {
-    if (g.id === DEFAULT_ID) return 'override';
-    const m = g.sections?.[key] || 'default';
-    const list = SECTIONS.find((s) => s.key === key)?.list;
-    return m === 'add' && !list ? 'override' : m;
   }
 
   // How the group being edited uses a section (the Default group edits its
@@ -248,23 +231,6 @@
     return m === 'add' ? `+${n}` : `${n}`;
   }
 
-  // Split a textarea into a trimmed list on newlines or commas.
-  function parseList(text) {
-    return (text || '')
-      .split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
-  // Split a regex textarea on newlines only: a comma is part of a pattern
-  // (`\d{1,3}`), not a separator.
-  function parseLines(text) {
-    return (text || '')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
   // The categories to offer: the scanner's, plus any the group already
   // blocks that the scanner no longer lists (AI off, or another model), so
   // they can still be seen and unticked.
@@ -275,61 +241,10 @@
   function startEdit(group) {
     notice = null;
     error = null;
-    edit = group
-      ? {
-          id: group.id,
-          originalName: group.name,
-          name: group.name,
-          enabled: group.enabled,
-          clients: [...group.clients],
-          allow: group.allow.join('\n'),
-          block: group.block.join('\n'),
-          allow_regex: group.allow_regex.join('\n'),
-          block_regex: group.block_regex.join('\n'),
-          blocklists: [...(group.blocklists || [])],
-          responseKind: group.response?.kind || 'nx_domain',
-          redirectAddr: group.response?.address || '0.0.0.0',
-          ai_mode: group.ai_mode || 'inherit',
-          safe_search: !!group.safe_search,
-          youtube_restricted: !!group.youtube_restricted,
-          schedule: (group.schedule || []).map((w) => ({ ...w, days: [...(w.days || [])] })),
-          blocked_services: [...(group.blocked_services || [])],
-          blocked_categories: [...(group.blocked_categories || [])],
-          blocked_security: [...(group.blocked_security || [])],
-          blocked_tlds: (group.blocked_tlds || []).map((t) => '.' + t).join('\n'),
-          block_local_addresses: !!group.block_local_addresses,
-          limit_payloads: !!group.limit_payloads,
-          isDefault: group.id === DEFAULT_ID,
-          sections: Object.fromEntries(SECTIONS.map((s) => [s.key, groupMode(group, s.key)])),
-        }
-      : {
-          id: null,
-          originalName: null,
-          name: '',
-          enabled: true,
-          clients: [],
-          allow: '',
-          block: '',
-          allow_regex: '',
-          block_regex: '',
-          blocklists: [],
-          responseKind: 'nx_domain',
-          redirectAddr: '0.0.0.0',
-          ai_mode: 'inherit',
-          safe_search: false,
-          youtube_restricted: false,
-          schedule: [],
-          blocked_services: [],
-          blocked_categories: [],
-          blocked_security: [],
-          blocked_tlds: '',
-          block_local_addresses: false,
-          limit_payloads: false,
-          isDefault: false,
-          // A new group starts from the Default everywhere; its own domain
-          // rules add to the Default's.
-          sections: Object.fromEntries(SECTIONS.map((s) => [s.key, s.key === 'rules' ? 'add' : 'default'])),
-        };
+    const form = formOf(group || BLANK_GROUP);
+    // `base` is what the dialog was filled in with, to tell what was changed
+    // here from what was changed elsewhere.
+    edit = { ...form, base: bodyOf(form) };
   }
 
   // A copy of a group: every rule, switch and response comes along, but not
@@ -340,7 +255,6 @@
     edit = {
       ...edit,
       id: null,
-      originalName: null,
       name: `${group.name} copy`,
       clients: [],
       enabled: false,
@@ -423,38 +337,11 @@
       error = 'Error: Give the group a name.';
       return;
     }
-    const response =
-      edit.responseKind === 'redirect'
-        ? { kind: 'redirect', address: edit.redirectAddr.trim() }
-        : { kind: edit.responseKind };
-    const body = {
-      // The id makes this an edit of that group, so renaming it works.
-      id: edit.id,
-      name,
-      enabled: edit.enabled,
-      clients: [...edit.clients],
-      allow: parseList(edit.allow),
-      block: parseList(edit.block),
-      allow_regex: parseLines(edit.allow_regex),
-      block_regex: parseLines(edit.block_regex),
-      blocklists: edit.blocklists,
-      response,
-      ai_mode: edit.ai_mode === 'inherit' ? null : edit.ai_mode,
-      safe_search: edit.safe_search,
-      youtube_restricted: edit.youtube_restricted,
-      schedule: edit.schedule,
-      blocked_services: edit.blocked_services,
-      blocked_categories: edit.blocked_categories,
-      blocked_security: edit.blocked_security,
-      blocked_tlds: parseList(edit.blocked_tlds),
-      block_local_addresses: edit.block_local_addresses,
-      limit_payloads: edit.limit_payloads,
-      sections: edit.isDefault ? null : edit.sections,
-    };
     saving = true;
     error = null;
     try {
-      await api.saveBlockingGroup(body);
+      if (edit.id) await changeGroup();
+      else await api.addBlockingGroup(bodyOf(edit));
       const added = !edit.id;
       const wasDefault = edit.isDefault;
       edit = null;
@@ -463,10 +350,23 @@
         : added ? `Group "${name}" added and applied live.` : `Group "${name}" saved and applied live.`;
       await load();
     } catch (e) {
-      error = formatApiError(e);
+      const message = formatApiError(e);
+      await load(); // for when it is opened again
+      error = message;
     } finally {
       saving = false;
     }
+  }
+
+  // Keep what was changed elsewhere since the dialog was opened.
+  async function changeGroup() {
+    await api.changeBlockingGroup(edit.id, (now) => {
+      const saved = bodyOf(formOf(now));
+      const { conflict, next } = onTopOf(saved, edit.base, bodyOf(edit));
+      edit = { ...formOf(next), base: saved };
+      if (conflict) throw conflict;
+      return next;
+    });
   }
 
   async function removeGroup(group) {
@@ -474,10 +374,11 @@
     notice = null;
     error = null;
     try {
-      await api.deleteBlockingGroup(group.id);
+      await api.deleteBlockingGroup(group.id, asShown('group', group));
       notice = `Group "${group.name}" deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -486,8 +387,12 @@
     notice = null;
     error = null;
     try {
-      groups = await api.moveBlockingGroup(group.id, direction);
+      const shown = otherGroups;
+      groups = await api.moveBlockingGroup(group.id, direction, (now) => {
+        sameNeighbour(shown, now.filter((g) => g.id !== DEFAULT_ID), group.id, direction);
+      });
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -730,7 +635,7 @@
   {@const D = defaultGroup}
   <Modal labelledBy="group-title" width={760} onDismiss={() => closeEdit()}>
     <div class="spread modal-title">
-      <h3 id="group-title" style="margin: 0">{edit.isDefault ? 'Edit Default Settings' : edit.id ? `Edit Filtering Group - ${edit.originalName}` : edit.duplicateOf ? 'Duplicate Filtering Group' : 'Add Filtering Group'}</h3>
+      <h3 id="group-title" style="margin: 0">{edit.isDefault ? 'Edit Default Settings' : edit.id ? `Edit Filtering Group - ${edit.base.name}` : edit.duplicateOf ? 'Duplicate Filtering Group' : 'Add Filtering Group'}</h3>
       <button class="secondary" style="padding: 2px 10px" onclick={closeEdit} aria-label="Close">✕</button>
     </div>
     {#if error}

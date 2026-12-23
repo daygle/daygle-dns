@@ -541,6 +541,8 @@ as one version - the model artifact bytes and hash, the threshold, the
 calibration map, the signal weights, the scoring configuration and the
 validation report. Promoting one activates all of it; one rollback restores
 the complete previous version, artifact included, not just a model name.
+The version in force, the one a rollback returns to and the 20 most recent
+others are kept. Older ones are deleted with their model copies.
 The current operator threat labels, authority settings and false-positive
 target carry forward when a candidate is promoted or rolled back.
 New threshold trials record the fusion mode, calibration map, signal weights

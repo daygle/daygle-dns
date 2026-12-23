@@ -1,9 +1,10 @@
 <script>
   import { onDestroy, tick } from 'svelte';
-  import { latestRequest, canManageAi, activeThreatLabels, binaryPreference, binaryLabel, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
+  import { latestRequest, canManageAi, activeThreatLabels, changedThreatLabels, binaryPreference, binaryLabel, correctFinding, explainEligibility, latestExactQuery } from './aiWorkflow.js';
   import { blockSourceLabel } from '../blockSources.js';
   import AiFeedback from './AiFeedback.svelte';
   import IconButton from '../IconButton.svelte';
+  import { markAsShown } from '../shownItems.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
@@ -78,10 +79,7 @@
   // The list as last saved, and how many stored verdicts each label carries:
   // together they say what a save would delete before it happens.
   let savedLabels = $state([]);
-  // The families forced off, kept across saves: a label unticked here joins
-  // them, and a family removed in an earlier visit stays off.
   let binary = $state(null);
-  let removalLabels = $state([]);
   let threatCounts = $state({});
   let modelLabels = $state([]);
   let savingLabels = $state(false);
@@ -123,7 +121,6 @@
       binary = binaryPreference(status);
       threatLabels = activeThreatLabels(status).filter(l => l.toLowerCase() !== binaryLabel);
       if (binary.allowed) threatLabels.push(binaryLabel);
-      removalLabels = [...(status?.auto_block_removals || [])].map((l) => l.toLowerCase());
       savedLabels = [...threatLabels];
       threatCounts = status?.threat_counts || {};
       labelsText = threatLabels.join(', ');
@@ -139,7 +136,6 @@
       try {
         const config = await api.config();
         threatLabels = activeThreatLabels(config?.ai);
-        removalLabels = [...(config?.ai?.auto_block_removals || [])].map((l) => l.toLowerCase());
         savedLabels = [...threatLabels];
         labelsText = threatLabels.join(', ');
         categoriesReady = true;
@@ -192,22 +188,8 @@
     labelsNotice = null;
     labelsError = null;
     try {
-      // Unticking is expressed as a removal as well as by dropping the label
-      // from the list: a built-in family the list still named (or one the
-      // defaults name) stays off because a removal wins.
-      const next = binary?.allowed && !binary.listed
-        ? list.filter(l => l !== binaryLabel)
-        : [...list];
-      const lowered = list.map((l) => l.toLowerCase());
-      const withdrawn = savedLabels
-        .map((l) => l.toLowerCase())
-        .filter((label) => !lowered.includes(label));
-      const removals = [...new Set([...removalLabels, ...withdrawn])].filter(
-        (label) => !lowered.includes(label),
-      );
-      await api.updateSettings({
-        ai: { auto_block_categories: next, auto_block_removals: removals },
-      });
+      // Keep what was changed elsewhere since the labels were loaded.
+      await api.changeSettings(({ ai }) => ({ ai: changedThreatLabels(ai, savedLabels, list) }));
       labelsNotice = disabled ? 'Threat labels saved for the next scanner start.' : 'Threat labels saved and applied live.';
       await Promise.all([loadCategories(), load()]);
     } catch (e) {
@@ -270,6 +252,8 @@
     load();
   }
 
+  const shown = (domain) => markAsShown(rows.find((r) => r.domain === domain));
+
   function setExempt(domain, exempt) {
     if (exempt) {
       exemptionDomain = domain;
@@ -285,12 +269,13 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, exempt ? 'allow' : 'clear', reason);
+      await api.aiOverride(domain, exempt ? 'allow' : 'clear', { reason, check: shown(domain) });
       notice = exempt
         ? `${domain} and its subdomains are now exempt from AI blocking.`
         : `${domain} is no longer exempt.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }
@@ -390,7 +375,7 @@
     notice = null;
     error = null;
     try {
-      const result = await correctFinding(api.aiOverride, domain, reason, category);
+      const result = await correctFinding(api.aiOverride, domain, reason, category, shown(domain));
       if (result.partial) {
         await load();
         correctionError = `${domain} was marked not a threat, but the category change failed: ${formatApiError(result.error)}`;
@@ -399,6 +384,7 @@
       notice = `${domain} is marked not a threat${category ? ` and relabelled as ${titleCase(category)}` : ''}. This threat detection no longer auto-blocks.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally {
       correctionDomain = null;
@@ -414,10 +400,11 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, 'clear_category');
+      await api.aiOverride(domain, 'clear_category', { check: shown(domain) });
       notice = `${domain} no longer carries your label; the AI decides again.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }
@@ -429,10 +416,11 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, 'clear');
+      await api.aiOverride(domain, 'clear', { check: shown(domain) });
       notice = `${domain} is treated as a threat again.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     } finally { changingFinding = false; }
   }

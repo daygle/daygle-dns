@@ -1,30 +1,34 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // The `[updates]` settings: background release checks, automatic AI model
   // updates and scheduled stable-release installation. Saved on their own;
   // the API replaces the section as a unit, so every field is sent.
   let form = $state(null);
-  let loaded = $state(null);
+  let loaded = $state(null); // the settings the form was filled in from
   let saving = $state(false);
   let notice = $state(null);
   let error = $state(null);
 
-  const dirty = $derived(form !== null && JSON.stringify(form) !== loaded);
+  const dirty = $derived(form !== null && JSON.stringify(form) !== JSON.stringify(loaded));
+
+  function updatesIn({ updates = {} }) {
+    return {
+      enabled: updates.enabled ?? true,
+      check_interval_secs: updates.check_interval_secs ?? 3600,
+      auto_refresh_models: !!updates.auto_refresh_models,
+      auto_install: !!updates.auto_install,
+      auto_install_hour: updates.auto_install_hour ?? 3,
+    };
+  }
 
   async function load() {
     error = null;
     try {
-      const updates = (await api.config()).updates || {};
-      form = {
-        enabled: updates.enabled ?? true,
-        check_interval_secs: updates.check_interval_secs ?? 3600,
-        auto_refresh_models: !!updates.auto_refresh_models,
-        auto_install: !!updates.auto_install,
-        auto_install_hour: updates.auto_install_hour ?? 3,
-      };
-      loaded = JSON.stringify(form);
+      loaded = updatesIn(await api.config());
+      form = { ...loaded };
     } catch (e) {
       error = formatApiError(e);
     }
@@ -35,16 +39,16 @@
     notice = null;
     error = null;
     try {
-      await api.updateSettings({
-        updates: {
-          enabled: !!form.enabled,
-          check_interval_secs: Number(form.check_interval_secs) || 3600,
-          auto_refresh_models: !!form.auto_refresh_models,
-          auto_install: !!form.auto_install,
-          auto_install_hour: Number(form.auto_install_hour),
-        },
+      // Keep what was changed elsewhere since the form was filled in.
+      await api.changeSettings((config) => {
+        const saved = updatesIn(config);
+        const conflict = conflictOf(saved, loaded, form);
+        form = withChanges(saved, loaded, form);
+        loaded = saved;
+        if (conflict) throw conflict;
+        return { updates: form };
       });
-      loaded = JSON.stringify(form);
+      loaded = { ...form };
       notice = 'Update settings saved.';
     } catch (e) {
       error = formatApiError(e);

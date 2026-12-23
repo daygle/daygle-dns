@@ -6,6 +6,8 @@
   import { formatDateTime } from '../datetime.svelte.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { intervalLabel, intervalOptions } from '../refreshInterval.js';
+  import { withItem, withoutItem } from '../savedLists.js';
 
   const COLUMNS = [
     { key: 'source', label: 'Source', locked: true },
@@ -39,14 +41,6 @@
     { value: 'rpz', label: 'Response Policy Zone (RPZ)' },
   ];
   const FORMAT_NAMES = { domains: 'Domains', wildcard: 'Domains + Subdomains', hosts: 'Hosts File', adblock: 'Adblock', rpz: 'RPZ', auto: 'Auto-Detect' };
-  const REFRESH_OPTIONS = [
-    { hours: 1, label: '1 Hour' },
-    { hours: 6, label: '6 Hours' },
-    { hours: 12, label: '12 Hours' },
-    { hours: 24, label: '24 Hours' },
-    { hours: 72, label: '3 Days' },
-    { hours: 168, label: '7 Days' },
-  ];
 
   async function load() {
     loading = true;
@@ -86,11 +80,11 @@
   function openAdd() {
     error = null;
     draft = {
-      originalName: '',
+      original: null,
       name: '',
       url: '',
       format: 'auto',
-      refreshHours: 24,
+      refreshSecs: 86400,
       enabled: true,
       scope: 'everyone',
       result: null,
@@ -100,11 +94,11 @@
   function openEdit(source) {
     error = null;
     draft = {
-      originalName: source.name,
+      original: toConfig(source),
       name: source.name,
       url: source.url,
       format: source.format,
-      refreshHours: Math.max(1, Math.round(source.refresh_secs / 3600)),
+      refreshSecs: source.refresh_secs,
       enabled: source.enabled,
       // DoT-only scope is retained for existing sources but is no longer
       // offered for new edits. Require an explicit replacement to avoid
@@ -118,14 +112,6 @@
     if (saving) return;
     draft = null;
     error = null;
-  }
-
-  // 24 -> "24 Hours", 72 -> "3 Days".
-  function interval(secs) {
-    const hours = Math.round(secs / 3600);
-    const preset = REFRESH_OPTIONS.find((o) => o.hours === hours);
-    if (preset) return preset.label;
-    return hours % 24 === 0 ? `${hours / 24} Days` : `${hours} Hours`;
   }
 
   // Only the config fields belong in the payload; the GET response also
@@ -205,10 +191,10 @@
     try {
       let format = draft.format;
       const verdict = await validateDraft();
-      if (verdict === false || (verdict && !verdict.ok)) {
+      if (verdict && !verdict.ok) {
         return; // mismatch is shown on the editor; nothing was saved
       }
-      if (verdict && verdict.ok) format = verdict.format;
+      if (verdict) format = verdict.format;
       if (format === 'auto') {
         // Auto-detect needs a reachable URL; without one we cannot pick a
         // concrete format to store.
@@ -220,28 +206,31 @@
       }
       if (draft.format === 'auto' && format !== 'auto') draft.format = format;
 
-      const next = sources
-        .filter((s) => s.name !== draft.originalName)
-        .map(toConfig);
-      const duplicate = next.some(
-        (s) => s.name.toLowerCase() === name.toLowerCase()
-      );
-      if (duplicate) {
-        draft.result = { ok: false, msg: `A source named "${name}" already exists.` };
-        return;
-      }
-      next.push({
+      const { original } = draft;
+      const source = {
         name,
         url,
         format,
-        refresh_secs: Number(draft.refreshHours) * 3600,
+        refresh_secs: Number(draft.refreshSecs),
         enabled: draft.enabled,
         scope: draft.scope,
-      });
-
+      };
       // Client groups that select a renamed source follow the rename.
-      const renamed = draft.originalName && draft.originalName !== name;
-      await api.replaceBlocklistSources(next, renamed ? { [draft.originalName]: name } : {});
+      const renames = original && original.name !== name ? { [original.name]: name } : {};
+      let refused = null;
+      await api.changeBlocklistSources((saved) => {
+        try {
+          return { sources: withItem(saved.map(toConfig), source, original), renames };
+        } catch (e) {
+          refused = e.message;
+          return null;
+        }
+      });
+      if (refused) {
+        draft.result = { ok: false, msg: refused };
+        await load(); // the list behind the dialog shows what changed
+        return;
+      }
       draft = null;
       await load();
       notice = `Source "${name}" saved - fetching it now.`;
@@ -274,10 +263,7 @@
     error = null;
     notice = null;
     try {
-      const next = sources
-        .filter((s) => s.name !== source.name)
-        .map(toConfig);
-      await api.replaceBlocklistSources(next);
+      await api.changeBlocklistSources((saved) => ({ sources: withoutItem(saved.map(toConfig), source.name) }));
       await load();
       notice = `Source "${source.name}" removed.`;
     } catch (e) {
@@ -378,7 +364,7 @@
             </span></td>
             {/if}
             {#if show('applies-to')}<td><span class="stack-label">Applies To</span>{s.scope === 'groups' ? 'Filtering Groups' : s.scope === 'dot' ? 'DoT Only (legacy)' : 'Everyone'}</td>{/if}
-            {#if show('refresh')}<td class="muted"><span class="stack-label">Refreshes Every</span>{interval(s.refresh_secs)}</td>{/if}
+            {#if show('refresh')}<td class="muted"><span class="stack-label">Refreshes Every</span>{intervalLabel(s.refresh_secs)}</td>{/if}
             {#if show('domains')}<td class="num"><span class="stack-label">Domains</span>{fmt(s.domains)}</td>{/if}
             {#if show('last-updated')}
               <td class="muted" style="white-space: nowrap" title={ago(s.last_fetch)}><span class="stack-label">Last Updated</span>
@@ -419,7 +405,7 @@
   <Modal labelledBy="source-title" width={680} onDismiss={() => closeEditor()}>
     <div class="spread modal-title">
       <h3 id="source-title" style="margin: 0">
-        {draft.originalName ? `Edit Blocklist - ${draft.originalName}` : 'Add Blocklist'}
+        {draft.original ? `Edit Blocklist - ${draft.original.name}` : 'Add Blocklist'}
       </h3>
       <button class="secondary" style="padding: 2px 10px" onclick={closeEditor} aria-label="Close">✕</button>
     </div>
@@ -431,9 +417,9 @@
       </label>
       <label>
         <span>Refresh Every</span>
-        <select bind:value={draft.refreshHours}>
-          {#each REFRESH_OPTIONS as o (o.hours)}
-            <option value={o.hours}>{o.label}</option>
+        <select bind:value={draft.refreshSecs}>
+          {#each intervalOptions(draft.original?.refresh_secs ?? 86400) as secs (secs)}
+            <option value={secs}>{intervalLabel(secs)}</option>
           {/each}
         </select>
       </label>
@@ -493,7 +479,7 @@
 
     <div class="row actions">
       <button onclick={saveSource} disabled={saving}>
-        {saving ? 'Saving...' : draft.originalName ? 'Save Blocklist' : 'Add Blocklist'}
+        {saving ? 'Saving...' : draft.original ? 'Save Blocklist' : 'Add Blocklist'}
       </button>
       <button class="secondary" onclick={validateDraft} disabled={saving}>Validate</button>
       <button class="secondary" onclick={closeEditor} disabled={saving}>Cancel</button>

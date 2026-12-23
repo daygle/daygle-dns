@@ -3,9 +3,11 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError, getStoredUser } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import PageHeader from '../PageHeader.svelte';
   import { icons } from '../icons.svelte.js';
   import { formatDateTime } from '../datetime.svelte.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
   import PageTabs from '../PageTabs.svelte';
   import { ha, usersReadOnly } from '../ha.svelte.js';
 
@@ -24,6 +26,7 @@
 
   // Edit dialog: a draft copy of the selected user, and a pristine copy for
   // change detection.
+  let seen = null; // the account as last read for the dialog, with its version
   let editUser = $state(null);
   let editOriginal = $state(null);
   let editError = $state(null);
@@ -116,12 +119,18 @@
     }
   }
 
-  function openEdit(user) {
+  async function openEdit(user) {
     notice = null;
-    // `user` is a $state proxy, which structuredClone cannot copy; take a
-    // plain snapshot instead.
-    editOriginal = $state.snapshot(user);
-    editUser = $state.snapshot(user);
+    error = null;
+    try {
+      seen = await api.user(user.username);
+    } catch (err) {
+      await load();
+      error = formatApiError(err);
+      return;
+    }
+    editOriginal = structuredClone(seen);
+    editUser = structuredClone(seen);
     editError = null;
     resetPassword = '';
     resetError = null;
@@ -132,30 +141,71 @@
     if (!editSaving) editUser = null;
   }
 
+  // What the dialog's Save covers.
+  function profileOf(user) {
+    return {
+      first_name: user.first_name.trim(),
+      last_name: user.last_name.trim(),
+      email: user.email.trim(),
+      role: user.role,
+      enabled: user.enabled,
+    };
+  }
+
   async function saveEdit() {
     editError = null;
-    const payload = {};
-    for (const key of ['first_name', 'last_name', 'email']) {
-      if (editUser[key].trim() !== editOriginal[key]) payload[key] = editUser[key].trim();
-    }
-    if (editUser.role !== editOriginal.role) payload.role = editUser.role;
-    if (editUser.enabled !== editOriginal.enabled) payload.enabled = editUser.enabled;
-    if (Object.keys(payload).length === 0) {
+    if (Object.keys(changedFields(profileOf(editOriginal), profileOf(editUser))).length === 0) {
       editUser = null;
       return;
     }
     editSaving = true;
+    let payload;
     try {
-      await api.updateUser(editUser.username, payload);
+      // Keep what was changed elsewhere since the dialog was opened.
+      await api.changeUser(editUser.username, (now) => {
+        seen = now;
+        const [saved, was, mine] = [now, editOriginal, editUser].map(profileOf);
+        const conflict = conflictOf(saved, was, mine);
+        const next = withChanges(saved, was, mine);
+        Object.assign(editUser, next);
+        Object.assign(editOriginal, saved);
+        if (conflict) throw conflict;
+        payload = changedFields(saved, next);
+        return Object.keys(payload).length > 0 ? payload : null;
+      });
       const signedOut = 'role' in payload || 'enabled' in payload;
       notice = `Account '${editUser.username}' updated.${signedOut ? ' Its sessions were signed out so the change applies now.' : ''}`;
       editUser = null;
       await load();
     } catch (err) {
       editError = formatApiError(err);
+      await load(); // what was changed elsewhere, for when it is opened again
     } finally {
       editSaving = false;
     }
+  }
+
+  // Why a password reset, or turning off two-factor login, failed: someone
+  // else may just have done it, and theirs is the one the user was given.
+  async function resetFailed(err) {
+    if (err.status !== 412) return formatApiError(err);
+    const problem = await reread();
+    return problem || 'The password or two-factor login of this account was changed elsewhere since you opened it. '
+      + 'Nothing was done here: try again to go ahead.';
+  }
+
+  // Take in the account as it is now, keeping what was changed in the dialog.
+  // Returns what is in the way of that, if anything.
+  async function reread() {
+    try {
+      seen = await api.user(editUser.username);
+    } catch (e) {
+      return formatApiError(e);
+    }
+    const [saved, was, mine] = [seen, editOriginal, editUser].map(profileOf);
+    Object.assign(editUser, withChanges(saved, was, mine), { two_factor: seen.two_factor });
+    editOriginal = structuredClone(seen);
+    return conflictOf(saved, was, mine)?.message;
   }
 
   // Stays in the dialog (with a confirmation) so unsaved profile edits are
@@ -170,11 +220,11 @@
     }
     editSaving = true;
     try {
-      await api.updateUser(editUser.username, { password: resetPassword });
+      seen = await api.resetUserPassword(seen, resetPassword);
       resetNotice = `Password reset. ${editUser.username}'s sessions were signed out; give them the new password.`;
       resetPassword = '';
     } catch (err) {
-      resetError = formatApiError(err);
+      resetError = await resetFailed(err);
     } finally {
       editSaving = false;
     }
@@ -187,32 +237,37 @@
     resetNotice = null;
     editSaving = true;
     try {
-      await api.resetUserTwoFactor(editUser.username);
+      await api.resetUserTwoFactor(seen);
+      seen = await api.user(editUser.username);
       editUser.two_factor = false;
       editOriginal.two_factor = false;
       resetNotice = `Two-factor login turned off for ${editUser.username}.`;
       await load();
     } catch (err) {
-      resetError = formatApiError(err);
+      resetError = await resetFailed(err);
     } finally {
       editSaving = false;
     }
   }
 
-  async function remove(user) {
+  async function remove() {
+    const user = editOriginal; // as it was read, without what was typed here
     const again = fromConfig(user)
       ? `\n\nThis account is also listed in daygle-dns.toml, so it will be created again (with its old password) at the next restart unless you remove it there too.`
       : '';
     if (!confirm(`Delete account '${user.username}'? Their sessions are signed out.${again}`)) return;
     busy = true;
     error = null;
+    editError = null;
     try {
-      await api.deleteUser(user.username);
+      await api.deleteUser(user.username, asShown('account', user));
       notice = `Account '${user.username}' deleted.`;
       editUser = null;
       await load();
     } catch (err) {
-      error = formatApiError(err);
+      await load();
+      const problem = await reread();
+      editError = problem ? `${formatApiError(err)} ${problem}` : formatApiError(err);
     } finally {
       busy = false;
     }
@@ -454,7 +509,7 @@
         <button type="button" class="secondary" onclick={closeEdit} disabled={editSaving}>Cancel</button>
       </div>
       {#if !isLastAdmin(editOriginal) && !isMe(editUser)}
-        <button type="button" class="danger" disabled={editSaving || busy} onclick={() => remove(editUser)}>Delete Account</button>
+        <button type="button" class="danger" disabled={editSaving || busy} onclick={remove}>Delete Account</button>
       {/if}
     </div>
   </Modal>

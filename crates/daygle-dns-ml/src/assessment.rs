@@ -199,15 +199,6 @@ impl Direction {
             Self::Neutral | Self::Unknown => 0.0,
         }
     }
-
-    pub fn from_signal(direction: &str) -> Self {
-        match direction {
-            "threat" => Self::Threat,
-            "benign" => Self::Benign,
-            "neutral" => Self::Neutral,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 /// What an observation is about: the exact hostname, or the registrable

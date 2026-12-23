@@ -6,6 +6,7 @@
   // Retraining, trials and rollbacks: what the AI learns from, and how a new
   // model replaces the current one without breaking anything.
   let status = $state(null);
+  let seen = null; // the last answer, for its version: `status` may be ahead of it
   let loading = $state(true);
   let notice = $state(null);
   let error = $state(null);
@@ -38,7 +39,7 @@
     if (!quiet) loading = true;
     error = null;
     try {
-      status = await api.aiStatus();
+      status = seen = await api.aiStatus();
     } catch (e) {
       status = null;
       // 404 means the scanner is off: an empty state, not a failure.
@@ -48,19 +49,24 @@
     }
   }
 
-  async function saveSwitch(body, apply, message) {
+  async function saveSwitch(save, apply, message, reload = false) {
     if (switching) return;
     switching = true;
     notice = null;
     error = null;
+    // Shown at once: a switch left as it was clicked would not follow when it
+    // is put back after a failure.
+    const before = status;
+    status = { ...status, ...apply };
     try {
-      await api.updateSettings(body);
-      if (apply) status = { ...status, ...apply };
+      await save();
       notice = message;
-      if (!apply) await load(true);
+      if (reload) await load(true);
     } catch (e) {
-      error = formatApiError(e);
+      const failed = formatApiError(e);
+      status = before;
       await load(true);
+      error = failed;
     } finally {
       switching = false;
     }
@@ -87,33 +93,29 @@
 
   function setSwitch(key, value) {
     const [on, off] = SWITCHES[key];
-    return saveSwitch({ ai: { [key]: value } }, { [key]: value }, value ? on : off);
+    // The detector switch changes the model that finds threats.
+    const reload = key === 'binary_threat_detector';
+    return saveSwitch(() => api.changeAiSwitch(key, value), { [key]: value }, value ? on : off, reload);
   }
 
   function setVerifier(value) {
     // The verifier's file and the threat channel change on the server, so
     // the page reloads what it reports instead of guessing.
     return saveSwitch(
-      { ai: { verifier_enabled: value } },
-      null,
+      () => api.changeAiSwitch('verifier_enabled', value),
+      { verifier_enabled: value },
       value
         ? 'The verifier now double-checks every threat.'
         : 'The verifier is off.',
+      true,
     );
   }
 
   // `[updates]` is replaced as a unit by the API, so the whole section is
-  // read and sent back with the one field changed.
-  async function setAutoRefreshModels(value) {
-    let updates;
-    try {
-      updates = (await api.config()).updates || {};
-    } catch (e) {
-      error = formatApiError(e);
-      return;
-    }
+  // sent back, as it is now, with the one field changed.
+  function setAutoRefreshModels(value) {
     return saveSwitch(
-      { updates: { ...updates, auto_refresh_models: value } },
+      () => api.changeSettings(({ updates }) => ({ updates: { ...updates, auto_refresh_models: value } })),
       { auto_refresh_models: value },
       value
         ? 'New shipped models will install automatically.'
@@ -126,10 +128,11 @@
     error = null;
     notice = null;
     try {
-      const result = await api.aiRollback();
+      const result = await api.aiRollback(seen);
       notice = result?.message || 'The previous model is in use again.';
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       rollingBack = false;
@@ -173,10 +176,11 @@
     error = null;
     notice = null;
     try {
-      const result = await api.aiDetectorRollback();
+      const result = await api.aiDetectorRollback(seen);
       notice = result?.message || 'The previous threat detector is back.';
       await load(true);
     } catch (e) {
+      await load(true);
       error = formatApiError(e);
     } finally {
       detectorRollingBack = false;

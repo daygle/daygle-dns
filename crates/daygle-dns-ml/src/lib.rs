@@ -166,6 +166,8 @@ pub struct AiEngine {
     /// The model file the threat channel loaded: the classifier's, or the
     /// detector's while it is on.
     threat_model: Arc<ArcSwap<String>>,
+    /// Held while what the operator said about a domain is changed.
+    marks: std::sync::Mutex<()>,
 }
 
 /// Loads a model path into both live channels: what a candidate promotion and a
@@ -820,6 +822,7 @@ impl AiEngine {
             install_model,
             detector,
             threat_model,
+            marks: std::sync::Mutex::new(()),
         });
         // A scheduled promotion records what it validated through the same
         // candidate ledger a manual promotion uses. The hook is installed
@@ -933,12 +936,12 @@ impl AiEngine {
         self.intel.update_now();
     }
 
-    /// Each threat feed with its download state, for the status API.
     /// The language-model server's management side, for the console.
     pub fn llm(&self) -> Arc<llm::LlmManager> {
         self.llm.clone()
     }
 
+    /// Each threat feed with its download state, for the status API.
     pub fn intel_status(&self) -> Vec<serde_json::Value> {
         self.intel.status()
     }
@@ -983,6 +986,30 @@ impl AiEngine {
             &self.shared.model.load_full(),
             &self.threat_model.load_full(),
         )
+    }
+
+    /// What decides the scores now: the models, the calibration, the
+    /// candidate and the block threshold.
+    pub fn in_force(&self) -> Result<Vec<String>> {
+        // Neither model file need be the one that scores threats now, so both
+        // are told by their time and size.
+        let file = |path: &Path| {
+            let found = std::fs::metadata(path).ok();
+            let changed = found.as_ref().and_then(|m| m.modified().ok());
+            format!("{changed:?} {:?}", found.map(|m| m.len()))
+        };
+        let calibration = self.store.active_calibration()?;
+        let trial = self.store.applied_threshold_trial()?;
+        let candidate = self.store.active_candidate()?;
+        Ok(vec![
+            self.scoring_model(),
+            file(self.shared.retrainer.learned_model()),
+            file(self.detector.learned_model()),
+            calibration.map(|c| c.version).unwrap_or_default(),
+            trial.map(|t| t.id.to_string()).unwrap_or_default(),
+            candidate.map(|c| c.id.to_string()).unwrap_or_default(),
+            self.settings.load().block_threshold.to_string(),
+        ])
     }
 
     /// Whether the threat channel runs the binary threat detector now.
@@ -1321,6 +1348,23 @@ impl AiEngine {
         Ok(())
     }
 
+    /// Change what the operator said about `domain` with `change`, if what
+    /// they said so far passes `check`. Returns what `change` does, and the
+    /// mark as it is then.
+    pub fn change_mark(
+        &self,
+        domain: &str,
+        check: impl Fn(&store::DomainMark) -> bool,
+        change: impl FnOnce(&Self) -> Result<bool>,
+    ) -> Result<(bool, store::DomainMark)> {
+        let _marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        if !check(&self.store.domain_mark(domain)?) {
+            return Err(DaygleError::Changed("what was said about it".to_string()));
+        }
+        let changed = change(self)?;
+        Ok((changed, self.store.domain_mark(domain)?))
+    }
+
     /// Drop a category relabel, so the model's label applies again.
     pub fn clear_category_override(&self, domain: &str) -> Result<bool> {
         let existed = self.store.clear_category_override(domain)?;
@@ -1486,8 +1530,9 @@ impl AiEngine {
         self.snapshot.clone()
     }
 
-    /// The model file the threat channel classifies with: the learned model
-    /// when one is active, otherwise the configured one.
+    /// The category model in use: the learned model when one is active,
+    /// otherwise the configured one. It finds threats too, unless the binary
+    /// threat detector does.
     pub fn live_model_path(&self) -> String {
         self.shared.model.load_full().to_string()
     }
@@ -1688,8 +1733,6 @@ impl AiEngine {
         }))
     }
 
-    /// The calibration map in force, the recorded candidates and the note
-    /// that an uncalibrated confidence is not a real-world probability.
     /// Calibration maps are tied to the classifier's threat scores, and the
     /// scanner applies none while the binary threat detector scores threats.
     fn refuse_calibration_for_detector(&self) -> Result<()> {
@@ -1701,6 +1744,8 @@ impl AiEngine {
         Ok(())
     }
 
+    /// The calibration map in force, the recorded candidates and the note
+    /// that an uncalibrated confidence is not a real-world probability.
     pub fn calibration_status(&self) -> Result<serde_json::Value> {
         let active = self.store.active_calibration()?;
         let records = self.store.calibrations(50)?;
@@ -2625,8 +2670,6 @@ pub fn candidate_json(candidate: &store::CandidateVersion) -> serde_json::Value 
     })
 }
 
-/// Whether going from `old` to `new` changes what is loaded at startup: a
-/// model or the database.
 /// The model file the threat channel runs: the binary threat detector while
 /// it is on, else the classifier. A detector that cannot be prepared leaves
 /// the classifier on threats, and says so.
@@ -2664,6 +2707,8 @@ fn classifier_identity(shared: &str, threat: &str) -> String {
     }
 }
 
+/// Whether going from `old` to `new` changes what is loaded at startup: a
+/// model or the database.
 fn needs_restart(old: &AiSettings, new: &AiSettings) -> bool {
     old.model_path != new.model_path || old.database != new.database
 }
@@ -2718,9 +2763,6 @@ fn threat_channel(
     )))
 }
 
-/// An error for a scoring change that could not be applied everywhere: the
-/// original failure, plus whatever also failed while putting the previous
-/// version back. Both are named, so a half-applied change is never silent.
 /// What taking a promotion back needs, captured before it changed anything. The
 /// API publishes a version's configuration after the engine has committed the
 /// promotion; when that fails the version has to leave force again, and a first
@@ -2748,6 +2790,9 @@ pub struct ScheduledActivationUndo {
     previous_threshold: f32,
 }
 
+/// An error for a scoring change that could not be applied everywhere: the
+/// original failure, plus whatever also failed while putting the previous
+/// version back. Both are named, so a half-applied change is never silent.
 fn failed_change(
     what: &str,
     cause: impl std::fmt::Display,
@@ -2762,15 +2807,6 @@ fn failed_change(
     DaygleError::Internal(message)
 }
 
-/// Turn off a calibration map that a different model has made stale, and
-/// re-score the verdicts stored under it. A map is fitted to one model's score
-/// distribution (its `source_model`); a retrain, a scheduled promotion or a
-/// restore replaces that distribution, so leaving the map in force would
-/// compare every verdict by a calibration of the previous model's confidence.
-/// Never fails the caller: the model is already live, so a logged, named
-/// failure is better than leaving the map applied silently.
-/// Reconcile a watcher rollback after its file rotation, including a restart
-/// between restoring the predecessor artifact and restoring its scoring.
 /// Put the scanner's scoring back to what the store records as in force for
 /// the model `live_model`: the active calibration map, the active version's
 /// signal weights when that version belongs to this model (default weights
@@ -2913,6 +2949,8 @@ fn recover_held_scoring(
 /// How long after a failed attempt to recover held scoring the next one runs.
 const HELD_RECOVERY_RETRY_SECS: i64 = 900;
 
+/// Reconcile a watcher rollback after its file rotation, including a restart
+/// between restoring the predecessor artifact and restoring its scoring.
 fn restore_binary_rollback_scoring(
     store: &AiStore,
     scanner: &Scanner,
@@ -2962,6 +3000,13 @@ fn restore_binary_rollback_scoring(
     Ok(())
 }
 
+/// Turn off a calibration map that a different model has made stale, and
+/// re-score the verdicts stored under it. A map is fitted to one model's score
+/// distribution (its `source_model`); a retrain, a scheduled promotion or a
+/// restore replaces that distribution, so leaving the map in force would
+/// compare every verdict by a calibration of the previous model's confidence.
+/// Never fails the caller: the model is already live, so a logged, named
+/// failure is better than leaving the map applied silently.
 fn retire_calibration_for_changed_model(
     store: &AiStore,
     scanner: &Scanner,
@@ -3015,8 +3060,6 @@ fn retire_calibration_for_changed_model(
     );
 }
 
-/// Whether a learned model should be preferred over the configured one: it
-/// exists and is at least as new (or nothing is configured).
 /// Complete the file half of a scheduled activation if its scoring record
 /// committed but the learned model rotation did not. The active record stores
 /// the model bytes in `ai_model_artifacts`; restoring them here makes startup
@@ -3102,6 +3145,8 @@ fn recover_scheduled_activation(
 /// and refresh it; the operator never points at it to replace a model.
 pub const SHIPPED_MODEL_FILE: &str = "daygle-starter.bin";
 
+/// Whether a learned model should be preferred over the configured one: it
+/// exists and is at least as new (or nothing is configured).
 fn prefer_learned(learned: &Path, configured: &str) -> bool {
     if !learned.is_file() {
         return false;

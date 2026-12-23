@@ -169,11 +169,11 @@
     allowError = null;
     allowNotice = null;
     try {
-      const config = await api.config();
-      const list = config?.policy?.allowlist || [];
-      if (!list.some((d) => norm(d) === norm(name))) {
-        await api.updateSettings({ policy: { allowlist: [...list, name] } });
-      }
+      await api.changeSettings((config) => {
+        const list = config.policy?.allowlist || [];
+        const listed = list.some((d) => norm(d) === norm(name));
+        return listed ? null : { policy: { allowlist: [...list, name] } };
+      });
       allowNotice = `${name} is on Custom Allow: no device has it blocked by lists, groups or the AI.`;
       await run();
     } catch (e) {

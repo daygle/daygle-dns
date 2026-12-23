@@ -92,6 +92,12 @@ pub(crate) fn harm_corroborated(family: &str, evidence: &str, page: Option<(&str
             .is_some_and(|reading| reading.category.eq_ignore_ascii_case(&family))
 }
 
+/// The start of a page title, for a note in a verdict's evidence.
+fn short_title(title: &str) -> String {
+    let short: String = title.chars().take(80).collect();
+    crate::evidence::quote_site_text(&short)
+}
+
 /// Unloads the language model at the end of a scan's language-model stage
 /// (`ai.llm_release_after_scan`). Scans run every few minutes and each
 /// question keeps the model loaded for ten, so without this it never
@@ -287,7 +293,7 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// Build a scanner over the two channel backends (seen
+    /// Build a scanner over the two channel backends (see
     /// [`crate::channel::ChannelBackend`]).
     pub fn new(
         store: Arc<AiStore>,
@@ -619,6 +625,9 @@ impl Scanner {
             // the same schedule.
             if let Err(e) = self.store.prune_evidence() {
                 self.log_warn(format!("AI could not prune its evidence tables: {e}"));
+            }
+            if let Err(e) = self.store.prune_candidates() {
+                self.log_warn(format!("AI could not forget old model versions: {e}"));
             }
             if expired > 0 {
                 self.log_info(format!("AI re-queued {expired} expired verdict(s)"));
@@ -1355,7 +1364,8 @@ impl Scanner {
                 if reading.reason.is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", reading.reason)
+                    // Its words follow the page's.
+                    format!(": {}", crate::evidence::quote_site_text(&reading.reason))
                 }
             );
             let (note, confidence, category) = if candidate.channel == "threat" {
@@ -1834,7 +1844,7 @@ impl Scanner {
                 self.log_warn(format!("AI could not keep the text of {domain}: {e}"));
             }
             if crate::page::is_placeholder(title, text) {
-                let short: String = title.chars().take(80).collect();
+                let short = short_title(title);
                 let note = format!("page \"{short}\" is a placeholder (default, parked or test page): no category read");
                 self.store.record_category_page(domain, &note, None)?;
                 continue;
@@ -1845,7 +1855,7 @@ impl Scanner {
                     && !cfg.is_auto_block_category(r.category)
                     && (known.is_empty() || known.contains(r.category))
             });
-            let short: String = title.chars().take(80).collect();
+            let short = short_title(title);
             match reading {
                 Some(r) => {
                     let note = format!(
@@ -1985,7 +1995,7 @@ impl Scanner {
                     .record_category_check(domain, &note, None, false)?;
                 continue;
             };
-            let short: String = title.chars().take(80).collect();
+            let short = short_title(title);
             match crate::page::contradiction(label, title, text, cfg.page_confidence_floor) {
                 Some(page) => {
                     let note = format!(
@@ -2128,6 +2138,20 @@ impl Scanner {
         Ok(())
     }
 
+    /// Whether `domain` is a hostname of its own (not the site's name or its
+    /// `www`), not established here, under a site that is popular or
+    /// established on this network: the hostnames page discovery leaves to
+    /// [`Self::trusted_parent_discovery`]. A failed history read counts as no.
+    fn under_trusted_parent(&self, domain: &str, intel: &crate::intel::IntelIndex) -> bool {
+        let site = crate::assessment::registrable(domain);
+        if domain == site || domain == format!("www.{site}") {
+            return false;
+        }
+        let established =
+            |name: &str| matches!(self.store.sighting(name), Ok(Some(seen)) if seen.established());
+        !established(domain) && (intel.is_popular(domain) || established(&site))
+    }
+
     /// Look for phishing on new hostnames under sites that are popular or
     /// established on this network (a hacked or taken-over subdomain), which
     /// the name model cannot see and the rest of page discovery skips. Monitor
@@ -2147,20 +2171,6 @@ impl Scanner {
     ///
     /// At most [`TRUSTED_PARENT_PER_SCAN`] hostnames a scan, one per site, in
     /// whatever time the page stages left.
-    /// Whether `domain` is a hostname of its own (not the site's name or its
-    /// `www`), not established here, under a site that is popular or
-    /// established on this network: the hostnames page discovery leaves to
-    /// [`Self::trusted_parent_discovery`]. A failed history read counts as no.
-    fn under_trusted_parent(&self, domain: &str, intel: &crate::intel::IntelIndex) -> bool {
-        let site = crate::assessment::registrable(domain);
-        if domain == site || domain == format!("www.{site}") {
-            return false;
-        }
-        let established =
-            |name: &str| matches!(self.store.sighting(name), Ok(Some(seen)) if seen.established());
-        !established(domain) && (intel.is_popular(domain) || established(&site))
-    }
-
     fn trusted_parent_discovery(
         &self,
         cfg: &AiSettings,
@@ -2887,15 +2897,27 @@ impl Scanner {
         // switch to global Enforce must not count those blocks as new and
         // let the cap below drop them.
         let previous = self.policy_blocks.load();
+        // After a restart nothing is published yet: go by the blocks that
+        // were in force before it, or the cap would drop all but the first
+        // of them until the next refreshes.
+        let primed = self.primed.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let restored = match primed {
+            true => HashSet::new(),
+            false => self.store.published_blocks().unwrap_or_else(|e| {
+                self.log_warn(format!("AI could not read its published blocks: {e}"));
+                HashSet::new()
+            }),
+        };
+        let is_new = |domain: &str| !previous.contains_key(domain) && !restored.contains(domain);
         // Safety rail: a broken model (or a tagger change) that suddenly
         // calls half the network a threat must not black it out in one
         // refresh. Domains already blocked stay blocked; only the new ones
-        // are held back, oldest name first, and the next refresh admits the
+        // are held back, in alphabetical order, and the next refresh admits the
         // rest once the operator has had a chance to look.
         let mut snapshot = eligible;
         let fresh: Vec<String> = snapshot
             .keys()
-            .filter(|domain| !previous.contains_key(*domain))
+            .filter(|domain| is_new(domain))
             .cloned()
             .collect();
         let mut withheld = 0usize;
@@ -2910,12 +2932,9 @@ impl Scanner {
         }
         let mut added: Vec<(&String, &ActiveBlock)> = snapshot
             .iter()
-            .filter(|(domain, _)| !previous.contains_key(*domain))
+            .filter(|(domain, _)| is_new(domain))
             .collect();
-        if self.primed.swap(true, std::sync::atomic::Ordering::Relaxed)
-            && cfg.mode == AiMode::Enforce
-            && !added.is_empty()
-        {
+        if primed && cfg.mode == AiMode::Enforce && !added.is_empty() {
             added.sort_by_key(|(domain, _)| *domain);
             let list: Vec<String> = added
                 .iter()
@@ -2959,6 +2978,16 @@ impl Scanner {
                     }
                 ),
             );
+        }
+        let changed = previous.len() != snapshot.len()
+            || snapshot.keys().any(|domain| !previous.contains_key(domain));
+        if changed || !primed {
+            if let Err(e) = self
+                .store
+                .save_published_blocks(snapshot.keys().map(String::as_str).collect())
+            {
+                self.log_warn(format!("AI could not record its published blocks: {e}"));
+            }
         }
         let snapshot = Arc::new(snapshot);
         self.policy_blocks.store(snapshot.clone());
@@ -3465,7 +3494,7 @@ mod tests {
         }));
         let global = Arc::new(ArcSwap::from_pointee(BlockSnapshot::new()));
         let scanner = Scanner::new(
-            store,
+            store.clone(),
             Box::new(crate::heuristic::HeuristicBackend),
             Box::new(crate::heuristic::HeuristicBackend),
             settings.clone(),
@@ -3487,6 +3516,19 @@ mod tests {
         scanner.refresh_snapshot(now);
         assert_eq!(policy.load().len(), total);
         assert_eq!(global.load().len(), total);
+
+        // A restarted server blocks all of them again at once.
+        let restarted = Scanner::new(
+            store,
+            Box::new(crate::heuristic::HeuristicBackend),
+            Box::new(crate::heuristic::HeuristicBackend),
+            settings,
+            Arc::default(),
+            Arc::default(),
+            Arc::new(LogStore::new(16)),
+        );
+        restarted.refresh_snapshot(now);
+        assert_eq!(restarted.policy_blocks().load().len(), total);
     }
 
     #[test]
@@ -3535,9 +3577,6 @@ mod tests {
         assert_eq!(categories.load()[domain].category, "gambling");
     }
 
-    /// A registry takedown confirms a finding only when an earlier check saw
-    /// the domain active; one already on hold at its first check is no
-    /// prediction, and while outcomes are held a takedown waits.
     /// Stored content verdicts naming a harm family on a subdomain go back
     /// to the queue once; registered domains and ordinary labels stay.
     #[test]
@@ -4047,6 +4086,9 @@ mod tests {
         assert_eq!(store.meta(PROBE_PURGE_KEY).unwrap().as_deref(), Some("1"));
     }
 
+    /// A registry takedown confirms a finding only when an earlier check saw
+    /// the domain active; one already on hold at its first check is no
+    /// prediction, and while outcomes are held a takedown waits.
     #[test]
     fn a_registry_takedown_confirms_only_a_domain_first_seen_active() {
         use daygle_dns_policy::rdap::RegistryStatus;

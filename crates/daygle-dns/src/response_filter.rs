@@ -14,6 +14,7 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use daygle_dns_core::config::REBINDING_DENY_NETWORKS;
+use hickory_proto::rr::rdata::svcb::{SvcParamValue, SVCB};
 use hickory_proto::rr::{RData, Record};
 use ipnet::IpNet;
 
@@ -63,18 +64,31 @@ pub fn is_local_name(qname: &str) -> bool {
         })
 }
 
-/// The first local network address among `answers`' A and AAAA records.
+/// The first local network address among `answers`: in A and AAAA records,
+/// and in the address hints of SVCB and HTTPS records, which browsers
+/// connect to without asking for the address itself (RFC 9460 section 7.3).
 pub fn local_address(answers: &[Record]) -> Option<IpAddr> {
-    answers.iter().find_map(|record| {
-        let ip = match &record.data {
-            RData::A(a) => IpAddr::V4(a.0),
-            RData::AAAA(a) => IpAddr::V6(a.0),
-            _ => return None,
+    let local = |ip: &IpAddr| deny_networks().iter().any(|net| net.contains(ip));
+    answers.iter().find_map(|record| match &record.data {
+        RData::A(a) => Some(IpAddr::V4(a.0)).filter(local),
+        RData::AAAA(a) => Some(IpAddr::V6(a.0)).filter(local),
+        RData::SVCB(svcb) => hinted_addresses(svcb).find(local),
+        RData::HTTPS(https) => hinted_addresses(&https.0).find(local),
+        _ => None,
+    })
+}
+
+/// The addresses in an SVCB record's `ipv4hint` and `ipv6hint`.
+fn hinted_addresses(svcb: &SVCB) -> impl Iterator<Item = IpAddr> + '_ {
+    svcb.svc_params.iter().flat_map(|(_, value)| {
+        let (v4, v6) = match value {
+            SvcParamValue::Ipv4Hint(hint) => (hint.0.as_slice(), &[][..]),
+            SvcParamValue::Ipv6Hint(hint) => (&[][..], hint.0.as_slice()),
+            _ => (&[][..], &[][..]),
         };
-        deny_networks()
-            .iter()
-            .any(|net| net.contains(&ip))
-            .then_some(ip)
+        v4.iter()
+            .map(|a| IpAddr::V4(a.0))
+            .chain(v6.iter().map(|a| IpAddr::V6(a.0)))
     })
 }
 
@@ -117,6 +131,41 @@ mod tests {
         assert!(local_address(&[mapped]).is_some());
         let ula = record(RData::AAAA(AAAA("fd00::1".parse().unwrap())));
         assert!(local_address(&[ula]).is_some());
+    }
+
+    /// Browsers connect to the address hints of an HTTPS record.
+    #[test]
+    fn finds_local_addresses_in_service_hints() {
+        use hickory_proto::rr::rdata::svcb::{IpHint, SvcParamKey};
+        use hickory_proto::rr::rdata::HTTPS;
+        let svcb = |v4: [u8; 4], v6: &str| {
+            SVCB::new(
+                1,
+                Name::root(),
+                vec![
+                    (
+                        SvcParamKey::Ipv4Hint,
+                        SvcParamValue::Ipv4Hint(IpHint(vec![A(v4.into())])),
+                    ),
+                    (
+                        SvcParamKey::Ipv6Hint,
+                        SvcParamValue::Ipv6Hint(IpHint(vec![AAAA(v6.parse().unwrap())])),
+                    ),
+                ],
+            )
+        };
+        let public = svcb([93, 184, 216, 34], "2606:2800:220:1::1");
+        assert_eq!(local_address(&[record(RData::SVCB(public))]), None);
+        let v4 = svcb([192, 168, 1, 10], "2606:2800:220:1::1");
+        assert_eq!(
+            local_address(&[record(RData::HTTPS(HTTPS(v4)))]),
+            Some("192.168.1.10".parse().unwrap())
+        );
+        let v6 = svcb([93, 184, 216, 34], "fd00::1");
+        assert_eq!(
+            local_address(&[record(RData::SVCB(v6))]),
+            Some("fd00::1".parse().unwrap())
+        );
     }
 
     #[test]

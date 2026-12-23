@@ -541,6 +541,22 @@ async fn block_page_explains_blocks() {
     assert!(html.contains("Reason:"), "{html}");
     assert!(html.contains("Ask &lt;Sam&gt;"), "{html}");
 
+    // Only an IPv6 address: A is the empty one.
+    let resp = client
+        .put(format!("{base}/config"))
+        .json(&serde_json::json!({ "block_page": {
+            "enabled": true, "ipv6": "::1", "listen": "127.0.0.1", "port": free_port,
+        } }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let reply = udp_query(udp, "ads.test.", RecordType::AAAA).await;
+    assert_eq!(first_answer(&reply).as_deref(), Some("::1"));
+    let reply = udp_query(udp, "ads.test.", RecordType::A).await;
+    assert_eq!(reply.response_code, ResponseCode::NoError);
+    assert!(reply.answers.is_empty());
+
     // Off again.
     let resp = client
         .put(format!("{base}/config"))
@@ -551,6 +567,60 @@ async fn block_page_explains_blocks() {
     assert!(resp.status().is_success());
     let reply = udp_query(udp, "ads.test.", RecordType::A).await;
     assert_eq!(reply.response_code, ResponseCode::NXDomain);
+
+    shutdown(server).await;
+}
+
+/// A reply's flags are the server's own: nothing here is validated, so a
+/// query that sets AD, AA and TC does not get them back (RFC 6840 §5.8).
+#[tokio::test]
+async fn query_flags_are_not_echoed() {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.policy.blocklist = vec!["ads.test".to_string()];
+    config.policy.rules = vec![daygle_dns_core::config::PolicyRule {
+        domains: vec!["go.test".to_string()],
+        action: "redirect".to_string(),
+        redirect: Some("192.0.2.80".parse().unwrap()),
+        ..Default::default()
+    }];
+    let server = spawn(config).await;
+    let udp = server.udp_addr.unwrap();
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (name, rtype) in [
+        ("ads.test.", RecordType::A),
+        ("go.test.", RecordType::A),
+        ("go.test.", RecordType::MX),
+        ("10.in-addr.arpa.", RecordType::SOA),
+    ] {
+        let mut query = Message::new(0x4144, MessageType::Query, OpCode::Query);
+        query.metadata.recursion_desired = true;
+        query.metadata.authentic_data = true;
+        query.metadata.authoritative = true;
+        query.metadata.checking_disabled = true;
+        query.add_query(Query::query(name.parse().unwrap(), rtype));
+        socket.send_to(&query.to_vec().unwrap(), udp).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.recv_from(&mut buf),
+        )
+        .await
+        .expect("an answer")
+        .unwrap();
+        let reply = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(reply.metadata.id, 0x4144);
+        assert!(!reply.authentic_data, "{name} {rtype}: AD echoed");
+        // RD and CD are copied from the query (RFC 1035, RFC 4035 §3.2.2).
+        assert!(reply.recursion_desired, "{name} {rtype}");
+        assert!(reply.checking_disabled, "{name} {rtype}");
+        if rtype == RecordType::MX {
+            assert_eq!(reply.response_code, ResponseCode::NoError);
+            assert!(!reply.authoritative, "{name} {rtype}: AA echoed");
+        }
+    }
 
     shutdown(server).await;
 }

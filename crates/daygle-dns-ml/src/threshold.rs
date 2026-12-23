@@ -194,6 +194,7 @@ pub fn readiness(samples: &[Sample], fpr_target: f32) -> Readiness {
         ready: required_tuning.is_some_and(|required| tuning >= required) && holdout >= MIN_BENIGN,
     }
 }
+
 /// One name in this many is held out, by registrable-domain hash: a whole
 /// family of hostnames lands on the same side, so `login.bad.example` cannot
 /// train the threshold that `pay.bad.example` is then tested on.
@@ -329,8 +330,8 @@ pub struct Sample {
     pub group: Group,
     /// Where the label came from.
     pub label: LabelSource,
-    /// `Some(true)` when the name is known to be benign, `Some(false)` when
-    /// known to be a threat, `None` when nobody has judged it.
+    /// `Some(true)` when the name is known to be a threat, `Some(false)` when
+    /// known to be benign, `None` when nobody has judged it.
     pub threat: Option<bool>,
     /// When the verdict was classified, for the time-based evaluation.
     pub scored_at: i64,

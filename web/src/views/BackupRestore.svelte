@@ -8,19 +8,33 @@
   // restore on the next restart. Independent of the Settings form.
   let includeLogs = $state(false);
   let downloading = $state(false);
+  let staged = null; // the answer that `pending` came with, for its version
   let pending = $state(null);
   let file = $state(null);
   let restoring = $state(false);
   let notice = $state(null);
   let error = $state(null);
 
+  function show(answer) {
+    staged = answer;
+    pending = answer.pending || null;
+  }
+
   onMount(async () => {
     try {
-      pending = (await api.pendingRestore())?.pending || null;
+      show(await api.pendingRestore());
     } catch (e) {
       error = formatApiError(e);
     }
   });
+
+  // Someone else staged a backup, or cancelled one, since this was shown.
+  async function failed(e) {
+    if (![404, 412].includes(e.status)) return formatApiError(e);
+    show(await api.pendingRestore().catch(() => ({ pending: null })));
+    return 'The backup waiting to be restored was changed elsewhere in the meantime. '
+      + `${pending ? 'It is shown here as it is now' : 'None is waiting now'}, and nothing was done.`;
+  }
 
   async function download() {
     downloading = true;
@@ -44,11 +58,16 @@
     error = null;
     notice = null;
     try {
-      pending = (await api.stageRestore(file))?.pending || null;
+      if (!staged) {
+        // It could not be read when the page was opened.
+        show(await api.pendingRestore());
+        if (pending) throw Object.assign(new Error(), { status: 412 });
+      }
+      show(await api.stageRestore(file, staged));
       notice = 'Backup checked and ready. Restart Daygle DNS to finish restoring it.';
       file = null;
     } catch (e) {
-      error = formatApiError(e);
+      error = await failed(e);
     } finally {
       restoring = false;
     }
@@ -58,11 +77,11 @@
     error = null;
     notice = null;
     try {
-      await api.cancelRestore();
-      pending = null;
+      await api.cancelRestore(staged);
       notice = 'Restore cancelled. Nothing was changed.';
+      show(await api.pendingRestore());
     } catch (e) {
-      error = formatApiError(e);
+      error = await failed(e);
     }
   }
 

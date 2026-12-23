@@ -23,14 +23,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path as UrlPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use daygle_dns_core::atomic_file::replace;
 use daygle_dns_core::config::{DaygleConfig, RuntimeSettings};
 use daygle_dns_core::ha::{HaRole, HaSettings, KeepalivedParams};
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::{error_response, map_err, run_blocking};
+use crate::version::{By, Pair};
 use crate::AppState;
 
 /// Stored beside the runtime settings: the HA secrets (never in
@@ -521,14 +523,6 @@ fn preview(state: &AppState, settings: &HaSettings) -> Result<String, String> {
     ))
 }
 
-/// Write `contents` to `path` through a temporary file in the same
-/// directory, so the helper never reads half a file.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// Hand the settings to the root helper: the rendered file (for
 /// reference) and the request it rebuilds the file from. `Ok(false)` when
 /// the helper is not installed here (no HA directory).
@@ -544,8 +538,11 @@ pub(crate) fn stage_keepalived(
     }
     if !settings.enabled {
         if previously_enabled {
-            write_atomic(&dir.join("request"), daygle_dns_core::ha::DISABLE_REQUEST)
-                .map_err(|e| format!("cannot stage the request: {e}"))?;
+            replace(
+                &dir.join("request"),
+                daygle_dns_core::ha::DISABLE_REQUEST.as_bytes(),
+            )
+            .map_err(|e| format!("cannot stage the request: {e}"))?;
         }
         return Ok(true);
     }
@@ -555,11 +552,13 @@ pub(crate) fn stage_keepalived(
         "/usr/local/lib/daygle-dns/ha-notify.sh",
         "daygle-dns",
     );
-    write_atomic(&dir.join("keepalived.conf.staged"), &rendered)
+    // Both hold the VRRP password: `replace` leaves them readable by the
+    // service account (and root) only.
+    replace(&dir.join("keepalived.conf.staged"), rendered.as_bytes())
         .map_err(|e| format!("cannot stage keepalived.conf: {e}"))?;
-    write_atomic(
+    replace(
         &dir.join("request"),
-        &params.request_file(settings.install_keepalived),
+        params.request_file(settings.install_keepalived).as_bytes(),
     )
     .map_err(|e| format!("cannot stage the request: {e}"))?;
     Ok(true)
@@ -814,6 +813,7 @@ pub async fn get_synced_ai(
 pub async fn get_settings(State(state): State<AppState>) -> Response {
     let config = state.config.load_full();
     let settings = config.ha.clone();
+    let version = ha_version(&state, &config).await;
     let preview = preview(&state, &settings);
     let secrets = run_blocking({
         let state = state.clone();
@@ -829,8 +829,18 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         .into_iter()
         .map(|(name, ip)| serde_json::json!({ "name": name, "address": ip.to_string() }))
         .collect();
-    Json(serde_json::json!({
+    // The page is not for read-only accounts, so these need no hiding.
+    let secret_versions: serde_json::Map<String, serde_json::Value> =
+        crate::handlers::secret_versions(&config)
+            .ok()
+            .and_then(|versions| versions.as_object().cloned())
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, version)| Some((name.strip_prefix("ha.")?.to_string(), version)))
+            .collect();
+    let response = Json(serde_json::json!({
         "settings": settings_view(&settings),
+        "secret_versions": secret_versions,
         "node_name": settings.display_name(),
         "detected_interface": default_interface(),
         "interfaces": interfaces,
@@ -846,14 +856,49 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
         "pinned_fingerprint": (!secrets.peer_fingerprint.is_empty()).then(|| display_fingerprint(&secrets.peer_fingerprint)),
         "status": status_json(&state).await,
     }))
-    .into_response()
+    .into_response();
+    version.tagged(response)
+}
+
+/// The version of `GET /api/ha`: the settings, and what pairing, promoting and
+/// publishing the zones go by besides them.
+async fn ha_version(
+    state: &AppState,
+    config: &DaygleConfig,
+) -> Pair<HaSettings, (HaSecrets, String)> {
+    let secrets = run_blocking({
+        let state = state.clone();
+        move || secrets(&state)
+    })
+    .await;
+    let catalog_zone = config.authoritative.catalog_zone.clone();
+    Pair(config.ha.clone(), (secrets, catalog_zone))
+}
+
+/// Refuse an action when the page is no longer the version in `If-Match`.
+/// Call it with the lock that the action holds.
+#[allow(clippy::result_large_err)]
+async fn check_page(
+    state: &AppState,
+    config: &DaygleConfig,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    ha_version(state, config).await.check(headers, By::Both)
 }
 
 /// Save `[ha]` (persisted with the runtime settings, published live), then
 /// stage keepalived for the root helper.
-async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Response> {
+///
+/// `If-Match` in `headers` must name the settings being replaced; a change
+/// the server makes itself sends none.
+async fn save_ha(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut settings: HaSettings,
+) -> Result<(), Response> {
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
+    ha_version(state, &old).await.check(headers, By::First)?;
     if settings.vrrp_password == crate::handlers::REDACTED_VALUE {
         settings.vrrp_password = old.ha.vrrp_password.clone();
     }
@@ -956,10 +1001,11 @@ async fn save_ha(state: &AppState, mut settings: HaSettings) -> Result<(), Respo
 /// `PUT /api/ha`
 pub async fn put_settings(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(settings): Json<HaSettings>,
 ) -> Response {
     let sync_guard = state.ha.sync_lock.lock().await;
-    if let Err(response) = save_ha(&state, settings).await {
+    if let Err(response) = save_ha(&state, &headers, settings).await {
         return response;
     }
     drop(sync_guard);
@@ -968,9 +1014,12 @@ pub async fn put_settings(
 
 /// `POST /api/ha/pairing-token` (primary): a new HA peer token, shown
 /// once. The backup pastes it; it can only call `/api/ha/sync/*`.
-pub async fn new_pairing_token(State(state): State<AppState>) -> Response {
+pub async fn new_pairing_token(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_primary() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1036,9 +1085,16 @@ pub struct PairInput {
 /// `POST /api/ha/pair` (backup): store the token and the pinned
 /// certificate, sync everything once, then follow the primary's catalog
 /// zone so its zones appear here as secondaries.
-pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -> Response {
+pub async fn pair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<PairInput>,
+) -> Response {
     let sync_guard = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_backup() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1096,7 +1152,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
                     peer_url,
                     ..state.config.load().ha.clone()
                 };
-                let _ = save_ha(&state, ha).await;
+                let _ = save_ha(&state, &HeaderMap::new(), ha).await;
             }
         }
     };
@@ -1104,7 +1160,7 @@ pub async fn pair(State(state): State<AppState>, Json(input): Json<PairInput>) -
     if url_changed {
         let mut ha = config.ha.clone();
         ha.peer_url = url;
-        if let Err(response) = save_ha(&state, ha).await {
+        if let Err(response) = save_ha(&state, &HeaderMap::new(), ha).await {
             restore(previous, None).await;
             return response;
         }
@@ -1152,9 +1208,12 @@ pub async fn sync_now(State(state): State<AppState>) -> Response {
 /// node becomes the primary: it stops pulling, the certificates copied
 /// from the old primary become its own (renewed by its own ACME), and the
 /// synced AI results are dropped.
-pub async fn promote(State(state): State<AppState>) -> Response {
+pub async fn promote(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _sync = state.ha.sync_lock.lock().await;
     let config = state.config.load_full();
+    if let Err(response) = check_page(&state, &config, &headers).await {
+        return response;
+    }
     if !config.ha.is_backup() {
         return error_response(StatusCode::CONFLICT, "this node is not a backup");
     }
@@ -1179,7 +1238,7 @@ pub async fn promote(State(state): State<AppState>) -> Response {
             )
         }
     };
-    if let Err(response) = save_ha(&state, ha).await {
+    if let Err(response) = save_ha(&state, &HeaderMap::new(), ha).await {
         return response;
     }
     let result = run_blocking({
@@ -1356,11 +1415,15 @@ pub struct ZonesInput {
 /// so zones made later appear on the backup too.
 pub async fn setup_zones(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<ZonesInput>>,
 ) -> Response {
     let input = body.map(|Json(i)| i).unwrap_or_default();
     let _write = state.config_write.lock().await;
     let old = (*state.config.load_full()).clone();
+    if let Err(response) = check_page(&state, &old, &headers).await {
+        return response;
+    }
     if !old.ha.is_primary() {
         return error_response(StatusCode::CONFLICT, "only the primary publishes zones");
     }
@@ -1433,11 +1496,28 @@ pub struct SharedInput {
     pub shared: bool,
 }
 
+/// Refuse when the certificate is no longer the version in `If-Match`.
+fn check_certificate(
+    store: &daygle_dns_authoritative::ZoneStore,
+    name: &str,
+    headers: &HeaderMap,
+) -> daygle_dns_core::Result<()> {
+    let found = store.certificate_state(name)?;
+    let version = found.as_ref().map(crate::handlers::certificate_version);
+    if version.is_none_or(|now| crate::version::matches(headers, &now)) {
+        return Ok(());
+    }
+    Err(daygle_dns_core::DaygleError::Changed(
+        "the certificate".to_string(),
+    ))
+}
+
 /// `PUT /api/ha/certificates/{name}/shared` (primary): share a
 /// certificate with the backup (with its private key), or stop.
 pub async fn set_certificate_shared(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
     Json(input): Json<SharedInput>,
 ) -> Response {
     if state.config.load().ha.is_backup() {
@@ -1451,13 +1531,15 @@ pub async fn set_certificate_shared(
             if store.get_tls_certificate(&name)?.is_none() {
                 return Ok(false);
             }
-            let mut shared = shared_certificates(&state);
-            if input.shared {
-                shared.insert(name);
-            } else {
-                shared.remove(&name);
-            }
-            store.put_named_setting(SHARED_CERTS_KEY, &shared)?;
+            check_certificate(store, &name, &headers)?;
+            store.update_named_setting(SHARED_CERTS_KEY, |shared: &mut BTreeSet<String>| {
+                if input.shared {
+                    shared.insert(name);
+                } else {
+                    shared.remove(&name);
+                }
+                Ok(())
+            })?;
             Ok(true)
         }
     })
@@ -1481,7 +1563,9 @@ pub async fn set_certificate_shared(
 pub async fn localize_certificate(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
 ) -> Response {
+    let _sync = state.ha.sync_lock.lock().await;
     let result = run_blocking({
         let state = state.clone();
         let name = name.clone();
@@ -1491,6 +1575,7 @@ pub async fn localize_certificate(
             let Some(meta) = synced.remove(&name) else {
                 return Ok(None);
             };
+            check_certificate(store, &name, &headers)?;
             let acme = match meta.acme {
                 Some(mut cert) => {
                     cert.name = name.clone();

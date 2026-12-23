@@ -315,7 +315,10 @@ async fn nsec3_denial_of_existence() {
     let db = dir.path().join("daygle-dns.db");
     let server = spawn(dnssec_config(&db)).await;
     let zone_id = seed_zone(&server, "hashed.test").await;
-    server.catalog.sign_zone_with(&zone_id, Some(true)).unwrap();
+    server
+        .catalog
+        .sign_zone_with(&zone_id, Some(true), &daygle_dns_authoritative::store::any)
+        .unwrap();
     assert!(server.catalog.store().zone_nsec3(&zone_id).unwrap());
 
     let udp = server.udp_addr.expect("UDP enabled");
@@ -351,7 +354,7 @@ async fn nsec3_denial_of_existence() {
     let keys = server.catalog.store().list_signing_keys(&zone_id).unwrap();
     server
         .catalog
-        .sign_zone_with(&zone_id, Some(false))
+        .sign_zone_with(&zone_id, Some(false), &daygle_dns_authoritative::store::any)
         .unwrap();
     assert_eq!(
         server

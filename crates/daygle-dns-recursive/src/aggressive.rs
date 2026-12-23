@@ -297,8 +297,9 @@ impl AggressiveNsec {
             }
             candidate = candidate.base_name();
         };
-        // The wildcard at the closest encloser, e.g. `*.example.`.
-        let wildcard = Name::from_ascii(format!("*.{}", encloser.to_ascii())).ok()?;
+        // The wildcard at the closest encloser, e.g. `*.example.` (`*.` at the
+        // root, where joining the text would give the invalid `*..`).
+        let wildcard = encloser.prepend_label("*").ok()?;
         if wildcard.base_name() != encloser || !zone.apex.zone_of(&wildcard) {
             return None;
         }
@@ -349,8 +350,10 @@ fn with_ttl(record: &Record, ttl: u32) -> Record {
     record
 }
 
-/// Whether `proof`'s owner-to-next range contains `name`, in canonical
-/// ordering (RFC 4034 section 6.1).
+/// Whether `proof` denies `name`: its owner-to-next range contains it, in
+/// canonical ordering (RFC 4034 section 6.1), and the next name is not below
+/// it. `a.example. NSEC c.b.example.` spans `b.example.` but proves it exists,
+/// as an empty non-terminal.
 ///
 /// The keys are compared as slices: `covers` runs once per cached NSEC of a
 /// zone (up to [`MAX_NSECS_PER_ZONE`]) on every synthesized negative answer,
@@ -358,6 +361,9 @@ fn with_ttl(record: &Record, ttl: u32) -> Record {
 /// times per query.
 fn covers(proof: &ProofRecord, name: &[Vec<u8>]) -> bool {
     let (owner, next) = (proof.owner_key.as_slice(), proof.next_key.as_slice());
+    if next.starts_with(name) {
+        return false;
+    }
     if next > owner {
         owner < name && name < next
     } else {
@@ -658,6 +664,65 @@ mod tests {
         assert_eq!(answer.code, ResponseCode::NXDomain);
         assert_eq!(answer.proofs.len(), 1);
         assert_eq!(answer.proofs[0].name, name("w.example."));
+    }
+
+    /// The next name of an NSEC proves its ancestors exist: `b.example.` in
+    /// `a.example. NSEC c.b.example.` is an empty non-terminal, not NXDOMAIN.
+    #[test]
+    fn an_empty_non_terminal_named_by_the_next_owner_is_not_nxdomain() {
+        let cache = AggressiveNsec::new(0);
+        cache.insert(
+            &soa("example."),
+            &[
+                nsec(
+                    "example.",
+                    "a.example.",
+                    &[RecordType::SOA, RecordType::NS, RecordType::NSEC],
+                    Proof::Secure,
+                ),
+                nsec(
+                    "a.example.",
+                    "c.b.example.",
+                    &[RecordType::A, RecordType::NSEC],
+                    Proof::Secure,
+                ),
+            ],
+        );
+        assert!(cache
+            .synthesize(&query("b.example.", RecordType::A))
+            .is_none());
+        // A name the same NSEC really denies is still answered.
+        let denied = cache
+            .synthesize(&query("aa.example.", RecordType::A))
+            .expect("aa.example. does not exist");
+        assert_eq!(denied.code, ResponseCode::NXDomain);
+    }
+
+    #[test]
+    fn a_missing_top_level_domain_is_nxdomain_from_the_root_proofs() {
+        let cache = AggressiveNsec::new(0);
+        cache.insert(
+            &soa("."),
+            &[
+                nsec(
+                    ".",
+                    "aaa.",
+                    &[RecordType::SOA, RecordType::NS, RecordType::NSEC],
+                    Proof::Secure,
+                ),
+                nsec(
+                    "zw.",
+                    ".",
+                    &[RecordType::NS, RecordType::SOA, RecordType::NSEC],
+                    Proof::Secure,
+                ),
+            ],
+        );
+        let answer = cache
+            .synthesize(&query("printer.zzz.", RecordType::A))
+            .expect("the root's proofs deny zzz.");
+        assert_eq!(answer.code, ResponseCode::NXDomain);
+        assert_eq!(answer.proofs.len(), 2);
     }
 
     #[test]

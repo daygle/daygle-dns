@@ -7,12 +7,15 @@
   // Calibration is an action, not a stored setting: fit a map, apply it, or
   // go back to the uncalibrated score.
   let calibration = $state(null);
+  let seen = null; // the answer it came with, for its version
+  // `onchanged` tells the page that what the AI scores with was changed here.
+  let { onchanged = () => {} } = $props();
   let calibrationBusy = $state(false);
   let calibrationError = $state(null);
 
-  async function loadCalibration() {
+  export async function loadCalibration() {
     try {
-      calibration = await api.aiCalibration();
+      calibration = seen = await api.aiCalibration();
     } catch (e) {
       calibrationError = formatApiError(e);
       calibration = null;
@@ -46,10 +49,12 @@
     calibrationError = null;
     notice = null;
     try {
-      await api.aiCalibrationApply(version);
+      await api.aiCalibrationApply(seen, version);
       notice = `Calibration ${version} is in force; the stored verdicts were re-scored.`;
       await loadCalibration();
+      onchanged();
     } catch (e) {
+      await loadCalibration();
       calibrationError = formatApiError(e);
     } finally {
       calibrationBusy = false;
@@ -63,10 +68,12 @@
     calibrationError = null;
     notice = null;
     try {
-      await api.aiCalibrationDisable();
+      await api.aiCalibrationDisable(seen);
       notice = 'Calibration is off; the assessment score is compared directly, as before.';
       await loadCalibration();
+      onchanged();
     } catch (e) {
+      await loadCalibration();
       calibrationError = formatApiError(e);
     } finally {
       calibrationBusy = false;

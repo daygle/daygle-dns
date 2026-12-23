@@ -78,14 +78,17 @@ async fn answers_fail_over_to_healthy_records() {
         .unwrap();
     for record in [&primary, &backup] {
         store
-            .set_health_check(&HealthCheck {
-                record_id: record.id.clone(),
-                kind: "tcp".to_string(),
-                port,
-                path: String::new(),
-                host: String::new(),
-                interval_secs: 1,
-            })
+            .set_health_check(
+                &HealthCheck {
+                    record_id: record.id.clone(),
+                    kind: "tcp".to_string(),
+                    port,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 1,
+                },
+                &daygle_dns_authoritative::store::any,
+            )
             .unwrap();
     }
     server.catalog.reload().unwrap();

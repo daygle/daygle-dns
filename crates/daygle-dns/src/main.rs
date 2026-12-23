@@ -142,6 +142,15 @@ fn load_config_or_exit(path: &str) -> DaygleConfig {
     }
 }
 
+/// Open the zone database `config` names, or exit with the reason.
+fn open_store_or_exit(config: &DaygleConfig) -> ZoneStore {
+    let path = &config.authoritative.database;
+    ZoneStore::open(path).unwrap_or_else(|e| {
+        eprintln!("daygle-dns: cannot open zone database '{path}': {e}");
+        std::process::exit(1);
+    })
+}
+
 /// A one-line summary of a backup (counts only; the console shows the
 /// rest).
 fn print_backup_info(info: &daygle_dns_authoritative::backup::BackupInfo) {
@@ -290,28 +299,18 @@ fn main() {
     }
 
     if let Some(Command::SeedAiSettings) = &args.command {
-        let config = match DaygleConfig::load(&args.config) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("daygle-dns: failed to load configuration: {e}");
-                std::process::exit(1);
-            }
-        };
-        let store = match ZoneStore::open(&config.authoritative.database) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "daygle-dns: cannot open zone database '{}': {e}",
-                    config.authoritative.database
-                );
-                std::process::exit(1);
-            }
-        };
+        let config = load_config_or_exit(&args.config);
+        let store = open_store_or_exit(&config);
         match store.get_runtime_settings::<RuntimeSettings>() {
             Ok(None) => {
                 // Nothing stored: the next server boot seeds from the file.
-                let _ = store.put_runtime_settings(&RuntimeSettings::capture(&config));
-                println!("ai settings seeded from {} (first boot)", args.config);
+                match store.put_runtime_settings(&RuntimeSettings::capture(&config)) {
+                    Ok(()) => println!("ai settings seeded from {} (first boot)", args.config),
+                    Err(e) => {
+                        eprintln!("daygle-dns: cannot write runtime settings: {e}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Ok(Some(mut overlay)) => {
                 if overlay.ai.as_ref().is_some_and(AiUpdate::is_untouched) {
@@ -337,16 +336,7 @@ fn main() {
 
     if let Some(Command::SetLanguageModel { state }) = &args.command {
         let config = load_config_or_exit(&args.config);
-        let store = match ZoneStore::open(&config.authoritative.database) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "daygle-dns: cannot open zone database '{}': {e}",
-                    config.authoritative.database
-                );
-                std::process::exit(1);
-            }
-        };
+        let store = open_store_or_exit(&config);
         let mut overlay = match store.get_runtime_settings::<RuntimeSettings>() {
             Ok(Some(overlay)) => overlay,
             Ok(None) => RuntimeSettings::capture(&config),
@@ -369,16 +359,7 @@ fn main() {
 
     if let Some(Command::Backup { file, query_logs }) = &args.command {
         let mut config = load_config_or_exit(&args.config);
-        let store = match ZoneStore::open(&config.authoritative.database) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "daygle-dns: cannot open zone database '{}': {e}",
-                    config.authoritative.database
-                );
-                std::process::exit(1);
-            }
-        };
+        let store = open_store_or_exit(&config);
         // The AI database path may be a console setting.
         if let Ok(Some(overlay)) = store.get_runtime_settings::<RuntimeSettings>() {
             overlay.apply_to(&mut config);
@@ -421,23 +402,8 @@ fn main() {
     }
 
     if let Some(Command::ResetWebAccess) = &args.command {
-        let config = match DaygleConfig::load(&args.config) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("daygle-dns: failed to load configuration: {e}");
-                std::process::exit(1);
-            }
-        };
-        let store = match ZoneStore::open(&config.authoritative.database) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "daygle-dns: cannot open zone database '{}': {e}",
-                    config.authoritative.database
-                );
-                std::process::exit(1);
-            }
-        };
+        let config = load_config_or_exit(&args.config);
+        let store = open_store_or_exit(&config);
         match store.get_runtime_settings::<RuntimeSettings>() {
             Ok(Some(mut overlay)) if overlay.web.is_some() => {
                 overlay.web = None;

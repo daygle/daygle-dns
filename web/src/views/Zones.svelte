@@ -3,12 +3,15 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { reverseZoneName } from '../reverseZone.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { duration } from '../aiLabels.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
   import { saveText } from '../download.js';
+  import { withNamedZone } from '../namedZones.js';
+  import { changedFields, conflictOf, withChanges } from '../savedForms.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -61,8 +64,10 @@
     stubEnabled: true,
     sourcesText: '',
   });
-  // Name of the stub/forwarder being edited, or null when adding a zone.
-  let editingName = $state(null);
+  // The stub, forwarder or root zone being edited, as it was when it was
+  // opened, or null when adding a zone.
+  let editing = $state.raw(null);
+  const editingName = $derived(editing?.name ?? null);
 
   // Stub and conditional-forwarder zones live in the server settings, not
   // the zone database, so they come from the config rather than /zones.
@@ -133,7 +138,7 @@
       sourcesText: '',
     };
     zoneFileName = '';
-    editingName = null;
+    editing = null;
   }
 
   function splitLines(text) {
@@ -152,7 +157,7 @@
   function openEditStub(stub) {
     clearMessages();
     resetZoneForm();
-    editingName = stub.name;
+    editing = $state.snapshot(stub);
     newZone.zone_type = 'stub';
     newZone.name = stub.name;
     newZone.nssText = stub.nss.join('\n');
@@ -164,10 +169,10 @@
   function openEditRoot() {
     clearMessages();
     resetZoneForm();
-    editingName = '.';
+    editing = { name: '.', sources: [...(localRoot?.sources || [])] };
     newZone.zone_type = 'root';
     newZone.name = '.';
-    newZone.sourcesText = (localRoot?.sources || []).join('\n');
+    newZone.sourcesText = editing.sources.join('\n');
     showAdd = true;
   }
 
@@ -191,7 +196,7 @@
   function openEditForwarder(fwd) {
     clearMessages();
     resetZoneForm();
-    editingName = fwd.name;
+    editing = $state.snapshot(fwd);
     newZone.zone_type = 'forwarder';
     newZone.name = fwd.name;
     newZone.upstreamsText = fwd.upstreams.join('\n');
@@ -199,34 +204,39 @@
   }
 
   // Save a stub or forwarder by replacing that whole list in the settings.
-  // The list is re-read first so a concurrent change is not overwritten.
-  async function saveSettingsZone(name) {
-    const fresh = await api.config();
-    const key = (n) => n.trim().replace(/\.$/, '').toLowerCase();
-    const others = (list) => list.filter((z) => key(z.name) !== key(editingName || name));
+  function saveSettingsZone(name) {
+    return api.changeSettings((fresh) => {
+      config = fresh;
+      return withSettingsZone(fresh, name);
+    });
+  }
+
+  function withSettingsZone(fresh, name) {
     if (newZone.zone_type === 'root') {
-      if (editingName === null && fresh.recursive?.local_root?.enabled) {
+      const root = fresh.recursive?.local_root;
+      if (editing === null && root?.enabled) {
         throw new Error('A Secondary ROOT Zone already exists');
       }
-      await api.updateSettings({
-        recursive: { local_root: { enabled: true, sources: splitLines(newZone.sourcesText) } },
-      });
-    } else if (newZone.zone_type === 'stub') {
-      const list = others(fresh.authoritative?.stub_zones || []);
-      if (list.some((z) => key(z.name) === key(name))) throw new Error(`A stub zone named ${name} already exists`);
-      list.push({
+      if (editing !== null && JSON.stringify(root?.sources || []) !== JSON.stringify(editing.sources)) {
+        throw new Error('The sources were changed elsewhere since you opened this. Close it and open it again to see the change.');
+      }
+      return { recursive: { local_root: { enabled: true, sources: splitLines(newZone.sourcesText) } } };
+    }
+    if (newZone.zone_type === 'stub') {
+      const zone = {
         name,
         nss: splitLines(newZone.nssText),
         refresh_secs: Number(newZone.refresh_secs) || 3600,
         enabled: newZone.stubEnabled,
-      });
-      await api.updateSettings({ authoritative: { stub_zones: list } });
-    } else {
-      const list = others(fresh.recursive?.conditional_zones || []);
-      if (list.some((z) => key(z.name) === key(name))) throw new Error(`A conditional forwarder for ${name} already exists`);
-      list.push({ name, upstreams: splitLines(newZone.upstreamsText) });
-      await api.updateSettings({ recursive: { conditional_zones: list } });
+      };
+      const list = withNamedZone(fresh.authoritative?.stub_zones || [], zone, editing);
+      if (!list) throw new Error(`A stub zone named ${name} already exists`);
+      return { authoritative: { stub_zones: list } };
     }
+    const zone = { name, upstreams: splitLines(newZone.upstreamsText) };
+    const list = withNamedZone(fresh.recursive?.conditional_zones || [], zone, editing);
+    if (!list) throw new Error(`A conditional forwarder for ${name} already exists`);
+    return { recursive: { conditional_zones: list } };
   }
 
   async function removeSettingsZone(kind, name) {
@@ -238,18 +248,16 @@
     if (!confirm(message)) return;
     clearMessages();
     try {
-      const fresh = await api.config();
-      if (kind === 'root') {
-        const sources = fresh.recursive?.local_root?.sources || [];
-        await api.updateSettings({ recursive: { local_root: { enabled: false, sources } } });
-        rootStatus = null;
-      } else if (kind === 'stub') {
-        const list = (fresh.authoritative?.stub_zones || []).filter((z) => z.name !== name);
-        await api.updateSettings({ authoritative: { stub_zones: list } });
-      } else {
-        const list = (fresh.recursive?.conditional_zones || []).filter((z) => z.name !== name);
-        await api.updateSettings({ recursive: { conditional_zones: list } });
-      }
+      await api.changeSettings(({ recursive, authoritative }) => {
+        if (kind === 'root') {
+          return { recursive: { local_root: { enabled: false, sources: recursive?.local_root?.sources || [] } } };
+        }
+        const others = (list) => (list || []).filter((z) => z.name !== name);
+        return kind === 'stub'
+          ? { authoritative: { stub_zones: others(authoritative?.stub_zones) } }
+          : { recursive: { conditional_zones: others(recursive?.conditional_zones) } };
+      });
+      if (kind === 'root') rootStatus = null;
       notice = kind === 'root' ? 'Secondary ROOT Zone deleted.' : `Zone ${name} deleted.`;
       await loadConfig();
     } catch (e) {
@@ -301,59 +309,114 @@
   // so for those only the serving state can be changed here.
   function openSoa(zone) {
     clearMessages();
+    const secondary = zone.zone_type === 'secondary';
+    const settings = zoneSettings(zone, aliases[zone.id] || [], secondary);
     soaEdit = {
       zone,
-      secondary: zone.zone_type === 'secondary',
-      disabled: zone.enabled === false,
-      disabledBefore: zone.enabled === false,
-      primary_ns: zone.primary_ns || '',
-      admin_mailbox: mailboxForDisplay(zone.admin_mailbox || ''),
+      secondary,
+      ...zoneForm(settings),
+      base: settings,
       serial: zone.serial,
-      refresh: zone.refresh,
-      retry: zone.retry,
-      expire: zone.expire,
-      minimum: zone.minimum,
+      serialShown: zone.serial,
       bumpSerial: true,
-      aliasesText: (aliases[zone.id] || []).join('\n'),
-      aliasesBefore: (aliases[zone.id] || []).join('\n'),
     };
   }
 
-  const aliasesChanged = (form) => splitLines(form.aliasesText).join('\n') !== form.aliasesBefore;
+  const SOA_NAMES = ['primary_ns', 'admin_mailbox'];
+  const SOA_NUMBERS = ['refresh', 'retry', 'expire', 'minimum'];
+
+  // What the dialog changes in a zone. `base` holds this as the dialog was
+  // filled in from it, to tell what was changed here from what was changed
+  // elsewhere.
+  function zoneSettings(zone, aliasNames, secondary) {
+    const settings = { disabled: zone.enabled === false, aliases: aliasNames };
+    if (secondary) return settings;
+    return {
+      ...settings,
+      primary_ns: zone.primary_ns || '',
+      admin_mailbox: mailboxForDisplay(zone.admin_mailbox || ''),
+      ...Object.fromEntries(SOA_NUMBERS.map((f) => [f, zone[f]])),
+    };
+  }
+
+  const zoneForm = ({ aliases: names, ...settings }) => ({ ...settings, aliasesText: names.join('\n') });
+
+  // The same as typed in the dialog.
+  function typedSettings(form) {
+    const settings = { disabled: Boolean(form.disabled), aliases: splitLines(form.aliasesText) };
+    if (form.secondary) return settings;
+    return {
+      ...settings,
+      ...Object.fromEntries(SOA_NAMES.map((f) => [f, form[f].trim()])),
+      ...Object.fromEntries(SOA_NUMBERS.map((f) => [f, Number(form[f]) || form[f]])),
+    };
+  }
+
+  const zoneChanged = (form) => Object.keys(changedFields(form.base, typedSettings(form))).length > 0;
 
   function closeSoa() {
     if (!savingSoa) soaEdit = null;
   }
 
+  // Save the zone's settings on top of what was changed elsewhere since the
+  // dialog was opened. Its SOA, its state and its aliases have requests of
+  // their own. Returns whether the zone was turned on or off.
+  async function changeZone(form) {
+    let soaSent = false;
+    let statusChanged = false;
+    await api.changeZone(form.zone.id, (now) => {
+      const [was, mine] = [form.base, typedSettings(form)];
+      const saved = zoneSettings(now, now.aliases.map((a) => a.name), form.secondary);
+      const conflict = conflictOf(saved, was, mine);
+      const next = withChanges(saved, was, mine);
+      Object.assign(form, zoneForm(next), { base: saved });
+      if (conflict) throw conflict;
+
+      const { disabled, aliases: names, ...soa } = next;
+      const changed = changedFields(saved, next);
+      const steps = [];
+      // Sent even when nothing in it changed: it also advances the serial.
+      if (!form.secondary && (!soaSent || Object.keys(soa).some((f) => f in changed))) {
+        const body = { ...soa, bump_serial: form.bumpSerial };
+        // The serial moves by itself when a record changes, so only one that
+        // was typed here is sent.
+        if (!form.bumpSerial && Number(form.serial) !== form.serialShown) body.serial = Number(form.serial) || form.serial;
+        steps.push({
+          path: '/soa',
+          body,
+          done: (answer) => {
+            soaSent = true;
+            // As stored, which may be spelled differently.
+            const stored = zoneSettings(answer, [], false);
+            for (const f of Object.keys(soa)) form[f] = form.base[f] = stored[f];
+            form.serial = form.serialShown = answer.serial;
+          },
+        });
+      }
+      if ('disabled' in changed) {
+        steps.push({
+          path: '/enabled',
+          body: { enabled: !disabled },
+          done: () => {
+            statusChanged = true;
+            form.base.disabled = disabled;
+          },
+        });
+      }
+      if ('aliases' in changed) steps.push({ path: '/aliases', body: { aliases: names } });
+      return steps;
+    });
+    return statusChanged;
+  }
+
   async function saveSoa() {
     if (!soaEdit) return;
     const form = soaEdit;
-    const disabled = Boolean(form.disabled);
-    const statusChanged = disabled !== form.disabledBefore;
     savingSoa = true;
     dialogError = null;
     try {
-      if (!form.secondary) {
-        const body = {
-          primary_ns: form.primary_ns.trim(),
-          admin_mailbox: form.admin_mailbox.trim(),
-          refresh: Number(form.refresh) || form.refresh,
-          retry: Number(form.retry) || form.retry,
-          expire: Number(form.expire) || form.expire,
-          minimum: Number(form.minimum) || form.minimum,
-          bump_serial: form.bumpSerial,
-        };
-        if (!form.bumpSerial) body.serial = Number(form.serial) || form.serial;
-        await api.updateZoneSoa(form.zone.id, body);
-      }
-      // Serving state is its own endpoint, so it is only called when the
-      // checkbox actually moved.
-      if (statusChanged) {
-        await api.setZoneEnabled(form.zone.id, !disabled);
-      }
-      if (aliasesChanged(form)) {
-        await api.setZoneAliases(form.zone.id, splitLines(form.aliasesText));
-      }
+      const statusChanged = await changeZone(form);
+      const { disabled } = form;
       soaEdit = null;
       if (form.secondary && !statusChanged) {
         notice = `Settings for ${form.zone.name} saved and applied live.`;
@@ -372,6 +435,7 @@
       await loadZones();
     } catch (e) {
       dialogError = formatApiError(e);
+      await loadZones(); // for when it is opened again
     } finally {
       savingSoa = false;
     }
@@ -416,13 +480,13 @@
       savingZone = true;
       const newZoneWasRoot = newZone.zone_type === 'root';
       try {
-        const editing = editingName !== null;
+        const wasEditing = editing !== null;
         await saveSettingsZone(name);
         showAdd = false;
         resetZoneForm();
-        notice = editing ? `Zone ${name} updated and applied live.` : `Zone ${name} created and applied live.`;
+        notice = wasEditing ? `Zone ${name} updated and applied live.` : `Zone ${name} created and applied live.`;
         await loadConfig();
-        if (newZoneWasRoot && !editing) {
+        if (newZoneWasRoot && !wasEditing) {
           notice = 'Secondary ROOT Zone added. The root zone is being transferred and verified.';
           await loadRootStatus();
         }
@@ -477,13 +541,26 @@
     if (!confirm(`Delete zone ${zone.name} and all its records? Export it first if you may need it again.`)) return;
     clearMessages();
     try {
-      await api.deleteZone(zone.id);
+      const names = (list) => [...list].sort();
+      const check = asShown('zone', { ...zone, aliases: names(aliases[zone.id] || []) });
+      await api.deleteZone(zone.id, (now) => {
+        check({ ...now, aliases: names(now.aliases.map((a) => a.name)) });
+        // Every record change advances the serial; a copy's follows its primary.
+        if (zone.zone_type === 'primary' && now.serial !== zone.serial) {
+          throw new Error(`Records of ${zone.name} were changed elsewhere in the meantime. `
+            + 'Nothing was deleted: look at them, then delete the zone again to go ahead.');
+        }
+      });
       notice = `Zone ${zone.name} deleted.`;
       await loadZones();
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }
+
+  // Signing goes by how the zone is shown to be signed.
+  const signedAs = ({ dnssec, nsec3 }) => asShown('zone', { dnssec, nsec3 });
 
   async function toggleSign(zone) {
     // Unsigning while the parent zone still publishes a DS record makes the
@@ -499,15 +576,16 @@
     clearMessages();
     try {
       if (zone.dnssec) {
-        await api.unsignZone(zone.id);
+        await api.unsignZone(zone.id, signedAs(zone));
         notice = `${zone.name} is no longer signed.`;
       } else {
-        await api.signZone(zone.id);
+        await api.signZone(zone.id, signedAs(zone));
         notice = `${zone.name} is now signed. Publish its DS record at the parent zone to complete the chain of trust.`;
       }
       await loadZones();
       dsZone = zone.dnssec ? null : zones.find((z) => z.id === zone.id && z.ds?.length) || null;
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }
@@ -516,12 +594,13 @@
   async function toggleNsec3(zone) {
     clearMessages();
     try {
-      await api.signZone(zone.id, { nsec3: !zone.nsec3 });
+      await api.signZone(zone.id, signedAs(zone), { nsec3: !zone.nsec3 });
       notice = zone.nsec3
         ? `${zone.name} now proves missing names with NSEC.`
         : `${zone.name} now proves missing names with NSEC3 (hashed names, so the zone cannot be listed by walking it).`;
       await loadZones();
     } catch (e) {
+      await loadZones();
       error = formatApiError(e);
     }
   }
@@ -883,7 +962,7 @@
     <div class="row actions">
       <button
         onclick={saveSoa}
-        disabled={savingSoa || (soaEdit.secondary && soaEdit.disabled === soaEdit.disabledBefore && !aliasesChanged(soaEdit))}
+        disabled={savingSoa || (soaEdit.secondary && !zoneChanged(soaEdit))}
       >{savingSoa ? 'Saving...' : 'Save Zone'}</button>
       <button class="secondary" onclick={closeSoa} disabled={savingSoa}>Cancel</button>
     </div>

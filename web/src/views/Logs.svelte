@@ -12,6 +12,7 @@
   import BlockDetails from '../BlockDetails.svelte';
   import { BLOCK_SOURCES, blockSourceLabel, blockGroup, matchedValue } from '../blockSources.js';
   import { saveBlob } from '../download.js';
+  import { latestRequest } from './aiWorkflow.js';
 
   // A device to open the Query Log filtered to (set by the Reports page).
   let { initialClient = null, initialDomain = null } = $props();
@@ -99,7 +100,10 @@
     open: 'No Sign-In',
   };
 
+  const auditRequests = latestRequest();
+
   async function loadAudit(more = false) {
+    const isLatest = auditRequests.begin();
     auditError = null;
     try {
       const page = await api.auditLog({
@@ -108,10 +112,11 @@
         q: auditSearch.trim(),
         limit: AUDIT_PAGE,
       });
+      if (!isLatest()) return;
       audit = more ? [...audit, ...page] : page;
       auditMore = page.length === AUDIT_PAGE;
     } catch (e) {
-      auditError = formatApiError(e);
+      if (isLatest()) auditError = formatApiError(e);
     }
   }
 
@@ -329,7 +334,9 @@
     if (live) { stopLive(); return; }
     live = true;
     runQuery(1);
-    liveTimer = setInterval(() => runQuery(1), 3000);
+    // A newer request makes the answer to an older one void, so on a slow
+    // server a request every tick would never show anything: wait for it.
+    liveTimer = setInterval(() => { if (!qLoading) runQuery(1); }, 3000);
   }
 
   // Full-word, title-case severity names for the Level column.

@@ -2,11 +2,14 @@
   import Modal from '../Modal.svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
   import { formatDateTime } from '../datetime.svelte.js';
   import { duration } from '../aiLabels.js';
   import { defaultReverseZone, reverseRecordName } from '../reverseZone.js';
   import ColumnPicker from '../ColumnPicker.svelte';
   import { isHidden } from '../columns.svelte.js';
+  import { latestRequest } from './aiWorkflow.js';
+  import { changedFields, conflictOf, keepTogether, withChanges } from '../savedForms.js';
 
   const COLUMNS = [
     { key: 'name', label: 'Name', locked: true },
@@ -140,19 +143,29 @@
     await loadRecords(zone.id);
   }
 
+  // Picking another zone while one loads must not show the first one's
+  // records under the second.
+  const recordRequests = latestRequest();
+
   async function loadRecords(zoneId) {
+    const current = recordRequests.begin();
     recordsLoading = true;
     error = null;
     try {
-      records = await api.records(zoneId);
+      const loaded = await api.records(zoneId);
+      if (!current()) return;
+      records = loaded;
       const checks = await api.healthChecks().catch(() => []);
+      if (!current()) return;
       health = Object.fromEntries(checks.filter((c) => c.zone_id === zoneId).map((c) => [c.record_id, c]));
-      weights = await api.recordWeights().catch(() => ({}));
+      const loadedWeights = await api.recordWeights().catch(() => ({}));
+      if (current()) weights = loadedWeights;
     } catch (e) {
+      if (!current()) return;
       error = formatApiError(e);
       records = [];
     } finally {
-      recordsLoading = false;
+      if (current()) recordsLoading = false;
     }
   }
 
@@ -197,22 +210,33 @@
     return name;
   }
 
+  // A record as the dialog shows it.
+  function recordForm(record, weight) {
+    return {
+      name: relativeName(record.name),
+      rtype: record.rtype,
+      content: record.content,
+      ttl: record.ttl,
+      priority: record.priority,
+      disabled: Boolean(record.disabled),
+      weight: weight || 0,
+    };
+  }
+
   function startEdit(record) {
     notice = null;
     error = null;
     dialogError = null;
-    // The dialog owns a record's staged (disabled) state, so remember what it
-    // was to tell a real toggle from an untouched checkbox.
+    // `base` is the record as the dialog was filled in from it, to tell what
+    // was changed here from what was changed elsewhere.
     edit = record
       ? {
-          ...record,
-          name: relativeName(record.name),
+          ...recordForm(record, weights[record.id]),
+          base: recordForm(record, weights[record.id]),
+          id: record.id,
           updatePtr: true,
           createZone: false,
           isNew: false,
-          disabledBefore: Boolean(record.disabled),
-          weight: weights[record.id] || 0,
-          weightBefore: weights[record.id] || 0,
         }
       : {
           name: '',
@@ -224,9 +248,7 @@
           createZone: false,
           isNew: true,
           disabled: false,
-          disabledBefore: false,
           weight: 0,
-          weightBefore: 0,
         };
   }
 
@@ -260,56 +282,121 @@
     if (!saving) edit = null;
   }
 
+  const isAddress = (rtype) => ['A', 'AAAA'].includes(rtype);
+
+  // The record typed in the dialog, as the API takes it.
+  function typedRecord() {
+    return {
+      // Phone keyboards put a space after a dot; a name never has one.
+      name: edit.name.replace(/\s+/g, ''),
+      rtype: edit.rtype,
+      content: edit.content,
+      ttl: Number(edit.ttl) || defaultTtl,
+      priority: Number(edit.priority) || 0,
+    };
+  }
+
+  const typedWeight = () => Math.max(0, Math.round(Number(edit.weight) || 0));
+
+  // The server keeps the PTR record in step (and can create the reverse
+  // zone) for A and AAAA records.
+  function ptrQuery() {
+    if (!isAddress(edit.rtype) || !edit.updatePtr || !ptrTarget) return '';
+    return `update_ptr=true${!ptrTarget.zone && edit.createZone ? '&create_reverse_zone=true' : ''}`;
+  }
+
+  // A disabled record's PTR goes too, and comes back with it.
+  const stagedQuery = () => (ptrQuery() ? 'update_ptr=true' : '');
+
+  async function addRecord() {
+    const savedRecord = await api.upsertRecord(selected.id, typedRecord(), ptrQuery());
+    let staged = null;
+    const steps = [];
+    if (edit.disabled) {
+      steps.push({ path: '/disabled', query: stagedQuery(), body: { disabled: true }, done: (answer) => { staged = answer; } });
+    }
+    // The weight is kept beside the record (like its health check).
+    if (isAddress(edit.rtype) && typedWeight()) steps.push({ path: '/weight', body: { weight: typedWeight() } });
+    if (steps.length) await api.changeRecord(selected.id, savedRecord.id, () => steps);
+    return { savedRecord, staged };
+  }
+
+  // What a record says: taken whole from the dialog when any of it changed.
+  const CONTENT = ['name', 'rtype', 'content', 'priority'];
+
+  // Replace the record in place, keeping what was changed elsewhere since the
+  // dialog was opened. Its state and its weight have requests of their own.
+  async function changeRecord() {
+    let savedRecord = null;
+    let staged = null;
+    await api.changeRecord(selected.id, edit.id, (now) => {
+      const was = edit.base;
+      const saved = recordForm(now, now.weight);
+      const mine = {
+        ...typedRecord(),
+        disabled: Boolean(edit.disabled),
+        weight: isAddress(edit.rtype) ? typedWeight() : was.weight,
+      };
+      const conflict = conflictOf(saved, was, mine, CONTENT);
+      const next = keepTogether(withChanges(saved, was, mine), was, mine, CONTENT);
+      Object.assign(edit, next, { base: saved });
+      if (conflict) throw conflict;
+
+      const { disabled, weight, ...record } = next;
+      const { disabled: wasDisabled, weight: oldWeight, ...savedNow } = saved;
+      const steps = [];
+      // Sent even when nothing in it changed: it also brings the PTR up to date.
+      if (!savedRecord || Object.keys(changedFields(savedNow, record)).length > 0) {
+        steps.push({
+          body: record,
+          query: ptrQuery(),
+          done: (answer) => {
+            savedRecord = answer;
+            // As stored, which may be spelled differently.
+            const { name, rtype, content, ttl, priority } = recordForm(answer);
+            const stored = { name, rtype, content, ttl, priority };
+            Object.assign(edit, stored);
+            Object.assign(edit.base, stored);
+          },
+        });
+      }
+      if (disabled !== wasDisabled) {
+        steps.push({
+          path: '/disabled',
+          body: { disabled },
+          query: stagedQuery(),
+          done: (answer) => {
+            staged = answer;
+            edit.base.disabled = disabled;
+          },
+        });
+      }
+      if (isAddress(record.rtype) && weight !== oldWeight) {
+        steps.push({ path: '/weight', body: { weight } });
+      }
+      return steps;
+    });
+    return { savedRecord, staged };
+  }
+
   async function saveEdit() {
     if (!edit || !selected) return;
     dialogError = null;
     saving = true;
+    const adding = edit.isNew;
     try {
-      const body = {
-        // Phone keyboards put a space after a dot; a name never has one.
-        name: edit.name.replace(/\s+/g, ''),
-        rtype: edit.rtype,
-        content: edit.content,
-        ttl: Number(edit.ttl) || defaultTtl,
-        priority: Number(edit.priority) || 0,
-      };
-      // The server keeps the PTR record in step (and can create the
-      // reverse zone) for A and AAAA records.
-      const ptrQuery =
-        ['A', 'AAAA'].includes(edit.rtype) && edit.updatePtr && ptrTarget
-          ? `update_ptr=true${!ptrTarget.zone && edit.createZone ? '&create_reverse_zone=true' : ''}`
-          : '';
-      // Editing replaces the record in place; only new records are added.
-      const savedRecord = edit.isNew
-        ? await api.upsertRecord(selected.id, body, ptrQuery)
-        : await api.replaceRecord(selected.id, edit.id, body, ptrQuery);
-      // Saving keeps a record's staged state, so only a checkbox that moved
-      // needs the separate endpoint (the serial is bumped with it).
+      const { savedRecord, staged } = adding ? await addRecord() : await changeRecord();
       let stagedNotice = '';
-      let staged = null;
-      if (Boolean(edit.disabled) !== edit.disabledBefore) {
-        // A disabled record's PTR goes too, and comes back with it.
-        staged = await api.setRecordDisabled(
-          selected.id,
-          savedRecord.id,
-          Boolean(edit.disabled),
-          ptrQuery ? 'update_ptr=true' : '',
-        );
-        stagedNotice = edit.disabled ? ' It is disabled, so it is not served.' : ' It is served again.';
-      }
-      // The weight is kept beside the record (like its health check).
-      const weight = Math.max(0, Math.round(Number(edit.weight) || 0));
-      if (['A', 'AAAA'].includes(body.rtype) && weight !== edit.weightBefore) {
-        await api.setRecordWeight(selected.id, savedRecord.id, weight);
-      }
+      if (staged) stagedNotice = edit.disabled ? ' It is disabled, so it is not served.' : ' It is served again.';
       const ptrNotice = reverseNotice(combineReverse(savedRecord?.reverse, staged?.reverse));
       // A new reverse zone: refresh the list (the PTR option looks there).
       if (savedRecord?.reverse?.zone_created) zones = await api.zones();
-      notice = `${body.rtype} record ${edit.isNew ? 'added' : 'saved'} and applied live.${stagedNotice}${ptrNotice}`;
+      notice = `${edit.rtype} record ${adding ? 'added' : 'saved'} and applied live.${stagedNotice}${ptrNotice}`;
       edit = null;
       await loadRecords(selected.id);
     } catch (e) {
       dialogError = formatApiError(e);
+      await loadRecords(selected.id); // for when it is opened again
     } finally {
       saving = false;
     }
@@ -349,12 +436,19 @@
     notice = null;
     error = null;
     try {
-      const result = await api.deleteRecord(selected.id, record.id, address ? 'update_ptr=true' : '');
+      const result = await api.deleteRecord(
+        selected.id, record.id, asShown('record', record), address ? 'update_ptr=true' : '',
+      );
       notice = `${record.rtype} record for "${relativeName(record.name)}" deleted.${reverseNotice(result?.reverse)}`;
       await loadRecords(selected.id);
     } catch (e) {
+      await loadRecords(selected.id);
       error = formatApiError(e);
     }
+  }
+
+  function checkOf(c) {
+    return c ? { kind: c.kind, port: c.port, path: c.path, host: c.host, interval_secs: c.interval_secs } : null;
   }
 
   function openHealth(record) {
@@ -363,6 +457,7 @@
     healthEdit = {
       record,
       exists: !!c,
+      base: checkOf(c), // as the dialog was filled in from it
       kind: c?.kind || 'tcp',
       port: c?.port || 443,
       path: c?.path || '/',
@@ -371,13 +466,36 @@
     };
   }
 
+  // Put `mine` on the record, or take its health check off when null, unless
+  // it was changed elsewhere since the dialog was opened: that is said first.
+  async function changeHealth(mine) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    let changed = null;
+    await api.changeRecord(selected.id, healthEdit.record.id, (now) => {
+      const saved = checkOf(now.health_check);
+      changed = null;
+      if (!same(saved, healthEdit.base) && !same(saved, mine)) {
+        changed = saved ? 'changed' : 'removed';
+        healthEdit.base = saved;
+        healthEdit.exists = !!saved;
+        return null;
+      }
+      if (mine) return [{ path: '/health', body: mine }];
+      return saved ? [{ method: 'DELETE', path: '/health' }] : null;
+    });
+    if (!changed) return;
+    await loadRecords(selected.id); // opening the dialog again shows it
+    throw new Error(`The health check was ${changed} elsewhere since you opened it. `
+      + 'Nothing is saved yet: try again to go ahead, or close this and open it again to see the change.');
+  }
+
   async function saveHealth() {
     if (!healthEdit || !selected) return;
     dialogError = null;
     saving = true;
     try {
       const h = healthEdit;
-      await api.setHealthCheck(selected.id, h.record.id, {
+      await changeHealth({
         kind: h.kind,
         port: Number(h.port),
         path: h.kind === 'tcp' ? '' : h.path,
@@ -396,9 +514,10 @@
 
   async function removeHealth() {
     if (!healthEdit || !selected) return;
+    dialogError = null;
     saving = true;
     try {
-      await api.deleteHealthCheck(selected.id, healthEdit.record.id);
+      await changeHealth(null);
       notice = `Health check removed: ${healthEdit.record.content} is served again whatever its state.`;
       healthEdit = null;
       await loadRecords(selected.id);

@@ -17,7 +17,7 @@ use daygle_dns_core::{DaygleError, LogStore, Metrics, RateLimiter};
 use daygle_dns_policy::{source, Action, AdvancedBlocking, PolicyEngine};
 use daygle_dns_recursive::RecursiveResolver;
 use hickory_proto::dnssec::Proof;
-use hickory_proto::op::{MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::net::runtime::Time;
@@ -837,9 +837,9 @@ impl DnsDispatcher {
     /// Serve an AXFR/IXFR zone transfer from the stored zone data.
     ///
     /// The response answer section is `SOA, records..., SOA` as RFC 5936
-    /// requires. IXFR is answered with a full transfer, which RFC 1995 always
-    /// permits (a server may answer IXFR with the full zone when it does not
-    /// implement incremental deltas).
+    /// requires. IXFR is answered with the journalled differences when they
+    /// reach back to the client's serial, else with the full zone, which RFC
+    /// 1995 always permits.
     ///
     /// A transfer needs a connection. Over UDP the source address is not
     /// proven, so a forged query would aim the whole zone, in as many
@@ -983,11 +983,9 @@ impl DnsDispatcher {
         )>,
         mut response_handle: R,
     ) -> ResponseInfo {
-        let mut metadata = request.metadata;
-        metadata.message_type = MessageType::Response;
+        let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.response_code = ResponseCode::NoError;
         metadata.authoritative = true;
-        metadata.recursion_available = false;
 
         // A DNS message holds at most 64 KiB, so a larger zone goes out as
         // several messages (RFC 5936 §2.2). Each TSIG-signed message chains
@@ -1402,7 +1400,7 @@ impl DnsDispatcher {
             self.minimal_any,
         );
         let mut response_handle =
-            crate::cookies::CookieResponder::new(response_handle, cookie_reply.clone(), keepalive)
+            crate::cookies::CookieResponder::new(response_handle, cookie_reply, keepalive)
                 .with_report_channel(
                     (request.signature.is_none())
                         .then(|| self.report_channel())
@@ -1453,11 +1451,6 @@ impl DnsDispatcher {
                 Outcome::RateLimited,
                 Some("SERVFAIL"),
                 started,
-            );
-            let mut response_handle = crate::cookies::CookieResponder::new(
-                response_handle,
-                cookie_reply.clone(),
-                keepalive,
             );
             return send_error(
                 &mut response_handle,
@@ -1631,17 +1624,10 @@ impl DnsDispatcher {
         // can still let a name through) and before split-horizon/authoritative
         // resolution. `evaluate` only ever returns a blocking action.
         if !trusted {
-            let encrypted_listener = match info.protocol {
-                hickory_server::net::xfer::Protocol::Tls => Some("dot"),
-                hickory_server::net::xfer::Protocol::Https
-                | hickory_server::net::xfer::Protocol::H3 => Some("doh"),
-                hickory_server::net::xfer::Protocol::Quic => Some("doq"),
-                _ => None,
-            };
-            if let Some(decision) =
-                self.advanced_blocking
-                    .load()
-                    .evaluate(client, &qname, encrypted_listener)
+            if let Some(decision) = self
+                .advanced_blocking
+                .load()
+                .evaluate(client, &qname, listener)
             {
                 debug!(query = %qname, reason = %decision.reason, "blocked by advanced blocking");
                 self.metrics.inc(&self.metrics.blocked);
@@ -1835,8 +1821,7 @@ impl DnsDispatcher {
 
         // 2a. Zone transfers (AXFR/IXFR). These are served from the stored
         // zone data (not the in-memory catalog) so we can enforce the
-        // transfer ACL and answer IXFR with a full transfer, which is always
-        // valid per RFC 1995.
+        // transfer ACL and answer IXFR from the journal.
         if rtype_is_transfer(&rtype) {
             return self
                 .handle_transfer(
@@ -2395,8 +2380,7 @@ impl DnsDispatcher {
                 if validated {
                     self.metrics.inc(&self.metrics.dnssec_validated);
                 }
-                let mut metadata = request.metadata;
-                metadata.message_type = MessageType::Response;
+                let mut metadata = Metadata::response_from_request(&request.metadata);
                 metadata.response_code = lookup.message().response_code;
                 metadata.recursion_available = true;
                 // RFC 6840 §5.8: AD only for a client that asked for it (AD
@@ -2738,12 +2722,10 @@ impl DnsDispatcher {
         answers: &[Record],
         authority: Option<&Record>,
     ) -> ResponseInfo {
-        let mut metadata = request.metadata;
-        metadata.message_type = MessageType::Response;
+        let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.authoritative = true;
         metadata.response_code = code;
         metadata.recursion_available = true;
-        metadata.authentic_data = false;
         let edns = response_edns(request, None);
         let mut builder = MessageResponseBuilder::from_message_request(request);
         if let Some(edns) = &edns {
@@ -2865,9 +2847,17 @@ impl DnsDispatcher {
                     )
                     .await
                 }
+                // NODATA carries the SOA, so the client can cache it
+                // (RFC 2308 section 3).
                 _ => {
-                    self.send_empty_zone_response(handle, request, ResponseCode::NoError, &[], None)
-                        .await
+                    self.send_empty_zone_response(
+                        handle,
+                        request,
+                        ResponseCode::NoError,
+                        &[],
+                        Some(&soa),
+                    )
+                    .await
                 }
             }
         } else {
@@ -2912,12 +2902,6 @@ impl DnsDispatcher {
         (dns64.applies_to(client) && !validating).then_some(dns64)
     }
 
-    /// Whether the encrypted listener a query arrived on carries a
-    /// non-empty `allowed_networks` list, and whether `client` is in it:
-    /// `Some(allowed)` for a transport with a list, `None` for plain
-    /// UDP/TCP, an empty list (the default), or no live config. Entries
-    /// are literal addresses/CIDRs or names of Settings -> Networks (the
-    /// stored config keeps names).
     /// Refuse an encrypted query that names no known account while accounts
     /// are required (`Some(response)`), and note a known account as seen.
     async fn account_gate<R: ResponseHandler>(
@@ -2988,6 +2972,12 @@ impl DnsDispatcher {
         )
     }
 
+    /// Whether the encrypted listener a query arrived on carries a
+    /// non-empty `allowed_networks` list, and whether `client` is in it:
+    /// `Some(allowed)` for a transport with a list, `None` for plain
+    /// UDP/TCP, an empty list (the default), or no live config. Entries
+    /// are literal addresses/CIDRs or names of Settings -> Networks (the
+    /// stored config keeps names).
     fn listener_gate(
         &self,
         client: IpAddr,
@@ -3539,11 +3529,16 @@ impl DnsDispatcher {
         }
         let v4 = page.ipv4.trim().parse::<std::net::Ipv4Addr>().ok();
         let v6 = page.ipv6.trim().parse::<std::net::Ipv6Addr>().ok();
+        if v4.is_none() && v6.is_none() {
+            return None;
+        }
         match qtype {
-            RecordType::A => v4.map(|ip| Some(IpAddr::V4(ip))),
-            RecordType::AAAA if v4.is_some() || v6.is_some() => Some(v6.map(IpAddr::V6)),
+            // A family the page has no address in is empty, not NXDOMAIN:
+            // that would deny the other family's address too (RFC 8020).
+            RecordType::A => Some(v4.map(IpAddr::V4)),
+            RecordType::AAAA => Some(v6.map(IpAddr::V6)),
             // No other endpoints for browsers to try.
-            RecordType::HTTPS | RecordType::SVCB if v4.is_some() || v6.is_some() => Some(None),
+            RecordType::HTTPS | RecordType::SVCB => Some(None),
             _ => None,
         }
     }
@@ -3839,7 +3834,6 @@ impl DnsDispatcher {
     }
 }
 
-/// Send a response with only an error code.
 /// A block reason for the query logs.
 fn block_reason(
     source: &str,
@@ -3880,6 +3874,7 @@ fn cname_block_reason(target: &str, decision: &daygle_dns_policy::Decision) -> B
     )
 }
 
+/// Send a response with only an error code.
 async fn send_error<R: ResponseHandler>(
     handle: &mut R,
     request: &Request,
@@ -3945,8 +3940,7 @@ async fn send_negative<R: ResponseHandler>(
     soa: Record,
     proofs: &[Record],
 ) -> ResponseInfo {
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = code;
     metadata.recursion_available = true;
     metadata.authentic_data = !proofs.is_empty()
@@ -3979,7 +3973,6 @@ fn rcode_label(code: ResponseCode) -> String {
     daygle_dns_recursive::rcode_label(code)
 }
 
-/// Transport label for a query, recorded in the SQLite query log.
 /// The name and type a query asked about, for logging a refusal made before
 /// the question is otherwise parsed (listener access, DNS accounts), in the
 /// same lowercase ASCII form the rest of the log uses. `fallback` (with no
@@ -4021,6 +4014,7 @@ fn client_in_networks(
     )
 }
 
+/// Transport label for a query, recorded in the SQLite query log.
 fn protocol_label(protocol: hickory_server::net::xfer::Protocol) -> &'static str {
     use hickory_server::net::xfer::Protocol as P;
     match protocol {
@@ -4054,8 +4048,7 @@ async fn send_empty<R: ResponseHandler>(
     request: &Request,
     ede: Option<Ede>,
 ) -> ResponseInfo {
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = ResponseCode::NoError;
     metadata.recursion_available = true;
 
@@ -4096,8 +4089,7 @@ fn rpz_lets_through(
 
 /// Send an empty, truncated (TC) answer: the client retries over TCP.
 async fn send_truncated<R: ResponseHandler>(handle: &mut R, request: &Request) -> ResponseInfo {
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = ResponseCode::NoError;
     metadata.recursion_available = true;
     metadata.truncation = true;
@@ -4129,8 +4121,7 @@ async fn send_records<R: ResponseHandler>(
         return send_error(handle, request, ResponseCode::NXDomain, ede).await;
     }
 
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = ResponseCode::NoError;
     metadata.authoritative = true;
     metadata.recursion_available = true;
@@ -4162,11 +4153,9 @@ async fn send_recursive_answer<R: ResponseHandler>(
     request: &Request,
     records: &[Record],
 ) -> ResponseInfo {
-    let mut metadata = request.metadata;
-    metadata.message_type = MessageType::Response;
+    let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = ResponseCode::NoError;
     metadata.recursion_available = true;
-    metadata.authentic_data = false;
     let edns = response_edns(request, None);
     let mut builder = MessageResponseBuilder::from_message_request(request);
     if let Some(edns) = &edns {

@@ -189,7 +189,8 @@ pub struct NewVerdict {
     /// The model's own threat score for this verdict (see
     /// [`VerdictRow::threat_score`]).
     pub threat_score: f32,
-    /// Seconds until the verdict expires (0: never).
+    /// Seconds until the verdict expires (0: at once, so it is classified
+    /// again on the next scan).
     pub expires_after_secs: i64,
 }
 
@@ -228,6 +229,17 @@ pub struct OverrideRow {
     pub action: String,
     pub reason: String,
     pub created_at: i64,
+}
+
+/// What the operator said about one domain itself: at most one override and
+/// one category.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DomainMark {
+    /// `allow` or `not_threat`.
+    pub action: Option<String>,
+    pub reason: String,
+    pub created_at: i64,
+    pub category: Option<String>,
 }
 
 fn now_epoch() -> i64 {
@@ -818,10 +830,6 @@ impl AiStore {
     /// cycle and kept the old model's labels. A row is overwritten only
     /// while it is still the one picked (classified or skipped, and not
     /// re-classified since the round began).
-    pub fn save_rechecked_verdicts(&self, verdicts: &[NewVerdict], before: i64) -> Result<()> {
-        self.save_versioned_rechecks(verdicts, before, "")
-    }
-
     pub(crate) fn save_versioned_rechecks(
         &self,
         verdicts: &[NewVerdict],
@@ -1231,6 +1239,34 @@ impl AiStore {
             "DELETE FROM ai_overrides WHERE domain = ?1",
             params![domain],
         )? > 0)
+    }
+
+    /// What the operator said about `domain`.
+    pub fn domain_mark(&self, domain: &str) -> Result<DomainMark> {
+        let conn = self.lock()?;
+        let mut mark = conn
+            .query_row(
+                "SELECT action, reason, created_at FROM ai_overrides WHERE domain = ?1",
+                params![domain],
+                |r| {
+                    Ok(DomainMark {
+                        action: Some(r.get(0)?),
+                        reason: r.get(1)?,
+                        created_at: r.get(2)?,
+                        category: None,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        mark.category = conn
+            .query_row(
+                "SELECT category FROM ai_category_overrides WHERE domain = ?1",
+                params![domain],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(mark)
     }
 
     /// Every override, newest first.
@@ -1833,10 +1869,12 @@ impl AiStore {
             "SELECT domain, category FROM ai_verdicts
              WHERE channel = 'threat' AND status = 'classified'
                AND severity != 'disputed' AND category != ''
-               AND evidence LIKE '%corroborated by %'",
+               AND instr(evidence, ?1) > 0",
         )?;
         let collected = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([crate::verify::CORROBORATED_NOTE], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
             .collect::<std::result::Result<_, _>>()?;
         Ok(collected)
     }
@@ -2024,9 +2062,6 @@ impl AiStore {
         Ok(collected)
     }
 
-    /// Paginated verdict list, most recently classified first (pending rows
-    /// last), with an optional status filter and a domain substring search.
-    /// Returns the page plus the total row count under the same filter.
     /// One verdict row, with the operator relabel and exemption applied.
     pub fn verdict(&self, domain: &str, channel: &str) -> Result<Option<VerdictRow>> {
         let conn = self.lock()?;
@@ -2042,6 +2077,9 @@ impl AiStore {
             .optional()?)
     }
 
+    /// Paginated verdict list, most recently classified first (pending rows
+    /// last), with an optional status filter and a domain substring search.
+    /// Returns the page plus the total row count under the same filter.
     pub fn list_verdicts(
         &self,
         status: Option<&str>,

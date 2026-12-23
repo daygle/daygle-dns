@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use daygle_dns_authoritative::catalog::AuthorityCatalog;
 use daygle_dns_authoritative::model::ZoneInput;
-use daygle_dns_authoritative::store::ZoneStore;
+use daygle_dns_authoritative::store::{any, ZoneStore};
 use daygle_dns_core::config::AuthoritativeSettings;
 use daygle_dns_core::dhcp::{Dhcp6Scope, DhcpScope, DhcpSettings};
 use daygle_dns_core::logs::LogStore;
@@ -190,7 +190,12 @@ async fn dhcpv4_through_a_relay_registers_the_name() {
     assert_eq!(ptr.len(), 1);
 
     // Deleting the lease removes the names.
-    assert!(service.delete_lease(&IpAddr::V4(ip)).unwrap());
+    // Only while it is still the lease that was looked at.
+    let ip_address = IpAddr::V4(ip);
+    let refused = service.delete_lease(&ip_address, &|lease| lease.client_id == "other");
+    assert!(refused.unwrap_err().to_string().contains("was changed"));
+    assert!(service.lease(&ip_address).is_some());
+    assert!(service.delete_lease(&ip_address, &any).unwrap());
     assert!(catalog
         .local_records("laptop.home.arpa", hickory_proto::rr::RecordType::A)
         .unwrap()

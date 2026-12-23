@@ -337,6 +337,22 @@ impl Dhcp6Scope {
         ))
     }
 
+    /// Whether the two hand out the same addresses, or could both serve one
+    /// interface (only the first of them ever would).
+    fn conflicts(&self, other: &Self) -> bool {
+        let same_addresses = match (self.range(), other.range()) {
+            (Some((a, b)), Some((c, d))) => a <= d && c <= b,
+            _ => false,
+        };
+        let same_net = match (self.net(), other.net()) {
+            (Some(a), Some(b)) => a.contains(&b.network()) || b.contains(&a.network()),
+            _ => false,
+        };
+        let (a, b) = (self.interface.trim(), other.interface.trim());
+        let same_interface = a.is_empty() || b.is_empty() || a == b;
+        same_addresses || (same_net && same_interface)
+    }
+
     /// Whether it only hands out DNS settings.
     pub fn stateless(&self) -> bool {
         self.range_start.trim().is_empty() && self.range_end.trim().is_empty()
@@ -428,6 +444,23 @@ impl DhcpSettings {
         }
         Ok(())
     }
+
+    /// The first pair of IPv6 scopes that get in each other's way. Kept out
+    /// of [`Self::check`], which decides whether the server starts: settings
+    /// saved before this was looked at still load, with a warning, and a
+    /// console save has to put it right.
+    pub fn check_v6_overlap(&self) -> Result<(), String> {
+        for (i, scope) in self.scopes_v6.iter().enumerate() {
+            if let Some(other) = self.scopes_v6[..i].iter().find(|o| o.conflicts(scope)) {
+                return Err(format!(
+                    "IPv6 scope '{}' overlaps '{}'",
+                    scope.name.trim(),
+                    other.name.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -505,6 +538,57 @@ mod tests {
             ..Default::default()
         };
         assert!(settings.check().unwrap_err().contains("overlaps"));
+    }
+
+    #[test]
+    fn overlapping_v6_scopes_are_found() {
+        let scope = |name: &str, interface: &str, prefix: &str, range: Option<(&str, &str)>| {
+            let (start, end) = range.unwrap_or_default();
+            Dhcp6Scope {
+                name: name.to_string(),
+                interface: interface.to_string(),
+                prefix: prefix.to_string(),
+                range_start: start.to_string(),
+                range_end: end.to_string(),
+                ..Default::default()
+            }
+        };
+        let check = |a: Dhcp6Scope, b: Dhcp6Scope| {
+            let settings = DhcpSettings {
+                scopes_v6: vec![a, b],
+                ..Default::default()
+            };
+            // Never a reason not to start.
+            settings.check().unwrap();
+            settings.check_v6_overlap()
+        };
+        let low = Some(("fd00:1::100", "fd00:1::1ff"));
+        let high = Some(("fd00:1::200", "fd00:1::2ff"));
+        let across = Some(("fd00:1::1f0", "fd00:1::20f"));
+        let net = "fd00:1::/64";
+
+        // The same addresses, whichever interfaces they are for.
+        assert_eq!(
+            check(
+                scope("A", "eth0", net, low),
+                scope("B", "eth1", net, across)
+            )
+            .unwrap_err(),
+            "IPv6 scope 'B' overlaps 'A'"
+        );
+        // Two scopes for one interface, named or found by its address.
+        assert!(check(scope("A", "eth0", net, low), scope("B", "eth0", net, high)).is_err());
+        assert!(check(scope("A", "", net, low), scope("B", "eth0", net, high)).is_err());
+        assert!(check(scope("A", "", "fd00::/16", None), scope("B", "", net, None)).is_err());
+
+        // Networks apart, or one network's DNS settings on two interfaces.
+        assert!(check(
+            scope("A", "", net, low),
+            scope("B", "", "fd00:2::/64", None)
+        )
+        .is_ok());
+        assert!(check(scope("A", "eth0", net, None), scope("B", "eth1", net, None)).is_ok());
+        assert!(check(scope("A", "eth0", net, low), scope("B", "eth1", net, high)).is_ok());
     }
 
     #[test]

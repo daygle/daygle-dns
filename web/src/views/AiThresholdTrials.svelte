@@ -1,16 +1,20 @@
 <script>
   import { onDestroy } from "svelte";
-  import { latestRequest, canManageAi } from "./aiWorkflow.js";
+  import { latestRequest, canManageAi, relabelled } from "./aiWorkflow.js";
   import AiFeedback from "./AiFeedback.svelte";
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { formatDate } from '../datetime.svelte.js';
   import { percent, stampTime } from '../aiLabels.js';
+  import { asShown } from '../shownItems.js';
 
   // A threshold trial proposes the lowest cutoff that meets the false-positive
   // target on the tuning set, then checks it on a separate validation set.
   // Nothing here changes enforcement until a passed trial's threshold is
   // applied; the model is never touched.
   let threshold = $state(null);
+  let seen = null; // the answer it came with, for its version
+  // `onchanged` tells the page that what the AI scores with was changed here.
+  let { onchanged = () => {} } = $props();
   let trialBusy = $state('');
   let trialNotice = $state(null);
   let trialError = $state(null);
@@ -37,32 +41,47 @@
     return trial.report?.tuning?.enough_benign === false || trial.report?.holdout?.enough_benign === false;
   }
 
-  async function saveEvidence(domain) {
+  function relabelQuestion(names, threat) {
+    const [was, now] = threat ? ['Benign', 'Threat'] : ['Threat', 'Benign'];
+    const listed = names.slice(0, 5).join(', ') + (names.length > 5 ? ` and ${fmt(names.length - 5)} more` : '');
+    return `${listed} ${names.length === 1 ? 'is' : 'are'} listed as ${was}. Change to ${now}?`;
+  }
+
+  // Without an `entry`, adds the domains typed; with one, removes it.
+  async function saveEvidence(entry) {
     if (!isAdmin || evidenceBusy || trialBusy) return;
     evidenceBusy = true;
     evidenceError = null;
     try {
-      if (domain) {
-        await api.aiThresholdRemoveEvidence(domain);
+      if (entry) {
+        await api.aiThresholdRemoveEvidence(entry.domain, asShown('evidence', entry));
       } else {
         const domains = verifiedInput.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-        await api.aiThresholdAddEvidence(domains, verifiedLabel === 'threat');
-        verifiedInput = '';
+        const threat = verifiedLabel === 'threat';
+        const agreed = new Set();
+        const saved = await api.aiThresholdAddEvidence(domains, threat, (now) => {
+          const others = relabelled(now, domains, threat).filter((name) => !agreed.has(name));
+          if (others.length && !confirm(relabelQuestion(others, threat))) return false;
+          others.forEach((name) => agreed.add(name));
+          return true;
+        });
+        if (saved) verifiedInput = '';
       }
       await loadThreshold();
     } catch (e) {
+      await loadThreshold();
       evidenceError = formatApiError(e);
     } finally {
       evidenceBusy = false;
     }
   }
 
-  async function loadThreshold() {
+  export async function loadThreshold() {
     const current = requests.begin();
     loadError = null;
     try {
       const next = await api.aiThreshold();
-      if (current()) threshold = next;
+      if (current()) threshold = seen = next;
     } catch (e) {
       if (!current()) return;
       if (e.status === 404) threshold = null;
@@ -81,6 +100,7 @@
         || `Trial #${result.trial.id} recorded. Nothing was applied.`;
       await loadThreshold();
     } catch (e) {
+      await loadThreshold();
       trialError = formatApiError(e);
     } finally {
       trialBusy = '';
@@ -94,10 +114,12 @@
     trialNotice = null;
     trialError = null;
     try {
-      const result = await api.aiThresholdApply(trial.id);
+      const result = await api.aiThresholdApply(seen, trial.id);
       trialNotice = result.message;
       await loadThreshold();
+      onchanged();
     } catch (e) {
+      await loadThreshold();
       trialError = formatApiError(e);
     } finally {
       trialBusy = '';
@@ -111,10 +133,12 @@
     trialNotice = null;
     trialError = null;
     try {
-      const result = await api.aiThresholdRollback(trial.id);
+      const result = await api.aiThresholdRollback(seen, trial.id);
       trialNotice = result.message;
       await loadThreshold();
+      onchanged();
     } catch (e) {
+      await loadThreshold();
       trialError = formatApiError(e);
     } finally {
       trialBusy = '';
@@ -132,6 +156,7 @@
       trialNotice = 'Trial deleted.';
       await loadThreshold();
     } catch (e) {
+      await loadThreshold();
       trialError = formatApiError(e);
     } finally {
       trialBusy = '';
@@ -145,10 +170,11 @@
     trialNotice = null;
     trialError = null;
     try {
-      const result = await api.aiThresholdDeleteUnsuccessful();
+      const result = await api.aiThresholdDeleteUnsuccessful(seen);
       trialNotice = `Deleted ${fmt(result.deleted)} unsuccessful ${result.deleted === 1 ? 'trial' : 'trials'}.`;
       await loadThreshold();
     } catch (e) {
+      await loadThreshold();
       trialError = formatApiError(e);
     } finally {
       trialBusy = '';
@@ -225,7 +251,7 @@
                   <tr>
                     <td><span class="stack-label">Hostname</span><code>{entry.domain}</code></td>
                     <td><span class="stack-label">Label</span>{entry.threat ? 'Threat' : 'Benign'}</td>
-                    <td class="actions-cell"><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy || !!trialBusy} onclick={() => saveEvidence(entry.domain)}>Remove</button></td>
+                    <td class="actions-cell"><button type="button" class="secondary" aria-label={`Remove ${entry.domain}`} disabled={evidenceBusy || !!trialBusy} onclick={() => saveEvidence(entry)}>Remove</button></td>
                   </tr>
                 {/each}
               </tbody>

@@ -3,6 +3,8 @@
   import { onMount } from 'svelte';
   import IconButton from '../IconButton.svelte';
   import { api, formatApiError } from '../api.js';
+  import { asShown } from '../shownItems.js';
+  import { conflictOf, withChanges } from '../savedForms.js';
 
   // Named networks (LAN, VPN, IoT...) that settings taking client networks
   // can name instead of repeating the addresses. Saved on their own, like
@@ -26,19 +28,26 @@
     }
   }
 
+  function formOf({ name, cidrs, description }) {
+    return { name, cidrs: cidrs.join('\n'), description: description || '' };
+  }
+
+  function bodyOf(form) {
+    return {
+      name: form.name.trim(),
+      cidrs: form.cidrs.split(/[\n,]/).map((c) => c.trim()).filter(Boolean),
+      description: form.description.trim(),
+    };
+  }
+
   function startEdit(network) {
     error = null;
     notice = null;
     dialogError = null;
-    edit = network
-      ? {
-          originalName: network.name,
-          name: network.name,
-          cidrs: network.cidrs.join('\n'),
-          description: network.description || '',
-          usedBy: network.used_by || [],
-        }
-      : { originalName: null, name: '', cidrs: '', description: '', usedBy: [] };
+    const form = formOf(network || { name: '', cidrs: [], description: '' });
+    // `base` is what the dialog was filled in with, to tell what was changed
+    // here from what was changed elsewhere.
+    edit = { ...form, base: bodyOf(form), originalName: network?.name || null, usedBy: network?.used_by || [] };
   }
 
   function closeEdit() {
@@ -47,16 +56,22 @@
 
   async function save() {
     if (!edit) return;
-    const name = edit.name.trim();
+    const { name } = bodyOf(edit);
     saving = true;
     dialogError = null;
     try {
-      await api.saveNetwork({
-        original_name: edit.originalName,
-        name,
-        cidrs: edit.cidrs.split(/[\n,]/).map((c) => c.trim()).filter(Boolean),
-        description: edit.description.trim(),
-      });
+      if (edit.originalName) {
+        await api.changeNetwork(edit.originalName, (now) => {
+          const [saved, was, mine] = [bodyOf(formOf(now)), edit.base, bodyOf(edit)];
+          const conflict = conflictOf(saved, was, mine);
+          const next = withChanges(saved, was, mine);
+          Object.assign(edit, formOf(next), { base: saved });
+          if (conflict) throw conflict;
+          return next;
+        });
+      } else {
+        await api.createNetwork(bodyOf(edit));
+      }
       const renamed = edit.originalName && edit.originalName !== name;
       notice = edit.originalName
         ? `Network "${name}" saved${renamed ? `; settings that used "${edit.originalName}" now use "${name}"` : ''}.`
@@ -65,6 +80,7 @@
       await load();
     } catch (e) {
       dialogError = formatApiError(e);
+      await load(); // for when it is opened again
     } finally {
       saving = false;
     }
@@ -75,10 +91,11 @@
     error = null;
     notice = null;
     try {
-      await api.deleteNetwork(network.name);
+      await api.deleteNetwork(network.name, asShown('network', network));
       notice = `Network "${network.name}" deleted.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }
@@ -118,12 +135,12 @@
               </span></td>
               <td><span class="stack-label">Addresses</span><span class="stack-value">
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
-                  {#each n.cidrs as c (c)}<span class="pill">{c}</span>{/each}
+                  {#each n.cidrs as c}<span class="pill">{c}</span>{/each}
                 </div>
               </span></td>
               <td class="muted small"><span class="stack-label">Used By</span><span class="stack-value">
                 {#if n.used_by.length}
-                  {#each n.used_by as u (u)}<div>{u}</div>{/each}
+                  {#each n.used_by as u}<div>{u}</div>{/each}
                 {:else}
                   Not Used
                 {/if}

@@ -36,20 +36,24 @@
     }
   }
 
-  async function saveSwitch(body, apply, message) {
+  async function saveSwitch(key, value, message) {
     if (!isAdmin || switching || destroyed) return;
     switching = true;
     requests.invalidate(); // An older refresh must not overwrite this switch's result.
     notice = null;
     error = null;
+    // Shown at once: a switch left as it was clicked would not follow when it
+    // is put back after a failure.
+    const before = status;
+    status = { ...status, [key]: value };
     try {
-      await api.updateSettings(body);
+      await api.changeAiSwitch(key, value);
       if (destroyed) return;
-      if (apply) status = { ...status, ...apply };
       notice = message;
       await load({ duringSwitch: true });
     } catch (e) {
       error = formatApiError(e);
+      status = before;
       await load({ duringSwitch: true });
     } finally {
       switching = false;
@@ -73,7 +77,7 @@
 
   function setSwitch(key, value) {
     const [on, off] = SWITCHES[key];
-    return saveSwitch({ ai: { [key]: value } }, { [key]: value }, value ? on : off);
+    return saveSwitch(key, value, value ? on : off);
   }
 
   // The download runs in the background: re-read the status a few times so

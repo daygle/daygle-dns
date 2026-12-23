@@ -132,11 +132,11 @@ fn root() -> (Ipv4Addr, Handler) {
     )
 }
 
-/// The `test.` TLD: refers each zone in `zones` (name, its name servers)
-/// and denies everything else.
 /// A zone the TLD delegates: its name and its name servers, with their glue.
 type Delegation = (&'static str, Vec<(&'static str, Option<Ipv4Addr>)>);
 
+/// The `test.` TLD: refers each zone in `zones` (name, its name servers)
+/// and denies everything else.
 fn tld(zones: Vec<Delegation>) -> (Ipv4Addr, Handler) {
     (
         TLD,

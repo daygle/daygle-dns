@@ -76,8 +76,9 @@ pub type SyncRow = BTreeMap<String, serde_json::Value>;
 
 /// The zone the health check asks for: the first enabled zone this node
 /// is the primary for, else the first replicated (secondary or catalog)
-/// zone that has completed a transfer. Read with a read-only connection: the health check runs every two seconds
-/// and must never write to, migrate or lock the live database.
+/// zone that has completed a transfer. Read with a read-only connection: the
+/// health check runs every two seconds and must never write to, migrate or
+/// lock the live database.
 pub fn health_check_zone(path: &str) -> Result<Option<String>> {
     Ok(health_check_inputs(path)?.zone)
 }
@@ -136,6 +137,37 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<(String, bool)>> {
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(cols)
+}
+
+/// Give the rows of `table` placeholder values in its `UNIQUE` columns before
+/// `rows` are written over them. Rows are written one at a time, so without
+/// this two rows that traded values on the primary (two groups that swapped
+/// names) would collide halfway, on every sync from then on.
+///
+/// Only for columns every incoming row carries, so no placeholder is left.
+fn park_unique_values(conn: &Connection, table: &SyncTable, rows: &[SyncRow]) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT i.name FROM pragma_index_list(?1) l, pragma_index_info(l.name) i
+         WHERE l.origin = 'u'",
+    )?;
+    let unique: Vec<String> = stmt
+        .query_map([table.name], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for column in unique {
+        if table.local_columns.contains(&column.as_str())
+            || !rows.iter().all(|row| row.contains_key(&column))
+        {
+            continue;
+        }
+        conn.execute(
+            &format!(
+                "UPDATE \"{}\" SET \"{column}\" = 'sync-' || hex(randomblob(16))",
+                table.name
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn to_json(value: SqlValue) -> serde_json::Value {
@@ -294,6 +326,7 @@ impl HaWrite<'_> {
             }
         }
         for (table, rows) in &ordered {
+            park_unique_values(tx, table, rows)?;
             let cols = columns(tx, table.name)?;
             let known: BTreeSet<&str> = cols
                 .iter()
@@ -360,6 +393,7 @@ impl HaWrite<'_> {
 
         Ok(changed)
     }
+
     pub fn replace_synced_ai_batch(
         &self,
         changes: &[(SyncedAiKind, &[SyncedAiResult])],
@@ -1018,19 +1052,24 @@ mod tests {
         };
         let a = add(&primary, &zone.id, "www", "A", "192.0.2.1", 5);
         add(&primary, &zone.id, "plain", "A", "192.0.2.9", 0);
-        primary.set_record_weight(&a.id, 7).unwrap();
         primary
-            .set_health_check(&HealthCheck {
-                record_id: a.id.clone(),
-                kind: "tcp".into(),
-                port: 80,
-                path: String::new(),
-                host: String::new(),
-                interval_secs: 10,
-            })
+            .set_record_weight(&a.id, 7, &crate::store::any)
             .unwrap();
         primary
-            .set_zone_aliases(&zone.id, &["alias.test".to_string()])
+            .set_health_check(
+                &HealthCheck {
+                    record_id: a.id.clone(),
+                    kind: "tcp".into(),
+                    port: 80,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 10,
+                },
+                &crate::store::any,
+            )
+            .unwrap();
+        primary
+            .set_zone_aliases(&zone.id, &["alias.test".to_string()], &crate::store::any)
             .unwrap();
         let extras = primary.export_zone_extras().unwrap();
         // The plain record has nothing beside it: not sent.
@@ -1153,6 +1192,34 @@ mod tests {
             .import_sync_tables(&[("console_users".into(), rows)])
             .unwrap()
             .is_empty());
+    }
+
+    /// Two rows that swapped a unique value on the primary are copied, not
+    /// refused as a duplicate on every sync.
+    #[test]
+    fn rows_that_swapped_unique_names_are_synced() {
+        let table = "split_horizon_networks";
+        let store = ZoneStore::open(":memory:").unwrap();
+        for name in ["lan", "guests"] {
+            store
+                .upsert_split_horizon_network(&crate::model::SplitHorizonNetworkInput {
+                    name: name.to_string(),
+                    cidrs: vec!["10.0.0.0/8".to_string()],
+                })
+                .unwrap();
+        }
+        let mut rows = store.export_sync_table(table).unwrap();
+        let names = [rows[1]["name"].clone(), rows[0]["name"].clone()];
+        for (row, name) in rows.iter_mut().zip(names) {
+            row.insert("name".to_string(), name);
+        }
+        assert_eq!(
+            store
+                .import_sync_tables(&[(table.into(), rows.clone())])
+                .unwrap(),
+            [table]
+        );
+        assert_eq!(store.export_sync_table(table).unwrap(), rows);
     }
 
     #[test]

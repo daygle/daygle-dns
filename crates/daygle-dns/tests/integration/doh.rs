@@ -145,6 +145,54 @@ async fn a_connection_is_limited_in_concurrent_streams() {
     shutdown(server).await;
 }
 
+/// A lookup that takes longer than the idle timeout is still answered: a
+/// connection with a request in flight is not idle.
+#[tokio::test]
+async fn a_slow_answer_outlives_the_idle_timeout() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("server.crt");
+    let upstream =
+        crate::client_answer_budget::spawn_half_dead_upstream(Duration::from_millis(2500)).await;
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.recursive.enabled = true;
+    config.recursive.use_system_config = false;
+    config.recursive.upstreams = vec![upstream.to_string()];
+    config.recursive.dnssec_validate = false;
+    config.recursive.timeout_secs = 5;
+    config.server.client_timeout_ms = 8_000;
+    config.doh.enabled = true;
+    config.doh.self_signed = true;
+    config.doh.cert_path = cert.to_string_lossy().to_string();
+    config.doh.key_path = dir.path().join("server.key").to_string_lossy().to_string();
+    config.doh.server_name = "daygle.test".to_string();
+    config.doh.handshake_timeout_secs = 1;
+    let server = spawn(config).await;
+
+    let mut query = Message::new(0x1234, MessageType::Query, OpCode::Query);
+    query.metadata.recursion_desired = true;
+    query.add_query(Query::query(
+        Name::from_utf8("host.slow.test.").unwrap(),
+        RecordType::A,
+    ));
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true) // lgtm
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("https://{}/dns-query", server.doh_addr.unwrap())) // lgtm
+        .header("Content-Type", "application/dns-message")
+        .body(query.to_vec().unwrap())
+        .send()
+        .await
+        .expect("the connection stays open for the answer");
+    let response = Message::from_vec(&resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(first_answer(&response).as_deref(), Some("198.51.100.40"));
+
+    shutdown(server).await;
+}
+
 #[tokio::test]
 async fn serves_queries_over_doh() {
     let dir = tempfile::tempdir().unwrap();

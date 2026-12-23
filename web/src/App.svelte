@@ -110,9 +110,21 @@
   // synchronously); this effect has no reactive dependencies and therefore
   // cannot loop back into itself.
   $effect(() => {
-    const stored = getStoredUser();
-    if (stored) {
-      let cancelled = false;
+    let cancelled = false;
+    // Whether the first admin account still has to be created, so the setup
+    // screen can be shown instead of sign-in.
+    const checkSetup = () =>
+      api.setupStatus()
+        .then((s) => {
+          if (!cancelled) needsSetup = !!(s && s.setup_pending);
+        })
+        .catch(() => {
+          if (!cancelled) needsSetup = false;
+        })
+        .finally(() => {
+          if (!cancelled) checkingSetup = false;
+        });
+    if (getStoredUser()) {
       api.me()
         .then((me) => {
           if (cancelled || !me) return;
@@ -130,25 +142,14 @@
           if (e && e.needsLogin) {
             clearLocalSession();
             authed = false;
+            // The server may have been reinstalled since this browser
+            // signed in, with no account to sign in to yet.
+            checkSetup();
           }
         });
-      return () => {
-        cancelled = true;
-      };
+    } else {
+      checkSetup();
     }
-    // No stored session: find out whether the first admin account still has
-    // to be created, so the setup screen can be shown instead of sign-in.
-    let cancelled = false;
-    api.setupStatus()
-      .then((s) => {
-        if (!cancelled) needsSetup = !!(s && s.setup_pending);
-      })
-      .catch(() => {
-        if (!cancelled) needsSetup = false;
-      })
-      .finally(() => {
-        if (!cancelled) checkingSetup = false;
-      });
     return () => {
       cancelled = true;
     };

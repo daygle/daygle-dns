@@ -2,6 +2,7 @@
   import { onDestroy } from "svelte";
   import { latestRequest, activeThreatLabels, canManageAi } from "./aiWorkflow.js";
   import IconButton from '../IconButton.svelte';
+  import { markAsShown } from '../shownItems.js';
   import { api, formatApiError, getStoredUser } from '../api.js';
   import { csvQuery, exportFilename, isFiltered, saveText } from '../download.js';
   import { formatDate, formatDateTime } from '../datetime.svelte.js';
@@ -161,17 +162,18 @@
     savingCategory = new Set(savingCategory).add(row.domain);
     try {
       if (category) {
-        await api.aiOverride(row.domain, 'category', '', category);
+        await api.aiOverride(row.domain, 'category', { category, check: markAsShown(row) });
         notice = threatLabels.includes(category.toLowerCase())
           ? `${row.domain} is now labelled ${titleCase(category)}, a threat: it appears on the Threats tab and blocks in Enforce mode.`
           : `${row.domain} is now categorized as ${titleCase(category)}. If the AI had flagged it as a threat, that no longer blocks.`;
       } else {
-        await api.aiOverride(row.domain, 'clear_category', '');
+        await api.aiOverride(row.domain, 'clear_category', { check: markAsShown(row) });
         notice = `${row.domain} uses the scanner's category again.`;
       }
       await load();
     } catch (e) {
       revert();
+      await load();
       error = formatApiError(e);
     } finally {
       const next = new Set(savingCategory);
@@ -202,12 +204,13 @@
     notice = null;
     error = null;
     try {
-      await api.aiOverride(domain, exempt ? 'allow' : 'clear', reason);
+      await api.aiOverride(domain, exempt ? 'allow' : 'clear', { reason, check: markAsShown(rows.find((r) => r.domain === domain)) });
       notice = exempt
         ? `${domain} and its subdomains are now exempt from AI blocking.`
         : `${domain} is no longer exempt.`;
       await load();
     } catch (e) {
+      await load();
       error = formatApiError(e);
     }
   }

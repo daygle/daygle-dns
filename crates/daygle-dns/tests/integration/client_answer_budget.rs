@@ -32,7 +32,7 @@ async fn spawn_stalled_http() -> std::net::SocketAddr {
 /// A UDP DNS responder that answers `host.slow.test.` A with 198.51.100.40
 /// after `delay`, and never answers any other name: an upstream that is
 /// fast enough for the first lookup and dead for the next one.
-async fn spawn_half_dead_upstream(delay: Duration) -> std::net::SocketAddr {
+pub(crate) async fn spawn_half_dead_upstream(delay: Duration) -> std::net::SocketAddr {
     let socket = Arc::new(
         tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await

@@ -5,6 +5,7 @@
   import { api, formatApiError } from '../api.js';
   import NetworkPicker from '../NetworkPicker.svelte';
   import { formatDateTime } from '../datetime.svelte.js';
+  import { withItem } from '../savedLists.js';
 
   // Client resolution policies (recursive.client_policies). Saved on their
   // own, like the Zones page's forwarders, so editing them never touches the
@@ -49,14 +50,14 @@
 
   function openAdd() {
     clearMessages();
-    form = { index: null, name: '', enabled: true, clients: [], action: 'forward', upstreamsText: '' };
+    form = { original: null, name: '', enabled: true, clients: [], action: 'forward', upstreamsText: '' };
   }
 
   function openEdit(index) {
     clearMessages();
     const p = policies[index];
     form = {
-      index,
+      original: $state.snapshot(p),
       name: p.name,
       enabled: p.enabled,
       clients: [...p.clients],
@@ -72,7 +73,7 @@
     clearMessages();
     const p = policies[index];
     form = {
-      index: null,
+      original: null,
       name: `${p.name} copy`,
       enabled: p.enabled,
       clients: [],
@@ -88,9 +89,12 @@
 
   // Replace the whole list (re-read first so a concurrent change survives).
   async function store(update) {
-    const fresh = (await api.config())?.recursive?.client_policies || [];
-    const list = update(fresh.map((p) => ({ ...p })));
-    await api.updateSettings({ recursive: { client_policies: list } });
+    let list;
+    await api.changeSettings((config) => {
+      policies = config.recursive?.client_policies || [];
+      list = update(policies.map((p) => ({ ...p })));
+      return { recursive: { client_policies: list } };
+    });
     policies = list;
   }
 
@@ -110,20 +114,11 @@
     }
     saving = true;
     dialogError = null;
-    const editing = form.index;
+    const { original } = form;
     try {
-      await store((list) => {
-        const original = editing === null ? null : policies[editing]?.name;
-        const at = list.findIndex((p) => p.name === original);
-        if (list.some((p, i) => i !== at && p.name.toLowerCase() === name.toLowerCase())) {
-          throw new Error(`A policy named ${name} already exists`);
-        }
-        if (at >= 0) list[at] = policy;
-        else list.push(policy);
-        return list;
-      });
+      await store((list) => withItem(list, policy, original));
       form = null;
-      notice = editing === null ? `Policy ${name} added and applied live.` : `Policy ${name} saved and applied live.`;
+      notice = original === null ? `Policy ${name} added and applied live.` : `Policy ${name} saved and applied live.`;
     } catch (e) {
       dialogError = formatApiError(e);
     } finally {
@@ -229,7 +224,7 @@
 {#if form}
   <Modal labelledBy="policy-title" onDismiss={() => close()}>
     <div class="spread modal-title">
-      <h3 id="policy-title" style="margin: 0">{form.index === null ? form.duplicateOf ? 'Duplicate Resolution Policy' : 'Add Resolution Policy' : `Edit Resolution Policy - ${policies[form.index].name}`}</h3>
+      <h3 id="policy-title" style="margin: 0">{form.original === null ? form.duplicateOf ? 'Duplicate Resolution Policy' : 'Add Resolution Policy' : `Edit Resolution Policy - ${form.original.name}`}</h3>
       <button class="secondary" style="padding: 2px 10px" onclick={close} aria-label="Close">✕</button>
     </div>
     {#if dialogError}<p class="notice error">{dialogError}</p>{/if}
@@ -259,7 +254,7 @@
       <p class="muted help">Same forms as the default upstreams, one per line.</p>
     {/if}
     <div class="row actions">
-      <button onclick={save} disabled={saving}>{saving ? 'Saving...' : form.index === null ? 'Add Policy' : 'Save Policy'}</button>
+      <button onclick={save} disabled={saving}>{saving ? 'Saving...' : form.original === null ? 'Add Policy' : 'Save Policy'}</button>
       <button class="secondary" onclick={close} disabled={saving}>Cancel</button>
     </div>
   </Modal>

@@ -115,6 +115,8 @@ pub mod otel;
 pub mod reports;
 pub mod reverse;
 mod update;
+mod version;
+pub use version::use_kept_key;
 
 // The release-cache warmer is spawned by the binary next to the ACME
 // renewals; `update` itself stays internal.
@@ -132,7 +134,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use daygle_dns_authoritative::AuthorityCatalog;
 use daygle_dns_authoritative::SecondaryRefresher;
@@ -797,6 +799,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ai/override", post(handlers::ai_override))
         .route("/ai/overrides", get(handlers::ai_overrides))
+        .route("/ai/overrides/{domain}", get(handlers::ai_domain_override))
         .route("/ai/rescan", post(handlers::ai_rescan))
         .route(
             "/ai/threat-feeds/update",
@@ -823,7 +826,10 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login", post(handlers::auth_login))
         .route("/auth/logout", post(handlers::auth_logout))
         .route("/auth/me", get(handlers::auth_me))
-        .route("/auth/preferences", put(handlers::auth_set_preferences))
+        .route(
+            "/auth/preferences",
+            get(handlers::auth_preferences).put(handlers::auth_set_preferences),
+        )
         .route(
             "/auth/columns",
             get(handlers::auth_columns).put(handlers::auth_set_columns),
@@ -855,7 +861,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/users/{username}",
-            patch(handlers::update_user).delete(handlers::delete_user),
+            get(handlers::get_user)
+                .patch(handlers::update_user)
+                .delete(handlers::delete_user),
         )
         .route(
             "/users/{username}/two-factor",
@@ -865,7 +873,10 @@ pub fn router(state: AppState) -> Router {
             "/certificates",
             get(handlers::list_certificates).post(handlers::create_certificate),
         )
-        .route("/certificates/{name}", delete(handlers::delete_certificate))
+        .route(
+            "/certificates/{name}",
+            get(handlers::get_certificate).delete(handlers::delete_certificate),
+        )
         .route(
             "/certificates/acme",
             post(handlers::request_acme_certificate),
@@ -884,7 +895,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/zones/import", post(handlers::import_zone))
         .route("/zones/defaults", get(handlers::zone_defaults_handler))
-        .route("/zones/{id}", delete(handlers::delete_zone))
+        .route(
+            "/zones/{id}",
+            get(handlers::get_zone).delete(handlers::delete_zone),
+        )
         .route("/zones/{id}/enabled", put(handlers::set_zone_enabled))
         .route("/zones/{id}/soa", put(handlers::update_zone_soa))
         .route(
@@ -910,7 +924,9 @@ pub fn router(state: AppState) -> Router {
         .route("/zones/{id}/export", get(handlers::export_zone))
         .route(
             "/zones/{id}/records/{rid}",
-            put(handlers::replace_record).delete(handlers::delete_record),
+            get(handlers::get_record)
+                .put(handlers::replace_record)
+                .delete(handlers::delete_record),
         )
         .route("/zones/{id}/sign", post(handlers::sign_zone))
         .route("/zones/{id}/unsign", post(handlers::unsign_zone))
@@ -930,7 +946,10 @@ pub fn router(state: AppState) -> Router {
             "/networks",
             get(networks::list_networks).post(networks::save_network),
         )
-        .route("/networks/{name}", delete(networks::delete_network))
+        .route(
+            "/networks/{name}",
+            get(networks::get_network).delete(networks::delete_network),
+        )
         .route("/split-horizon", get(handlers::get_split_horizon))
         .route(
             "/split-horizon/networks",
@@ -946,7 +965,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/split-horizon/entries/{id}",
-            put(handlers::update_split_horizon_entry).delete(handlers::delete_split_horizon_entry),
+            get(handlers::get_split_horizon_entry)
+                .put(handlers::update_split_horizon_entry)
+                .delete(handlers::delete_split_horizon_entry),
         )
         .route(
             "/split-horizon/entries/{id}/move",
@@ -981,15 +1002,20 @@ pub fn router(state: AppState) -> Router {
         .route("/accounts", get(accounts::list).post(accounts::create))
         .route(
             "/accounts/{id}",
-            put(accounts::update).delete(accounts::delete),
+            get(accounts::get)
+                .put(accounts::update)
+                .delete(accounts::delete),
         )
         .route("/accounts/{id}/new-id", post(accounts::new_client_id))
         .route("/devices", get(handlers::list_devices))
-        .route("/devices/name", put(handlers::set_device_name))
+        .route(
+            "/devices/name",
+            get(handlers::get_device_name).put(handlers::set_device_name),
+        )
         .route("/dhcp", get(handlers::dhcp_status))
         .route(
             "/dhcp/leases/{address}",
-            delete(handlers::delete_dhcp_lease),
+            get(handlers::get_dhcp_lease).delete(handlers::delete_dhcp_lease),
         )
         .route(
             "/policy/blocking",
@@ -997,7 +1023,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/policy/blocking/{id}",
-            delete(handlers::delete_blocking_group),
+            get(handlers::get_blocking_group).delete(handlers::delete_blocking_group),
         )
         .route(
             "/policy/blocking/{id}/move",
@@ -1049,6 +1075,10 @@ pub fn router(state: AppState) -> Router {
             get(ha_sync::get_dhcp_leases).post(ha_sync::post_dhcp_leases),
         )
         .route("/ha/sync/notify", post(ha_sync::notify))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            version::required,
+        ))
         // Inside the authorization layer: refused requests are not recorded.
         .layer(middleware::from_fn_with_state(state.clone(), audit::audit))
         // A backup refuses writes to synced data; a primary notes changes.
@@ -1130,10 +1160,11 @@ async fn forwarded_client(
 }
 
 /// The client behind `peer` when `peer` is a trusted proxy: the rightmost
-/// `X-Forwarded-For` address that is not itself trusted (entries further
-/// left are written by the client and cannot be believed). `None` keeps
-/// the peer: it is not trusted, sent no header, or sent one that does not
-/// parse.
+/// `X-Forwarded-For` address that is not itself trusted. Entries further
+/// left are written by the client: they are never believed, nor even read,
+/// so junk there cannot hide the client behind the proxy's address. `None`
+/// keeps the peer: it is not trusted, sent no header, or passed on an
+/// address that does not parse.
 fn forwarded_client_ip(
     peer: std::net::IpAddr,
     headers: &axum::http::HeaderMap,
@@ -1142,13 +1173,16 @@ fn forwarded_client_ip(
     if !is_trusted(&peer.to_canonical()) {
         return None;
     }
-    let mut hops = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        for hop in value.to_str().ok()?.split(',') {
-            hops.push(hop.trim().parse::<std::net::IpAddr>().ok()?.to_canonical());
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        for hop in value.as_bytes().rsplit(|b| *b == b',') {
+            let hop = std::str::from_utf8(hop).ok()?.trim();
+            let ip = hop.parse::<std::net::IpAddr>().ok()?.to_canonical();
+            if !is_trusted(&ip) {
+                return Some(ip);
+            }
         }
     }
-    hops.into_iter().rev().find(|ip| !is_trusted(ip))
+    None
 }
 
 /// CORS for `api.cors_origins`. The allow-list is read from the live config
@@ -1186,7 +1220,11 @@ fn cors_layer(config: Arc<ArcSwap<DaygleConfig>>) -> tower_http::cors::CorsLayer
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
+            axum::http::header::IF_MATCH,
+            axum::http::header::IF_NONE_MATCH,
         ])
+        // The version that `If-Match` sends back.
+        .expose_headers([axum::http::header::ETAG])
 }
 
 /// Content Security Policy for the console: everything from this origin
@@ -1239,20 +1277,22 @@ async fn security_headers(mut response: Response) -> Response {
 /// get them. Matched on both the full and nested path forms.
 fn is_privileged_read(path: &str) -> bool {
     let path = path.strip_prefix("/api").unwrap_or(path);
-    matches!(
-        path,
-        "/policy/blocklist/sources/validate"
-            | "/update/preflight"
-            | "/accounts"
-            | "/users"
-            | "/host-stats"
-            | "/backup"
-            | "/backup/restore"
-            | "/audit"
-            | "/ai/llm"
-            | "/ha"
-            | "/ha/status"
-    )
+    path.starts_with("/users/")
+        || path.starts_with("/accounts/")
+        || matches!(
+            path,
+            "/policy/blocklist/sources/validate"
+                | "/update/preflight"
+                | "/accounts"
+                | "/users"
+                | "/host-stats"
+                | "/backup"
+                | "/backup/restore"
+                | "/audit"
+                | "/ai/llm"
+                | "/ha"
+                | "/ha/status"
+        )
 }
 
 /// Authorization for API calls.
@@ -1477,9 +1517,11 @@ mod credential_tests {
             }
         });
         sessions.invalidate_login_attempts();
-        db.set_console_user_enabled("alice", false).unwrap();
+        db.update_console_user("alice", None, None, Some(false), None, None, None)
+            .unwrap();
         sessions.revoke_user("alice").unwrap();
-        db.set_console_user_enabled("alice", true).unwrap();
+        db.update_console_user("alice", None, None, Some(true), None, None, None)
+            .unwrap();
         drop(guard);
         assert!(!waiter.await.unwrap());
         assert!(sessions.verify(&token).is_none());
@@ -1500,7 +1542,10 @@ mod forwarded_tests {
     fn headers(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for v in values {
-            h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
+            h.append(
+                "x-forwarded-for",
+                HeaderValue::from_bytes(v.as_bytes()).unwrap(),
+            );
         }
         h
     }
@@ -1544,6 +1589,15 @@ mod forwarded_tests {
         );
         let bad = headers(&["198.51.100.7, unknown"]);
         assert_eq!(forwarded_client_ip(ip("10.0.0.1"), &bad, trusted), None);
+        // Junk a client put in front does not hide the address the proxy
+        // saw it at.
+        for junk in ["garbage, 198.51.100.7", "\u{e9}, 198.51.100.7, 10.0.0.2"] {
+            assert_eq!(
+                forwarded_client_ip(ip("10.0.0.1"), &headers(&[junk]), trusted),
+                Some(ip("198.51.100.7")),
+                "{junk}"
+            );
+        }
         let only_proxies = headers(&["10.0.0.3"]);
         assert_eq!(
             forwarded_client_ip(ip("10.0.0.1"), &only_proxies, trusted),

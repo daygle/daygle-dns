@@ -863,6 +863,13 @@ async fn backup_dot_serves_the_renewed_shared_certificate() {
         "the backup serves the shared certificate"
     );
 
+    let copy = format!("{}/certificates/service", pair.backup_http);
+    let version = || async {
+        let resp = client.get(&copy).send().await.unwrap();
+        resp.headers()[reqwest::header::ETAG].clone()
+    };
+    let copied = version().await;
+
     // The primary renews it; the backup picks the new one up on sync.
     let renewed = daygle_dns_dot::generate_self_signed_pem("dns.daygle.test").unwrap();
     put_cert(&renewed);
@@ -882,6 +889,16 @@ async fn backup_dot_serves_the_renewed_shared_certificate() {
         "the renewed certificate is served without a restart"
     );
     assert!(!dot_answers(pair.backup.addrs().dot.unwrap(), &first_path).await);
+
+    // The backup keeps the copy it was shown, not one that came since.
+    let renewed_copy = version().await;
+    for (version, expected) in [(copied, 412), (renewed_copy, 200)] {
+        let path = "ha/certificates/service/localize";
+        let request = client.post(format!("{}/{path}", pair.backup_http));
+        let request = request.header("if-match", version);
+        let (status, body) = send(request).await;
+        assert_eq!(status, expected, "{body}");
+    }
 
     // The backup's console certificate is its own.
     let after =
@@ -1098,22 +1115,31 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
         .unwrap();
     for record in [&first, &second] {
         store
-            .set_health_check(&HealthCheck {
-                record_id: record.id.clone(),
-                kind: "tcp".to_string(),
-                port,
-                path: String::new(),
-                host: String::new(),
-                interval_secs: 1,
-            })
+            .set_health_check(
+                &HealthCheck {
+                    record_id: record.id.clone(),
+                    kind: "tcp".to_string(),
+                    port,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 1,
+                },
+                &daygle_dns_authoritative::store::any,
+            )
             .unwrap();
     }
     // Load balancing: only the weighted address takes a share.
     let weighted = add("web", "192.0.2.1", 0);
     add("web", "192.0.2.2", 0);
-    store.set_record_weight(&weighted.id, 5).unwrap();
     store
-        .set_zone_aliases(&zone.id, &["lb-alias.test".to_string()])
+        .set_record_weight(&weighted.id, 5, &daygle_dns_authoritative::store::any)
+        .unwrap();
+    store
+        .set_zone_aliases(
+            &zone.id,
+            &["lb-alias.test".to_string()],
+            &daygle_dns_authoritative::store::any,
+        )
         .unwrap();
     pair.primary.catalog.reload().unwrap();
     wait_for_addresses(&pair.primary, "web.lb.test.", &["192.0.2.1"]).await;
@@ -1171,7 +1197,9 @@ async fn backup_serves_copied_zones_with_the_primary_weights_failover_and_aliase
     assert_eq!(www.len(), 2, "{www:?}");
 
     // A weight removed on the primary is removed on the backup.
-    store.set_record_weight(&weighted.id, 0).unwrap();
+    store
+        .set_record_weight(&weighted.id, 0, &daygle_dns_authoritative::store::any)
+        .unwrap();
     pair.primary.catalog.reload().unwrap();
     pair.sync().await;
     wait_for_addresses(&pair.backup, "web.lb.test.", &["192.0.2.1", "192.0.2.2"]).await;
@@ -1224,9 +1252,15 @@ async fn a_promoted_backup_takes_over_the_copied_zones() {
         (zone, records)
     };
     let (plain, records) = zone("plain.test");
-    store.set_record_weight(&records[0].id, 5).unwrap();
     store
-        .set_zone_aliases(&plain.id, &["plain-alias.test".to_string()])
+        .set_record_weight(&records[0].id, 5, &daygle_dns_authoritative::store::any)
+        .unwrap();
+    store
+        .set_zone_aliases(
+            &plain.id,
+            &["plain-alias.test".to_string()],
+            &daygle_dns_authoritative::store::any,
+        )
         .unwrap();
     let (signed, _) = zone("signed.test");
     let (status, body) =

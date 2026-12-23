@@ -31,13 +31,103 @@ export function clearLocalSession() {
   try { localStorage.removeItem(USER_KEY); } catch (_) { /* storage blocked */ }
 }
 
+// The version of the settings each answer carried, by the answer.
+const versions = new WeakMap();
+
+// Options for a save that only goes ahead if `answer` is still current.
+function ifStill(answer) {
+  const version = versions.get(answer);
+  return version ? { headers: { 'If-Match': version } } : {};
+}
+
+// Sends the requests that make up one save, in turn:
+// `{method, path, query, body, done}`, with `path` below the item's own
+// (`base`). `done` gets each answer. When someone else gets in between,
+// `onTop` works out again those not sent yet.
+function inTurn(base) {
+  return async (steps, opts) => {
+    for (const { method = 'PUT', path = '', query = '', body, done = () => {} } of steps) {
+      const answer = await request(method, `${base}${path}${query ? `?${query}` : ''}`, body, opts);
+      opts = ifStill(answer);
+      done(answer);
+    }
+  };
+}
+
+// Save settings on top of the ones saved now: `change` gets them, just read,
+// and returns what to save, or null for nothing. When someone else saves in
+// between, the server refuses this save, and it starts over from theirs.
+async function onTop(read, write, change) {
+  for (let left = 4; ; left -= 1) {
+    const saved = await read();
+    const body = await change(saved);
+    if (body == null) return null;
+    try {
+      return await write(body, ifStill(saved));
+    } catch (e) {
+      if (e.status !== 412 || left === 0) throw e;
+    }
+  }
+}
+
+// Do something at once, such as deleting an item: `check` gets what is at
+// `path` as it is now, and throws to leave it be. The server refuses when it
+// is changed after that.
+function ifAsShown(path, check, act) {
+  return onTop(() => request('GET', path), (_, opts) => act(opts), (now) => {
+    check(now);
+    return {};
+  });
+}
+
+const deleteAsShown = (path, check, query = '') => ifAsShown(
+  path,
+  check,
+  (opts) => request('DELETE', `${path}${query ? `?${query}` : ''}`, undefined, opts),
+);
+
+// Do something at once for what the page shows: `seen` is the answer it shows,
+// as `api` returned it (a `$state` copy has no version). The server refuses
+// when that changed since.
+async function ifStillSeen(what, seen, act) {
+  try {
+    return await act(ifStill(seen));
+  } catch (e) {
+    if (e.status !== 412) throw e;
+    throw Object.assign(new Error(`${what} changed elsewhere in the meantime. `
+      + 'The page now shows what is there and nothing was done: try again to go ahead.'), { status: 412 });
+  }
+}
+
+const onHaPage = (path, seen, body = {}) => ifStillSeen(
+  'High Availability was',
+  seen,
+  (opts) => request('POST', `/ha${path}`, body, opts),
+);
+
+// Replace what the AI scores with.
+const onScoring = (path, seen, body) => ifStillSeen(
+  'The model, calibration or threshold in use was',
+  seen,
+  (opts) => request('POST', `/ai${path}`, body, opts),
+);
+
+const onOllama = (path, seen, body) => ifStillSeen(
+  'The Ollama address or model was',
+  seen,
+  (opts) => request('POST', `/ai/llm${path}`, body, opts),
+);
+
+// Only add an item: the server refuses to replace one of the same name.
+const ONLY_NEW = { headers: { 'If-None-Match': '*' } };
+
 let onUnauthorized = null;
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
 }
 
 async function request(method, path, body, opts = {}) {
-  const init = { method, headers: { ...CONSOLE_HEADERS }, credentials: 'same-origin' };
+  const init = { method, headers: { ...CONSOLE_HEADERS, ...opts.headers }, credentials: 'same-origin' };
   if (opts.raw) {
     // A file or blob sent as-is (e.g. a backup to restore).
     init.headers['Content-Type'] = 'application/octet-stream';
@@ -80,7 +170,11 @@ async function request(method, path, body, opts = {}) {
   // started in the background (an ACME certificate request or renewal):
   // that is no data, not malformed JSON.
   const text = await res.text();
-  return text.trim() === '' ? null : JSON.parse(text);
+  if (text.trim() === '') return null;
+  const data = JSON.parse(text);
+  const version = res.headers.get('ETag');
+  if (version) versions.set(data, version);
+  return data;
 }
 
 export function formatApiError(e) {
@@ -151,8 +245,6 @@ export const api = {
   twoFactorEnable: (code) => request('POST', '/auth/two-factor/enable', { code }),
   twoFactorRecoveryCodes: (password) => request('POST', '/auth/two-factor/recovery-codes', { password }),
   twoFactorDisable: (password) => request('POST', '/auth/two-factor/disable', { password }),
-  resetUserTwoFactor: (username) =>
-    request('DELETE', `/users/${encodeURIComponent(username)}/two-factor`),
   logout: async () => {
     try {
       await request('POST', '/auth/logout', {}, { noLoginRedirect: true });
@@ -163,20 +255,45 @@ export const api = {
     clearLocalSession();
   },
   me: () => request('GET', '/auth/me'),
-  savePreferences: (prefs) => request('PUT', '/auth/preferences', prefs),
+  changePreferences: (change) => onTop(
+    () => request('GET', '/auth/preferences'),
+    (body, opts) => request('PUT', '/auth/preferences', body, opts),
+    ({ preferences }) => change(preferences),
+  ),
   columns: () => request('GET', '/auth/columns'),
-  saveColumns: (table, hidden) => request('PUT', '/auth/columns', { table, hidden }),
+  // `change` gets the columns of `table` hidden now and returns those to hide.
+  changeColumns: (table, change) => onTop(
+    api.columns,
+    (hidden, opts) => request('PUT', '/auth/columns', { table, hidden }, opts),
+    ({ columns }) => change(columns[table] || []),
+  ),
   // Self-service password rotation (keeps the current session, signs out others).
   changePassword: (currentPassword, newPassword) =>
     request('POST', '/auth/password', { current_password: currentPassword, new_password: newPassword }),
   users: () => request('GET', '/users'),
   createUser: (payload) => request('POST', '/users', payload),
-  updateUser: (username, payload) => request('PATCH', `/users/${encodeURIComponent(username)}`, payload),
-  deleteUser: (username) => request('DELETE', `/users/${encodeURIComponent(username)}`),
+  user: (username) => request('GET', `/users/${encodeURIComponent(username)}`),
+  // For the account as last read (`seen`): refused (412) when it was changed
+  // since, its password and its two-factor login included.
+  resetUserPassword: (seen, password) =>
+    request('PATCH', `/users/${encodeURIComponent(seen.username)}`, { password }, ifStill(seen)),
+  resetUserTwoFactor: (seen) =>
+    request('DELETE', `/users/${encodeURIComponent(seen.username)}/two-factor`, undefined, ifStill(seen)),
+  // `change` gets the account as it is now and returns the fields to change.
+  changeUser: (username, change) => {
+    const path = `/users/${encodeURIComponent(username)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PATCH', path, body, opts), change);
+  },
+  deleteUser: (username, check) => deleteAsShown(`/users/${encodeURIComponent(username)}`, check),
   // Console-managed TLS certificates (create self-signed or upload PEM pairs).
   certificates: () => request('GET', '/certificates'),
-  createCertificate: (payload) => request('POST', '/certificates', payload),
-  deleteCertificate: (name) => request('DELETE', `/certificates/${encodeURIComponent(name)}`),
+  createCertificate: (payload) => request('POST', '/certificates', payload, ONLY_NEW),
+  replaceCertificate: (payload, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(payload.name)}`,
+    check,
+    (opts) => request('POST', '/certificates', payload, opts),
+  ),
+  deleteCertificate: (name, check) => deleteAsShown(`/certificates/${encodeURIComponent(name)}`, check),
   // First-run setup: whether the one-time admin account still needs creating.
   setupStatus: () => request('GET', '/auth/setup', undefined, { noLoginRedirect: true }),
   setup: (username, password, firstName, lastName, email) =>
@@ -204,7 +321,10 @@ export const api = {
   stats: (window) => request('GET', `/stats?window=${window || '1h'}`),
   config: () => request('GET', '/config'),
   configDefaults: () => request('GET', '/config/defaults'),
-  updateSettings: (body) => request('PUT', '/config', body),
+  // `change` gets the settings as saved now and returns the sections to save.
+  changeSettings: (change) => onTop(api.config, (body, opts) => request('PUT', '/config', body, opts), change),
+  // Turn a switch among the AI settings: nothing to save when it is already so.
+  changeAiSwitch: (key, value) => api.changeSettings(({ ai }) => (ai[key] === value ? null : { ai: { [key]: value } })),
   logs: (n) => request('GET', `/logs?limit=${n || 200}`),
   // Searchable per-query history (SQLite-backed). `qs` is a raw query string.
   queryLogs: (qs) => request('GET', `/querylogs?${qs}`),
@@ -212,41 +332,47 @@ export const api = {
   zones: () => request('GET', '/zones'),
   zoneDefaults: () => request('GET', '/zones/defaults'),
   createZone: (body) => request('POST', '/zones', body),
-  deleteZone: (id) => request('DELETE', `/zones/${encodeURIComponent(id)}`),
-  setZoneEnabled: (id, enabled) => request('PUT', `/zones/${encodeURIComponent(id)}/enabled`, { enabled }),
-  updateZoneSoa: (id, body) => request('PUT', `/zones/${encodeURIComponent(id)}/soa`, body),
+  deleteZone: (id, check) => deleteAsShown(`/zones/${encodeURIComponent(id)}`, check),
+  // `change` gets the zone as it is now, with its `aliases`, and returns the
+  // requests to send for it (see `inTurn`).
+  changeZone: (id, change) => {
+    const base = `/zones/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', base), inTurn(base), change);
+  },
   records: (zoneId) => request('GET', `/zones/${encodeURIComponent(zoneId)}/records`),
   // `query` (optional) is e.g. "update_ptr=true&create_reverse_zone=true".
   upsertRecord: (zoneId, body, query = '') =>
     request('PUT', `/zones/${encodeURIComponent(zoneId)}/records${query ? `?${query}` : ''}`, body),
-  replaceRecord: (zoneId, recordId, body, query = '') =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}${query ? `?${query}` : ''}`, body),
-  deleteRecord: (zoneId, recordId, query = '') =>
-    request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${recordId}${query ? `?${query}` : ''}`),
-  setRecordDisabled: (zoneId, recordId, disabled, query = '') =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/disabled${query ? `?${query}` : ''}`, { disabled }),
+  // `change` gets the record as it is now, with its `weight` and
+  // `health_check`, and returns the requests to send for it (see `inTurn`).
+  changeRecord: (zoneId, recordId, change) => {
+    const base = `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`;
+    return onTop(() => request('GET', base), inTurn(base), change);
+  },
+  deleteRecord: (zoneId, recordId, check, query = '') =>
+    deleteAsShown(`/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}`, check, query),
   healthChecks: () => request('GET', '/health-checks'),
   recordWeights: () => request('GET', '/record-weights'),
-  setRecordWeight: (zoneId, recordId, weight) =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/weight`, { weight }),
   zoneAliases: () => request('GET', '/zone-aliases'),
-  setZoneAliases: (zoneId, aliases) => request('PUT', `/zones/${encodeURIComponent(zoneId)}/aliases`, { aliases }),
-  setHealthCheck: (zoneId, recordId, body) =>
-    request('PUT', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/health`, body),
-  deleteHealthCheck: (zoneId, recordId) =>
-    request('DELETE', `/zones/${encodeURIComponent(zoneId)}/records/${encodeURIComponent(recordId)}/health`),
   downloadBackup: (queryLogs) =>
     request('GET', `/backup${queryLogs ? '?query_logs=true' : ''}`, undefined, { blob: true }),
   pendingRestore: () => request('GET', '/backup/restore'),
-  stageRestore: (file) => request('POST', '/backup/restore', file, { raw: true }),
-  cancelRestore: () => request('DELETE', '/backup/restore'),
+  // Both only while the staged restore is the one last read (`seen`).
+  stageRestore: (file, seen) => request('POST', '/backup/restore', file, { raw: true, ...ifStill(seen) }),
+  cancelRestore: (seen) => request('DELETE', '/backup/restore', undefined, ifStill(seen)),
   acmeSettings: () => request('GET', '/acme'),
-  saveAcmeSettings: (settings) => request('PUT', '/acme', settings),
+  changeAcmeSettings: (change) => onTop(api.acmeSettings, (body, opts) => request('PUT', '/acme', body, opts), change),
   requestAcmeCertificate: (body) => request('POST', '/certificates/acme', body),
   renewCertificate: (name) => request('POST', `/certificates/${encodeURIComponent(name)}/renew`),
   exportZone: (zoneId) => request('GET', `/zones/${encodeURIComponent(zoneId)}/export`, undefined, { text: true }),
-  signZone: (zoneId, body) => request('POST', `/zones/${encodeURIComponent(zoneId)}/sign`, body),
-  unsignZone: (zoneId) => request('POST', `/zones/${encodeURIComponent(zoneId)}/unsign`),
+  signZone: (zoneId, check, body) => {
+    const path = `/zones/${encodeURIComponent(zoneId)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/sign`, body, opts));
+  },
+  unsignZone: (zoneId, check) => {
+    const path = `/zones/${encodeURIComponent(zoneId)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/unsign`, undefined, opts));
+  },
   cache: () => request('GET', '/cache'),
   clearCache: () => request('POST', '/cache/clear'),
   flushCacheName: (name, type) => request('POST', '/cache/flush', type ? { name, type } : { name }),
@@ -257,8 +383,12 @@ export const api = {
   trustAnchors: () => request('GET', '/trust-anchors'),
   blocklistSources: () => request('GET', '/policy/blocklist/sources'),
   refreshBlocklistSources: () => request('POST', '/policy/blocklist/sources'),
-  replaceBlocklistSources: (sources, renames = {}) =>
-    request('PUT', '/policy/blocklist/sources', { sources, renames }),
+  // `change` gets the sources as saved now and returns `{sources, renames}`.
+  changeBlocklistSources: (change) => onTop(
+    api.config,
+    ({ sources, renames = {} }, opts) => request('PUT', '/policy/blocklist/sources', { sources, renames }, opts),
+    (config) => change(config.policy?.blocklist_sources || []),
+  ),
   validateBlocklistSource: (url, format) =>
     request(
       'GET',
@@ -274,9 +404,19 @@ export const api = {
   updateDismiss: () => request('POST', '/update/dismiss'),
   updatePreflight: () => request('GET', '/update/preflight'),
   blockingGroups: () => request('GET', '/policy/blocking'),
-  saveBlockingGroup: (body) => request('POST', '/policy/blocking', body),
-  deleteBlockingGroup: (id) => request('DELETE', `/policy/blocking/${encodeURIComponent(id)}`),
-  moveBlockingGroup: (id, direction) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }),
+  addBlockingGroup: (body) => request('POST', '/policy/blocking', body, ONLY_NEW),
+  changeBlockingGroup: (id, change) => onTop(
+    () => request('GET', `/policy/blocking/${encodeURIComponent(id)}`),
+    (body, opts) => request('POST', '/policy/blocking', body, opts),
+    change,
+  ),
+  deleteBlockingGroup: (id, check) => deleteAsShown(`/policy/blocking/${encodeURIComponent(id)}`, check),
+  // `check` gets the groups in their order now.
+  moveBlockingGroup: (id, direction, check) => ifAsShown(
+    '/policy/blocking',
+    check,
+    (opts) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/move`, { direction }, opts),
+  ),
   allowInBlockingGroup: (id, domain) => request('POST', `/policy/blocking/${encodeURIComponent(id)}/allow`, { domain }),
   testAlert: (alerts) => request('POST', '/alerts/test', { alerts }),
   logExportStatus: () => request('GET', '/log-export'),
@@ -294,27 +434,46 @@ export const api = {
   haStatus: () => request('GET', '/ha/status'),
   // A backup's AI results copied from the primary (query: kind, q, limit).
   haSyncedAi: (query) => request('GET', `/ha/synced-ai?${query}`),
-  saveHa: (settings) => request('PUT', '/ha', settings),
-  haPairingToken: () => request('POST', '/ha/pairing-token', {}),
+  changeHa: (change) => onTop(api.ha, (body, opts) => request('PUT', '/ha', body, opts), change),
+  // `seen` is the page's answer of `ha()`: a new token ends the one before.
+  haPairingToken: (seen) => onHaPage('/pairing-token', seen),
   haProbe: (url) => request('POST', '/ha/pair/probe', { url }),
-  haPair: (url, token, fingerprint) => request('POST', '/ha/pair', { url, token, fingerprint }),
+  haPair: (seen, url, token, fingerprint) => onHaPage('/pair', seen, { url, token, fingerprint }),
   haSyncNow: () => request('POST', '/ha/sync/now', {}),
-  haSetupZones: (catalog_zone) => request('POST', '/ha/zones', catalog_zone ? { catalog_zone } : {}),
-  haPromote: () => request('POST', '/ha/promote', {}),
-  haShareCertificate: (name, shared) =>
-    request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }),
-  haLocalizeCertificate: (name) =>
-    request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}),
+  haSetupZones: (seen, catalog_zone) => onHaPage('/zones', seen, catalog_zone ? { catalog_zone } : {}),
+  haPromote: (seen) => onHaPage('/promote', seen),
+  haShareCertificate: (name, shared, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(name)}`,
+    check,
+    (opts) => request('PUT', `/ha/certificates/${encodeURIComponent(name)}/shared`, { shared }, opts),
+  ),
+  haLocalizeCertificate: (name, check) => ifAsShown(
+    `/certificates/${encodeURIComponent(name)}`,
+    check,
+    (opts) => request('POST', `/ha/certificates/${encodeURIComponent(name)}/localize`, {}, opts),
+  ),
   devices: (hours) => request('GET', `/devices?hours=${hours}`),
-  setDeviceName: (address, mac, name) => request('PUT', '/devices/name', { address, mac, name }),
+  // `change` gets the name given by hand now ('' when none) and returns the
+  // new one.
+  changeDeviceName: (address, mac, change) => onTop(
+    () => request('GET', `/devices/name?${new URLSearchParams({ address, mac })}`),
+    (name, opts) => request('PUT', '/devices/name', { address, mac, name }, opts),
+    (now) => change(now.name),
+  ),
   // DNS accounts: devices recognised by the client ID in their DoT/DoQ host
   // name or DoH path. `{ settings, accounts }`.
   accounts: () => request('GET', '/accounts'),
   createAccount: (body) => request('POST', '/accounts', body),
-  updateAccount: (id, body) => request('PUT', `/accounts/${encodeURIComponent(id)}`, body),
-  newAccountClientId: (id) => request('POST', `/accounts/${encodeURIComponent(id)}/new-id`, {}),
-  deleteAccount: (id) => request('DELETE', `/accounts/${encodeURIComponent(id)}`),
-  deleteDhcpLease: (address) => request('DELETE', `/dhcp/leases/${encodeURIComponent(address)}`),
+  changeAccount: (id, change) => {
+    const path = `/accounts/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
+  },
+  newAccountClientId: (id, check) => {
+    const path = `/accounts/${encodeURIComponent(id)}`;
+    return ifAsShown(path, check, (opts) => request('POST', `${path}/new-id`, {}, opts));
+  },
+  deleteAccount: (id, check) => deleteAsShown(`/accounts/${encodeURIComponent(id)}`, check),
+  deleteDhcpLease: (address, check) => deleteAsShown(`/dhcp/leases/${encodeURIComponent(address)}`, check),
   blockableServices: () => request('GET', '/policy/services'),
   securityCategories: () => request('GET', '/policy/security'),
   report: (hours, client) =>
@@ -326,16 +485,27 @@ export const api = {
   testBlocking: (client, domain, listener, account) =>
     request('POST', '/policy/blocking/test', { client, domain, listener, account }),
   networks: () => request('GET', '/networks'),
-  saveNetwork: (body) => request('POST', '/networks', body),
-  deleteNetwork: (name) => request('DELETE', `/networks/${encodeURIComponent(name)}`),
+  createNetwork: (body) => request('POST', '/networks', body, ONLY_NEW),
+  // `name`: what the network is called now.
+  changeNetwork: (name, change) => onTop(
+    () => request('GET', `/networks/${encodeURIComponent(name)}`),
+    (body, opts) => request('POST', '/networks', { original_name: name, ...body }, opts),
+    change,
+  ),
+  deleteNetwork: (name, check) => deleteAsShown(`/networks/${encodeURIComponent(name)}`, check),
   splitHorizon: () => request('GET', '/split-horizon'),
   createSplitHorizonEntry: (body) => request('POST', '/split-horizon/entries', body),
-  updateSplitHorizonEntry: (id, body) =>
-    request('PUT', `/split-horizon/entries/${encodeURIComponent(id)}`, body),
-  deleteSplitHorizonEntry: (id) =>
-    request('DELETE', `/split-horizon/entries/${encodeURIComponent(id)}`),
-  moveSplitHorizonEntry: (id, direction) =>
-    request('POST', `/split-horizon/entries/${encodeURIComponent(id)}/move`, { direction }),
+  changeSplitHorizonEntry: (id, change) => {
+    const path = `/split-horizon/entries/${encodeURIComponent(id)}`;
+    return onTop(() => request('GET', path), (body, opts) => request('PUT', path, body, opts), change);
+  },
+  deleteSplitHorizonEntry: (id, check) => deleteAsShown(`/split-horizon/entries/${encodeURIComponent(id)}`, check),
+  // `check` gets the entries in their order now.
+  moveSplitHorizonEntry: (id, direction, check) => ifAsShown(
+    '/split-horizon',
+    ({ entries }) => check(entries),
+    (opts) => request('POST', `/split-horizon/entries/${encodeURIComponent(id)}/move`, { direction }, opts),
+  ),
   // ---- AI subsystem (404 = the [ai] section is disabled) ----
   aiStatus: () => request('GET', '/ai/status'),
   aiVerdicts: (qs) => request('GET', `/ai/verdicts${qs ? `?${qs}` : ''}`),
@@ -343,8 +513,12 @@ export const api = {
   // Every row the list's filters match, as CSV text (`qs` carries format=csv).
   aiVerdictsCsv: (qs) => request('GET', `/ai/verdicts?${qs}`, undefined, { text: true }),
   aiThreatsCsv: (qs) => request('GET', `/ai/threats?${qs}`, undefined, { text: true }),
-  aiOverride: (domain, action, reason = '', category = '') =>
-    request('POST', '/ai/override', { domain, action, reason, category }),
+  // `check` gets what was said about the domain so far.
+  aiOverride: (domain, action, { reason = '', category = '', check = () => {} } = {}) => ifAsShown(
+    `/ai/overrides/${encodeURIComponent(domain)}`,
+    check,
+    (opts) => request('POST', '/ai/override', { domain, action, reason, category }, opts),
+  ),
   aiOverrides: () => request('GET', '/ai/overrides'),
   aiExplain: (domain) => request('GET', `/ai/explain?domain=${encodeURIComponent(domain)}`),
   aiThreatsExport: (format) =>
@@ -359,28 +533,48 @@ export const api = {
   aiRescan: () => request('POST', '/ai/rescan'),
   aiUpdateThreatFeeds: () => request('POST', '/ai/threat-feeds/update'),
   aiRetrain: () => request('POST', '/ai/retrain'),
+  // In what follows, `seen` is the answer of the GET that the page shows.
   aiThreshold: () => request('GET', '/ai/threshold'),
-  aiThresholdAddEvidence: (domains, threat) => request('POST', '/ai/threshold/evidence', { domains, threat }),
-  aiThresholdRemoveEvidence: (domain) => request('DELETE', `/ai/threshold/evidence/${encodeURIComponent(domain)}`),
+  // `check` gets the evidence as it is now, and returns whether to go ahead.
+  // Resolves to null when it says not to.
+  aiThresholdAddEvidence: (domains, threat, check) => onTop(
+    api.aiThreshold,
+    (body, opts) => request('POST', '/ai/threshold/evidence', body, opts).then(() => true),
+    ({ verified_domains }) => (check(verified_domains) ? { domains, threat } : null),
+  ),
+  // `check` gets the evidence as it is now.
+  aiThresholdRemoveEvidence: (domain, check) => onTop(
+    api.aiThreshold,
+    (_, opts) => request('DELETE', `/ai/threshold/evidence/${encodeURIComponent(domain)}`, undefined, opts),
+    ({ verified_domains }) => {
+      check(verified_domains.find((e) => e.domain === domain) || {});
+      return {};
+    },
+  ),
   aiThresholdTrial: () => request('POST', '/ai/threshold/trial'),
-  aiThresholdApply: (id) => request('POST', '/ai/threshold/apply', { id }),
-  aiThresholdRollback: (id) => request('POST', '/ai/threshold/rollback', { id }),
+  aiThresholdApply: (seen, id) => onScoring('/threshold/apply', seen, { id }),
+  aiThresholdRollback: (seen, id) => onScoring('/threshold/rollback', seen, { id }),
   aiThresholdDeleteTrial: (id) => request('DELETE', `/ai/threshold/trials/${id}`),
-  aiThresholdDeleteUnsuccessful: () => request('DELETE', '/ai/threshold/trials'),
+  aiThresholdDeleteUnsuccessful: (seen) => ifStillSeen(
+    'The list of trials or evidence was',
+    seen,
+    (opts) => request('DELETE', '/ai/threshold/trials', undefined, opts),
+  ),
   aiCalibration: () => request('GET', '/ai/calibration'),
   aiCalibrationFit: () => request('POST', '/ai/calibration/fit'),
-  aiCalibrationApply: (version) => request('POST', '/ai/calibration/apply', { version }),
-  aiCalibrationDisable: () => request('POST', '/ai/calibration/disable'),
-  aiRollback: () => request('POST', '/ai/rollback'),
+  aiCalibrationApply: (seen, version) => onScoring('/calibration/apply', seen, { version }),
+  aiCalibrationDisable: (seen) => onScoring('/calibration/disable', seen),
+  // Both swap two models, so doing it twice brings back the one replaced.
+  aiRollback: (seen) => onScoring('/rollback', seen),
   aiDetectorRetrain: () => request('POST', '/ai/detector/retrain'),
-  aiDetectorRollback: () => request('POST', '/ai/detector/rollback'),
+  aiDetectorRollback: (seen) => onScoring('/detector/rollback', seen),
   aiModelStatus: () => request('GET', '/ai/model-status'),
   aiUpdateModels: () => request('POST', '/ai/update-models'),
   aiLlm: () => request('GET', '/ai/llm'),
   aiLlmTest: (body) => request('POST', '/ai/llm/test', body),
-  aiLlmPull: (model) => request('POST', '/ai/llm/pull', { model }),
-  aiLlmDelete: (model) => request('POST', '/ai/llm/delete', { model }),
-  aiLlmService: (action) => request('POST', '/ai/llm/service', { action }),
+  aiLlmPull: (seen, model) => onOllama('/pull', seen, { model }),
+  aiLlmDelete: (seen, model) => onOllama('/delete', seen, { model }),
+  aiLlmService: (seen, action) => onOllama('/service', seen, { action }),
 };
 
  

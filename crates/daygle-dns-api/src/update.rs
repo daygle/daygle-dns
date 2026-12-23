@@ -1856,9 +1856,10 @@ pub fn models_current_with(installed: &[ModelFileInfo]) -> Option<String> {
 /// `[updates].auto_refresh_models` is on (plus the usual self-update host
 /// gate around the whole warmer); triggered when no run is active, a models
 /// directory exists and the installed files differ from the latest
-/// release's models manifest or record an older release. It then starts exactly the run the console's
-/// "Update AI Models" button starts: checksum-verified bundle, root-side
-/// apply, rollback + health check on failure. Anything unknown (no tag yet,
+/// release's models manifest or record an older release. It then starts
+/// exactly the run the console's "Update AI Models" button starts:
+/// checksum-verified bundle, root-side apply, rollback + health check on
+/// failure. Anything unknown (no tag yet,
 /// unreachable GitHub, unsupported manifest) skips this cycle; the next one
 /// re-checks. A failed apply stays visible in the AI page's run state and
 /// the content difference keeps triggering retries, spaced by the check
@@ -1987,6 +1988,13 @@ pub fn start_models(exe: &Path, config_dir: Option<&Path>) -> Result<u32, StartE
     )
 }
 
+/// Held while a run is started. The "already running?" check and the primed
+/// state that answers it must be one step: two concurrent starts (a double
+/// click, the console and the AI page) both passed the check and launched two
+/// helpers that staged over each other. One lock for updates and Ollama work,
+/// which never overlap either.
+static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Common launcher for both run kinds (installer run / models bundle):
 /// writes the embedded helper and spawns it detached; returns the pid.
 fn launch_run(
@@ -1999,11 +2007,6 @@ fn launch_run(
     if !can_update(config_dir) {
         return Err(StartError::NotUpdateable);
     }
-    // The "already running?" check and the primed state that answers it
-    // must be one step: two concurrent starts (a double click, the console
-    // and the AI page) both passed the check and launched two helpers that
-    // staged over each other.
-    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _launching = LAUNCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2094,7 +2097,6 @@ pub fn start_ollama(action: &str, config_dir: Option<&Path>) -> Result<(), Start
     let Some(updates) = resolved_updates_dir() else {
         return Err(StartError::NotUpdateable);
     };
-    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _launching = LAUNCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

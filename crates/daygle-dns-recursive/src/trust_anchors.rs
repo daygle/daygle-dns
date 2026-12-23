@@ -674,9 +674,7 @@ impl TrustAnchorManager {
             Ok(json) => json,
             Err(e) => return warn!("cannot encode the trust anchor state: {e}"),
         };
-        let tmp = path.with_extension("json.tmp");
-        let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(e) = written {
+        if let Err(e) = daygle_dns_core::atomic_file::replace(path, &json) {
             warn!(file = %path.display(), "cannot save the trust anchor state: {e}");
         }
     }

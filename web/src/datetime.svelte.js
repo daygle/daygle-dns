@@ -99,11 +99,15 @@ export async function loadDisplayPreferences() {
     setMyPreferences(me.preferences);
     const legacy = legacyPreferences();
     if (legacy && display.mine) {
-      const empty = !display.mine.time_zone && !display.mine.date_format && !display.mine.time_format;
-      if (empty && (legacy.time_zone || legacy.date_format || legacy.time_format)) {
+      const chosen = (p) => p.time_zone || p.date_format || p.time_format;
+      if (!chosen(display.mine) && chosen(legacy)) {
         try {
-          await api.savePreferences(legacy);
-          setMyPreferences(legacy);
+          let mine;
+          await api.changePreferences((saved) => {
+            mine = chosen(saved) ? saved : { ...saved, ...legacy };
+            return mine === saved ? null : mine;
+          });
+          setMyPreferences(mine);
         } catch (_) {
           return; // try again next time
         }

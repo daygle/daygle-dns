@@ -261,11 +261,17 @@ impl Connection {
                 _ = self.shutdown.cancelled() => return,
                 accept = tokio::time::timeout(idle, h2.accept()) => accept,
             };
-            let Ok(Some(Ok((request, mut respond)))) = accept else {
+            let (request, mut respond) = match accept {
+                Ok(Some(Ok(accepted))) => accepted,
+                // No new request, but one is still being answered: closing
+                // now would drop its answer, so the connection is not idle.
+                Err(_) if in_flight.available_permits() < MAX_CONCURRENT_STREAMS as usize => {
+                    continue;
+                }
                 // Idle past the timeout, connection closed, or a request
                 // error: drop. DoH connection churn is routine, so failures
                 // here are debug-only (like Hickory's listener).
-                return;
+                _ => return,
             };
             let Ok(permit) = in_flight.clone().try_acquire_owned() else {
                 debug!(%client, "DoH request refused: too many in flight on this connection");
@@ -482,12 +488,11 @@ async fn fetch_body(body: &mut RecvStream, timeout: Duration) -> Result<Vec<u8>,
     .map_err(|_| "the POST body took too long to arrive".to_string())?
 }
 
-/// Send a bare HTTP status with no body, and return the detail for the
-/// caller's debug log. The client learns why from the code alone; RFC 8484
-/// clients read only an `application/dns-message` payload.
 /// Record a rejected request in the Server Log (coalesced per client, like
 /// Hickory's bridge does for its own rejections), then send the bare HTTP
-/// status.
+/// status and return the detail for the caller's debug log. The client
+/// learns why from the code alone; RFC 8484 clients read only an
+/// `application/dns-message` payload.
 fn rejected(
     session: &SessionLog,
     client: SocketAddr,

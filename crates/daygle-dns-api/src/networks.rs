@@ -9,26 +9,27 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use daygle_dns_core::config::{DaygleConfig, NamedNetwork, RuntimeSettings};
 use serde::Deserialize;
 
 use crate::handlers::{error_response, map_err, rebuild_advanced_blocking, validate_config_update};
-use crate::AppState;
+use crate::{version, AppState};
 
-/// Where the network `name` is used: config settings and stored ones.
-fn users(state: &AppState, config: &DaygleConfig, name: &str) -> Vec<String> {
+/// Where the network `name` is used: config settings and stored ones, each
+/// once (a domain may have several split-horizon entries for a network).
+fn users(
+    state: &AppState,
+    config: &DaygleConfig,
+    name: &str,
+) -> daygle_dns_core::error::Result<Vec<String>> {
     let mut users = config.network_users(name);
-    match state.catalog.store().network_users(name) {
-        Ok(stored) => users.extend(stored),
-        Err(e) => state.logs.warn(
-            "api",
-            format!("cannot list where network '{name}' is used: {e}"),
-        ),
-    }
-    users
+    users.extend(state.catalog.store().network_users(name)?);
+    let mut seen = std::collections::HashSet::new();
+    users.retain(|user| seen.insert(user.clone()));
+    Ok(users)
 }
 
 /// `GET /api/networks`: the built-in and configured networks, each with
@@ -43,7 +44,13 @@ pub async fn list_networks(State(state): State<AppState>) -> Response {
             .map(|n| {
                 let is_builtin = builtin.iter().any(|b| b.name == n.name);
                 serde_json::json!({
-                    "used_by": users(&state, &config, &n.name),
+                    "used_by": users(&state, &config, &n.name).unwrap_or_else(|e| {
+                        state.logs.warn(
+                            "api",
+                            format!("cannot list where network '{}' is used: {e}", n.name),
+                        );
+                        config.network_users(&n.name)
+                    }),
                     "builtin": is_builtin,
                     "name": n.name,
                     "cidrs": n.cidrs,
@@ -54,6 +61,20 @@ pub async fn list_networks(State(state): State<AppState>) -> Response {
         Json(serde_json::json!({ "networks": networks })).into_response()
     })
     .await
+}
+
+/// `GET /api/networks/{name}`: one configured network, with the version
+/// `POST` takes as `If-Match`.
+pub async fn get_network(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    let config = state.config.load();
+    match config
+        .networks
+        .iter()
+        .find(|n| n.name.eq_ignore_ascii_case(name.trim()))
+    {
+        Some(network) => version::tagged(Json(network).into_response(), network),
+        None => error_response(StatusCode::NOT_FOUND, format!("no network named '{name}'")),
+    }
 }
 
 /// Body for `POST /api/networks`.
@@ -73,6 +94,7 @@ pub struct NetworkInput {
 /// `POST /api/networks`: add a network, or change (and rename) one.
 pub async fn save_network(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<NetworkInput>,
 ) -> Response {
     let _config_write = state.config_write.lock().await;
@@ -89,6 +111,12 @@ pub async fn save_network(
     };
     let mut config = (*old).clone();
     let original = input.original_name.as_deref().map(str::trim);
+    if original.is_some() && version::only_new(&headers) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "`If-None-Match: *` adds a network: leave out `original_name`",
+        );
+    }
     // A filtering group reads `dot`, `doh`, `doq` and `account:<name>` as
     // listener and account selectors, so a network may not take one of
     // those names. A network saved before this check keeps its name.
@@ -120,6 +148,9 @@ pub async fn save_network(
                     format!("no network named '{original}'"),
                 );
             };
+            if let Err(response) = version::check(&headers, slot) {
+                return response;
+            }
             *slot = network.clone();
         }
         None => {
@@ -151,7 +182,7 @@ pub async fn save_network(
     if let Err(e) = apply(&state, &old, config).await {
         return map_err(e);
     }
-    Json(network).into_response()
+    version::tagged(Json(&network).into_response(), &network)
 }
 
 /// The name of the network that renaming `original` to `name` would collide
@@ -170,7 +201,11 @@ fn rename_conflict(config: &DaygleConfig, original: &str, name: &str) -> Option<
 
 /// `DELETE /api/networks/{name}`: remove a network nothing uses (`409`
 /// with `used_by` otherwise).
-pub async fn delete_network(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+pub async fn delete_network(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let _config_write = state.config_write.lock().await;
     let old = state.config.load_full();
     let Some(index) = old
@@ -180,7 +215,14 @@ pub async fn delete_network(State(state): State<AppState>, Path(name): Path<Stri
     else {
         return error_response(StatusCode::NOT_FOUND, format!("no network named '{name}'"));
     };
-    let used_by = users(&state, &old, &old.networks[index].name);
+    if let Err(response) = version::check(&headers, &old.networks[index]) {
+        return response;
+    }
+    // Not known is not unused: a failed check refuses the delete.
+    let used_by = match users(&state, &old, &old.networks[index].name) {
+        Ok(used_by) => used_by,
+        Err(e) => return map_err(e),
+    };
     if !used_by.is_empty() {
         return (
             StatusCode::CONFLICT,

@@ -292,24 +292,30 @@ impl AiStore {
     /// threshold can be in force, so any other trial still marked applied is
     /// rolled back onto its own base. A trial that was rolled back can be
     /// applied again: the console offers that, and refusing it would leave a
-    /// candidate that passed unreachable.
+    /// candidate that passed unreachable. False, with nothing changed, when
+    /// `id` is already in force or does not exist.
     pub fn mark_threshold_applied(&self, id: i64, base: f32, model: &str) -> Result<bool> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
         let now = super::now_epoch();
-        conn.execute(
+        tx.execute(
             "UPDATE ai_threshold_trials
              SET rolled_back_at = ?1, restored_threshold = base_threshold
              WHERE applied_at > 0 AND rolled_back_at = 0 AND id <> ?2",
             params![now, id],
         )?;
-        let changed = conn.execute(
+        let changed = tx.execute(
             "UPDATE ai_threshold_trials
              SET applied_at = ?1, base_threshold = ?3, applied_model = ?4,
                  rolled_back_at = 0, restored_threshold = 0
              WHERE id = ?2 AND (applied_at = 0 OR rolled_back_at > 0)",
             params![now, id, base, model],
         )?;
-        Ok(changed > 0)
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Roll a trial back: the threshold returns to the trial's own base, not
@@ -525,6 +531,23 @@ mod tests {
                 report: "{}".to_string(),
             })
             .unwrap()
+    }
+
+    /// Applying a trial that does not exist leaves the applied one in force.
+    #[test]
+    fn a_trial_that_cannot_be_applied_changes_nothing() {
+        let (_dir, store) = store();
+        let applied = trial(&store, 0.99, 0.96);
+        assert!(store
+            .mark_threshold_applied(applied.id, 0.99, "builtin")
+            .unwrap());
+        assert!(!store
+            .mark_threshold_applied(applied.id + 1, 0.96, "builtin")
+            .unwrap());
+        assert_eq!(
+            store.applied_threshold_trial().unwrap().unwrap().id,
+            applied.id
+        );
     }
 
     #[test]

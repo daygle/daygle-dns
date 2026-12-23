@@ -5,8 +5,8 @@
 //! - **DNS over TLS (RFC 7858)** - the `dot` ALPN protocol ([`build_tls_config`];
 //!   the listener itself lives in the `daygle-dns` crate).
 //! - **DNS over HTTPS (RFC 8484)** - the `h2` ALPN protocol on a TLS listener
-//!   serving POST requests at a configurable path, e.g. `/dns-query`
-//!   ([`register_doh`]).
+//!   serving requests at a configurable path, e.g. `/dns-query`
+//!   ([`build_doh_tls_config`]; the listener also lives in `daygle-dns`).
 //!
 //! This crate owns TLS certificate loading/generation and produces the
 //! [`rustls::ServerConfig`] for each protocol; socket handling is delegated
@@ -31,7 +31,6 @@ use daygle_dns_core::config::{DohSettings, DoqSettings, DotSettings};
 use daygle_dns_core::error::{DaygleError, Result};
 use hickory_server::server::{RequestHandler, Server};
 use rustls::ServerConfig;
-use tokio::net::TcpListener;
 
 /// The ALPN protocol identifier for DNS over TLS.
 pub const DOT_ALPN: &[u8] = b"dot";
@@ -71,31 +70,6 @@ pub fn build_doh_tls_config(settings: &DohSettings) -> Result<Arc<ServerConfig>>
         &settings.server_name,
     )?;
     load_tls_config(&settings.cert_path, &settings.key_path, DOH_ALPN).map(Arc::new)
-}
-
-/// Register a DoH listener on a Hickory server.
-///
-/// Serves POST requests carrying `application/dns-message` bodies at
-/// `endpoint` (e.g. `/dns-query`). `dns_hostname` enables strict HTTP Host
-/// header verification; pass `None` to accept any host (typical for
-/// self-signed/LAN deployments).
-pub fn register_doh<T: RequestHandler>(
-    server: &mut Server<T>,
-    listener: TcpListener,
-    tls_config: Arc<ServerConfig>,
-    handshake_timeout: Duration,
-    dns_hostname: Option<String>,
-    endpoint: &str,
-) -> Result<()> {
-    server
-        .register_https_listener_with_tls_config(
-            listener,
-            handshake_timeout,
-            tls_config,
-            dns_hostname,
-            endpoint.to_string(),
-        )
-        .map_err(|e| DaygleError::Tls(format!("cannot register DoH listener: {e}")))
 }
 
 /// Build the TLS configuration for DoH over HTTP/3: the DoH certificate,

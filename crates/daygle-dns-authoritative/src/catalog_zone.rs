@@ -247,6 +247,10 @@ impl CatalogConsumer {
     /// masters, and remove the zones this catalog added that it no longer
     /// lists. With `members` `None` the list is unchanged: only make sure
     /// the zones already added are being refreshed.
+    ///
+    /// A member that cannot be added or removed does not hold up the others:
+    /// they are served first, and then it is reported, so that the catalog is
+    /// applied again on its next refresh.
     fn reconcile(
         &self,
         consumer: &CatalogConsumerConfig,
@@ -254,12 +258,18 @@ impl CatalogConsumer {
     ) -> Result<bool> {
         let name = normalize_zone_name(&consumer.name);
         let owners = self.store.catalog_members()?;
-        let zones = self.store.list_zones()?;
-        let owned: HashMap<String, String> = zones
-            .iter()
-            .filter(|z| owners.get(&z.id) == Some(&name))
-            .map(|z| (z.name.to_ascii_lowercase(), z.id.clone()))
+        // Every zone here by lowercase name: its id, and whether this
+        // catalog added it.
+        let zones: HashMap<String, (String, bool)> = self
+            .store
+            .list_zones()?
+            .into_iter()
+            .map(|z| {
+                let ours = owners.get(&z.id) == Some(&name);
+                (z.name.to_ascii_lowercase(), (z.id, ours))
+            })
             .collect();
+        let owned = || zones.iter().filter(|(_, (_, ours))| *ours);
         let secondary = |zone: &str| SecondaryZoneConfig {
             name: zone.to_string(),
             masters: consumer.masters.clone(),
@@ -268,53 +278,78 @@ impl CatalogConsumer {
             tsig_key: String::new(),
         };
         let mut changed = false;
+        let mut failures: Vec<String> = Vec::new();
         let wanted: Vec<String> = match members {
             Some(members) => members.to_vec(),
-            None => owned.keys().cloned().collect(),
+            None => owned().map(|(zone, _)| zone.clone()).collect(),
         };
         for member in &wanted {
             let config = secondary(member);
-            match zones.iter().find(|z| z.name.eq_ignore_ascii_case(member)) {
-                Some(zone) if owners.get(&zone.id) == Some(&name) => {
+            match zones.get(&member.to_ascii_lowercase()) {
+                Some((id, true)) => {
                     if self.refresher.zone_config(member).as_ref() != Some(&config) {
                         self.store
-                            .set_secondary(&zone.id, &config.masters, config.refresh_secs)?;
+                            .set_secondary(id, &config.masters, config.refresh_secs)?;
                         self.refresher.set_zone(config);
                     }
                 }
-                Some(_) => {
+                Some((_, false)) => {
                     warn!(
                         catalog = %name,
                         zone = %member,
                         "catalog lists a zone this server already has; leaving it alone"
                     );
                 }
-                None => {
-                    let zone = self.store.create_zone(&ZoneInput {
-                        name: member.clone(),
-                        ..Default::default()
-                    })?;
-                    self.store
-                        .set_secondary(&zone.id, &config.masters, config.refresh_secs)?;
-                    self.store.add_catalog_member(&zone.id, &name)?;
-                    self.refresher.set_zone(config);
-                    info!(catalog = %name, zone = %member, "zone added from catalog");
-                    changed = true;
-                }
+                None => match self.add_member(&name, &config) {
+                    Ok(()) => {
+                        self.refresher.set_zone(config);
+                        info!(catalog = %name, zone = %member, "zone added from catalog");
+                        changed = true;
+                    }
+                    Err(e) => failures.push(format!("'{member}' could not be added: {e}")),
+                },
             }
         }
         if members.is_some() {
-            for (zone, id) in &owned {
-                if !wanted.contains(zone) {
-                    self.remove_member(&name, zone, id)?;
-                    changed = true;
+            let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+            for (zone, (id, _)) in owned() {
+                if !wanted.contains(zone.as_str()) {
+                    match self.remove_member(&name, zone, id) {
+                        Ok(()) => changed = true,
+                        Err(e) => failures.push(format!("'{zone}' could not be removed: {e}")),
+                    }
                 }
             }
         }
         if changed {
             self.catalog.reload()?;
         }
+        if !failures.is_empty() {
+            return Err(DaygleError::Config(format!(
+                "catalog zone '{name}': {}",
+                failures.join("; ")
+            )));
+        }
         Ok(changed)
+    }
+
+    /// Store a new member zone of `catalog`. When a later step fails the zone
+    /// is taken out again: left behind, it would read as a zone of this
+    /// server's own that the catalog must leave alone.
+    fn add_member(&self, catalog: &str, config: &SecondaryZoneConfig) -> Result<()> {
+        let zone = self.store.create_zone(&ZoneInput {
+            name: config.name.clone(),
+            ..Default::default()
+        })?;
+        self.store
+            .set_secondary(&zone.id, &config.masters, config.refresh_secs)
+            .and_then(|_| self.store.add_catalog_member(&zone.id, catalog))
+            .inspect_err(|_| {
+                if let Err(e) = self.store.delete_zone(&zone.id) {
+                    warn!(catalog = %catalog, zone = %config.name, error = %e, "cannot remove a half-added catalog zone");
+                }
+            })?;
+        Ok(())
     }
 
     fn remove_member(&self, catalog: &str, zone: &str, id: &str) -> Result<()> {
@@ -347,6 +382,65 @@ mod tests {
 
     fn record(name: &str, rdata: RData) -> Record {
         Record::from_rdata(Name::from_ascii(name).unwrap(), 0, rdata)
+    }
+
+    /// A member that cannot be added is reported, but the others are still
+    /// added and the zones the catalog dropped are still removed.
+    #[test]
+    fn one_bad_member_does_not_hold_up_the_catalog() {
+        let store = ZoneStore::open(":memory:").unwrap();
+        let catalog = Arc::new(
+            AuthorityCatalog::new(
+                store.clone(),
+                daygle_dns_core::config::AuthoritativeSettings::default(),
+            )
+            .unwrap(),
+        );
+        let refresher = Arc::new(SecondaryRefresher::new(
+            store.clone(),
+            catalog.clone(),
+            Vec::new(),
+            XfrClient::default(),
+        ));
+        let consumer = CatalogConsumer::new(
+            store.clone(),
+            catalog,
+            refresher,
+            XfrClient::default(),
+            Arc::new(ArcSwap::from_pointee(DaygleConfig::default())),
+        );
+        let followed = CatalogConsumerConfig {
+            name: "catalog.example".to_string(),
+            masters: vec!["192.0.2.1".to_string()],
+            refresh_secs: 300,
+            enabled: true,
+        };
+        let names = || {
+            let mut names: Vec<String> = store
+                .list_zones()
+                .unwrap()
+                .into_iter()
+                .map(|z| z.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let members =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|m| m.to_string()).collect() };
+        assert!(consumer
+            .reconcile(&followed, Some(&members(&["one.example", "old.example"])))
+            .unwrap());
+        assert_eq!(names(), ["old.example", "one.example"]);
+
+        let bad = "bad name.example";
+        let error = consumer
+            .reconcile(
+                &followed,
+                Some(&members(&["one.example", bad, "two.example"])),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(bad), "{error}");
+        assert_eq!(names(), ["one.example", "two.example"]);
     }
 
     #[test]

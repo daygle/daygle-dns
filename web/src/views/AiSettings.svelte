@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
-  import { changedAiSettings } from './aiSettingsPatch.js';
+  import { changedFields, rebase } from '../savedForms.js';
   import SettingsForm from './SettingsForm.svelte';
 
   // AI -> Settings: when and how the scanner runs and when its detections
@@ -47,6 +47,7 @@
   export function allowNavigation() {
     return !busy && !loading && (!dirty || confirm("Discard unsaved AI settings?"));
   }
+  let config = null; // the settings the form was filled in from
   let savedBody = $state('');
   let busy = $state(false);
   let notice = $state(null);
@@ -58,7 +59,7 @@
     return Math.round(Number(n || 0) * 100) / 100;
   }
 
-  function fill(src) {
+  function fill({ ai: src = {} }) {
     ai_ = {
       ...Object.fromEntries(KEYS.map((k) => [k, src[k]])),
       mode: src.mode || 'train',
@@ -118,8 +119,8 @@
     loading = true;
     error = null;
     try {
-      const config = await api.config();
-      fill(config.ai || {});
+      config = await api.config();
+      fill(config);
       savedBody = JSON.stringify(buildBody());
     } catch (e) {
       error = formatApiError(e);
@@ -191,9 +192,17 @@
     if (error) return;
     busy = true;
     try {
-      const patch = changedAiSettings(JSON.parse(savedBody), body);
-      if (Object.keys(patch).length === 0) return;
-      await api.updateSettings({ ai: patch });
+      let patch;
+      await api.changeSettings((fresh) => {
+        const { saved, next, conflict } = rebase(
+          { read: () => ({ ai: buildBody() }), fill }, config, { ai: JSON.parse(savedBody) }, fresh,
+        );
+        config = fresh;
+        savedBody = JSON.stringify(saved.ai);
+        if (conflict) throw conflict;
+        patch = changedFields(saved.ai, next.ai);
+        return Object.keys(patch).length > 0 ? { ai: patch } : null;
+      });
       notice = patch.enabled === true && aiRunning === false ? 'AI settings saved. Restart required to start the scanner.' : 'AI settings saved. Running scanner settings apply live.';
       await load();
       onSaved();
@@ -213,7 +222,7 @@
     busy = true;
     try {
       const d = await api.configDefaults();
-      fill(d.ai || {});
+      fill(d);
       notice = 'Default AI settings restored. Click Save Changes to apply them.';
     } catch (e) {
       error = formatApiError(e);

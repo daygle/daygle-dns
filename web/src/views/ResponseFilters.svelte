@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api, formatApiError } from '../api.js';
+  import { REDACTED, conflictOf, versionsIn, withChanges, withVersions, withoutVersions } from '../savedForms.js';
 
   let loaded = $state(false);
   let cnameInspection = $state(true);
@@ -18,20 +19,81 @@
   let error = $state(null);
   let notice = $state(null);
 
+  // The sections with a Save of their own: how each is read from the settings
+  // and shown in the form.
+  const SECTIONS = {
+    cname: {
+      read: ({ policy }) => ({ cname_inspection: policy?.cname_inspection !== false }),
+      show: (v) => { cnameInspection = v.cname_inspection; },
+    },
+    safeBrowsing: {
+      read: (config) => withVersions(
+        { safe_browsing_key: config.policy?.safe_browsing_key || '' },
+        versionsIn(config, 'policy'),
+      ),
+      show: (v) => { safeBrowsingKey = withoutVersions(v).safe_browsing_key; },
+    },
+    safeSearch: {
+      read: ({ policy }) => ({
+        safe_search: !!policy?.safe_search,
+        youtube_restricted: !!policy?.youtube_restricted,
+      }),
+      show: (v) => {
+        safeSearch = v.safe_search;
+        youtubeRestricted = v.youtube_restricted;
+      },
+    },
+    blockPage: {
+      read: ({ block_page: page }) => ({
+        enabled: !!page?.enabled,
+        ipv4: page?.ipv4 || '',
+        ipv6: page?.ipv6 || '',
+        listen: page?.listen || '0.0.0.0',
+        port: page?.port || 80,
+        message: page?.message || '',
+      }),
+      show: (v) => { blockPage = { ...v }; },
+    },
+    filterAaaa: {
+      read: ({ policy }) => ({
+        filter_aaaa: !!policy?.filter_aaaa,
+        filter_aaaa_except: policy?.filter_aaaa_except || [],
+      }),
+      show: (v) => {
+        filterAaaa = v.filter_aaaa;
+        filterAaaaExcept = v.filter_aaaa_except.join('\n');
+      },
+    },
+  };
+  const shown = {}; // each section as last read from the settings
+
+  function show(name, cfg) {
+    shown[name] = SECTIONS[name].read(cfg);
+    SECTIONS[name].show(shown[name]);
+  }
+
+  // Save what `form` changed in a section, keeping what was changed
+  // elsewhere since it was read.
+  async function saveSection(name, form, body) {
+    let mine = form;
+    await api.changeSettings((config) => {
+      const saved = SECTIONS[name].read(config);
+      const conflict = conflictOf(saved, shown[name], mine);
+      mine = withChanges(saved, shown[name], mine);
+      shown[name] = saved;
+      SECTIONS[name].show(mine);
+      if (conflict) throw conflict;
+      return body(mine);
+    });
+    show(name, await api.config());
+    return mine;
+  }
+
   async function load() {
     error = null;
     try {
       const cfg = await api.config();
-      cnameInspection = cfg?.policy?.cname_inspection !== false;
-      safeSearch = !!cfg?.policy?.safe_search;
-      youtubeRestricted = !!cfg?.policy?.youtube_restricted;
-      blockPage = { ...blockPage, ...(cfg?.block_page || {}) };
-      // '[redacted]' when a key is stored: saving it back keeps that key.
-      safeBrowsingKey = cfg?.policy?.safe_browsing_key || '';
-      filterAaaa = !!cfg?.policy?.filter_aaaa;
-      // Load the saved exceptions: Save sends the whole list, so starting
-      // empty would erase them on the next save.
-      filterAaaaExcept = (cfg?.policy?.filter_aaaa_except || []).join('\n');
+      for (const name of Object.keys(SECTIONS)) show(name, cfg);
       loaded = true;
     } catch (e) {
       error = formatApiError(e);
@@ -51,8 +113,8 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({ policy: { cname_inspection: cnameInspection } });
-      notice = `CNAME inspection ${cnameInspection ? 'on' : 'off'}.`;
+      const saved = await saveSection('cname', { cname_inspection: cnameInspection }, (policy) => ({ policy }));
+      notice = `CNAME inspection ${saved.cname_inspection ? 'on' : 'off'}.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -65,9 +127,11 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({
-        policy: { safe_search: safeSearch, youtube_restricted: youtubeRestricted },
-      });
+      await saveSection(
+        'safeSearch',
+        { safe_search: safeSearch, youtube_restricted: youtubeRestricted },
+        (policy) => ({ policy }),
+      );
       notice = 'Safe Search settings saved.';
     } catch (e) {
       error = formatApiError(e);
@@ -81,17 +145,15 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({
-        block_page: {
-          enabled: blockPage.enabled,
-          ipv4: blockPage.ipv4.trim(),
-          ipv6: blockPage.ipv6.trim(),
-          listen: blockPage.listen.trim() || '0.0.0.0',
-          port: Number(blockPage.port) || 80,
-          message: blockPage.message,
-        },
-      });
-      notice = `Block page ${blockPage.enabled ? 'on' : 'off'}.`;
+      const page = await saveSection('blockPage', {
+        enabled: blockPage.enabled,
+        ipv4: blockPage.ipv4.trim(),
+        ipv6: blockPage.ipv6.trim(),
+        listen: blockPage.listen.trim() || '0.0.0.0',
+        port: Number(blockPage.port) || 80,
+        message: blockPage.message,
+      }, (block_page) => ({ block_page }));
+      notice = `Block page ${page.enabled ? 'on' : 'off'}.`;
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -104,11 +166,15 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({ policy: { safe_browsing_key: safeBrowsingKey.trim() } });
-      notice = safeBrowsingKey.trim()
+      const typed = safeBrowsingKey.trim();
+      const saved = await saveSection(
+        'safeBrowsing',
+        { safe_browsing_key: typed === REDACTED ? shown.safeBrowsing.safe_browsing_key : typed },
+        (policy) => ({ policy: withoutVersions(policy) }),
+      );
+      notice = saved.safe_browsing_key
         ? 'Safe Browsing key saved. The lists download in the background.'
         : 'Safe Browsing key removed.';
-      await load();
     } catch (e) {
       error = formatApiError(e);
     } finally {
@@ -121,12 +187,11 @@
     error = null;
     notice = null;
     try {
-      await api.updateSettings({
-        policy: {
-          filter_aaaa: filterAaaa,
-          filter_aaaa_except: parseList(filterAaaaExcept),
-        },
-      });
+      await saveSection(
+        'filterAaaa',
+        { filter_aaaa: filterAaaa, filter_aaaa_except: parseList(filterAaaaExcept) },
+        (policy) => ({ policy }),
+      );
       notice = 'Filter AAAA settings saved.';
     } catch (e) {
       error = formatApiError(e);
