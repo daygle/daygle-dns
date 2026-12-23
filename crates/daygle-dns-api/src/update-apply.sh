@@ -65,7 +65,10 @@ root_fetch() { # url dest
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --https-only --tries=3 -O "$2" "$1"
+    # wget follows a redirect to HTTP whatever its options say: send plain
+    # HTTP to a proxy that is not there.
+    http_proxy=http://127.0.0.1:1 no_proxy='' \
+      wget -q --https-only --tries=3 -O "$2" "$1"
   else
     return 1
   fi
