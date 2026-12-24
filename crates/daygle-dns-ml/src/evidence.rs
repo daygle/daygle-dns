@@ -313,7 +313,76 @@ pub fn looks_machine_generated(domain: &str) -> bool {
         })
         .sum();
     let vowel_share = vowels as f32 / n;
-    entropy >= 3.3 && (vowel_share < 0.25 || longest >= 5 || digits * 4 >= letters.len())
+    (entropy >= 3.3 && (vowel_share < 0.25 || longest >= 5 || digits * 4 >= letters.len()))
+        || reads_as_random_letters(label)
+}
+
+/// Letter pairs common in English words and in the names services choose
+/// (`cdn`, `spotify`), sorted. A label strung from random letters is mostly
+/// pairs outside this set; a word, a brand or a run of words together is
+/// mostly pairs inside it.
+const COMMON_PAIRS: &[&str] = &[
+    "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "ak", "al", "am", "an", "ap", "ar", "as", "at",
+    "au", "av", "aw", "ax", "ay", "az", "ba", "be", "bi", "bj", "bl", "bo", "br", "bs", "bt", "bu",
+    "by", "ca", "cc", "ce", "ch", "ci", "ck", "cl", "co", "cr", "cs", "ct", "cu", "cy", "da", "dd",
+    "de", "dg", "di", "dl", "dm", "dn", "do", "dr", "ds", "du", "dv", "dy", "ea", "eb", "ec", "ed",
+    "ee", "ef", "eg", "eh", "ei", "ek", "el", "em", "en", "eo", "ep", "eq", "er", "es", "et", "eu",
+    "ev", "ew", "ex", "ey", "fa", "fe", "ff", "fi", "fl", "fo", "fr", "ft", "fu", "fy", "ga", "ge",
+    "gg", "gh", "gi", "gl", "gn", "go", "gr", "gs", "gt", "gu", "gy", "ha", "he", "hi", "hl", "hm",
+    "hn", "ho", "hr", "hs", "ht", "hu", "hy", "ia", "ib", "ic", "id", "ie", "if", "ig", "ii", "ik",
+    "il", "im", "in", "io", "ip", "ir", "is", "it", "iu", "iv", "ix", "iz", "ja", "je", "jo", "ju",
+    "ka", "ke", "ki", "kn", "ks", "kt", "la", "ld", "le", "lf", "li", "lk", "ll", "lm", "lo", "lp",
+    "ls", "lt", "lu", "lv", "lw", "ly", "ma", "mb", "me", "mi", "mm", "mo", "mp", "ms", "mu", "my",
+    "na", "nc", "nd", "ne", "nf", "ng", "ni", "nk", "nl", "nm", "nn", "no", "ns", "nt", "nu", "nv",
+    "nx", "ny", "oa", "ob", "oc", "od", "oe", "of", "og", "oh", "oi", "ok", "ol", "om", "on", "oo",
+    "op", "or", "os", "ot", "ou", "ov", "ow", "ox", "oy", "pa", "pe", "ph", "pi", "pl", "pm", "po",
+    "pp", "pr", "ps", "pt", "pu", "qu", "ra", "rb", "rc", "rd", "re", "rf", "rg", "rh", "ri", "rk",
+    "rl", "rm", "rn", "ro", "rp", "rr", "rs", "rt", "ru", "rv", "rw", "ry", "sa", "sc", "se", "sf",
+    "sh", "si", "sk", "sl", "sm", "so", "sp", "ss", "st", "su", "sw", "sy", "ta", "tc", "te", "th",
+    "ti", "tl", "tm", "to", "tr", "ts", "tt", "tu", "tv", "tw", "ty", "ua", "ub", "uc", "ud", "ue",
+    "uf", "ug", "ui", "ul", "um", "un", "up", "ur", "us", "ut", "va", "ve", "vi", "vo", "wa", "we",
+    "wh", "wi", "wl", "wn", "wo", "wp", "wr", "ws", "xa", "xc", "xe", "xi", "xp", "xt", "ya", "yc",
+    "ye", "yf", "yi", "yl", "ym", "yn", "yo", "yp", "ys", "yt", "za", "ze", "zi",
+];
+
+/// Share of a label's letter pairs outside [`COMMON_PAIRS`] from which it
+/// reads as random letters. Measured on one network's names: 24 of 28 random
+/// 13-letter names scored 0.33 or more, and none of about 300 real names of
+/// 12 or more letters scored above 0.18.
+const RANDOM_PAIR_SHARE: f32 = 0.30;
+
+/// Whether an all-letter label of 12 or more letters is strung from random
+/// letters (`qsxmlczgojkfr`, `mlnznkfputwiw`): spread over many letters, and
+/// mostly letter pairs that words and brand names do not use. Catches what
+/// the vowel and consonant-run test misses when the letters happen to
+/// include vowels.
+fn reads_as_random_letters(label: &str) -> bool {
+    let letters = label.as_bytes();
+    if letters.len() < 12 || !letters.iter().all(u8::is_ascii_lowercase) {
+        return false;
+    }
+    let mut counts = [0usize; 26];
+    for c in letters {
+        counts[(c - b'a') as usize] += 1;
+    }
+    let n = letters.len() as f32;
+    let entropy: f32 = counts
+        .iter()
+        .filter(|&&k| k > 0)
+        .map(|&k| {
+            let p = k as f32 / n;
+            -p * p.log2()
+        })
+        .sum();
+    let pairs = letters.len() - 1;
+    let uncommon = letters
+        .windows(2)
+        .filter(|pair| {
+            let pair = std::str::from_utf8(pair).unwrap_or_default();
+            COMMON_PAIRS.binary_search(&pair).is_err()
+        })
+        .count();
+    entropy >= 3.0 && uncommon as f32 / pairs as f32 >= RANDOM_PAIR_SHARE
 }
 
 #[cfg(test)]
@@ -515,5 +584,49 @@ mod tests {
         ] {
             assert!(!looks_machine_generated(word), "{word}");
         }
+    }
+
+    #[test]
+    fn random_letter_names_read_as_generated() {
+        // Names seen on a network in December 2026, 13 random letters each.
+        for generated in [
+            "qsxmlczgojkfr.space",
+            "mlnznkfputwiw.site",
+            "cyloznhypvedr.online",
+            "faqdegmeoubpq.online",
+            "gomrykarecuzc.space",
+            "mcycanelefcxb.online",
+            "pciablptodzvu.site",
+            "pdzmkymbyhqsu.website",
+        ] {
+            assert!(looks_machine_generated(generated), "{generated}");
+        }
+        // Real names of 12 or more letters from the same network.
+        for word in [
+            "simplecastcdn.com",
+            "stripocdnplugin.email",
+            "microsoftonline.com",
+            "googleusercontent.com",
+            "bootstrapcdn.com",
+            "footprintdns.com",
+            "tiktokpangle.us",
+            "laraunitedfc.org.au",
+            "attentionxyz.com",
+            "projectfreetv.sx",
+            "playconsoleplatform.com",
+            "cloudflareinsights.com",
+            "doubleclickbygoogle.com",
+        ] {
+            assert!(
+                !reads_as_random_letters(word.split('.').next().unwrap()),
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
+    fn common_pairs_are_sorted_for_binary_search() {
+        assert!(COMMON_PAIRS.windows(2).all(|w| w[0] < w[1]));
+        assert!(COMMON_PAIRS.iter().all(|p| p.len() == 2));
     }
 }
