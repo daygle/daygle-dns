@@ -1298,6 +1298,38 @@ test('the live query log shows something on a server slower than its interval', 
   } finally { await page.close(); }
 });
 
+test('server resources are shown when slower than the refresh, and never replaced by older ones', async () => {
+  const answers = [];
+  const {page, errors} = await open('admin', 1280, {routes:{
+    '/status':() => ({version:'1.0.0', uptime_secs:60, zones:0, records:0}), '/metrics':() => ({}), '/stats':() => ({series:[]}),
+    '/host-stats':async () => {
+      const slow = later();
+      answers.push(slow.give);
+      const n = answers.length;
+      await slow.given;
+      return {supported:true, hostname:'answer-' + n, uptime_secs:60, cpu:{usage_percent:5, cores:4}};
+    },
+  }});
+  const asked = async n => { while (answers.length < n) await page.waitForTimeout(20); };
+  const shown = n => page.getByText('answer-' + n, {exact:false});
+  try {
+    await asked(1);
+    await page.getByRole('button',{name:'6 Hours',exact:true}).click();
+    await asked(2);
+    await page.getByRole('button',{name:'24 Hours',exact:true}).click();
+    await asked(3);
+    // Newer ones are asked for, but this is the newest there is to show.
+    answers[1]();
+    await shown(2).waitFor();
+    answers[0]();
+    await page.waitForTimeout(300);
+    assert.equal(await shown(1).count(), 0);
+    answers[2]();
+    await shown(3).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await page.close(); }
+});
+
 // The page and its tab, what is changed there, the button that saves it (the
 // first one in the card with that heading, if one is given), the settings that
 // changes, and those changed elsewhere in the meantime.
