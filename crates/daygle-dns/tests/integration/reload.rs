@@ -372,3 +372,94 @@ async fn console_settings_apply_after_a_restart() {
     );
     shutdown(server).await;
 }
+
+/// `POST /api/config` reads the file even when its mtime says nothing
+/// changed (a copy that kept the time stamp).
+#[tokio::test]
+async fn a_requested_reload_does_not_depend_on_the_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("daygle-dns.toml");
+    let mut cfg = base_config(&dir.path().join("daygle-dns.db"));
+    cfg.server.port = free_port();
+    cfg.server.reload_enabled = true;
+    cfg.server.reload_interval_ms = 50;
+    cfg.recursive.enabled = false;
+    cfg.dot.port = free_port();
+    cfg.doh.port = free_port();
+    cfg.api.port = free_port();
+    write_config(&cfg_path, &cfg);
+    let written = std::fs::metadata(&cfg_path).unwrap().modified().unwrap();
+    let server = bind_with(
+        Arc::new(DaygleConfig::load(&cfg_path).unwrap()),
+        Some(cfg_path.clone()),
+    )
+    .await
+    .expect("bind");
+    let old_port = cfg.server.port;
+
+    cfg.server.port = free_port();
+    let copy = dir.path().join("copy.toml");
+    write_config(&copy, &cfg);
+    let file = std::fs::File::options().write(true).open(&copy).unwrap();
+    file.set_modified(written).unwrap();
+    drop(file);
+    std::fs::rename(&copy, &cfg_path).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.addrs().udp.unwrap().port(), old_port);
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/api/config", server.api_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.addrs().udp.unwrap().port() != cfg.server.port {
+        assert!(Instant::now() < deadline, "the requested reload was lost");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown(server).await;
+}
+
+/// A reload that cannot read the settings saved in the console keeps the
+/// running configuration, not the file's values without them.
+#[tokio::test]
+async fn a_reload_without_the_stored_settings_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("daygle-dns.db");
+    let cfg_path = dir.path().join("daygle-dns.toml");
+    let mut cfg = base_config(&db);
+    cfg.server.port = free_port();
+    cfg.server.reload_enabled = false;
+    cfg.recursive.enabled = false;
+    cfg.dot.port = free_port();
+    cfg.doh.port = free_port();
+    cfg.api.port = free_port();
+    write_config(&cfg_path, &cfg);
+    let server = bind_with(
+        Arc::new(DaygleConfig::load(&cfg_path).unwrap()),
+        Some(cfg_path.clone()),
+    )
+    .await
+    .expect("bind");
+    let resp = reqwest::Client::new()
+        .put(format!("http://{}/api/config", server.api_addr))
+        .json(&serde_json::json!({ "policy": { "blocklist": ["kept.test"] } }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let changed = rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE runtime_settings SET value = 'x' WHERE name = 'runtime'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(server.reload().await.is_err());
+    let reply = udp_query(server.udp_addr.unwrap(), "kept.test.", RecordType::A).await;
+    assert_eq!(reply.response_code, ResponseCode::NXDomain, "still blocked");
+    shutdown(server).await;
+}

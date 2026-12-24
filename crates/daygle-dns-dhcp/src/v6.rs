@@ -58,7 +58,7 @@ fn hostname(msg: &Message) -> String {
         return String::new();
     };
     data.get(2..2 + usize::from(len))
-        .map(|label| leases::clean_hostname(&String::from_utf8_lossy(label)))
+        .map(|label| leases::client_hostname(&String::from_utf8_lossy(label)))
         .unwrap_or_default()
 }
 
@@ -338,16 +338,9 @@ fn assign(
                             l.updated_at = chrono::Utc::now().to_rfc3339();
                         });
                     }
-                    old => {
-                        let mut lease = leases::lease(
-                            address, scope_name, &id, duid, lease_name, BOUND, expires,
-                        );
-                        if let Some(old) = old {
-                            lease.dns_name = old.dns_name;
-                            lease.dns_records = old.dns_records;
-                        }
-                        leases.put(lease);
-                    }
+                    _ => leases.put(leases::lease(
+                        address, scope_name, &id, duid, lease_name, BOUND, expires,
+                    )),
                 }
             } else if current.is_none_or(|l| l.state != BOUND || l.expires <= ctx.now) {
                 leases.put(leases::lease(

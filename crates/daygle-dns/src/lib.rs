@@ -151,12 +151,13 @@ impl BoundServer {
         let _config_write = config_write.lock().await;
         let mut new = DaygleConfig::load(&path)?;
         // The DB overlay owns the console-managed runtime settings: re-apply
-        // it so a file edit cannot silently revert GUI-made changes.
-        if let Ok(Some(overlay)) =
-            self.shared
-                .catalog
-                .store()
-                .get_runtime_settings::<daygle_dns_core::config::RuntimeSettings>()
+        // it so a file edit cannot silently revert GUI-made changes. When it
+        // cannot be read, the running configuration stays.
+        if let Some(overlay) = self
+            .shared
+            .catalog
+            .store()
+            .get_runtime_settings::<daygle_dns_core::config::RuntimeSettings>()?
         {
             overlay.apply_to(&mut new);
             new.validate()?;
@@ -496,10 +497,7 @@ pub async fn bind_with(
         refresher.clone(),
     ) {
         (true, Some(refresher)) => {
-            let inbound = daygle_dns_authoritative::notify::NotifyInbound::new(
-                config.authoritative.secondary_zones.clone(),
-                refresher,
-            );
+            let inbound = daygle_dns_authoritative::notify::NotifyInbound::new(refresher);
             Some(Arc::new(match &catalog_consumer {
                 Some(consumer) => inbound.with_catalogs(consumer.clone()),
                 None => inbound,

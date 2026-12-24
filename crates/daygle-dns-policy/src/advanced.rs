@@ -109,9 +109,9 @@ struct CompiledGroup {
 
 impl CompiledGroup {
     /// Whether a query from `client` on encrypted listener `listener`
-    /// (`Some("dot"/"doh"/"doq") when the query arrived over one of them,
+    /// (`Some("dot"/"doh"/"doq")` when the query arrived over one of them,
     /// `None` for plain DNS) matches the group: it does when the group has
-    /// no client customers at all (every client), when a listed network
+    /// no clients at all (every client), when a listed network
     /// contains the address, when the query arrived over a listed
     /// listener, or when it came from a listed DNS account (read from the
     /// query's [`identity`](crate::identity)).

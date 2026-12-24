@@ -432,7 +432,7 @@ fn finish_trace(
         };
         let (rcode, outcome) = match response {
             Ok(response) => (
-                Some(rcode_name(response.response_code)),
+                Some(crate::rcode_label(response.response_code)),
                 describe_response(response),
             ),
             Err(e) => (None, e.to_string()),
@@ -441,20 +441,6 @@ fn finish_trace(
         step.outcome = outcome;
         step.elapsed = elapsed;
     });
-}
-
-/// A response code as it is written in DNS tools (`NXDOMAIN`, `REFUSED`).
-pub fn rcode_name(code: ResponseCode) -> String {
-    match code {
-        ResponseCode::NoError => "NOERROR".into(),
-        ResponseCode::FormErr => "FORMERR".into(),
-        ResponseCode::ServFail => "SERVFAIL".into(),
-        ResponseCode::NXDomain => "NXDOMAIN".into(),
-        ResponseCode::NotImp => "NOTIMP".into(),
-        ResponseCode::Refused => "REFUSED".into(),
-        ResponseCode::NotAuth => "NOTAUTH".into(),
-        other => format!("{other:?}").to_ascii_uppercase(),
-    }
 }
 
 /// What a name server's response says, in a few words.
@@ -471,7 +457,10 @@ fn describe_response(response: &DnsResponse) -> String {
             .find(|r| r.record_type() == RecordType::SOA)
             .map(|r| format!(" from zone {}", r.name))
             .unwrap_or_default();
-        return format!("{}{zone}{truncated}", rcode_name(response.response_code));
+        return format!(
+            "{}{zone}{truncated}",
+            crate::rcode_label(response.response_code)
+        );
     }
     if let Some(first) = response.answers.first() {
         let more = match response.answers.len() {

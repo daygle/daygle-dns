@@ -74,8 +74,12 @@ impl Leases {
         }
     }
 
-    /// Insert or replace a lease.
-    pub fn put(&mut self, lease: DhcpLease) {
+    /// Insert or replace a lease. DNS records registered for the address are
+    /// carried over, whoever held it: an address can be given out again
+    /// before the service has removed the last holder's records, and their
+    /// ids are the only way to find them.
+    pub fn put(&mut self, mut lease: DhcpLease) {
+        self.keep_dns(&mut lease);
         let renewal = self
             .by_address
             .get(&lease.address)
@@ -113,7 +117,7 @@ impl Leases {
 
     /// DHCP failover: take in the other node's bound leases. Each replaces
     /// this table's entry for its address unless that entry is bound and
-    /// runs at least as long; this node's DNS bookkeeping for the address is
+    /// runs at least as long; this node's DNS records for the address are
     /// kept, so its records can still be removed. Expired leases are
     /// skipped. Returns how many entries changed.
     pub fn merge(&mut self, incoming: Vec<DhcpLease>, now: i64) -> usize {
@@ -134,21 +138,27 @@ impl Leases {
             self.unshared.remove(&lease.address);
             // Bound again (by the other node): no longer ended here.
             self.ended.remove(&lease.address);
-            match self.by_address.get(&lease.address) {
-                Some(ours) if ours.client_id == lease.client_id => {
-                    lease.dns_name = ours.dns_name.clone();
-                    lease.dns_records = ours.dns_records.clone();
-                }
-                _ => {
-                    lease.dns_name.clear();
-                    lease.dns_records.clear();
-                }
-            }
+            // Record ids of the other node mean nothing here.
+            lease.dns_name.clear();
+            lease.dns_records.clear();
+            self.keep_dns(&mut lease);
             self.changed.insert(lease.address);
             self.by_address.insert(lease.address, lease);
             changed += 1;
         }
         changed
+    }
+
+    /// Move the DNS records of the entry `lease` replaces onto it, when it
+    /// has none itself.
+    fn keep_dns(&self, lease: &mut DhcpLease) {
+        if !lease.dns_records.is_empty() {
+            return;
+        }
+        if let Some(old) = self.by_address.get(&lease.address) {
+            lease.dns_name = old.dns_name.clone();
+            lease.dns_records = old.dns_records.clone();
+        }
     }
 
     /// Record that the bound lease on `address`, if there is one, ends.
@@ -252,7 +262,9 @@ impl Leases {
     }
 
     /// Mark leases past their expiry: bound ones become released (so their
-    /// DNS names are removed), offers and declines are forgotten.
+    /// DNS names are removed), offers and declines are forgotten. An entry
+    /// that still has DNS records is never forgotten: it is kept, released,
+    /// until the service has removed them.
     pub fn expire(&mut self, now: i64) {
         let expired: Vec<IpAddr> = self
             .by_address
@@ -261,11 +273,11 @@ impl Leases {
             .map(|l| l.address)
             .collect();
         for address in expired {
-            let bound = self
+            let keep = self
                 .by_address
                 .get(&address)
-                .is_some_and(|l| l.state == BOUND);
-            if bound {
+                .is_some_and(|l| l.state == BOUND || !l.dns_records.is_empty());
+            if keep {
                 self.update(&address, |l| l.state = RELEASED.to_string());
             } else {
                 self.remove(&address);
@@ -276,7 +288,9 @@ impl Leases {
         let stale: Vec<IpAddr> = self
             .by_address
             .values()
-            .filter(|l| l.state == RELEASED && l.expires + 86_400 <= now)
+            .filter(|l| {
+                l.state == RELEASED && l.expires + 86_400 <= now && l.dns_records.is_empty()
+            })
             .map(|l| l.address)
             .collect();
         for address in stale {
@@ -331,6 +345,18 @@ pub fn clean_hostname(name: &str) -> String {
         .collect::<String>()
         .trim_end_matches('-')
         .to_string()
+}
+
+/// [`clean_hostname`] for a name a client chose itself. Names that make
+/// other devices trust their holder are refused: Windows and browsers look up
+/// `wpad` to find a proxy and `isatap` to find an IPv6 router (CERT
+/// VU#598349). A reservation can still give a device such a name.
+pub fn client_hostname(name: &str) -> String {
+    let name = clean_hostname(name);
+    if matches!(name.as_str(), "wpad" | "isatap") {
+        return String::new();
+    }
+    name
 }
 
 /// Lowercase hex of `bytes`.
@@ -390,6 +416,52 @@ mod tests {
         // Now held: nobody else is offered the merged address.
         assert!(!leases.free_for(&ip("10.0.0.7"), "x", 200));
         assert_eq!(leases.take_changes().len(), 2);
+    }
+
+    /// The records registered for an address stay with its entry until the
+    /// service removes them, however the entry changes.
+    #[test]
+    fn dns_records_survive_a_new_holder_and_expiry() {
+        let mut leases = Leases::default();
+        let mut old = lease(ip("10.0.0.5"), "lan", "a", "", "laptop", RELEASED, 100);
+        old.dns_name = "laptop.home.arpa".into();
+        old.dns_records = vec!["a1".into(), "ptr1".into()];
+        leases.put(old.clone());
+        let records = |leases: &Leases| leases.get(&ip("10.0.0.5")).unwrap().dns_records.clone();
+
+        // Offered, declined, bound or merged in for somebody else.
+        for state in [OFFERED, DECLINED, BOUND] {
+            leases.put(lease(ip("10.0.0.5"), "lan", "b", "", "tv", state, 300));
+            assert_eq!(records(&leases), old.dns_records, "{state}");
+        }
+        leases.merge(
+            vec![lease(ip("10.0.0.5"), "lan", "c", "", "", BOUND, 900)],
+            200,
+        );
+        assert_eq!(records(&leases), old.dns_records);
+
+        // A lease that ran out while the server was down for days, and an
+        // offer that lapsed: both wait for their records to be removed.
+        leases.expire(1_000_000);
+        assert_eq!(leases.get(&ip("10.0.0.5")).unwrap().state, RELEASED);
+        leases.put(lease(ip("10.0.0.5"), "lan", "d", "", "", OFFERED, 300));
+        leases.expire(1_000_000);
+        assert_eq!(records(&leases), old.dns_records);
+        leases.update(&ip("10.0.0.5"), |l| {
+            l.dns_name.clear();
+            l.dns_records.clear();
+        });
+        leases.expire(1_000_000);
+        assert!(leases.get(&ip("10.0.0.5")).is_none());
+    }
+
+    #[test]
+    fn clients_cannot_take_names_others_trust() {
+        for name in ["wpad", "WPAD.example.com", "isatap", " wpad "] {
+            assert_eq!(client_hostname(name), "", "{name}");
+            assert!(!clean_hostname(name).is_empty(), "{name}");
+        }
+        assert_eq!(client_hostname("Wpad-Phone"), "wpad-phone");
     }
 
     #[test]

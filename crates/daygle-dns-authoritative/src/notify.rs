@@ -21,7 +21,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use daygle_dns_core::config::SecondaryZoneConfig;
 use daygle_dns_core::error::{DaygleError, Result};
 use hickory_proto::op::{Message, MessageType, Metadata, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RecordType};
@@ -134,18 +133,16 @@ impl NotifySender {
 
 /// Handle inbound NOTIFYs (OpCode 4) for configured secondary zones.
 pub struct NotifyInbound {
-    /// Secondary zones we accept NOTIFYs for; also used to check that the
-    /// sender is one of the zone's configured masters.
-    zones: Vec<SecondaryZoneConfig>,
+    /// Its live list names the secondary zones we accept NOTIFYs for, and
+    /// their masters, which the sender must be one of.
     refresher: Arc<SecondaryRefresher>,
     /// Consumed catalog zones, which a NOTIFY checks at once.
     catalogs: Option<Arc<crate::catalog_zone::CatalogConsumer>>,
 }
 
 impl NotifyInbound {
-    pub fn new(zones: Vec<SecondaryZoneConfig>, refresher: Arc<SecondaryRefresher>) -> Self {
+    pub fn new(refresher: Arc<SecondaryRefresher>) -> Self {
         Self {
-            zones,
             refresher,
             catalogs: None,
         }
@@ -230,20 +227,9 @@ impl NotifyInbound {
                 .await;
             }
         }
-        // The refresher's live list first (it follows console edits and
-        // catalog zones: changed masters, a zone turned off), then the zones
-        // configured at start-up.
-        let Some(config) = self
-            .refresher
-            .zone_config(&zone)
-            .or_else(|| {
-                self.zones
-                    .iter()
-                    .find(|c| normalize(c.name.clone()) == zone)
-                    .cloned()
-            })
-            .filter(|c| c.enabled)
-        else {
+        // The refresher's live list follows console edits and catalog zones
+        // (changed masters, a zone turned off or deleted).
+        let Some(config) = self.refresher.zone_config(&zone).filter(|c| c.enabled) else {
             debug!(zone = %zone, src = %request.src(), "NOTIFY for unconfigured secondary zone");
             return send_notify_reply(&mut response_handle, request, ResponseCode::NotImp, None)
                 .await;
@@ -274,7 +260,7 @@ impl NotifyInbound {
 
         let refresher = self.refresher.clone();
         tokio::spawn(async move {
-            match refresher.refresh_zone(&config).await {
+            match refresher.refresh_zone(&config.name).await {
                 Ok(true) => info!(zone = %config.name, "secondary zone refreshed after NOTIFY"),
                 Ok(false) => debug!(zone = %config.name, "NOTIFY refresh: no change"),
                 Err(e) => warn!(zone = %config.name, error = %e, "NOTIFY-triggered refresh failed"),

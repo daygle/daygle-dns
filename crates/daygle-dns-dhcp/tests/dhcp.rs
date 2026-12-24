@@ -440,3 +440,80 @@ async fn a_dhcpv6_takeover_skips_addresses_in_use() {
         .any(|l| l.address == IpAddr::V6(taken) && l.state == "declined"));
     shutdown.cancel();
 }
+
+/// An address released and given to another device before the worker has
+/// tidied up: the first device's name goes, instead of pointing at the
+/// second one for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reassigned_address_drops_the_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, catalog) = service(&dir);
+    let shutdown = CancellationToken::new();
+    service.start(shutdown.clone());
+    let port = free_port("127.0.0.1:0");
+    service.apply(&DhcpSettings {
+        enabled: true,
+        dns_zone: "home.arpa".to_string(),
+        port_v4: port,
+        scopes: vec![DhcpScope {
+            name: "lo".to_string(),
+            subnet: "127.0.0.0/24".to_string(),
+            // One address, so the second device gets the first one's.
+            range_start: "127.0.0.100".to_string(),
+            range_end: "127.0.0.100".to_string(),
+            ..DhcpScope::default()
+        }],
+        ..DhcpSettings::default()
+    });
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let ip = Ipv4Addr::new(127, 0, 0, 100);
+    let message = |mac: &[u8; 6], name: &str, kind: v4::MessageType| {
+        let client = if kind == v4::MessageType::Release {
+            ip
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let mut msg = v4::Message::new(
+            client,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            mac,
+        );
+        msg.opts_mut().insert(v4::DhcpOption::MessageType(kind));
+        msg.opts_mut()
+            .insert(v4::DhcpOption::Hostname(name.to_string()));
+        if kind != v4::MessageType::Discover {
+            msg.opts_mut()
+                .insert(v4::DhcpOption::ServerIdentifier(Ipv4Addr::LOCALHOST));
+        }
+        if kind == v4::MessageType::Request {
+            msg.opts_mut()
+                .insert(v4::DhcpOption::RequestedIpAddress(ip));
+        }
+        msg.to_vec().unwrap()
+    };
+    let addresses = |name: &str| {
+        catalog
+            .local_records(name, hickory_proto::rr::RecordType::A)
+            .unwrap()
+            .len()
+    };
+    let (laptop, tv) = ([2, 0, 0, 0, 0, 7], [2, 0, 0, 0, 0, 8]);
+
+    for kind in [v4::MessageType::Discover, v4::MessageType::Request] {
+        exchange(&relay, server, &message(&laptop, "laptop", kind)).await;
+    }
+    eventually(|| addresses("laptop.home.arpa") == 1).await;
+
+    let release = message(&laptop, "laptop", v4::MessageType::Release);
+    relay.send_to(&release, server).await.unwrap();
+    for kind in [v4::MessageType::Discover, v4::MessageType::Request] {
+        let reply = exchange(&relay, server, &message(&tv, "tv", kind)).await;
+        assert_eq!(v4::Message::from_bytes(&reply).unwrap().yiaddr(), ip);
+    }
+    eventually(|| addresses("tv.home.arpa") == 1).await;
+    assert_eq!(addresses("laptop.home.arpa"), 0);
+    shutdown.cancel();
+}

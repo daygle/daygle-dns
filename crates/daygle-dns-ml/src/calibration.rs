@@ -181,10 +181,6 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn reliability(&self) -> &[Bin] {
-        &self.bins
-    }
-
     /// Whether this report has enough held-out names to mean anything.
     pub fn enough(&self) -> bool {
         self.samples >= MIN_EVAL_SAMPLES

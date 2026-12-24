@@ -36,7 +36,7 @@ export const TABS = [
   { id: 'donate', label: 'Donate', icon: icons.heart, section: 'info' },
 ];
 
-export function canSeeTab(tab, role) {
+function canSeeTab(tab, role) {
   return role !== 'viewer' || !tab.adminOnly;
 }
 

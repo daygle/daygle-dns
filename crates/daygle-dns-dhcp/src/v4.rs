@@ -42,9 +42,11 @@ pub fn mac(msg: &Message) -> String {
 /// The host name the client gave (option 12, or the client FQDN).
 fn hostname(msg: &Message) -> String {
     match msg.opts().get(OptionCode::Hostname) {
-        Some(DhcpOption::Hostname(name)) => leases::clean_hostname(name),
+        Some(DhcpOption::Hostname(name)) => leases::client_hostname(name),
         _ => match msg.opts().get(OptionCode::ClientFQDN) {
-            Some(DhcpOption::ClientFQDN(fqdn)) => leases::clean_hostname(&fqdn.domain().to_ascii()),
+            Some(DhcpOption::ClientFQDN(fqdn)) => {
+                leases::client_hostname(&fqdn.domain().to_ascii())
+            }
             _ => String::new(),
         },
     }
@@ -313,16 +315,9 @@ pub fn handle(ctx: &Context<'_>, request: &Message, leases: &mut Leases) -> Opti
                     l.updated_at = chrono::Utc::now().to_rfc3339();
                 });
             } else {
-                // A changed name re-registers: keep the old records so the
-                // service can remove them.
-                let old = leases.get(&address).filter(|l| l.client_id == id).cloned();
-                let mut lease =
-                    leases::lease(address, scope_name, &id, &mac, &name, BOUND, expires);
-                if let Some(old) = old {
-                    lease.dns_name = old.dns_name;
-                    lease.dns_records = old.dns_records;
-                }
-                leases.put(lease);
+                leases.put(leases::lease(
+                    address, scope_name, &id, &mac, &name, BOUND, expires,
+                ));
             }
             let mut ack = reply(ctx, request, MessageType::Ack, ip);
             add_options(ctx, &mut ack, Some(ctx.scope.lease_secs));

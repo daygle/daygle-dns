@@ -11,7 +11,7 @@ use hickory_proto::dnssec::Proof;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 
-use crate::recursor::{self, rcode_name, RecursorSlot, TraceStep};
+use crate::recursor::{self, RecursorSlot, TraceStep};
 use crate::{reject_bogus, track_negative_soa, RecursiveResolver, Route, RouteKind};
 
 /// One record of a diagnostic answer.
@@ -181,7 +181,7 @@ impl RecursiveResolver {
                 // NXDOMAIN and NODATA are answers, not failures.
                 let error = (!matches!(code, ResponseCode::NoError | ResponseCode::NXDomain))
                     .then(|| failure_summary(message, &trace));
-                (rcode_name(code), Vec::new(), error, negative_zone)
+                (crate::rcode_label(code), Vec::new(), error, negative_zone)
             }
             Some(Err(e)) => (
                 "SERVFAIL".to_string(),

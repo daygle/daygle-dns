@@ -733,6 +733,9 @@ impl RpzManager {
             }
             zones.push(state);
         }
+        for gone in old {
+            daygle_dns_core::alerts::resolve(&alert_key(&gone.config.name));
+        }
         self.publish(&zones);
         drop(zones);
         self.wake.notify_one();
@@ -819,7 +822,7 @@ impl RpzManager {
             };
             let now = chrono::Utc::now();
             state.last_checked = Some(now);
-            let key = format!("rpz:{}", config.name);
+            let key = alert_key(&config.name);
             match result {
                 Ok(Some(data)) => {
                     info!(zone = %config.name, rules = ?data.counts(), "response policy zone loaded");
@@ -986,6 +989,11 @@ impl RpzManager {
 /// bound keeps a huge setting from overflowing the clock it is added to.
 fn refresh_interval(config: &RpzZoneConfig) -> Duration {
     Duration::from_secs(config.refresh_secs.clamp(60, 365 * 24 * 3600))
+}
+
+/// The key of the alert about a zone that cannot be loaded.
+fn alert_key(zone: &str) -> String {
+    format!("rpz:{zone}")
 }
 
 /// Whether two configurations load the same rules.

@@ -20,6 +20,7 @@
 //! need more state than a validated denial carries, and queries they would
 //! cover are simply resolved as usual.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -52,14 +53,13 @@ pub struct AggressiveNsec {
 
 #[derive(Default)]
 struct State {
-    zones: Vec<Zone>,
+    /// By apex: the owner of the SOA the proofs came with.
+    zones: HashMap<Name, Zone>,
     /// Counts lookups and inserts, for least-recently-used eviction.
     tick: u64,
 }
 
 struct Zone {
-    /// The zone apex: the owner of the SOA the proofs came with.
-    apex: Name,
     soa: Record,
     soa_expires: Instant,
     nsecs: Vec<ProofRecord>,
@@ -169,7 +169,7 @@ impl AggressiveNsec {
         };
         state.tick += 1;
         let tick = state.tick;
-        if let Some(zone) = state.zones.iter_mut().find(|z| z.apex == apex) {
+        if let Some(zone) = state.zones.get_mut(&apex) {
             zone.soa = soa.clone();
             zone.soa_expires = expires;
             zone.last_used = tick;
@@ -192,22 +192,24 @@ impl AggressiveNsec {
         }
         if state.zones.len() >= MAX_ZONES {
             // Drop the zone looked at (or filled) longest ago.
-            if let Some((index, _)) = state
+            let oldest = state
                 .zones
                 .iter()
-                .enumerate()
                 .min_by_key(|(_, zone)| zone.last_used)
-            {
-                state.zones.swap_remove(index);
+                .map(|(apex, _)| apex.clone());
+            if let Some(oldest) = oldest {
+                state.zones.remove(&oldest);
             }
         }
-        state.zones.push(Zone {
+        state.zones.insert(
             apex,
-            soa: soa.clone(),
-            soa_expires: expires,
-            nsecs: proofs,
-            last_used: tick,
-        });
+            Zone {
+                soa: soa.clone(),
+                soa_expires: expires,
+                nsecs: proofs,
+                last_used: tick,
+            },
+        );
     }
 
     /// A negative answer for `query` that cached proofs already establish,
@@ -238,14 +240,25 @@ impl AggressiveNsec {
         state.tick += 1;
         let tick = state.tick;
         // The most specific zone that contains the name and is still live.
-        let index = state
-            .zones
-            .iter()
-            .enumerate()
-            .filter(|(_, zone)| zone.soa_expires > now && zone.apex.zone_of(qname))
-            .max_by_key(|(_, zone)| zone.apex.num_labels())
-            .map(|(index, _)| index)?;
-        let zone = &mut state.zones[index];
+        // Every recursive lookup comes through here: look up the name and
+        // each of its parents instead of going through all the zones.
+        if state.zones.is_empty() {
+            return None;
+        }
+        let live = |apex: &Name| {
+            state
+                .zones
+                .get(apex)
+                .is_some_and(|zone| zone.soa_expires > now)
+        };
+        let mut apex = qname.clone();
+        while !live(&apex) {
+            if apex.is_root() {
+                return None;
+            }
+            apex = apex.base_name();
+        }
+        let zone = state.zones.get_mut(&apex)?;
         zone.last_used = tick;
         let qname_key = canonical_labels(qname);
 
@@ -283,7 +296,7 @@ impl AggressiveNsec {
             // The candidate exists if the apex, an NSEC sits at it, or a
             // descendant's NSEC makes it an empty non-terminal (RFC 8198
             // section 5.1); an NSEC *above* it proves nothing about it.
-            let exists = candidate == zone.apex
+            let exists = candidate == apex
                 || zone.nsecs.iter().any(|proof| {
                     proof.expires > now
                         && (proof.record.name == candidate || candidate.zone_of(&proof.record.name))
@@ -292,7 +305,7 @@ impl AggressiveNsec {
             if exists {
                 break candidate;
             }
-            if candidate.is_root() || !zone.apex.zone_of(&candidate) {
+            if candidate.is_root() || !apex.zone_of(&candidate) {
                 return None;
             }
             candidate = candidate.base_name();
@@ -300,7 +313,7 @@ impl AggressiveNsec {
         // The wildcard at the closest encloser, e.g. `*.example.` (`*.` at the
         // root, where joining the text would give the invalid `*..`).
         let wildcard = encloser.prepend_label("*").ok()?;
-        if wildcard.base_name() != encloser || !zone.apex.zone_of(&wildcard) {
+        if wildcard.base_name() != encloser || !apex.zone_of(&wildcard) {
             return None;
         }
         let wildcard_key = canonical_labels(&wildcard);

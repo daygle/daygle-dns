@@ -288,9 +288,13 @@ impl CatalogConsumer {
             match zones.get(&member.to_ascii_lowercase()) {
                 Some((id, true)) => {
                     if self.refresher.zone_config(member).as_ref() != Some(&config) {
-                        self.store
-                            .set_secondary(id, &config.masters, config.refresh_secs)?;
-                        self.refresher.set_zone(config);
+                        match self
+                            .store
+                            .set_secondary(id, &config.masters, config.refresh_secs)
+                        {
+                            Ok(()) => self.refresher.set_zone(config),
+                            Err(e) => failures.push(format!("{member}: {e}")),
+                        }
                     }
                 }
                 Some((_, false)) => {
@@ -353,8 +357,14 @@ impl CatalogConsumer {
     }
 
     fn remove_member(&self, catalog: &str, zone: &str, id: &str) -> Result<()> {
-        self.store.delete_zone(id)?;
-        self.refresher.remove_zone(zone);
+        // Out of the refresh list first: a refresh would create it again.
+        let config = self.refresher.remove_zone(zone);
+        if let Err(e) = self.store.delete_zone(id) {
+            if let Some(config) = config {
+                self.refresher.set_zone(config);
+            }
+            return Err(e);
+        }
         info!(catalog = %catalog, zone = %zone, "zone removed: no longer in its catalog");
         Ok(())
     }

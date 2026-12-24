@@ -64,6 +64,7 @@ verifier-onnx = ["daygle-dns-api/verifier-onnx", "daygle-dns-ml/verifier-onnx"]
 rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
 toml.workspace = true
 rustls-pki-types.workspace = true

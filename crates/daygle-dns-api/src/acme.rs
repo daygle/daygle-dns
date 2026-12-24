@@ -379,13 +379,16 @@ impl Challenges {
             }
         }
         if !self.txt_records.is_empty() {
-            let store = state.catalog.store();
-            for id in &self.txt_records {
-                let _ = store.delete_record(id);
-            }
-            if let Err(e) = state.catalog.reload() {
-                tracing::warn!("reload after removing ACME TXT records failed: {e}");
-            }
+            let catalog = state.catalog.clone();
+            crate::handlers::run_blocking(move || {
+                for id in &self.txt_records {
+                    let _ = catalog.store().delete_record(id);
+                }
+                if let Err(e) = catalog.reload() {
+                    tracing::warn!("reload after removing ACME TXT records failed: {e}");
+                }
+            })
+            .await;
         }
     }
 }
@@ -452,9 +455,9 @@ async fn prove_control(
     // Serve every TXT record added here with one catalog rebuild, rather
     // than one per name.
     if !challenges.txt_records.is_empty() {
-        state
-            .catalog
-            .reload()
+        let catalog = state.catalog.clone();
+        crate::handlers::run_blocking(move || catalog.reload())
+            .await
             .map_err(|e| format!("cannot serve the challenge TXT records: {e}"))?;
     }
     if !challenges.cloudflare_records.is_empty() {
