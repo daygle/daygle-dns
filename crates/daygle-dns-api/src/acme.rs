@@ -784,7 +784,7 @@ const EXPIRY_ALERT_DAYS: i64 = 14;
 
 /// How a certificate expiring at `not_after` is described in an alert, or
 /// `None` while it has longer than [`EXPIRY_ALERT_DAYS`] left.
-fn expiry_wording(not_after: i64, now: i64) -> Option<String> {
+pub(crate) fn expiry_wording(not_after: i64, now: i64) -> Option<String> {
     let days = (not_after - now).div_euclid(86_400);
     if days >= EXPIRY_ALERT_DAYS {
         return None;

@@ -328,6 +328,8 @@ export const api = {
   logs: (n) => request('GET', `/logs?limit=${n || 200}`),
   // Searchable per-query history (SQLite-backed). `qs` is a raw query string.
   queryLogs: (qs) => request('GET', `/querylogs?${qs}`),
+  // Every query the filters match, as a CSV download (`qs` carries format=csv).
+  queryLogsCsv: (qs) => request('GET', `/querylogs?${qs}`, undefined, { blob: true }),
   clearQueryLogs: () => request('DELETE', '/querylogs'),
   zones: () => request('GET', '/zones'),
   zoneDefaults: () => request('GET', '/zones/defaults'),

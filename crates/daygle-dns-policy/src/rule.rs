@@ -20,10 +20,12 @@ pub struct PerClientRule {
 
 impl PerClientRule {
     pub fn new(clients: Vec<IpNet>, domains: Option<Vec<String>>, action: Action) -> Self {
-        // An empty client list means "every client" (match-all), mirroring
-        // `from_config` which defaults to 0.0.0.0/0.
+        // An empty client list means "every client", IPv4 and IPv6 alike.
         let clients = if clients.is_empty() {
-            vec!["0.0.0.0/0".parse().expect("valid ipnet")]
+            vec![
+                "0.0.0.0/0".parse().expect("valid ipnet"),
+                "::/0".parse().expect("valid ipnet"),
+            ]
         } else {
             clients
         };
@@ -46,9 +48,6 @@ impl PerClientRule {
                     DaygleError::InvalidPolicy(format!("bad client network '{net}'"))
                 })?,
             );
-        }
-        if clients.is_empty() {
-            clients.push("0.0.0.0/0".parse().unwrap());
         }
         let action = if rule.action == "redirect" {
             Action::Redirect(rule.redirect.ok_or_else(|| {
@@ -114,6 +113,18 @@ mod tests {
         let rule = PerClientRule::new(vec![], None, Action::Allow);
         assert!(rule.matches_domain("anything.test"));
         assert!(rule.matches_client(ip("1.2.3.4")));
+        assert!(rule.matches_client(ip("2001:db8::1")));
+    }
+
+    #[test]
+    fn config_rule_without_clients_matches_ipv6_too() {
+        let rule = PerClientRule::from_config(&PolicyRule {
+            action: "block".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rule.matches_client(ip("192.0.2.1")));
+        assert!(rule.matches_client(ip("2001:db8::1")));
     }
 
     #[test]

@@ -156,6 +156,7 @@
   async function runPreflight() {
     preflightLoading = true;
     preflightError = '';
+    preflightResult = null; // an earlier result says nothing about a failed check
     try {
       preflightResult = await api.updatePreflight();
     } catch (e) {
@@ -222,8 +223,8 @@
     
     // Run pre-flight checks first
     await runPreflight();
-    if (preflightResult && !preflightResult.ready) {
-      // Show pre-flight errors instead of proceeding
+    if (!preflightResult?.ready) {
+      // Show what failed (or why the checks could not run) instead of proceeding
       return;
     }
     

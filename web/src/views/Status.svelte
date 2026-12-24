@@ -20,6 +20,9 @@
   let host = $state(null);
   // Why the host stats could not be fetched (shown on the Server card).
   let hostError = $state(null);
+  // Request numbers, not state: the last one sent and the newest one shown.
+  let hostAsked = 0;
+  let hostShown = 0;
   // The Top Blocked row whose Block Details are open: that domain's newest
   // blocked query-log row, shown in the same dialog as the Query Log
   // ({ entry, domain, note }; entry is null when none was found).
@@ -70,13 +73,22 @@
       // page: an error keeps whatever is already on screen and says why.
       // A host that reported it cannot collect them is not asked again.
       if (isAdmin && host?.supported !== false) {
+        // Not waited for, so a slow answer can arrive after a newer one. It is
+        // dropped only then: a host slower than the refresh still gets shown.
+        const asked = ++hostAsked;
         api
           .hostStats()
           .then((h) => {
+            if (asked < hostShown) return;
+            hostShown = asked;
             host = h;
             hostError = null;
           })
-          .catch((e) => (hostError = formatApiError(e)));
+          .catch((e) => {
+            if (asked < hostShown) return;
+            hostShown = asked;
+            hostError = formatApiError(e);
+          });
       }
       loadedAt = Date.now();
       refreshKey += 1;

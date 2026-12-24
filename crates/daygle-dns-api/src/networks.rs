@@ -254,13 +254,18 @@ pub(crate) async fn apply(
     old: &DaygleConfig,
     config: DaygleConfig,
 ) -> daygle_dns_core::error::Result<()> {
-    state
+    // The split-horizon index first: if it cannot be built nothing has been
+    // saved, and if the save fails it goes back to the networks in force.
+    state.catalog.set_networks(config.all_networks())?;
+    if let Err(e) = state
         .catalog
         .store()
-        .put_runtime_settings(&RuntimeSettings::capture(&config))?;
-    let networks = config.all_networks();
+        .put_runtime_settings(&RuntimeSettings::capture(&config))
+    {
+        let _ = state.catalog.set_networks(old.all_networks());
+        return Err(e);
+    }
     state.config.store(Arc::new(config));
-    state.catalog.set_networks(networks)?;
     let new = state.config.load_full();
     let mut pending = crate::ha_sync::Pending::default();
     apply_resolved_changes(state, old, &new, &mut pending).await;

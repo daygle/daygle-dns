@@ -367,8 +367,17 @@ impl DhcpService {
             self.reload_zones();
         }
         store.delete_dhcp_lease(address)?;
-        // The removal is written out; nothing is left for the worker.
-        self.state.lock().leases.forget_change(address);
+        let mut state = self.state.lock();
+        if state.leases.get(address).is_none() {
+            // The removal is written out; nothing is left for the worker.
+            state.leases.forget_change(address);
+        } else {
+            // A device took the address meanwhile, and the delete above may
+            // have dropped its lease from the database: write it (again).
+            state.leases.mark_changed(address);
+            drop(state);
+            self.dirty.notify_one();
+        }
         Ok(true)
     }
 

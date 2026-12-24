@@ -456,7 +456,7 @@ fn components() -> Value {
             "sessionCookie": {
                 "type": "apiKey",
                 "in": "cookie",
-                "name": "session",
+                "name": crate::SESSION_COOKIE,
                 "description": "The console's session cookie, set by `POST /api/auth/login`."
             }
         },
@@ -1723,7 +1723,7 @@ fn auth_schemas() -> Value {
         },
         "Session": {
             "type": "object",
-            "description": "A signed-in session. The same token is set as the `session` \
+            "description": "A signed-in session. The same token is set as the `daygle_session` \
                 cookie, and is accepted as `Authorization: Bearer`.",
             "required": ["token", "username", "role", "expires_in_secs"],
             "properties": {
@@ -2051,12 +2051,12 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
             ),
             "responses": {
                 "200": {
-                    "description": "Signed in. The token is also set as the `session` \
+                    "description": "Signed in. The token is also set as the `daygle_session` \
                         cookie, accepted on subsequent calls.",
                     "headers": {
                         "Set-Cookie": {
                             "schema": { "type": "string" },
-                            "description": "`session=<token>; HttpOnly; SameSite=Lax`, secure \
+                            "description": "`daygle_session=<token>; Path=/api; HttpOnly; SameSite=Strict`, secure \
                                 when the request arrived over HTTPS."
                         }
                     },
@@ -2089,7 +2089,7 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
                     "headers": {
                         "Set-Cookie": {
                             "schema": { "type": "string" },
-                            "description": "`session=; Max-Age=0`."
+                            "description": "`daygle_session=; Max-Age=0`."
                         }
                     }
                 }
@@ -2291,11 +2291,11 @@ fn auth_operation(path: &str, method: &str) -> Option<Value> {
             "responses": {
                 "200": {
                     "description": "The account was created and signed in. Its token is \
-                        also set as the `session` cookie.",
+                        also set as the `daygle_session` cookie.",
                     "headers": {
                         "Set-Cookie": {
                             "schema": { "type": "string" },
-                            "description": "`session=<token>; HttpOnly; SameSite=Lax`."
+                            "description": "`daygle_session=<token>; Path=/api; HttpOnly; SameSite=Strict`."
                         }
                     },
                     "content": { "application/json": { "schema": session } }

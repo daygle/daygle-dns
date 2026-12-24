@@ -4304,6 +4304,21 @@ impl DaygleConfig {
                      changes to the DHCP settings are refused."
             )
         });
+        // Reported, not refused: refusing would keep a server whose file has
+        // held such a rule all along from starting.
+        let rules = self.policy.rules.iter().enumerate().flat_map(|(i, rule)| {
+            normalize_domains(rule.domains.iter().cloned())
+                .into_iter()
+                .filter_map(move |domain| {
+                    let name = domain.strip_prefix("@@").unwrap_or(&domain);
+                    // Underscore labels (`_dmarc`) are names clients do query.
+                    let reason = validate_domain_pattern(&name.replace('_', "x")).err()?;
+                    Some(format!(
+                        "policy: rule {} names '{domain}', which matches no domain: {reason}",
+                        i + 1
+                    ))
+                })
+        });
         both.into_iter()
             .map(|zone| {
                 format!(
@@ -4313,6 +4328,7 @@ impl DaygleConfig {
                 )
             })
             .chain(dhcp)
+            .chain(rules)
             .collect()
     }
 
@@ -4820,10 +4836,7 @@ impl DaygleConfig {
                     key.name
                 )));
             }
-            if base64::engine::general_purpose::STANDARD
-                .decode(key.secret.trim())
-                .is_err()
-            {
+            if decode_tsig_secret(&key.secret).is_err() {
                 return Err(DaygleError::Config(format!(
                     "tsig key '{}' secret is not valid base64",
                     key.name
@@ -6212,6 +6225,16 @@ impl Default for AuthoritativeSettings {
             empty_zones: RFC6303_ZONES.iter().map(|z| z.to_string()).collect(),
         }
     }
+}
+
+/// Decode a TSIG secret: standard-alphabet base64, padded or not.
+pub fn decode_tsig_secret(secret: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    use base64::engine::{general_purpose, DecodePaddingMode, GeneralPurpose};
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        general_purpose::PAD.with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    ENGINE.decode(secret.trim())
 }
 
 /// A TSIG shared secret (RFC 8945). The secret is base64 (standard
@@ -8404,6 +8427,44 @@ action = "block"
         .is_ok());
         assert!(DaygleConfig::parse("[policy]\nallowlist = [\"https://example.com\"]\n").is_err());
         assert!(DaygleConfig::parse("[policy]\nblocklist = [\"*.\"]\n").is_err());
+    }
+
+    #[test]
+    fn a_policy_rule_domain_that_can_match_nothing_is_reported() {
+        let warnings = |domain: &str| {
+            DaygleConfig::parse(&format!(
+                "[[policy.rules]]\ndomains = [\"{domain}\"]\naction = \"block\"\n"
+            ))
+            .unwrap()
+            .warnings()
+        };
+        for good in [
+            "ads.example.com",
+            "*.Example.com.",
+            "@@ok.example.com",
+            "_dmarc.example.com",
+            "bücher.de",
+        ] {
+            assert!(warnings(good).is_empty(), "{good}");
+        }
+        for typo in ["https://example.com/x", "ads example.com", "ads..example"] {
+            let found = warnings(typo);
+            assert_eq!(found.len(), 1, "{typo}");
+            assert!(found[0].contains("rule 1"), "{}", found[0]);
+        }
+    }
+
+    #[test]
+    fn tsig_secrets_may_leave_out_the_padding() {
+        let parse = |secret: &str| {
+            DaygleConfig::parse(&format!(
+                "[authoritative]\ntsig_keys = [{{ name = \"k\", algorithm = \"hmac-sha256\", secret = \"{secret}\" }}]\n"
+            ))
+        };
+        assert!(parse("c2VjcmV0MQ==").is_ok());
+        assert!(parse("c2VjcmV0MQ").is_ok());
+        assert!(parse("not base64!").is_err());
+        assert_eq!(decode_tsig_secret("c2VjcmV0MQ").unwrap(), b"secret1");
     }
 
     #[test]

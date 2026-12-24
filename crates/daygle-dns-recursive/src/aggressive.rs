@@ -374,15 +374,10 @@ fn covers(proof: &ProofRecord, name: &[Vec<u8>]) -> bool {
 
 /// A name's labels in canonical order: least significant (root-most) first,
 /// each lowercased, so plain slice comparison orders names as RFC 4034
-/// section 6.1 does.
+/// section 6.1 does. Taken from the labels' own bytes, not the name as text:
+/// there a dot inside a label splits it and other bytes are escaped.
 fn canonical_labels(name: &Name) -> Vec<Vec<u8>> {
-    let mut labels: Vec<Vec<u8>> = name
-        .to_ascii()
-        .trim_end_matches('.')
-        .split('.')
-        .filter(|label| !label.is_empty())
-        .map(|label| label.to_ascii_lowercase().into_bytes())
-        .collect();
+    let mut labels: Vec<Vec<u8>> = name.iter().map(<[u8]>::to_ascii_lowercase).collect();
     labels.reverse();
     labels
 }
@@ -723,6 +718,16 @@ mod tests {
             .expect("the root's proofs deny zzz.");
         assert_eq!(answer.code, ResponseCode::NXDomain);
         assert_eq!(answer.proofs.len(), 2);
+    }
+
+    #[test]
+    fn canonical_labels_are_the_raw_label_bytes() {
+        let raw = Name::from_labels([&b"A.b\x07"[..], &b"example"[..]]).unwrap();
+        assert_eq!(
+            canonical_labels(&raw),
+            [b"example".to_vec(), b"a.b\x07".to_vec()]
+        );
+        assert!(canonical_labels(&Name::root()).is_empty());
     }
 
     #[test]

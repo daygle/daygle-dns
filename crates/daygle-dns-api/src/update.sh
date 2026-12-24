@@ -75,8 +75,6 @@ json_escape() {
   # the running update as idle.
   printf '%s' "$1" | sed "s/$(printf '\033')\[[0-9;?]*[A-Za-z]//g" | tr -cd '\11\12\40-\176' \
     | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' | awk '{
-    gsub(/\\n/, "\\\\n");
-    gsub(/\\r/, "\\\\r");
     if (NR == 1) printf "%s", $0;
     else printf "\\n%s", $0;
   }'

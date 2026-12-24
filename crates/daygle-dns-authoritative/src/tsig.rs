@@ -21,8 +21,6 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-
 use daygle_dns_core::config::TsigKeyConfig;
 use hickory_proto::op::Message;
 use hickory_proto::rr::rdata::tsig::{
@@ -63,8 +61,7 @@ impl TsigKey {
                 config.name, config.algorithm
             ));
         }
-        let secret = base64::engine::general_purpose::STANDARD
-            .decode(config.secret.trim())
+        let secret = daygle_dns_core::config::decode_tsig_secret(&config.secret)
             .map_err(|e| format!("tsig key '{}' secret is not valid base64: {e}", config.name))?;
         if secret.is_empty() {
             return Err(format!("tsig key '{}' has an empty secret", config.name));
@@ -431,6 +428,7 @@ fn failure_label(outcome: &TsigVerifyOutcome) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::RecordType;
 

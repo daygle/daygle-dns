@@ -22,16 +22,6 @@ impl Acl {
         Self { denied, allowed }
     }
 
-    pub fn deny(mut self, network: IpNet) -> Self {
-        self.denied.push(network);
-        self
-    }
-
-    pub fn allow(mut self, network: IpNet) -> Self {
-        self.allowed.push(network);
-        self
-    }
-
     /// Returns `false` when the client should be refused.
     pub fn is_allowed(&self, client: IpAddr) -> bool {
         for net in &self.denied {

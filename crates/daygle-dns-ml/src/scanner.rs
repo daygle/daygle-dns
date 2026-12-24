@@ -2126,6 +2126,12 @@ impl Scanner {
                 .filter_map(|handle| handle.join().ok())
                 .collect::<Vec<_>>()
         });
+        // Whether a finding here may block (hacked-subdomain findings below
+        // never do).
+        let enforceable = cfg.enforce_page_discovery
+            && readings
+                .iter()
+                .any(|(_, reading)| reading.enforcement_eligible);
         for (domain, reading) in readings {
             self.store.save_page_discovery(
                 &domain,
@@ -2133,6 +2139,9 @@ impl Scanner {
                 Utc::now().timestamp(),
                 &scoring_version,
             )?;
+        }
+        if enforceable {
+            self.refresh_snapshot(Utc::now().timestamp());
         }
         self.trusted_parent_discovery(cfg, deadline, &eligible, &intel, reader, &scoring_version)?;
         Ok(())

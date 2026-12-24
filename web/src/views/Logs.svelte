@@ -1,6 +1,6 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
-  import { api, CONSOLE_HEADERS, formatApiError, getStoredUser } from '../api.js';
+  import { api, formatApiError, getStoredUser } from '../api.js';
   import PageTabs from '../PageTabs.svelte';
   import PageHeader from '../PageHeader.svelte';
   import { icons, actionIcons } from '../icons.svelte.js';
@@ -298,17 +298,9 @@
   }
 
   function exportCsv() {
-    const qs = buildQuery({ format: 'csv' });
-    fetch(`/api/querylogs?${qs}`, { headers: CONSOLE_HEADERS, credentials: 'same-origin' })
-      .then(async (res) => {
-        if (!res.ok) {
-          let detail = res.statusText;
-          try { detail = (await res.json()).error || detail; } catch (_) { /* not JSON */ }
-          throw new Error(detail);
-        }
-        return res.blob();
-      })
-      .then((blob) => saveBlob(blob, 'query-logs.csv'))
+    api
+      .queryLogsCsv(buildQuery({ format: 'csv' }))
+      .then(({ blob }) => saveBlob(blob, 'query-logs.csv'))
       .catch((e) => { qError = formatApiError(e); });
   }
 
