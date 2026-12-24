@@ -653,11 +653,11 @@ fn side(samples: &[&Sample], candidate: Option<f32>) -> Side {
     Side {
         benign,
         false_positives,
-        fpr: (benign > 0).then(|| false_positives as f32 / benign as f32),
+        fpr: (benign > 0).then_some(false_positives as f32 / benign as f32),
         fpr_upper: fpr_upper_bound(false_positives, benign),
         threats,
         caught,
-        recall: (threats > 0).then(|| caught as f32 / threats as f32),
+        recall: (threats > 0).then_some(caught as f32 / threats as f32),
         unseen: unseen.len(),
         unseen_blocked,
         enough_benign: benign >= MIN_BENIGN,

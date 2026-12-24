@@ -848,6 +848,11 @@ On by default. Every threat verdict is checked against that evidence:
 | Established on this network | Disputed: kept and shown, never auto-blocks |
 | A machine-generated name first seen today | Noted, +5%, never above 95% |
 
+A name reads as machine-generated when its registered label is 12 or more
+characters spread over many letters, and either has few vowels, long consonant
+runs or many digits, or is mostly letter pairs that words and brand names do
+not use (`qsxmlczgojkfr.space`, the kind a domain generation algorithm makes).
+
 Your exemptions and corrections still win over all of it.
 
 The evidence is applied again when it changes, not only when a verdict is

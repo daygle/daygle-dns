@@ -2589,7 +2589,7 @@ impl AiEngine {
                 "unreviewed": findings.saturating_sub(reviewed),
                 "corrected": corrected,
                 "confirmed": confirmed,
-                "reviewed_correction_share": (reviewed > 0).then(|| corrected as f64 / reviewed as f64),
+                "reviewed_correction_share": (reviewed > 0).then_some(corrected as f64 / reviewed as f64),
                 "reviews": self.store.page_discovery_review_rows(now, None)?,
             }))
         } else {
