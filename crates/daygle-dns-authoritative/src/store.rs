@@ -652,6 +652,7 @@ impl ZoneStore {
         }
         let conn = self.lock_conn()?;
         conn.execute_batch(SCHEMA)?;
+        crate::ha_store::create_synced_tables(&conn)?;
         migrate_zone_metadata(&conn)?;
         migrate_record_metadata(&conn)?;
         self.move_query_log_out(&conn)?;
@@ -919,6 +920,10 @@ impl ZoneStore {
         set_zone_soa_in(&tx, id, &soa)?;
         if edit.bump_serial {
             bump_serial_in(&tx, id)?;
+        }
+        // A serial set forward by hand is a step like any other. One set back
+        // is not: no secondary follows it.
+        if edit.bump_serial || crate::secondary::serial_newer(soa.2, before.0) {
             journal_commit(&tx, id, before, self.ixfr_journal_depth())?;
         }
         let state = zone_state_in(&tx, id)?;
@@ -7778,6 +7783,47 @@ mod tests {
         // full transfer (empty history).
         assert!(s.zone_deltas(&zone.id, 14).unwrap().is_empty());
         assert!(s.zone_deltas(&zone.id, 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_serial_set_forward_by_hand_keeps_the_history_whole() {
+        let s = store();
+        let zone = s
+            .create_zone(&ZoneInput {
+                name: "example.com".to_string(),
+                serial: Some(10),
+                ..zone_input_defaults()
+            })
+            .unwrap();
+        let set = |serial: u32| {
+            let edit = SoaEdit {
+                serial: Some(serial),
+                ..Default::default()
+            };
+            s.edit_zone_soa(&zone.id, &edit, &any).unwrap().unwrap();
+        };
+        s.bump_serial(&zone.id).unwrap();
+        set(2_026_010_100);
+        s.bump_serial(&zone.id).unwrap();
+        let steps: Vec<(u32, u32)> = s
+            .zone_deltas(&zone.id, 10)
+            .unwrap()
+            .iter()
+            .map(|d| (d.from_serial, d.to_serial))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (10, 11),
+                (11, 2_026_010_100),
+                (2_026_010_100, 2_026_010_101)
+            ]
+        );
+
+        // Set back: no step leads there, so a client gets the whole zone.
+        set(5);
+        assert!(s.zone_deltas(&zone.id, 10).unwrap().is_empty());
+        assert!(s.zone_deltas(&zone.id, 2_026_010_101).unwrap().is_empty());
     }
 
     #[test]

@@ -129,8 +129,8 @@ impl LogStore {
     }
 }
 
-/// Uppercase the first alphabetic character of `message`, leaving the rest
-/// untouched (messages often start with an IP, a path or a quote).
+/// Uppercase the first character of `message` if it is a letter. A message
+/// that starts with anything else (an IP, a path, a quote) is left as it is.
 fn sentence_case(message: &str) -> String {
     let mut chars = message.chars();
     match chars.next() {

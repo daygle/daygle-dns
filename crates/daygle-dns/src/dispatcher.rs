@@ -3742,7 +3742,7 @@ impl DnsDispatcher {
             .map(|n| self.catalog.contains(&n.into()))
             .unwrap_or(false);
         if hosted {
-            return match self.catalog.local_records(&target, rtype) {
+            return match self.catalog.alias_target_records(&target, rtype) {
                 Ok(records) => (ResponseCode::NoError, collect(records), None),
                 Err(e) => (
                     ResponseCode::ServFail,

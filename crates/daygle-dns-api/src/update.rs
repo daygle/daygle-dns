@@ -1632,6 +1632,30 @@ pub struct ModelFileInfo {
     pub sha256: Option<String>,
 }
 
+/// The file's SHA-256 in hex, or `None` when it cannot be read to the end.
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::Digest;
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 /// Inspect the installed AI model files (present/size/sha256), so the
 /// console can show what ships and what an update would replace.
 pub fn model_status(config_dir: Option<&Path>) -> (Option<std::path::PathBuf>, Vec<ModelFileInfo>) {
@@ -1642,29 +1666,7 @@ pub fn model_status(config_dir: Option<&Path>) -> (Option<std::path::PathBuf>, V
             let path: Option<std::path::PathBuf> = dir.as_ref().map(|d| d.join(name));
             match path.as_ref().and_then(|p| std::fs::metadata(p).ok()) {
                 Some(meta) => {
-                    use sha2::Digest;
-                    let mut hasher = sha2::Sha256::new();
-                    let mut chunk = vec![0u8; 64 * 1024];
-                    let _ = path
-                        .as_ref()
-                        .and_then(|p| std::fs::File::open(p).ok())
-                        .map(|mut f| {
-                            use std::io::Read as _;
-                            loop {
-                                match f.read(&mut chunk) {
-                                    Ok(0) => break,
-                                    Ok(n) => hasher.update(&chunk[..n]),
-                                    Err(_) => break,
-                                }
-                            }
-                        });
-                    let sha256 = Some(
-                        hasher
-                            .finalize()
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>(),
-                    );
+                    let sha256 = path.as_ref().and_then(|p| file_sha256(p));
                     ModelFileInfo {
                         file: (*name).to_string(),
                         present: true,
@@ -2329,6 +2331,20 @@ fn spawn(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_file_that_cannot_be_read_has_no_checksum() {
+        let dir = std::env::temp_dir().join(format!("daygle-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.bin");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            file_sha256(&file).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(file_sha256(&dir.join("missing.bin")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn bundle_version_marker_parses() {

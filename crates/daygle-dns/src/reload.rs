@@ -324,9 +324,6 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
         info!("zone transfer and dynamic update settings reloaded");
     }
 
-    // Rate limiting. The shared limiter holds its own settings snapshot and
-    // keeps its buckets, so a reload applies new limits (or disables the
-    // limiter) without dropping in-flight window state.
     if old.block_page != new.block_page {
         if let Some(page) = &shared.block_page {
             page.apply(&new.block_page);
@@ -353,6 +350,9 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
             Err(e) => warn!(error = %e, "cannot re-sign zones after a DNSSEC settings change"),
         }
     }
+    // Rate limiting. The shared limiter holds its own settings snapshot and
+    // keeps its buckets, so a reload applies new limits (or disables the
+    // limiter) without dropping in-flight window state.
     if old.rate_limit != new.rate_limit {
         shared.rate_limiter.set_settings(&new.rate_limit);
         if new.rate_limit.enabled {
@@ -368,7 +368,7 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
 /// Spawn the background configuration-file watcher.
 ///
 /// Polls `path` for mtime changes every `interval` and additionally wakes
-/// immediately when `notify` fires (the `POST /api/config/reload` endpoint).
+/// immediately when `notify` fires (the `POST /api/config` endpoint).
 pub fn spawn_watcher(
     path: Arc<std::path::PathBuf>,
     shared: Arc<Shared>,

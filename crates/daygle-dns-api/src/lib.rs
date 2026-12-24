@@ -14,7 +14,7 @@
 //! | `GET`    | `/api/logs?limit=N`               | recent log entries |
 //! | `GET`    | `/api/config`                     | effective configuration |
 //! | `GET`    | `/api/config/defaults`            | built-in default configuration |
-//! | `POST`   | `/api/config/reload`              | re-read the config file (live reload) |
+//! | `POST`   | `/api/config`                     | re-read the config file (live reload) |
 //! | `GET`    | `/api/zones`                      | list zones |
 //! | `POST`   | `/api/zones`                      | create a primary or secondary zone |
 //! | `GET`    | `/api/zones/defaults`             | SOA defaults a new zone would get |
@@ -323,7 +323,11 @@ impl SessionStore {
         if !user.enabled {
             return None;
         }
-        let _ = store.touch_api_token(&found.id, now);
+        // The store writes this at most once a minute: do not wait for its
+        // writer on the requests in between.
+        if found.last_used_at < now - 60 {
+            let _ = store.touch_api_token(&found.id, now);
+        }
         Some(Session {
             username: user.username,
             role: if found.read_only {
@@ -598,7 +602,7 @@ pub struct AppState {
     /// Remote blocklist source manager; `None` when no sources are configured.
     pub blocklist_sources: Option<Arc<BlocklistSourceManager>>,
     pub started_at: Instant,
-    /// Path of the config file to re-read on `POST /api/config/reload`.
+    /// Path of the config file to re-read on `POST /api/config`.
     pub config_path: Option<Arc<PathBuf>>,
     /// Notify handle that wakes the config-file watcher for an immediate
     /// reload; `None` when live reload is unavailable.

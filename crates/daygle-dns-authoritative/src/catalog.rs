@@ -1,7 +1,7 @@
 //! Assembles SQLite-backed zones into a Hickory [`Catalog`] for serving, with
 //! optional DNSSEC signing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -61,6 +61,9 @@ pub struct AuthorityCatalog {
     /// ALIAS records by owner name (lowercase, no trailing dot), rebuilt
     /// with the catalog.
     aliases: arc_swap::ArcSwap<std::collections::HashMap<String, Alias>>,
+    /// The A and AAAA records at the hosted names ALIAS records point to,
+    /// rebuilt with the catalog.
+    alias_targets: arc_swap::ArcSwap<HashMap<String, Vec<Record>>>,
     /// Weighted A/AAAA RRsets (load balancing), rebuilt with the catalog.
     weighted: arc_swap::ArcSwap<WeightedIndex>,
     /// AUTOPTR records (made-up PTR answers), rebuilt with the catalog.
@@ -258,6 +261,7 @@ struct Built {
     transfer_sets: HashMap<String, Arc<ServedRecords>>,
     /// ALIAS records by owner name.
     aliases: HashMap<String, Alias>,
+    alias_targets: HashMap<String, Vec<Record>>,
     weighted: WeightedIndex,
     auto_ptr: AutoPtrIndex,
     /// Records no zone serves because they do not fit in one DNS message.
@@ -341,6 +345,49 @@ fn index_records(built: &mut Built, records: &[DbRecord], weights: Option<&HashM
     }
 }
 
+/// The A and AAAA records served at the names `aliases` point to, by name, from
+/// `zones` (name, records, weighted). A target's records are those of the most
+/// specific zone holding it.
+fn alias_targets(
+    aliases: &HashMap<String, Alias>,
+    zones: &[(String, Vec<DbRecord>, bool)],
+) -> HashMap<String, Vec<Record>> {
+    let mut found: HashMap<String, Vec<Record>> = HashMap::new();
+    let mut wanted: HashMap<&str, HashSet<String>> = HashMap::new();
+    for alias in aliases.values() {
+        let target = alias.target.trim_end_matches('.').to_ascii_lowercase();
+        let zone = zones
+            .iter()
+            .map(|(zone, _, _)| zone.as_str())
+            .filter(|zone| {
+                target
+                    .strip_suffix(zone)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+            })
+            .max_by_key(|zone| zone.len());
+        if let Some(zone) = zone {
+            wanted.entry(zone).or_default().insert(target);
+        }
+    }
+    for (zone, records, _) in zones {
+        let Some(targets) = wanted.get(zone.as_str()) else {
+            continue;
+        };
+        for record in records {
+            if record.disabled || !matches!(record.rtype.as_str(), "A" | "AAAA") {
+                continue;
+            }
+            let owner = record.name.trim_end_matches('.').to_ascii_lowercase();
+            if targets.contains(&owner) {
+                if let Ok(rr) = record_to_hickory(record) {
+                    found.entry(owner).or_default().push(rr);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// `zone`'s records as served under its alias `alias`: every owner name
 /// moved from the zone into the alias (`www.example.com` becomes
 /// `www.example.net`); record data is left as it is.
@@ -400,6 +447,7 @@ impl AuthorityCatalog {
             split_horizon: arc_swap::ArcSwap::from(split_horizon),
             networks: arc_swap::ArcSwap::from_pointee(networks),
             aliases: arc_swap::ArcSwap::from_pointee(built.aliases),
+            alias_targets: arc_swap::ArcSwap::from_pointee(built.alias_targets),
             weighted: arc_swap::ArcSwap::from_pointee(built.weighted),
             auto_ptr: arc_swap::ArcSwap::from_pointee(built.auto_ptr),
             catalog_zone_changed: Arc::new(tokio::sync::Notify::new()),
@@ -623,6 +671,7 @@ impl AuthorityCatalog {
         self.catalog.store(Arc::new(built.catalog));
         self.transfer_sets.store(Arc::new(built.transfer_sets));
         self.oversized.store(Arc::new(built.oversized));
+        self.alias_targets.store(Arc::new(built.alias_targets));
         self.aliases.store(Arc::new(built.aliases));
         self.weighted.store(Arc::new(built.weighted));
         self.auto_ptr.store(Arc::new(built.auto_ptr));
@@ -717,8 +766,23 @@ impl AuthorityCatalog {
         index.lookup(name.trim_end_matches('.'))
     }
 
+    /// The `rtype` (A or AAAA) records an ALIAS pointing to the hosted name
+    /// `name` answers with. Kept in memory with the catalog; only a target
+    /// without any address is looked up in the database.
+    pub fn alias_target_records(&self, name: &str, rtype: RecordType) -> Result<Vec<Record>> {
+        let key = name.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(records) = self.alias_targets.load().get(&key) {
+            return Ok(records
+                .iter()
+                .filter(|r| r.record_type() == rtype)
+                .cloned()
+                .collect());
+        }
+        self.local_records(&key, rtype)
+    }
+
     /// The enabled `rtype` records stored at `name` (lowercase, no trailing
-    /// dot), for answering an ALIAS whose target is hosted here.
+    /// dot), read from the database.
     pub fn local_records(&self, name: &str, rtype: RecordType) -> Result<Vec<Record>> {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         // The most specific hosted zone holding the name.
@@ -1052,6 +1116,7 @@ fn build_catalog(
         serials: HashMap::new(),
         transfer_sets: HashMap::new(),
         aliases: HashMap::new(),
+        alias_targets: HashMap::new(),
         weighted: HashMap::new(),
         auto_ptr: AutoPtrIndex::default(),
         oversized: Vec::new(),
@@ -1061,7 +1126,7 @@ fn build_catalog(
     // Zones served under other names, with the records they serve:
     // indexed (ALIAS, AUTOPTR, weights) once the loop is done.
     let mut alias_zones: Vec<(crate::model::Zone, String, Vec<DbRecord>)> = Vec::new();
-    let mut indexed: Vec<(Vec<DbRecord>, bool)> = Vec::new();
+    let mut indexed: Vec<(String, Vec<DbRecord>, bool)> = Vec::new();
 
     for (zone, records, keys) in data {
         if !zone.enabled {
@@ -1097,7 +1162,10 @@ fn build_catalog(
                 // get the whole zone as the master sent it, never the
                 // records failover leaves out of answers for now.
                 let mut whole = match wire.as_ref().map(|w| secondary_zone(&origin, w)) {
-                    Some(Ok((handler, _))) => handler,
+                    Some(Ok((handler, oversized))) => {
+                        built.oversized.extend(oversized);
+                        handler
+                    }
                     _ => ZoneData::new(
                         origin.clone(),
                         zone_rrsets(&zone, &records)?,
@@ -1125,7 +1193,7 @@ fn build_catalog(
                     let renamed = alias_records(&zone_key(&zone.name), alias, &records);
                     alias_zones.push((zone.clone(), alias.clone(), renamed));
                 }
-                indexed.push((records, true));
+                indexed.push((zone_key(&zone.name), records, true));
                 continue;
             }
             let handler = match wire {
@@ -1163,7 +1231,7 @@ fn build_catalog(
                 let renamed = alias_records(&zone_key(&zone.name), alias, &records);
                 alias_zones.push((zone.clone(), alias.clone(), renamed));
             }
-            indexed.push((records, false));
+            indexed.push((zone_key(&zone.name), records, false));
             continue;
         }
 
@@ -1249,7 +1317,7 @@ fn build_catalog(
         }
         // Signed RRsets are served whole: picking one record would break
         // their signatures.
-        indexed.push((records, !signed));
+        indexed.push((zone_key(&zone.name), records, !signed));
     }
 
     // Zone aliases: the zone's records under the alias's name, served
@@ -1276,7 +1344,7 @@ fn build_catalog(
             LowerName::from(origin),
             vec![Arc::new(handler) as Arc<dyn ZoneHandler>],
         );
-        indexed.push((records, true));
+        indexed.push((zone_key(&alias), records, true));
     }
 
     let mut catalog_changed = false;
@@ -1311,9 +1379,10 @@ fn build_catalog(
 
     built.catalog = catalog;
     built.catalog_zone_changed = catalog_changed;
-    for (records, weighted) in &indexed {
+    for (_, records, weighted) in &indexed {
         index_records(&mut built, records, weighted.then_some(&weights));
     }
+    built.alias_targets = alias_targets(&built.aliases, &indexed);
     Ok(built)
 }
 
@@ -2197,6 +2266,99 @@ mod tests {
         assert!(catalog.contains(&LowerName::from(
             Name::from_ascii("www.example.net.").unwrap()
         )));
+    }
+
+    /// An ALIAS to a hosted name is answered from memory: with what that name
+    /// itself serves, and without reading the database.
+    #[test]
+    fn alias_targets_are_kept_in_memory() {
+        let catalog = catalog();
+        let store = catalog.store();
+        let zone = store.find_zone_by_name("example.com").unwrap().unwrap();
+        let input = |name: &str, rtype: &str, content: &str| RecordInput {
+            name: name.to_string(),
+            rtype: rtype.to_string(),
+            content: content.to_string(),
+            ttl: 300,
+            priority: 0,
+            disabled: false,
+        };
+        store
+            .upsert_record(&zone.id, &input("shop", "ALIAS", "WWW.example.com"))
+            .unwrap();
+        let second = store
+            .upsert_record(&zone.id, &input("www", "A", "192.0.2.11"))
+            .unwrap();
+        store
+            .set_health_check(
+                &crate::model::HealthCheck {
+                    record_id: second.id.clone(),
+                    kind: "tcp".to_string(),
+                    port: 1,
+                    path: String::new(),
+                    host: String::new(),
+                    interval_secs: 30,
+                },
+                &crate::store::any,
+            )
+            .unwrap();
+        catalog.reload().unwrap();
+        let target = catalog.alias("shop.example.com").unwrap().target;
+        let addresses = |rtype| -> Vec<String> {
+            let mut found: Vec<String> = catalog
+                .alias_target_records(&target, rtype)
+                .unwrap()
+                .iter()
+                .map(|r| r.data.to_string())
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(addresses(RecordType::A), ["192.0.2.10", "192.0.2.11"]);
+
+        let rename = |from: &str, to: &str| {
+            store
+                .with_conn(|c| Ok(c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), [])?))
+                .unwrap()
+        };
+        rename("records", "records_away");
+        assert_eq!(addresses(RecordType::A), ["192.0.2.10", "192.0.2.11"]);
+        assert!(addresses(RecordType::AAAA).is_empty());
+        rename("records_away", "records");
+
+        // An address that is down is left out here as it is at the target.
+        catalog.set_unhealthy([second.id].into()).unwrap();
+        assert_eq!(addresses(RecordType::A), ["192.0.2.10"]);
+
+        // A target without an address, and one in a zone of its own.
+        store
+            .upsert_record(&zone.id, &input("none", "ALIAS", "missing.example.com"))
+            .unwrap();
+        store
+            .upsert_record(&zone.id, &input("deep", "ALIAS", "a.sub.example.com"))
+            .unwrap();
+        store
+            .upsert_record(&zone.id, &input("a.sub", "A", "192.0.2.66"))
+            .unwrap();
+        let sub = store
+            .create_zone(&ZoneInput {
+                name: "sub.example.com".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_record(&sub.id, &input("a", "A", "192.0.2.77"))
+            .unwrap();
+        catalog.reload().unwrap();
+        assert!(catalog
+            .alias_target_records("missing.example.com.", RecordType::A)
+            .unwrap()
+            .is_empty());
+        let deep = catalog
+            .alias_target_records("a.sub.example.com.", RecordType::A)
+            .unwrap();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].data.to_string(), "192.0.2.77");
     }
 
     /// Health results a failed reload could not apply are not remembered as

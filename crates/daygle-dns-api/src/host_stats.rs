@@ -147,15 +147,16 @@ fn cpu() -> Value {
             .collect()
     };
 
-    // Aggregate line: "cpu user nice system idle iowait irq softirq steal".
-    // (io wait is close to idle for this purpose; guest time is already
-    // counted inside user time, so the denominator is simply their sum.)
+    // Aggregate line: "cpu user nice system idle iowait irq softirq steal
+    // guest guest_nice". (io wait is close to idle for this purpose; the two
+    // guest times are already counted inside user and nice, so the
+    // denominator is the sum of the first eight only.)
     let reading = text
         .lines()
         .find(|l| l.starts_with("cpu "))
         .and_then(|line| {
             let vals = fields(line, 1);
-            let total: u64 = vals.iter().sum();
+            let total: u64 = vals.iter().take(8).sum();
             let idle = *vals.get(3)? + vals.get(4)?;
             Some((total, idle))
         });

@@ -1485,6 +1485,51 @@ async fn applying_a_trial_records_the_live_model_and_rollback_reports_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A rollback whose threshold cannot be put in force leaves the trial in
+/// force, as its threshold still is.
+#[tokio::test]
+async fn a_threshold_rollback_that_cannot_be_published_keeps_the_trial_in_force() {
+    let dir = scratch_dir("threshold-rollback-fails");
+    let ai = engine(&dir);
+    let state = AppState::for_tests(Some(ai.clone()));
+    let trial = ai
+        .store
+        .save_threshold_trial(&daygle_dns_ml::store::NewThresholdTrial {
+            model: "builtin".to_string(),
+            base_threshold: 0.90,
+            candidate: 0.96,
+            fpr_target: 0.01,
+            passed: true,
+            report: "{}".to_string(),
+        })
+        .unwrap();
+    assert!(ai
+        .store
+        .mark_threshold_applied(trial.id, 0.90, "builtin")
+        .unwrap());
+    // The threshold to go back to is no longer above the confidence floor.
+    let mut config = (*state.config.load_full()).clone();
+    config.ai.block_threshold = 0.96;
+    config.ai.confidence_floor = 0.95;
+    state.config.store(Arc::new(config));
+
+    let (code, _, body) = call(
+        state.clone(),
+        "POST",
+        "/api/ai/threshold/rollback",
+        Some(serde_json::json!({ "id": trial.id })),
+    )
+    .await;
+    assert!(!code.is_success(), "{body}");
+    let kept = ai.store.threshold_trial(trial.id).unwrap().unwrap();
+    assert!(kept.in_force());
+    assert!((kept.base_threshold - 0.90).abs() < 1e-6);
+    assert_eq!(kept.applied_model, "builtin");
+    assert_eq!(state.config.load().ai.block_threshold, 0.96);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_passing_threshold_trial_for_a_different_model_cannot_be_applied() {
     let dir = scratch_dir("threshold-stale-model");

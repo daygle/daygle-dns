@@ -141,7 +141,7 @@ fn parse_quic(rest: &str) -> Result<NameServerConfig> {
             )))
         }
     };
-    let (ip, port) = split_host_port(addr)?;
+    let (ip, port) = split_host_port(addr, 853)?;
     let mut conn = ConnectionConfig::new(ProtocolConfig::Quic {
         server_name: Arc::from(server_name.trim()),
     });
@@ -208,7 +208,7 @@ fn parse_tls(rest: &str) -> Result<NameServerConfig> {
             )))
         }
     };
-    let (ip, port) = split_host_port(addr)?;
+    let (ip, port) = split_host_port(addr, 853)?;
     let mut conn = ConnectionConfig::new(ProtocolConfig::Tls {
         server_name: Arc::from(server_name.trim()),
     });
@@ -217,7 +217,7 @@ fn parse_tls(rest: &str) -> Result<NameServerConfig> {
 }
 
 fn parse_plain(rest: &str, udp: bool, tcp: bool) -> Result<NameServerConfig> {
-    let (ip, port) = split_host_port(rest)?;
+    let (ip, port) = split_host_port(rest, 53)?;
     let mut connections = Vec::with_capacity(2);
     if udp {
         let mut conn = ConnectionConfig::new(ProtocolConfig::Udp);
@@ -232,9 +232,9 @@ fn parse_plain(rest: &str, udp: bool, tcp: bool) -> Result<NameServerConfig> {
     Ok(NameServerConfig::new(ip, true, connections))
 }
 
-/// Split `IP`, `IP:port`, `[IPv6]:port`, or `[IPv6]`, defaulting to port 53
-/// for plain DNS.
-fn split_host_port(rest: &str) -> Result<(IpAddr, u16)> {
+/// Split `IP`, `IP:port`, `[IPv6]:port`, or `[IPv6]`; without a port it is
+/// `default_port` (53 for plain DNS, 853 for DNS over TLS and QUIC).
+fn split_host_port(rest: &str, default_port: u16) -> Result<(IpAddr, u16)> {
     let rest = rest.trim();
 
     // Bracketed IPv6: `[::1]:53` or `[::1]`.
@@ -246,7 +246,7 @@ fn split_host_port(rest: &str) -> Result<(IpAddr, u16)> {
                         DaygleError::Config(format!("bad port in upstream '{rest}'"))
                     })?
                 } else {
-                    53
+                    default_port
                 };
                 (host, port)
             }
@@ -265,7 +265,7 @@ fn split_host_port(rest: &str) -> Result<(IpAddr, u16)> {
     let (host, port) = if let Some((host, port)) = rest.rsplit_once(':') {
         // Guard against bare IPv6 literals which contain colons.
         if host.contains(':') {
-            (rest, 53u16)
+            (rest, default_port)
         } else {
             let port = port
                 .parse::<u16>()
@@ -273,7 +273,7 @@ fn split_host_port(rest: &str) -> Result<(IpAddr, u16)> {
             (host, port)
         }
     } else {
-        (rest, 53u16)
+        (rest, default_port)
     };
 
     let ip: IpAddr = host
@@ -286,6 +286,21 @@ fn split_host_port(rest: &str) -> Result<(IpAddr, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_upstreams_default_to_port_853() {
+        for (entry, port) in [
+            ("tls://1.1.1.1@cloudflare-dns.com", 853),
+            ("tls://[2606:4700::1111]@cloudflare-dns.com", 853),
+            ("tls://2606:4700::1111@cloudflare-dns.com", 853),
+            ("quic://94.140.14.14@dns.adguard-dns.com", 853),
+            ("tls://1.1.1.1:8853@cloudflare-dns.com", 8853),
+            ("tcp://1.1.1.1", 53),
+        ] {
+            let parsed = parse_upstreams(&[entry.to_string()]).unwrap();
+            assert_eq!(parsed[0].connections[0].port, port, "{entry}");
+        }
+    }
 
     #[test]
     fn stub_ns_literals_parse_and_keep_port() {
@@ -350,27 +365,27 @@ mod tests {
 
     #[test]
     fn plain_default_port() {
-        let (ip, port) = split_host_port("8.8.8.8").unwrap();
+        let (ip, port) = split_host_port("8.8.8.8", 53).unwrap();
         assert_eq!(ip, "8.8.8.8".parse::<IpAddr>().unwrap());
         assert_eq!(port, 53);
     }
 
     #[test]
     fn plain_custom_port() {
-        let (_ip, port) = split_host_port("8.8.8.8:5353").unwrap();
+        let (_ip, port) = split_host_port("8.8.8.8:5353", 53).unwrap();
         assert_eq!(port, 5353);
     }
 
     #[test]
     fn ipv6_literal() {
-        let (ip, port) = split_host_port("2001:4860:4860::8888").unwrap();
+        let (ip, port) = split_host_port("2001:4860:4860::8888", 53).unwrap();
         assert!(ip.is_ipv6());
         assert_eq!(port, 53);
     }
 
     #[test]
     fn ipv6_with_port() {
-        let (ip, port) = split_host_port("[2001:4860:4860::8888]:53").unwrap();
+        let (ip, port) = split_host_port("[2001:4860:4860::8888]:53", 53).unwrap();
         assert!(ip.is_ipv6());
         assert_eq!(port, 53);
     }

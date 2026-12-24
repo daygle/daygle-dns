@@ -737,7 +737,10 @@ impl AiEngine {
                             score: outcome.score,
                             group: match label {
                                 threshold::LabelSource::FeedListing => threshold::Group::Confirmed,
-                                threshold::LabelSource::Popular => threshold::Group::Established,
+                                threshold::LabelSource::Popular
+                                | threshold::LabelSource::Established => {
+                                    threshold::Group::Established
+                                }
                                 _ => threshold::Group::Correction,
                             },
                             label,

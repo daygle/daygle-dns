@@ -236,6 +236,11 @@ impl Leases {
         std::mem::take(&mut self.granted)
     }
 
+    /// Have the lease on `address` written out again.
+    pub fn mark_changed(&mut self, address: &IpAddr) {
+        self.changed.insert(*address);
+    }
+
     /// Drop a pending change already written out.
     pub fn forget_change(&mut self, address: &IpAddr) {
         self.changed.remove(address);

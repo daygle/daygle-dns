@@ -1981,10 +1981,9 @@ pub(crate) fn certificate_warnings(state: &AppState, sync: &SyncState) -> Vec<St
         let Ok(details) = daygle_dns_dot::describe_certificate(&cert.cert_pem) else {
             continue;
         };
-        let days = (details.not_after - now()) / 86_400;
-        if days < 14 {
+        if let Some(expiry) = crate::acme::expiry_wording(details.not_after, now()) {
             out.push(format!(
-                "Certificate '{name}' (shared by the primary) expires in {days} days and the primary has not synced for over a day. Give this node its own ACME for it (High Availability → Certificates)."
+                "Certificate '{name}' (shared by the primary) {expiry} and the primary has not synced for over a day. Give this node its own ACME for it (High Availability → Certificates)."
             ));
         }
     }

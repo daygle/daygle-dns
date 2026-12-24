@@ -399,8 +399,6 @@ impl HaWrite<'_> {
         changes: &[(SyncedAiKind, &[SyncedAiResult])],
     ) -> Result<()> {
         let tx = self.0;
-        tx.execute(AI_RESULTS_TABLE, [])?;
-
         for &(kind, results) in changes {
             tx.execute("DELETE FROM ha_ai_results WHERE kind = ?1", [kind.as_str()])?;
             let mut stmt = tx.prepare(
@@ -424,8 +422,6 @@ impl HaWrite<'_> {
     }
     pub fn replace_synced_zone_extras(&self, extras: &[ZoneExtra]) -> Result<()> {
         let tx = self.0;
-        tx.execute(ZONE_EXTRAS_TABLE, [])?;
-
         tx.execute("DELETE FROM ha_zone_extras", [])?;
         {
             let mut stmt = tx.prepare("INSERT INTO ha_zone_extras (extra) VALUES (?1)")?;
@@ -439,9 +435,7 @@ impl HaWrite<'_> {
         Ok(())
     }
     pub fn synced_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
-        let tx = self.0;
-        tx.execute(ZONE_EXTRAS_TABLE, [])?;
-        let mut stmt = tx.prepare("SELECT extra FROM ha_zone_extras")?;
+        let mut stmt = self.0.prepare("SELECT extra FROM ha_zone_extras")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -521,6 +515,15 @@ fn yes() -> bool {
     true
 }
 
+/// Create the tables of what a backup keeps from the primary. Done once, when
+/// the database is opened: the health monitor reads one of them every second,
+/// and creating it there held the writer.
+pub(crate) fn create_synced_tables(conn: &Connection) -> Result<()> {
+    conn.execute(AI_RESULTS_TABLE, [])?;
+    conn.execute(ZONE_EXTRAS_TABLE, [])?;
+    Ok(())
+}
+
 const AI_RESULTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS ha_ai_results (
     kind       TEXT NOT NULL,
     domain     TEXT NOT NULL,
@@ -552,39 +555,36 @@ impl ZoneStore {
     /// Every synced AI result, by kind (expired ones included: the reader
     /// checks expiry per query).
     pub fn synced_ai_results(&self) -> Result<BTreeMap<SyncedAiKind, Vec<SyncedAiResult>>> {
-        self.with_conn(|conn| {
-            conn.execute(AI_RESULTS_TABLE, [])?;
-            let mut stmt = conn.prepare(
-                "SELECT kind, domain, category, expires_at, exact_host, can_block
-                 FROM ha_ai_results ORDER BY kind, domain",
-            )?;
-            let mut out: BTreeMap<SyncedAiKind, Vec<SyncedAiResult>> = BTreeMap::new();
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    SyncedAiResult {
-                        domain: row.get(1)?,
-                        category: row.get(2)?,
-                        expires_at: row.get(3)?,
-                        exact_host: row.get::<_, i64>(4)? != 0,
-                        can_block: row.get::<_, i64>(5)? != 0,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (kind, result) = row?;
-                if let Some(kind) = SyncedAiKind::parse(&kind) {
-                    out.entry(kind).or_default().push(result);
-                }
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT kind, domain, category, expires_at, exact_host, can_block
+             FROM ha_ai_results ORDER BY kind, domain",
+        )?;
+        let mut out: BTreeMap<SyncedAiKind, Vec<SyncedAiResult>> = BTreeMap::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                SyncedAiResult {
+                    domain: row.get(1)?,
+                    category: row.get(2)?,
+                    expires_at: row.get(3)?,
+                    exact_host: row.get::<_, i64>(4)? != 0,
+                    can_block: row.get::<_, i64>(5)? != 0,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (kind, result) = row?;
+            if let Some(kind) = SyncedAiKind::parse(&kind) {
+                out.entry(kind).or_default().push(result);
             }
-            Ok(out)
-        })
+        }
+        Ok(out)
     }
 
     /// Drop every synced AI result (a promoted backup, or HA turned off).
     pub fn clear_synced_ai_results(&self) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute(AI_RESULTS_TABLE, [])?;
             conn.execute("DELETE FROM ha_ai_results", [])?;
             Ok(())
         })
@@ -770,7 +770,7 @@ impl ZoneStore {
 
     /// The extras synced from the primary, as stored.
     pub fn synced_zone_extras(&self) -> Result<Vec<ZoneExtra>> {
-        self.with_conn(|conn| HaWrite(conn).synced_zone_extras())
+        HaWrite(&*self.read_conn()?).synced_zone_extras()
     }
 
     /// The synced extras matched to this node's secondary zones: a record

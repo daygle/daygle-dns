@@ -3586,7 +3586,16 @@ pub async fn ai_threshold_rollback(
         }
         Err(e) => return map_err(e),
     };
+    // The threshold did not move, so the trial is still the one in force.
     if let Err(e) = publish_block_threshold(&state, &ai, base).await {
+        let _ = run_blocking({
+            let ai = ai.clone();
+            move || {
+                ai.store
+                    .mark_threshold_applied(input.id, base, &applied_model)
+            }
+        })
+        .await;
         return map_err(e);
     }
     state.logs.push(
