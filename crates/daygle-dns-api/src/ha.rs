@@ -1384,9 +1384,6 @@ async fn take_over_zones(
             refresher.remove_zone(name);
         }
     }
-    for name in zones.adopted.iter().chain(&zones.signed) {
-        daygle_dns_core::alerts::resolve(&format!("secondary:{name}"));
-    }
     let mut config = old.clone();
     config.authoritative.catalog_consumers = kept;
     let store = state.catalog.store().clone();

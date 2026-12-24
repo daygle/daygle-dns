@@ -3297,9 +3297,10 @@ fn harvest_reads_only_the_requested_window() {
         .unwrap();
     // The window is a timestamp: only the last hour's domain is recorded.
     let names = zones
-        .distinct_recent_query_names(now.timestamp() - 3600, 100)
+        .recent_query_name_clients(now.timestamp() - 3600, 100)
         .unwrap();
-    assert_eq!(names, vec!["new.example".to_string()]);
+    let names: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["new.example"]);
     let ai = engine(&dir, settings(AiMode::Train));
     ai.scanner
         .run_cycle(now.timestamp() - 3600, zones.as_ref())

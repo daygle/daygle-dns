@@ -280,10 +280,11 @@ impl XfrClient {
             .map_err(|e| DaygleError::Proto(format!("write query: {e}")))?;
 
         // For AXFR/IXFR the transfer can span many messages; the terminating
-        // SOA is the last record of the last message. We keep reading until we
-        // see a message whose final answer record is an SOA.
-        let mut all_answers = Vec::new();
+        // SOA is the last record of the last message. We keep reading until a
+        // message ends with it.
+        let mut all_answers: Vec<Record> = Vec::new();
         let mut start_soa_serial: Option<u32> = None;
+        let mut start_soas_seen = 0;
         let mut messages = 0;
         loop {
             messages += 1;
@@ -324,29 +325,30 @@ impl XfrClient {
             // Remember the serial of the opening SOA so we can detect the
             // closing SOA that terminates the transfer.
             if start_soa_serial.is_none() {
-                start_soa_serial = answers
-                    .iter()
-                    .find(|r| r.record_type() == RecordType::SOA)
-                    .and_then(|r| match &r.data {
-                        RData::SOA(soa) => Some(soa.serial),
-                        _ => None,
-                    });
+                start_soa_serial = answers.iter().find_map(soa_serial);
             }
+            let is_start_soa =
+                |r: &Record| start_soa_serial.is_some() && soa_serial(r) == start_soa_serial;
+            start_soas_seen += answers.iter().filter(|r| is_start_soa(r)).count();
             // The transfer ends when the last record of a message is an SOA
             // with the same serial as the opening SOA. A message with no
             // answers at all (e.g. NXDOMAIN with the SOA in the authority
             // section) also ends the exchange.
-            let seen = all_answers.len() + answers.len();
-            let is_terminal = answers.is_empty()
-                || answers.last().is_some_and(|last| {
-                    last.record_type() == RecordType::SOA
-                        && match (&last.data, start_soa_serial) {
-                            (RData::SOA(soa), Some(start)) => soa.serial == start,
-                            _ => false,
-                        }
-                        && (seen > 1 || lone_soa_ends)
-                });
+            let no_answers = answers.is_empty();
+            let ends_with_start_soa = answers.last().is_some_and(is_start_soa);
             all_answers.extend(answers);
+            // Difference sequences (RFC 1995 §4) carry that SOA once more,
+            // before the last additions: a message ending there is not the
+            // end of the transfer.
+            let differences = all_answers
+                .get(1)
+                .is_some_and(|r| soa_serial(r).is_some() && !is_start_soa(r));
+            let is_terminal = no_answers
+                || (ends_with_start_soa
+                    && match all_answers.len() {
+                        1 => lone_soa_ends,
+                        _ => start_soas_seen >= if differences { 3 } else { 2 },
+                    });
 
             if is_terminal {
                 break;
@@ -494,9 +496,11 @@ fn parse_ixfr(zone: &Name, current_serial: u32, answers: &[Record]) -> Result<Pa
     let mut deltas = Vec::new();
     let mut i = 1;
     let mut expected_from = current_serial;
+    let mut closed = false;
     while i < answers.len() {
         // The closing copy of the master's current SOA ends the answer.
         if soa_serial(&answers[i]) == Some(target) && i + 1 == answers.len() {
+            closed = true;
             break;
         }
         let Some(from_serial) = soa_serial(&answers[i]) else {
@@ -548,6 +552,12 @@ fn parse_ixfr(zone: &Name, current_serial: u32, answers: &[Record]) -> Result<Pa
     if deltas.is_empty() {
         return Err(DaygleError::Proto(
             "IXFR response carried no difference sequences".to_string(),
+        ));
+    }
+    // Without it the last additions may be missing.
+    if !closed {
+        return Err(DaygleError::Proto(
+            "IXFR response has no closing SOA".to_string(),
         ));
     }
     if expected_from != target {
@@ -698,6 +708,57 @@ mod tests {
         let mut chaos = a("www.example.com.");
         chaos.dns_class = hickory_proto::rr::DNSClass::CH;
         assert!(parse_ixfr(&zone, 1, &answer(chaos)).is_err());
+    }
+
+    /// The new SOA appears before the last additions as well as at the end: a
+    /// message that ends with the earlier one does not end the transfer, or
+    /// the additions would be lost.
+    #[tokio::test]
+    async fn ixfr_split_before_the_additions_is_read_to_the_end() {
+        let zone: Name = "example.com.".parse().unwrap();
+        let a = |name: &str| {
+            Record::from_rdata(
+                Name::from_ascii(name).unwrap(),
+                60,
+                RData::A(hickory_proto::rr::rdata::A::new(192, 0, 2, 1)),
+            )
+        };
+        let (s1, s2) = (soa_record(&zone, 1), soa_record(&zone, 2));
+        let (gone, new) = (a("old.example.com."), a("new.example.com."));
+        let parts = [
+            vec![s2.clone(), s1.clone(), gone.clone(), s2.clone()],
+            vec![new.clone(), s2.clone()],
+        ];
+        // What was sent up to the split is not a whole answer.
+        assert!(parse_ixfr(&zone, 1, &parts[0]).is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut body).await.unwrap();
+            let query = Message::from_vec(&body).unwrap();
+            for part in parts {
+                let mut response =
+                    Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.queries[0].clone());
+                response.add_answers(part);
+                let wire = response.to_vec().unwrap();
+                let framed = [&(wire.len() as u16).to_be_bytes()[..], &wire].concat();
+                stream.write_all(&framed).await.unwrap();
+            }
+        });
+        let answer = XfrClient::default().ixfr(addr, &zone, 1, None).await;
+        let Ixfr::Delta(deltas) = answer.unwrap() else {
+            panic!("expected difference sequences");
+        };
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].deleted, vec![gone]);
+        assert_eq!(deltas[0].added, vec![new]);
+        server.await.unwrap();
     }
 
     #[test]

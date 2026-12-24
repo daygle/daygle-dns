@@ -437,7 +437,7 @@ see [AI.md](AI.md).
   threshold leaves the base verdict `unverified`. The categorizer is never
   verified: it decides nothing.
 - **Scanner.** Every `scan_interval_secs`, a worker harvests new domains
-  via `ZoneStore::distinct_recent_query_names`, normalizes them, classifies
+  via `ZoneStore::recent_query_name_clients`, normalizes them, classifies
   each one **once per channel**, and writes verdicts into a **separate**
   SQLite database (`ai.db` beside the zone database by default). A row is
   one channel's verdict for one domain (PRIMARY KEY `(domain, channel)`):

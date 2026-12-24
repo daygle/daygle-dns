@@ -180,6 +180,13 @@ pub async fn save_network(
         }
     }
     if let Err(e) = apply(&state, &old, config).await {
+        // Nothing was saved: the stored references go back to the old name.
+        if let Some(original) = renamed {
+            let store = state.catalog.store();
+            if let Err(undo) = store.rename_network_refs(&network.name, original) {
+                tracing::warn!("could not undo the network rename: {undo}");
+            }
+        }
         return map_err(e);
     }
     version::tagged(Json(&network).into_response(), &network)

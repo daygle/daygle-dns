@@ -6,8 +6,8 @@
 //! - **policy** - the [`PolicyEngine`] is rebuilt and swapped atomically.
 //! - **upstreams / recursion** - the [`RecursiveResolver`] is rebuilt when the
 //!   `recursive` section changes.
-//! - **listeners** - UDP/TCP/DoT listeners are gracefully rebound when the
-//!   `server` or `dot` sections change.
+//! - **listeners** - UDP/TCP/DoT/DoH/DoQ listeners are gracefully rebound when
+//!   the `server`, `dot`, `doh` or `doq` sections change.
 //!
 //! Everything is published through [`arc_swap`] containers so the dispatcher
 //! and the REST API observe a consistent snapshot per query without locks.
@@ -368,7 +368,8 @@ pub fn apply_config(shared: &Shared, new: Arc<DaygleConfig>) -> bool {
 /// Spawn the background configuration-file watcher.
 ///
 /// Polls `path` for mtime changes every `interval` and additionally wakes
-/// immediately when `notify` fires (the `POST /api/config` endpoint).
+/// immediately when `notify` fires (the `POST /api/config` endpoint), which
+/// reads the file again even when its mtime has not changed.
 pub fn spawn_watcher(
     path: Arc<std::path::PathBuf>,
     shared: Arc<Shared>,
@@ -384,13 +385,15 @@ pub fn spawn_watcher(
         let mut last_tls = tls_file_signature(&shared.config.load_full());
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The stored settings could not be read: the reload is still to do.
+        let mut unfinished = false;
 
         loop {
-            tokio::select! {
+            let requested = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                _ = ticker.tick() => {}
-                _ = notified(notify.as_deref()) => {}
-            }
+                _ = ticker.tick() => false,
+                _ = notified(notify.as_deref()) => true,
+            };
 
             // A certificate renewed in place (certbot, acme.sh, or a
             // deployment tool writing the configured paths) changes here
@@ -442,7 +445,7 @@ pub fn spawn_watcher(
             }
 
             let mtime = last_modified(&path);
-            if mtime == last_mtime {
+            if mtime == last_mtime && !requested && !unfinished {
                 continue;
             }
             last_mtime = mtime;
@@ -454,17 +457,31 @@ pub fn spawn_watcher(
                 Ok(mut cfg) => {
                     // The database overlay owns the console-managed runtime
                     // settings: re-apply it so an external file edit cannot
-                    // silently revert GUI-made changes.
-                    if let Ok(Some(overlay)) = shared
+                    // silently revert GUI-made changes. Without it the file
+                    // alone would do just that, so a failed read is retried.
+                    let overlay = shared
                         .catalog
                         .store()
-                        .get_runtime_settings::<daygle_dns_core::config::RuntimeSettings>(
-                    ) {
-                        overlay.apply_to(&mut cfg);
-                        if let Err(e) = cfg.validate() {
-                            warn!(
-                                "config reload produced an invalid configuration, keeping previous: {e}"
-                            );
+                        .get_runtime_settings::<daygle_dns_core::config::RuntimeSettings>();
+                    match overlay {
+                        Ok(Some(overlay)) => {
+                            unfinished = false;
+                            overlay.apply_to(&mut cfg);
+                            if let Err(e) = cfg.validate() {
+                                warn!(
+                                    "config reload produced an invalid configuration, keeping previous: {e}"
+                                );
+                                continue;
+                            }
+                        }
+                        Ok(None) => unfinished = false,
+                        Err(e) => {
+                            if !unfinished {
+                                warn!(
+                                    "config reload cannot read the stored settings, keeping previous configuration and retrying: {e}"
+                                );
+                            }
+                            unfinished = true;
                             continue;
                         }
                     }

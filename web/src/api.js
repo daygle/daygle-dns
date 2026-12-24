@@ -15,7 +15,7 @@ const LEGACY_TOKEN_KEY = 'daygle_token';
 try { localStorage.removeItem(LEGACY_TOKEN_KEY); } catch (_) { /* storage blocked */ }
 
 // Sent on every request; see the note above.
-export const CONSOLE_HEADERS = { 'X-Daygle-Console': '1' };
+const CONSOLE_HEADERS = { 'X-Daygle-Console': '1' };
 
 export function getStoredUser() {
   try {

@@ -785,15 +785,19 @@ pub(crate) fn validate_config_update(
 pub async fn status(State(state): State<AppState>) -> Response {
     // The dashboard polls this endpoint while queries are served: its SQLite
     // work belongs on the blocking pool, not on an async worker.
-    let store = state.catalog.store().clone();
-    let counted = run_blocking(move || {
-        let zones = store.count_zones()?;
-        let records = store.count_records()?;
-        let users = store.count_console_users().is_ok_and(|n| n > 0);
-        Ok::<_, daygle_dns_core::error::DaygleError>((zones, records, users))
+    let counted = run_blocking({
+        let state = state.clone();
+        move || {
+            let store = state.catalog.store();
+            let zones = store.count_zones()?;
+            let records = store.count_records()?;
+            let users = store.count_console_users().is_ok_and(|n| n > 0);
+            let setup = setup_pending(&state);
+            Ok::<_, daygle_dns_core::error::DaygleError>((zones, records, users, setup))
+        }
     })
     .await;
-    let (zones, records, users_configured) = match counted {
+    let (zones, records, users_configured, setup_pending) = match counted {
         Ok(counted) => counted,
         Err(e) => return map_err(e),
     };
@@ -822,7 +826,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
         "doh_enabled": config.doh.enabled,
         "doq_enabled": config.doq.enabled,
         "users_configured": users_configured,
-        "setup_pending": setup_pending(&state),
+        "setup_pending": setup_pending,
         "api_enabled": config.api.enabled,
         // Update availability (both null on hosts that cannot self-update):
         // the dashboard shows a banner with a link to the Update page.
@@ -870,7 +874,7 @@ pub fn prometheus_text(
     metrics: &daygle_dns_core::Metrics,
     started_at: std::time::Instant,
 ) -> String {
-    let zones = catalog.store().list_zones().map(|z| z.len()).unwrap_or(0);
+    let zones = catalog.store().count_zones().unwrap_or(0);
     metrics.render_prometheus(&[
         daygle_dns_core::metrics::Gauge {
             name: "uptime_seconds",
@@ -2781,7 +2785,7 @@ async fn ai_explain_local(
                 "blocked": blocked_category.is_some(),
                 "decision": enforcement_decision(
                     blocked_category.is_some(),
-                    override_row.is_some(),
+                    override_row.is_some() || parent_allow.is_some(),
                     false,
                     threat.is_some(),
                 ),
@@ -2882,11 +2886,7 @@ pub async fn ai_corrections(
         Ok(rows) => rows,
         Err(e) => return map_err(e),
     };
-    let csv_wanted = query
-        .format
-        .as_deref()
-        .is_some_and(|f| f.eq_ignore_ascii_case("csv"));
-    if csv_wanted {
+    if wants_csv(query.format.as_deref()) {
         let mut csv = String::from("domain,action,category,reason,created_at\n");
         for r in &rows {
             let created = chrono::DateTime::<chrono::Utc>::from_timestamp(r.created_at, 0)
@@ -4205,12 +4205,13 @@ pub async fn reload_config(State(state): State<AppState>) -> Response {
         );
     }
     // Wake the watcher; it performs the actual reload and reports failures in
-    // the logs. The re-read is asynchronous by design.
+    // the logs. The re-read is asynchronous by design. `notify_one` keeps the
+    // request when the watcher is busy, `notify_waiters` would lose it.
     state
         .reload_notify
         .as_ref()
         .expect("reload_notify checked above")
-        .notify_waiters();
+        .notify_one();
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "status": "reload requested" })),
@@ -5302,15 +5303,18 @@ pub async fn create_zone(
                 let _ = state.catalog.store().delete_zone(&zone.id);
                 return map_err(e);
             }
-            state.config.store(Arc::new(new_config));
-            if let Some(refresher) = &state.secondary_refresher {
-                refresher.set_zone(secondary.clone());
-            }
         }
 
         if let Err(e) = state.catalog.reload() {
             let _ = state.catalog.store().delete_zone(&zone.id);
             return map_err(e);
+        }
+        // Published last: nothing after this can fail and need undoing.
+        if let Some(secondary) = secondary_input {
+            state.config.store(Arc::new(new_config));
+            if let Some(refresher) = &state.secondary_refresher {
+                refresher.set_zone(secondary);
+            }
         }
         (StatusCode::CREATED, Json(zone)).into_response()
     })
@@ -5423,14 +5427,20 @@ pub async fn delete_zone(
             }
         }
 
+        // Out of the refresh list first: a refresh would create it again.
+        let refresher = state.secondary_refresher.as_ref();
+        let refreshed = refresher.and_then(|r| r.remove_zone(&existing.name));
         let check = version::guard_pair(&headers, By::Both, zone_version);
-        match state.catalog.store().delete_zone_if(&id, &check) {
+        let deleted = state.catalog.store().delete_zone_if(&id, &check);
+        if let (Some(refresher), Some(config), false) =
+            (refresher, refreshed, matches!(deleted, Ok(true)))
+        {
+            refresher.set_zone(config);
+        }
+        match deleted {
             Ok(true) => {
                 if secondary.is_some() {
                     state.config.store(Arc::new(new_config));
-                    if let Some(refresher) = &state.secondary_refresher {
-                        refresher.remove_zone(&existing.name);
-                    }
                 }
                 let _ = state.catalog.reload();
                 StatusCode::NO_CONTENT.into_response()
@@ -7119,22 +7129,11 @@ async fn explain_blocking_as(state: AppState, input: ExplainInput) -> Response {
     // The latest blocks of this domain in the query log, with their
     // reasons: what happened, including checks made on the answer (CNAME
     // inspection, response policy zone answer triggers).
-    let filter = daygle_dns_authoritative::QueryLogFilter {
-        qname: Some(domain.clone()),
-        outcome: Some("blocked".to_string()),
-        per_page: Some(200),
-        ..Default::default()
-    };
-    let recent: Vec<_> = state
-        .catalog
-        .store()
-        .search_query_logs(&filter)
-        .map(|(rows, _)| rows)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.qname == domain)
-        .take(10)
-        .collect();
+    let recent = run_blocking({
+        let (store, domain) = (state.catalog.store().clone(), domain.clone());
+        move || store.recent_blocks(&domain, 10).unwrap_or_default()
+    })
+    .await;
 
     Json(serde_json::json!({
         "domain": domain,
@@ -10764,6 +10763,11 @@ async fn apply_settings_update(
                     ));
                 }
                 state.config.store(Arc::new(old_config.clone()));
+                if let Some(apply) = web_moved {
+                    if let Err(undo) = apply(old_config.web.clone()).await {
+                        failures.push(format!("could not put the web listeners back: {undo}"));
+                    }
+                }
                 if failures.is_empty() {
                     return map_err(e);
                 }

@@ -478,6 +478,9 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::io
     Ok(())
 }
 
+/// How long one frame may take to write.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A connected collector: TCP, or a Unix domain socket where there is one.
 enum Collector {
     Tcp(tokio::net::TcpStream),
@@ -541,8 +544,16 @@ impl Collector {
             .map_err(|_| std::io::Error::other("timed out in the dnstap Frame Streams handshake"))?
     }
 
-    /// Write one frame (or control frame) to the collector.
+    /// Write one frame (or control frame) to the collector. One that stops
+    /// reading but keeps the connection open counts as failed: it would
+    /// otherwise hold the sender, and with it any change of settings, forever.
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        tokio::time::timeout(WRITE_TIMEOUT, self.write_now(bytes))
+            .await
+            .map_err(|_| std::io::Error::other("the dnstap collector stopped reading"))?
+    }
+
+    async fn write_now(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.write_all(bytes).await?,
             #[cfg(unix)]

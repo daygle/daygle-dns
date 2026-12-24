@@ -119,3 +119,69 @@ async fn aaaa_is_synthesized_from_a() {
 
     shutdown(server).await;
 }
+
+/// An upstream with an A record (TTL 3600) for every name and no AAAA; its
+/// SOA lets the missing AAAA be cached for 30 seconds.
+async fn v4_only_upstream() -> std::net::SocketAddr {
+    use hickory_proto::rr::{rdata, Record};
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+            let query = Message::from_vec(&buf[..n]).unwrap();
+            let mut response =
+                Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.recursion_desired = true;
+            response.metadata.recursion_available = true;
+            let question = query.queries[0].clone();
+            if question.query_type() == RecordType::A {
+                let ip = rdata::A::new(198, 51, 100, 9);
+                response.add_answer(Record::from_rdata(
+                    question.name().clone(),
+                    3600,
+                    RData::A(ip),
+                ));
+            } else {
+                let name = |n: &str| Name::from_ascii(n).unwrap();
+                let soa = rdata::SOA::new(
+                    name("ns.v4only.test."),
+                    name("admin.v4only.test."),
+                    1,
+                    3600,
+                    600,
+                    86400,
+                    30,
+                );
+                response.add_authority(Record::from_rdata(
+                    name("v4only.test."),
+                    3600,
+                    RData::SOA(soa),
+                ));
+            }
+            response.add_query(question);
+            let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+        }
+    });
+    addr
+}
+
+/// A synthesized AAAA is cached no longer than the missing one would be
+/// (RFC 6147 section 5.1.7), so a real AAAA added later is seen in time.
+#[tokio::test]
+async fn synthesized_answers_last_no_longer_than_the_missing_aaaa() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = base_config(&dir.path().join("daygle-dns.db"));
+    config.recursive.enabled = true;
+    config.recursive.use_system_config = false;
+    config.recursive.upstreams = vec![v4_only_upstream().await.to_string()];
+    config.recursive.dnssec_validate = false;
+    config.dns64.enabled = true;
+    config.dns64.prefix = "2001:db8:64::/96".to_string();
+    let server = spawn(config).await;
+    let udp = server.udp_addr.unwrap();
+    let msg = udp_query(udp, "host.v4only.test.", RecordType::AAAA).await;
+    assert_eq!(aaaa_answers(&msg), ["2001:db8:64::c633:6409"]);
+    assert!(msg.answers[0].ttl <= 30, "TTL {}", msg.answers[0].ttl);
+    shutdown(server).await;
+}

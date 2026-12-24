@@ -852,6 +852,8 @@ impl AuthorityCatalog {
         if **self.networks.load() == networks {
             return Ok(());
         }
+        // A reload running now would publish an index of the old networks.
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let index = build_split_horizon(&self.store, &networks)?;
         self.networks.store(Arc::new(networks));
         self.split_horizon.store(Arc::new(index));

@@ -4929,32 +4929,29 @@ impl ZoneStore {
             |r| r.get::<_, i64>(0),
         )? as u64;
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, ts, client, qname, qtype, protocol, outcome, rcode, elapsed_ms,
-                    block_source, block_group, block_matched, block_reason, account
-             FROM query_logs {where_clause}
+            "SELECT id, {QUERY_LOG_COLUMNS} FROM query_logs {where_clause}
              ORDER BY id DESC LIMIT {per_page} OFFSET {offset}"
         ))?;
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(params_ref.iter().copied()),
-                |r| {
-                    Ok(QueryLogRow {
-                        id: r.get(0)?,
-                        ts: r.get(1)?,
-                        client: r.get(2)?,
-                        qname: r.get(3)?,
-                        qtype: r.get(4)?,
-                        protocol: r.get(5)?,
-                        outcome: r.get(6)?,
-                        rcode: r.get(7)?,
-                        elapsed_ms: r.get(8)?,
-                        block: block_reason_columns(r, 9)?,
-                        account: r.get(13)?,
-                    })
-                },
+                row_to_query_log,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((rows, count))
+    }
+
+    /// The latest `limit` blocked queries for exactly `qname`, newest first.
+    pub fn recent_blocks(&self, qname: &str, limit: u32) -> Result<Vec<QueryLogRow>> {
+        let conn = self.log_read_conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT id, {QUERY_LOG_COLUMNS} FROM query_logs
+             WHERE qname = ?1 AND outcome = 'blocked' ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![qname, limit], row_to_query_log)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Delete every query-log row (the console's Clear button). Returns the
@@ -4962,28 +4959,6 @@ impl ZoneStore {
     pub fn clear_query_logs(&self) -> Result<usize> {
         let conn = self.lock_log_conn()?;
         Ok(conn.execute("DELETE FROM query_logs", [])?)
-    }
-
-    /// Distinct query names logged at or after `since_epoch` (UNIX seconds),
-    /// most recently queried first, capped at `limit`. Used by the AI
-    /// scanner to harvest domains from live traffic; the query log's `ts`
-    /// index keeps the time window cheap even on large logs.
-    pub fn distinct_recent_query_names(&self, since_epoch: i64, limit: u32) -> Result<Vec<String>> {
-        let cutoff = chrono::DateTime::<Utc>::from_timestamp(since_epoch, 0)
-            .unwrap_or(chrono::DateTime::<Utc>::UNIX_EPOCH)
-            .to_rfc3339();
-        let conn = self.log_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT qname FROM query_logs
-             WHERE ts >= ?1
-             GROUP BY qname
-             ORDER BY MAX(ts) DESC
-             LIMIT ?2",
-        )?;
-        let names = stmt
-            .query_map(params![cutoff, limit as i64], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(names)
     }
 
     /// Public-recursion names that reached resolution. A blocked, refused or
@@ -5008,9 +4983,11 @@ impl ZoneStore {
         Ok(rows)
     }
 
-    /// [`Self::distinct_recent_query_names`] with the distinct clients that
-    /// looked each name up (at most `MAX_CLIENTS` each): the AI keeps how
-    /// widely a domain is used as evidence beside its name.
+    /// Distinct query names logged at or after `since_epoch` (UNIX seconds),
+    /// most recently queried first, capped at `limit`, each with the distinct
+    /// clients that looked it up (at most `MAX_CLIENTS`). The AI scanner
+    /// harvests domains from live traffic with it, and keeps how widely a
+    /// domain is used as evidence beside its name.
     pub fn recent_query_name_clients(
         &self,
         since_epoch: i64,
@@ -5276,7 +5253,7 @@ fn journal_commit(
     Ok(())
 }
 
-/// [`ZoneStore::set_zone_soa`] on a connection (or in a transaction).
+/// Set a zone's SOA fields, on a connection (or in a transaction).
 fn set_zone_soa_in(conn: &Connection, id: &str, soa: &crate::secondary::SoaFields) -> Result<()> {
     let (primary_ns, admin_mailbox, serial, refresh, retry, expire, minimum) = soa;
     validate_soa_names(primary_ns, admin_mailbox)?;
@@ -5915,6 +5892,23 @@ fn insert_query_log_row(conn: &Connection, entry: &QueryLogRow) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// A row of `id` and [`QUERY_LOG_COLUMNS`].
+fn row_to_query_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueryLogRow> {
+    Ok(QueryLogRow {
+        id: row.get(0)?,
+        ts: row.get(1)?,
+        client: row.get(2)?,
+        qname: row.get(3)?,
+        qtype: row.get(4)?,
+        protocol: row.get(5)?,
+        outcome: row.get(6)?,
+        rcode: row.get(7)?,
+        elapsed_ms: row.get(8)?,
+        block: block_reason_columns(row, 9)?,
+        account: row.get(13)?,
+    })
 }
 
 /// The block reason stored in a query-log row's four `block_*` columns,
@@ -7041,6 +7035,29 @@ mod tests {
         assert_eq!(stats.oldest.as_deref(), Some("2026-10-01T00:00:00+00:00"));
         s.clear_query_logs().unwrap();
         assert_eq!(s.query_log_stats().unwrap().oldest, None);
+    }
+
+    /// Only blocks of the very name count: a busy name that merely contains
+    /// it must not push them out.
+    #[test]
+    fn recent_blocks_match_the_exact_name() {
+        let s = store();
+        let row = |i: usize, qname: &str, outcome: &str| QueryLogRow {
+            outcome: outcome.to_string(),
+            ..log_row(&format!("2026-10-01T00:00:{:02}+00:00", i % 60), qname)
+        };
+        let mut rows = vec![
+            row(1, "ads.example", "blocked"),
+            row(2, "ads.example", "blocked"),
+            row(3, "ads.example", "recursive"),
+        ];
+        rows.extend((0..300).map(|i| row(i, "www.ads.example", "blocked")));
+        s.insert_query_logs(&rows).unwrap();
+        let recent = s.recent_blocks("ads.example", 10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().all(|r| r.qname == "ads.example"));
+        assert!(recent[0].id > recent[1].id, "newest first");
+        assert_eq!(s.recent_blocks("ads.example", 1).unwrap().len(), 1);
     }
 
     fn log_row(ts: &str, qname: &str) -> QueryLogRow {

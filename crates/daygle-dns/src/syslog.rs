@@ -191,7 +191,18 @@ async fn connect(target: &SyslogTarget) -> std::io::Result<Connection> {
     }
 }
 
+/// How long one message may take to send. A collector that stops reading but
+/// keeps the connection open would otherwise hold this task, and with it any
+/// change of settings, forever.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn send(connection: &mut Connection, message: &str) -> std::io::Result<()> {
+    tokio::time::timeout(SEND_TIMEOUT, send_now(connection, message))
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("the collector stopped reading")))
+}
+
+async fn send_now(connection: &mut Connection, message: &str) -> std::io::Result<()> {
     match connection {
         Connection::Udp(socket, addr) => {
             socket.send_to(message.as_bytes(), *addr).await.map(|_| ())
@@ -272,6 +283,26 @@ async fn run(sender: Arc<SyslogSender>, mut rx: mpsc::Receiver<Line>, shutdown: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A collector that keeps the connection open without reading fails the
+    /// send instead of holding the task (paused time: no real wait).
+    #[tokio::test(start_paused = true)]
+    async fn a_collector_that_stops_reading_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_open, _) = listener.accept().await.unwrap();
+        let mut connection = Connection::Tcp(stream);
+        let message = "x".repeat(1 << 20);
+        // The socket buffers take the first messages.
+        for _ in 0..256 {
+            if send(&mut connection, &message).await.is_err() {
+                return;
+            }
+        }
+        panic!("256 MiB were accepted without being read");
+    }
 
     #[test]
     fn lines_follow_rfc_5424() {

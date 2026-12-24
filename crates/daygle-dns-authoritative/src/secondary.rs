@@ -9,8 +9,9 @@
 //! exactly as received, DNSSEC signatures and all, and the zone is served
 //! from it: a signed zone stays signed on this secondary.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daygle_dns_core::config::SecondaryZoneConfig;
 use daygle_dns_core::error::{DaygleError, Result};
@@ -79,10 +80,7 @@ impl SecondaryRefresher {
     /// Add or replace a secondary zone configuration and wake the refresh loop.
     pub fn set_zone(&self, config: SecondaryZoneConfig) {
         let mut zones = self.zones.write().expect("secondary zone lock poisoned");
-        if let Some(existing) = zones
-            .iter_mut()
-            .find(|z| z.name.eq_ignore_ascii_case(&config.name))
-        {
+        if let Some(existing) = zones.iter_mut().find(|z| same_zone(&z.name, &config.name)) {
             *existing = config;
         } else {
             zones.push(config);
@@ -93,21 +91,25 @@ impl SecondaryRefresher {
 
     /// The configuration of the secondary zone `name`, if it is one.
     pub fn zone_config(&self, name: &str) -> Option<SecondaryZoneConfig> {
-        let name = name.trim_end_matches('.');
         self.zones
             .read()
             .expect("secondary zone lock poisoned")
             .iter()
-            .find(|z| z.name.trim_end_matches('.').eq_ignore_ascii_case(name))
+            .find(|z| same_zone(&z.name, name))
             .cloned()
     }
 
     /// Remove a secondary zone configuration and wake the refresh loop.
-    pub fn remove_zone(&self, name: &str) {
+    /// Returns the configuration removed. Remove it before the zone itself
+    /// is deleted: a refresh of a zone still listed here creates it again.
+    pub fn remove_zone(&self, name: &str) -> Option<SecondaryZoneConfig> {
         let mut zones = self.zones.write().expect("secondary zone lock poisoned");
-        zones.retain(|z| !z.name.eq_ignore_ascii_case(name));
+        let removed = zones.iter().find(|z| same_zone(&z.name, name)).cloned()?;
+        zones.retain(|z| !same_zone(&z.name, name));
         drop(zones);
+        daygle_dns_core::alerts::resolve(&alert_key(&removed.name));
         self.changed.notify_waiters();
+        Some(removed)
     }
 
     fn zones_snapshot(&self) -> Vec<SecondaryZoneConfig> {
@@ -117,22 +119,32 @@ impl SecondaryRefresher {
             .clone()
     }
 
-    /// Synchronize every enabled zone once, in order.
+    /// Synchronize every enabled zone that is due, in order: one never
+    /// refreshed before, one whose configuration changed since, or one whose
+    /// `refresh_secs` have passed. `next` keeps track of that between calls.
     ///
     /// Errors are logged per zone; a failure on one zone does not stop the
     /// others. Returns the number of zones that changed.
-    pub async fn refresh_all(&self) -> usize {
+    async fn refresh_due(&self, next: &mut Schedule) -> usize {
+        let zones = self.zones_snapshot();
+        next.retain(|name, _| zones.iter().any(|z| z.enabled && z.name == *name));
         let mut changed = 0;
-        for zone in self.zones_snapshot() {
-            if !zone.enabled {
+        for zone in zones {
+            let now = Instant::now();
+            let waiting = next
+                .get(&zone.name)
+                .is_some_and(|(config, due)| *config == zone && *due > now);
+            if !zone.enabled || waiting {
                 continue;
             }
-            let key = format!("secondary:{}", zone.name);
-            match self.refresh_zone(&zone).await {
+            let key = alert_key(&zone.name);
+            match self.refresh_zone(&zone.name).await {
                 Ok(changed_now) => {
                     changed += usize::from(changed_now);
                     daygle_dns_core::alerts::resolve(&key);
                 }
+                // Removed while it was being refreshed: nothing is wrong.
+                Err(_) if self.zone_config(&zone.name).is_none() => continue,
                 Err(e) => {
                     warn!(zone = %zone.name, error = %e, "secondary zone refresh failed");
                     daygle_dns_core::alerts::raise(
@@ -147,42 +159,57 @@ impl SecondaryRefresher {
                     );
                 }
             }
+            // A config file may say 0, which must not spin.
+            let due = Instant::now() + Duration::from_secs(zone.refresh_secs.clamp(1, MAX_WAIT));
+            next.insert(zone.name.clone(), (zone, due));
         }
         changed
     }
 
     /// Run the refresh loop until `shutdown` is cancelled.
     pub async fn run_forever(&self, shutdown: CancellationToken) {
+        let mut next = Schedule::new();
         loop {
             // Armed before the zones are read, so a zone added or removed
             // while this round runs starts the next one at once.
             let zones_changed = self.changed.notified();
-            let changed = self.refresh_all().await;
+            let changed = self.refresh_due(&mut next).await;
             if changed > 0 {
                 info!("secondary zones refreshed ({changed} changed)");
             }
-            // Sleep the smallest configured interval (a config file may say
-            // 0, which must not spin), but check for shutdown.
-            let delay = self
-                .zones_snapshot()
-                .iter()
-                .filter(|z| z.enabled)
-                .map(|z| z.refresh_secs)
-                .min()
-                .unwrap_or(3600)
-                .max(1);
+            // Sleep until the next zone is due, but check for shutdown.
+            let due = next.values().map(|(_, due)| *due).min();
+            let delay = due.map_or(Duration::from_secs(3600), |due| {
+                due.saturating_duration_since(Instant::now())
+            });
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = zones_changed => {},
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }
 
-    /// Synchronize a single secondary zone. Returns `true` when data changed.
-    pub async fn refresh_zone(&self, config: &SecondaryZoneConfig) -> Result<bool> {
+    /// Synchronize the secondary zone `name` as it is configured now.
+    /// Returns `true` when data changed; a zone no longer configured (or
+    /// turned off) while this waited for another refresh is left alone.
+    pub async fn refresh_zone(&self, name: &str) -> Result<bool> {
         let _refreshing = self.refreshing.lock().await;
-        let zone = self.ensure_zone(config)?;
+        let (config, zone) = {
+            // Held while the zone is made sure of, so one being removed is
+            // not created again just after it was deleted.
+            let zones = self.zones.read().expect("secondary zone lock poisoned");
+            let Some(config) = zones
+                .iter()
+                .find(|z| z.enabled && same_zone(&z.name, name))
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let zone = self.ensure_zone(&config)?;
+            (config, zone)
+        };
+        let config = &config;
         let zone_name: Name = fqdn(&config.name)?;
         let tsig = match config.tsig_key.trim() {
             "" => None,
@@ -383,6 +410,25 @@ impl SecondaryRefresher {
             .set_secondary(&zone.id, &config.masters, config.refresh_secs)?;
         Ok(zone)
     }
+}
+
+/// When each zone is due next, by name, with the configuration it was last
+/// refreshed with.
+type Schedule = HashMap<String, (SecondaryZoneConfig, Instant)>;
+
+/// The longest wait between two refreshes, in seconds (30 days): far past any
+/// real interval, and small enough to add to a time.
+const MAX_WAIT: u64 = 30 * 24 * 3600;
+
+/// Whether two zone names are the same, whatever their case or trailing dot.
+fn same_zone(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
+/// The key of the alert about a zone that cannot be refreshed.
+fn alert_key(zone: &str) -> String {
+    format!("secondary:{zone}")
 }
 
 /// The secondary zones recorded in the store, as refresh configurations.
@@ -592,6 +638,93 @@ mod tests {
         running.abort();
         // One round may connect more than once, but no second round starts.
         assert!(more <= 3, "asked {more} more times in half a second");
+    }
+
+    fn refresher(zones: Vec<SecondaryZoneConfig>, timeout: Duration) -> Arc<SecondaryRefresher> {
+        let store = ZoneStore::open(":memory:").unwrap();
+        let catalog = Arc::new(AuthorityCatalog::new(store.clone(), Default::default()).unwrap());
+        Arc::new(SecondaryRefresher::new(
+            store,
+            catalog,
+            zones,
+            XfrClient::new(timeout),
+        ))
+    }
+
+    fn secondary(
+        name: &str,
+        primary: std::net::SocketAddr,
+        refresh_secs: u64,
+    ) -> SecondaryZoneConfig {
+        SecondaryZoneConfig {
+            name: name.to_string(),
+            masters: vec![primary.to_string()],
+            refresh_secs,
+            enabled: true,
+            tsig_key: String::new(),
+        }
+    }
+
+    /// A zone deleted while its refresh waits for another one is not created
+    /// again by it.
+    #[tokio::test]
+    async fn a_zone_removed_while_waiting_is_not_recreated() {
+        let (primary, mut asked) = silent_primary().await;
+        let refresher = refresher(
+            vec![
+                secondary("first.test", primary, 3600),
+                secondary("second.test", primary, 3600),
+            ],
+            Duration::from_millis(300),
+        );
+        let refresh = |name: &'static str| {
+            let refresher = refresher.clone();
+            tokio::spawn(async move { refresher.refresh_zone(name).await })
+        };
+        let first = refresh("first.test");
+        asked.recv().await.unwrap();
+        let second = refresh("second.test");
+        tokio::task::yield_now().await;
+        assert!(refresher.remove_zone("Second.Test.").is_some());
+        assert!(first.await.unwrap().is_err());
+        assert!(!second.await.unwrap().unwrap());
+        assert!(refresher
+            .store
+            .find_zone_by_name("second.test")
+            .unwrap()
+            .is_none());
+    }
+
+    /// Each zone is checked on its own interval, not on the shortest one.
+    #[tokio::test]
+    async fn zones_are_refreshed_on_their_own_interval() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (often, rarely) = (closed.local_addr().unwrap(), silent_primary().await);
+        let (rarely, mut rarely_asked) = rarely;
+        let refresher = refresher(
+            vec![
+                secondary("often.test", often, 1),
+                secondary("rarely.test", rarely, 3600),
+            ],
+            Duration::from_millis(200),
+        );
+        let mut next = Schedule::new();
+        refresher.refresh_due(&mut next).await;
+        assert_eq!(next.len(), 2);
+        while rarely_asked.try_recv().is_ok() {}
+
+        // Only the zone whose second has passed is asked for again.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let before = next.clone();
+        refresher.refresh_due(&mut next).await;
+        assert!(next["often.test"].1 > before["often.test"].1);
+        assert_eq!(next["rarely.test"], before["rarely.test"]);
+        assert!(rarely_asked.try_recv().is_err());
+
+        // A changed configuration is used at once.
+        refresher.set_zone(secondary("rarely.test", rarely, 1800));
+        refresher.refresh_due(&mut next).await;
+        assert!(rarely_asked.try_recv().is_ok());
     }
 
     /// A zone added while a round is running is pulled right after it, not

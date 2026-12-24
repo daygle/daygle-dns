@@ -11,7 +11,8 @@
 //!    Signatures therefore always have at least half their validity
 //!    remaining. The new serial is what makes secondaries transfer the
 //!    fresh signatures: without it they would keep serving the old ones
-//!    until they expired.
+//!    until they expired. The time of the last renewal is stored, so a
+//!    server restarted often still renews on time.
 //!
 //! 2. **Key rollover** - when the active key reaches `dnssec_rollover_days`
 //!    of age, a new key is generated. Both keys then sign the zone
@@ -30,7 +31,7 @@
 //! old key published long enough for that exchange.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,10 @@ use crate::model::SigningKeyRecord;
 use crate::store::ZoneStore;
 use daygle_dns_core::config::AuthoritativeSettings;
 use daygle_dns_core::error::Result;
+
+/// The stored setting holding when signatures were last renewed (unix
+/// seconds).
+const LAST_RENEWAL_KEY: &str = "dnssec_last_renewal";
 
 /// Maintenance thresholds derived from configuration.
 #[derive(Debug, Clone)]
@@ -110,7 +115,7 @@ impl DnssecMaintenance {
 
     /// Run until `shutdown` is cancelled, checking on `config.interval`.
     pub async fn run_forever(mut self, shutdown: CancellationToken) {
-        let mut last_resign = Instant::now();
+        let mut last_renewal = self.last_renewal();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -126,11 +131,16 @@ impl DnssecMaintenance {
 
             // 1. RRSIG renewal: reload re-signs everything with fresh
             //    inceptions, keeping signatures well within their validity.
-            if last_resign.elapsed() >= self.config.resign_after {
+            let now = Utc::now().timestamp();
+            if renewal_due(last_renewal, now, self.config.resign_after) {
                 match self.renew_signatures() {
                     Ok(zones) => {
-                        last_resign = Instant::now();
+                        last_renewal = Some(now);
                         info!(zones, "re-signed DNSSEC zones (RRSIG renewal)");
+                        daygle_dns_core::alerts::resolve("dnssec:resign");
+                        if let Err(e) = self.store.put_named_setting(LAST_RENEWAL_KEY, &now) {
+                            warn!(error = %e, "cannot store when signatures were renewed");
+                        }
                     }
                     Err(e) => {
                         warn!(error = %e, "RRSIG renewal failed");
@@ -149,8 +159,12 @@ impl DnssecMaintenance {
 
             // 2. Key rollover.
             match self.process_rollover() {
-                Ok(0) => {}
-                Ok(events) => info!(events, "DNSSEC key rollover progressed"),
+                Ok(events) => {
+                    daygle_dns_core::alerts::resolve("dnssec:rollover-failed");
+                    if events > 0 {
+                        info!(events, "DNSSEC key rollover progressed");
+                    }
+                }
                 Err(e) => {
                     warn!(error = %e, "DNSSEC key rollover failed");
                     daygle_dns_core::alerts::raise(
@@ -162,6 +176,16 @@ impl DnssecMaintenance {
                 }
             }
         }
+    }
+
+    /// When signatures were last renewed, by this process or an earlier one.
+    fn last_renewal(&self) -> Option<i64> {
+        self.store
+            .get_named_setting(LAST_RENEWAL_KEY)
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "cannot read when signatures were last renewed");
+                None
+            })
     }
 
     /// Bump the serial of every signed primary zone and reload, which
@@ -320,6 +344,13 @@ fn age_since(then: DateTime<Utc>) -> Duration {
     Duration::from_secs((Utc::now() - then).num_seconds().max(0) as u64)
 }
 
+/// Whether signatures last renewed at `last` (unix seconds) are due at `now`.
+/// Never renewed, or renewed in the future (the clock was set back), is due:
+/// a renewal too many only costs a transfer.
+fn renewal_due(last: Option<i64>, now: i64, after: Duration) -> bool {
+    last.is_none_or(|last| last > now || now.abs_diff(last) >= after.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +467,49 @@ mod tests {
         // Steady state: one active, young key - nothing happens.
         age_newest_key(&m, &zone.id, 0);
         assert_eq!(m.process_rollover().unwrap(), 0);
+    }
+
+    #[test]
+    fn renewal_is_due_by_the_clock_not_by_uptime() {
+        let week = Duration::from_secs(7 * 86_400);
+        assert!(renewal_due(None, 1_000_000, week));
+        assert!(renewal_due(Some(1_000_000), 1_000_000 + 7 * 86_400, week));
+        assert!(!renewal_due(Some(1_000_000), 1_000_000 + 86_400, week));
+        assert!(renewal_due(Some(2_000_000), 1_000_000, week));
+    }
+
+    /// A renewal is remembered across restarts: the next process neither
+    /// repeats it nor starts counting again from its own start.
+    #[tokio::test]
+    async fn a_renewal_is_remembered_across_restarts() {
+        let mut m = maintenance(0);
+        m.config.interval = Duration::from_millis(10);
+        let zone = zone_with_key(&m, "restart.test", chrono::Duration::hours(1));
+        let (store, catalog) = (m.store.clone(), m.catalog.clone());
+        let serial = || store.get_zone(&zone.id).unwrap().unwrap().serial;
+        let start = serial();
+        let run = |last: Option<i64>| {
+            if let Some(last) = last {
+                store.put_named_setting(LAST_RENEWAL_KEY, &last).unwrap();
+            }
+            let task = DnssecMaintenance {
+                store: store.clone(),
+                catalog: catalog.clone(),
+                config: m.config.clone(),
+                live: false,
+            };
+            async move {
+                let run = task.run_forever(CancellationToken::new());
+                let _ = tokio::time::timeout(Duration::from_millis(300), run).await;
+            }
+        };
+        run(None).await;
+        assert_eq!(serial(), start + 1, "never renewed: renewed once");
+        run(None).await;
+        assert_eq!(serial(), start + 1, "just renewed before the restart");
+        let long_ago = Utc::now().timestamp() - m.config.resign_after.as_secs() as i64;
+        run(Some(long_ago)).await;
+        assert_eq!(serial(), start + 2, "due since before the restart");
     }
 
     #[test]

@@ -2457,7 +2457,9 @@ impl DnsDispatcher {
                                 resolver.clone(),
                                 client,
                                 &qname,
-                                &[],
+                                negative_answer
+                                    .as_ref()
+                                    .map_or(&[][..], |a| std::slice::from_ref(&a.soa)),
                                 Self::budget_left(deadline),
                             )
                             .await

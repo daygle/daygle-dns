@@ -3086,7 +3086,7 @@ problem):
 | Field | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Run the server (UDP 67 and 547; needs root or `CAP_NET_BIND_SERVICE`). |
-| `dns_zone` | `""` | Hosted zone that bound leases with a host name are registered in (A/AAAA, plus a PTR in the most specific hosted reverse zone). A name with records of its own is left alone. |
+| `dns_zone` | `""` | Hosted zone that bound leases with a host name are registered in (A/AAAA, plus a PTR in the most specific hosted reverse zone). A name with records of its own is left alone. The names `wpad` and `isatap` are not taken from clients, as other devices trust whoever holds them; a reservation may still set one. |
 | `scopes` | `[]` | IPv4 scopes, below. |
 | `scopes_v6` | `[]` | IPv6 scopes, below. |
 

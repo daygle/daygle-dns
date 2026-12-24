@@ -461,7 +461,7 @@ impl BlocklistSourceManager {
 
         // The list may have been replaced (and shortened) since the snapshot
         // was taken, so never index the status table blindly.
-        let due: Vec<(usize, BlocklistSourceConfig)> = {
+        let due: Vec<BlocklistSourceConfig> = {
             let status = lock_guard(&self.status);
             sources
                 .iter()
@@ -472,14 +472,14 @@ impl BlocklistSourceManager {
                         .get(*i)
                         .is_some_and(|st| describes(st, source) && due_at(st, source, now) <= now)
                 })
-                .map(|(i, source)| (i, source.clone()))
+                .map(|(_, source)| source.clone())
                 .collect()
         };
 
         let permits = Arc::new(tokio::sync::Semaphore::new(PARALLEL_FETCHES));
         let mut downloads = tokio::task::JoinSet::new();
         let mut by_task = HashMap::new();
-        for (i, source) in due {
+        for source in due {
             let client = self.client.clone();
             let permits = permits.clone();
             let task_source = source.clone();
@@ -487,7 +487,7 @@ impl BlocklistSourceManager {
                 let _permit = permits.acquire_owned().await;
                 fetch_source(&client, &task_source).await
             });
-            by_task.insert(handle.id(), (i, source));
+            by_task.insert(handle.id(), source);
         }
         while let Some(joined) = downloads.join_next_with_id().await {
             let (id, result) = match joined {
@@ -497,14 +497,16 @@ impl BlocklistSourceManager {
                     Err(DaygleError::Proto(format!("the download task failed: {e}"))),
                 ),
             };
-            if let Some((i, source)) = by_task.remove(&id) {
-                self.record(i, &source, now, result);
+            if let Some(source) = by_task.remove(&id) {
+                self.record(&source, now, result);
             }
         }
 
         // Merge the per-source caches so the effective set follows the
-        // current source list, not the last fetch cycle. A source removed or
-        // disabled on the latest edit stops contributing here immediately.
+        // current source list, not the one this cycle started with: sources
+        // may have been edited, added or moved during the downloads. A source
+        // removed or disabled on the latest edit stops contributing here
+        // immediately.
         // Group-scoped sources are compiled one by one instead, and
         // DoT-scoped sources are merged into their own listener-scoped set.
         let mut group_sets: Vec<(String, Arc<BTreeSet<String>>)> = Vec::new();
@@ -512,6 +514,7 @@ impl BlocklistSourceManager {
         let mut dot_parts = Vec::new();
         let mut merged_sources = MergedSources::default();
         {
+            let sources = lock_guard(&self.sources);
             let status = lock_guard(&self.status);
             for (i, source) in sources.iter().enumerate() {
                 if !source.enabled {
@@ -555,12 +558,11 @@ impl BlocklistSourceManager {
         Ok(everyone)
     }
 
-    /// Record one download's outcome against its status row, if the row
-    /// still describes the source (the list may have been replaced while the
-    /// download was in flight).
+    /// Record one download's outcome against the source's status row, if it
+    /// still has one (the list may have been replaced while the download was
+    /// in flight).
     fn record(
         &self,
-        i: usize,
         source: &BlocklistSourceConfig,
         started: Instant,
         result: Result<BTreeSet<String>>,
@@ -590,19 +592,20 @@ impl BlocklistSourceManager {
             }
         }
         let mut status = lock_guard(&self.status);
-        let Some(st) = status.get_mut(i).filter(|st| describes(st, source)) else {
-            return;
-        };
-        st.last_attempt = Some(Instant::now());
-        match result {
-            Ok(domains) => {
-                st.last_fetch = Some(started);
-                st.last_fetch_at = Some(SystemTime::now());
-                st.domains = domain_count(&domains, source.format);
-                st.cached_domains = Arc::new(domains);
-                st.last_error = None;
+        let result = result.map(Arc::new);
+        // All of them: a list named twice has a row each.
+        for st in status.iter_mut().filter(|st| describes(st, source)) {
+            st.last_attempt = Some(Instant::now());
+            match &result {
+                Ok(domains) => {
+                    st.last_fetch = Some(started);
+                    st.last_fetch_at = Some(SystemTime::now());
+                    st.domains = domain_count(domains, source.format);
+                    st.cached_domains = domains.clone();
+                    st.last_error = None;
+                }
+                Err(e) => st.last_error = Some(e.to_string()),
             }
-            Err(e) => st.last_error = Some(e.to_string()),
         }
     }
 
@@ -1463,6 +1466,44 @@ ads.tracker.com.rpz.local. 300 IN CNAME .
         let (a, b) = tokio::join!(m.refresh_due(), m.refresh_due());
         assert_eq!((a.unwrap().len(), b.unwrap().len()), (1, 1));
         assert_eq!(hits(&counter), 1);
+    }
+
+    /// Sources edited while a cycle downloads: what it publishes follows the
+    /// edited list, not the one it started with, so no list goes blank.
+    #[tokio::test]
+    async fn an_edit_during_a_download_blanks_no_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (group_url, _) = list_server(200, "group.test\n").await;
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}/slow.txt", slow.local_addr().unwrap());
+        let grouped = BlocklistSourceConfig {
+            name: "grouped".to_string(),
+            scope: BlocklistScope::Groups,
+            ..source(&group_url, 3600)
+        };
+        let lists = Arc::new(GroupBlocklists::default());
+        let m =
+            Arc::new(BlocklistSourceManager::new(vec![grouped.clone()], lists.clone()).unwrap());
+        m.refresh_due().await.unwrap();
+        assert_eq!(lists.get("grouped").unwrap().len(), 1);
+
+        m.set_sources(vec![grouped.clone(), source(&slow_url, 3600)]);
+        let cycle = tokio::spawn({
+            let m = m.clone();
+            async move { m.refresh_due().await.unwrap() }
+        });
+        let (mut stream, _) = slow.accept().await.unwrap();
+        // Moved while its download is under way.
+        m.set_sources(vec![source(&slow_url, 3600), grouped]);
+        let mut request = [0u8; 4096];
+        let _ = stream.read(&mut request).await;
+        stream
+            .write_all(b"HTTP/1.1 200 X\r\nContent-Length: 7\r\nConnection: close\r\n\r\na.test\n")
+            .await
+            .unwrap();
+        let everyone = cycle.await.unwrap();
+        assert_eq!(lists.get("grouped").map(|l| l.len()), Some(1));
+        assert_eq!(everyone.len(), 1, "the finished download is used");
     }
 
     /// Editing a source's interval or toggling it keeps what it downloaded:

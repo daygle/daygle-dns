@@ -299,14 +299,6 @@ code, pre { font-family: ui-monospace, "Cascadia Code", monospace; }
   box-shadow: var(--shadow);
 }
 .auth-panel h1 { margin: 0 0 12px; font-size: 1.5rem; }
-.auth-brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 20px;
-  font-weight: 700;
-  color: var(--muted);
-}
 .auth-form { display: grid; gap: 10px; }
 .auth-form label { font-weight: 600; }
 .auth-form input, .auth-form button { min-height: 44px; }

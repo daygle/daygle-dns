@@ -272,14 +272,23 @@ impl DhcpService {
         let service = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::select! {
+                let loud = tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = service.dirty.notified() => {
                         // Let a burst of changes settle.
                         tokio::time::sleep(Duration::from_millis(500)).await;
-                        service.sweep(true);
+                        true
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => service.sweep(false),
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => false,
+                };
+                // Database writes and a zone reload (which may re-sign) do
+                // not belong on an async worker.
+                let sweeping = service.clone();
+                let swept = tokio::task::spawn_blocking(move || sweeping.sweep(loud)).await;
+                if let Err(e) = swept {
+                    service
+                        .logs
+                        .error(LOG, format!("the lease clean-up failed: {e}"));
                 }
             }
             if let Some(running) = service.running.lock().take() {
@@ -431,14 +440,15 @@ impl DhcpService {
             .all()
             .flat_map(|l| l.dns_records.iter().cloned())
             .collect();
-        // Changed leases, and bound ones still waiting for their name.
+        // Changed leases, bound ones still waiting for their name, and ended
+        // ones whose name is still registered (e.g. kept while on standby).
         let mut look_at: Vec<IpAddr> = changes.iter().copied().collect();
         look_at.extend(
             state
                 .leases
                 .all()
                 .filter(|l| !changes.contains(&l.address))
-                .filter(|l| ddns::wanted_name(l, &zone).is_some_and(|n| n != l.dns_name))
+                .filter(|l| ddns::wanted_name(l, &zone).unwrap_or_default() != l.dns_name)
                 .map(|l| l.address),
         );
         let mut zones_changed = false;
