@@ -41,10 +41,11 @@ any public disclosure, and coordinate the disclosure text with us. We will
 credit reporters by name or handle in the release notes unless you prefer to
 stay anonymous.
 
-## Response targets
+## What to expect
 
-- **Acknowledgment:** within 3 business days of the report.
-- **Status updates:** at least every 7 days while a fix is in progress.
+- **Response time:** this is a small project, so there is no guaranteed response
+  time.
+- **Status updates:** we will keep you informed while a fix is in progress.
 - **Fix and advisory:** we aim to ship a patch and publish the advisory (via
   GitHub Security Advisories) once the fixed release is out. Regressions on
   the fix are treated with the same priority.
