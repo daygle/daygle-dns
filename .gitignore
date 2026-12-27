@@ -29,3 +29,21 @@ certs/
 # Dev/test stub servers (temporary files used during code review)
 web/stub-server.cjs
 web/src/stub-blocklist.cjs
+
+# Secrets and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Build and test output
+coverage/
+*.tsbuildinfo
+
+# Editor, system and log files
+.idea/
+.vscode/
+*.log
