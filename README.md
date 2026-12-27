@@ -565,4 +565,5 @@ whose settings you want to keep as the **primary**. Then:
 
 ## License
 
-Apache-2.0.
+[MIT](LICENSE). The bundled MiniLM model in `models/` and the patched crates in
+`vendor/` are third-party and keep their own licenses.

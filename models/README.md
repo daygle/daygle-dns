@@ -88,7 +88,7 @@ transformation (model int8 ONNX + full BERT tokenizer pipeline shipped as
 `minilm-tokenizer.json`).
 
 - **License**: Apache-2.0 (sentence-transformers / ONNX export), used and
-  redistributed under that license. Attribution: sentence-transformers
+  redistributed under that license ([LICENSE-APACHE](LICENSE-APACHE)). Attribution: sentence-transformers
   (UKP Lab, TU Darmstadt); ONNX/quantized export by Xenova.
 - **Role**: verifying second pass for the *threat* channel. That channel's
   model stays the cheap primary; the verifier embeds `domain + title + text`
