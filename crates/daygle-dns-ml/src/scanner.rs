@@ -3092,17 +3092,12 @@ impl Scanner {
         };
         let stalled = since.is_some_and(|since| now - since >= STALLED_AUTHORITY_SECS);
         self.alert_once(STALLED_AUTHORITY_ALERT, stalled, || {
-            let reason = model.as_ref().map_or("", |decision| decision.reason.as_str());
+            let reason = model
+                .as_ref()
+                .map_or("", |decision| decision.reason.as_str());
             (
                 "AI has not earned blocking authority".to_string(),
-                format!(
-                    "For {} days the AI's own findings have stayed at monitor, so only threats a feed \
-                     confirms are blocked. Why: {reason}. It earns authority from findings a threat feed \
-                     or a registry later confirms, so check under AI -> Tuning that the feeds are \
-                     updating and that checking is not paused; reviewing its findings under AI -> \
-                     Threats also counts.",
-                    STALLED_AUTHORITY_SECS / 86_400
-                ),
+                stalled_authority_message(reason),
             )
         })?;
         Ok(())
@@ -3256,6 +3251,24 @@ const LOW_ACCURACY_ALERT: &str = "ai-accuracy-low";
 /// operator is told.
 const STALLED_AUTHORITY_SECS: i64 = 28 * 86_400;
 const STALLED_AUTHORITY_ALERT: &str = "ai-authority-stalled";
+
+/// The stalled-authority alert's text. `reason` is the authority decision's
+/// own explanation, whole sentences that already end in a full stop.
+fn stalled_authority_message(reason: &str) -> String {
+    let reason = reason.trim().trim_end_matches('.');
+    let why = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" Why: {reason}.")
+    };
+    format!(
+        "For {} days the AI's own findings have stayed at monitor, so only threats a feed \
+         confirms are blocked.{why} It earns authority from findings a threat feed or a \
+         registry later confirms, so check under AI -> Tuning that the feeds are updating and \
+         that checking is not paused; reviewing its findings under AI -> Threats also counts.",
+        STALLED_AUTHORITY_SECS / 86_400
+    )
+}
 /// When the model was first seen at monitor in its current spell (store meta).
 const MONITOR_SINCE_KEY: &str = "model_monitor_since";
 
@@ -4993,6 +5006,25 @@ mod tests {
 
     /// Under earned authority, a model still at monitor after four weeks is
     /// alerted on, measured from when it was first seen there.
+    #[test]
+    fn stalled_authority_message_ends_each_sentence_once() {
+        let message = stalled_authority_message(
+            "Staying at Monitor. So far, 0 confirmed and 0 contradicted by independent evidence.",
+        );
+        assert!(!message.contains(".."), "{message}");
+        assert!(
+            message.contains("Why: Staying at Monitor. So far,"),
+            "{message}"
+        );
+        assert!(
+            message.contains("independent evidence. It earns authority"),
+            "{message}"
+        );
+        let bare = stalled_authority_message("");
+        assert!(!bare.contains("Why"), "{bare}");
+        assert!(bare.contains("are blocked. It earns authority"), "{bare}");
+    }
+
     #[test]
     fn authority_stalled_at_monitor_for_weeks_raises_an_alert() {
         let dir = tempfile::tempdir().unwrap();
