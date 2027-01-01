@@ -408,6 +408,12 @@ watched. A threat feed or the popular-sites list that has failed to update
 for 2 days raises an alert too.
 
 The verifier's reference is refreshed from your corrections, never from its own verdicts.
+A name strung from random letters under a public suffix (`qsxmlczgojkfr.space`,
+the kind a domain generation algorithm makes) is not disputed by the verifier:
+its word embedding has nothing to read there. The finding stays a threat with
+the verifier's reading noted as set aside, so threat feeds that later list it
+count toward the AI's record. Names under a platform's shared suffix
+(`<id>.cloudfront.net`, `<project>.supabase.co`) are still judged as usual.
 The model that was replaced is kept, so one rollback is always available.
 
 ### Corrections as negatives (`ai.learn_negatives`)

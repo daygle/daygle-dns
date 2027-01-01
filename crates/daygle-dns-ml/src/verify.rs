@@ -102,6 +102,21 @@ fn disputed(mut base: Verdict, verifier: Verdict) -> Verdict {
     base
 }
 
+/// What the verify stage appends when it sets the verifier's disagreement
+/// aside because the name is random letters.
+pub(crate) const RANDOM_NAME_NOTE: &str =
+    ", verifier's reading set aside: the name is random letters";
+
+fn random_name(base: Verdict, verifier: Verdict) -> Verdict {
+    Verdict {
+        evidence: format!(
+            "{}{RANDOM_NAME_NOTE} (it read category '{}', {})",
+            base.evidence, verifier.category, verifier.evidence
+        ),
+        ..base
+    }
+}
+
 fn annotated(base: Verdict, verifier_name: &str) -> Verdict {
     Verdict {
         evidence: format!("{}, unverified by {verifier_name}", base.evidence),
@@ -148,6 +163,14 @@ where
                     }) =>
             {
                 Some(corroborated(v, base))
+            }
+            // A word embedding has nothing to read in random letters: its
+            // "category" for `qsxmlczgojkfr.space` is noise (cosines of 0.35
+            // to 0.56, a different category for each name), and disputing on
+            // it kept such names out of the AI's record even after threat
+            // feeds listed them.
+            Some(v) if crate::evidence::reads_as_random_name(&input.domain) => {
+                Some(random_name(base, v))
             }
             Some(v) => {
                 // A confident disagreement on the category destroys the
@@ -284,6 +307,35 @@ mod tests {
         assert_eq!(v.category, "phishing", "original category stays visible");
         assert_eq!(v.severity, Severity::Disputed, "verifier veto disputes");
         assert!(v.evidence.contains("disagrees"));
+    }
+
+    #[test]
+    fn random_letter_names_keep_the_threat_over_a_disagreement() {
+        let backend = VerifyingBackend::new(
+            Fixed(Some(verdict("malware", 0.87, Severity::Threat))),
+            Fixed(Some(verdict("security", 0.51, Severity::Info))),
+            0.35,
+        );
+        for random in ["mqwaoumfgexuq.site", "nebpfhqbnkvab.site"] {
+            let v = backend
+                .classify(&ClassificationInput::domain_only(random))
+                .unwrap();
+            assert_eq!(v.severity, Severity::Threat, "{random}");
+            assert_eq!(v.confidence, 0.87, "confidence is not raised");
+            assert!(v.evidence.contains(RANDOM_NAME_NOTE), "{}", v.evidence);
+        }
+        // A platform's generated id under its shared suffix, and an ordinary
+        // name, are still disputed.
+        for name in [
+            "dfhkkpbuskwyw.cloudfront.net",
+            "evil.example",
+            "microsoftonline.com",
+        ] {
+            let v = backend
+                .classify(&ClassificationInput::domain_only(name))
+                .unwrap();
+            assert_eq!(v.severity, Severity::Disputed, "{name}");
+        }
     }
 
     #[test]
