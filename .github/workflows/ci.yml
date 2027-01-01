@@ -246,13 +246,6 @@ jobs:
           RUST_TEST_THREADS: "8"
         run: cargo test --locked --workspace
 
-      # Keepalived needs NET_ADMIN. The lab creates a private network
-      # namespace before creating either interface or starting a daemon.
-      - name: Exercise VRRP failover, isolation and recovery
-        timeout-minutes: 4
-        run: |
-          test -x target/debug/daygle-dns
-          sudo bash scripts/test-ha-vrrp.sh
 
   # The Rust tests hold the OpenAPI path table against the router, but they
   # cannot tell a valid OpenAPI document from an invalid one. Build the
@@ -260,7 +253,7 @@ jobs:
   # 3.1 schema, so a schema mistake fails here instead of reaching a client
   # generator.
   openapi:
-    name: OpenAPI document
+    name: OpenAPI document and VRRP lab
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -342,6 +335,22 @@ jobs:
           if [ -f "$RUNNER_TEMP/server.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/server.pid")" || true
           fi
+
+      # The VRRP lab runs the same server binary, so it runs here, beside
+      # the Test job, rather than after the whole test suite there (about
+      # 1.7 of that job's minutes).
+      - name: Install keepalived
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends keepalived
+
+      # Keepalived needs NET_ADMIN. The lab creates a private network
+      # namespace before creating either interface or starting a daemon.
+      - name: Exercise VRRP failover, isolation and recovery
+        timeout-minutes: 4
+        run: |
+          test -x target/debug/daygle-dns
+          sudo bash scripts/test-ha-vrrp.sh
 
   # The fuzz targets in fuzz/ (zone-file import, blocklists, PROXY headers
   # and the whole query path), a minute each, so a change that lets some
