@@ -410,6 +410,16 @@ fn verifier(input: &AssessmentInput, now: i64) -> SignalObservation {
             ObservationScope::host(input.domain),
         );
     }
+    if evidence.contains(crate::verify::RANDOM_NAME_NOTE) {
+        return SignalObservation::new(
+            SignalSource::Verifier,
+            Direction::Neutral,
+            None,
+            "set aside: the name is random letters, which the verifier cannot read",
+            now,
+            ObservationScope::host(input.domain),
+        );
+    }
     SignalObservation::new(
         SignalSource::Verifier,
         Direction::Unknown,

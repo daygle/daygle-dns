@@ -317,6 +317,28 @@ pub fn looks_machine_generated(domain: &str) -> bool {
         || reads_as_random_letters(label)
 }
 
+/// Whether `domain`'s registrable label is strung from random letters (see
+/// [`reads_as_random_letters`]): the all-letter shape a domain generation
+/// algorithm makes, without the digit rule that also matches CDN hosts such
+/// as `d1234abcd.cloudfront.net`. A name under a platform's shared suffix
+/// (`dfhkkpbuskwyw.cloudfront.net`, `<project>.supabase.co`) is the
+/// platform's own generated id, not a registration, so it never counts.
+pub fn reads_as_random_name(domain: &str) -> bool {
+    let name = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(registrable) = psl::domain(name.as_bytes()) else {
+        return false;
+    };
+    if registrable.suffix().typ() != Some(psl::Type::Icann) {
+        return false;
+    }
+    let label = registrable
+        .as_bytes()
+        .split(|b| *b == b'.')
+        .next()
+        .unwrap_or_default();
+    std::str::from_utf8(label).is_ok_and(reads_as_random_letters)
+}
+
 /// Letter pairs common in English words and in the names services choose
 /// (`cdn`, `spotify`), sorted. A label strung from random letters is mostly
 /// pairs outside this set; a word, a brand or a run of words together is
@@ -621,6 +643,28 @@ mod tests {
                 !reads_as_random_letters(word.split('.').next().unwrap()),
                 "{word}"
             );
+        }
+    }
+
+    #[test]
+    fn random_names_only_count_under_a_public_suffix() {
+        for random in [
+            "qsxmlczgojkfr.space",
+            "www.nebpfhqbnkvab.site",
+            "mlnznkfputwiw.co.uk",
+        ] {
+            assert!(reads_as_random_name(random), "{random}");
+        }
+        for name in [
+            "dfhkkpbuskwyw.cloudfront.net",
+            "itbtwqhcbagquwjizsre.supabase.co",
+            "d1wqzb5bdbcre6.cloudfront.net",
+            "checkout.microsoft365.com",
+            "googleusercontent.com",
+            "localhost",
+            "",
+        ] {
+            assert!(!reads_as_random_name(name), "{name}");
         }
     }
 
