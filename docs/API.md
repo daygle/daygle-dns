@@ -741,7 +741,10 @@ with an empty `NOERROR` answer and EDE 15; local
 names (single labels and names under `home.arpa`, `local`, `lan`,
 `internal`, `localdomain`, `localhost`, `home`, `corp`, `intranet`,
 `private` and `fritz.box`), conditional forwarders, stub zones and
-allowlisted names are not affected. In recursive mode, `case_randomization`
+allowlisted names are not affected. Windows' IPv6 connectivity check,
+`dns.msftncsi.com` answering `fd3e:4f5a:5b81::1`, passes too: Microsoft
+answers it with that address on purpose, and any other local address in its
+answer is still blocked. In recursive mode, `case_randomization`
 enables 0x20 query-case randomization; `root_hints` overrides the built-in
 root server addresses.
 

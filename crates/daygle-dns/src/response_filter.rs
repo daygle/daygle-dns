@@ -64,18 +64,50 @@ pub fn is_local_name(qname: &str) -> bool {
         })
 }
 
+/// Public names whose owners answer with a fixed local address on purpose,
+/// and that address. Windows checks IPv6 connectivity by resolving
+/// `dns.msftncsi.com` AAAA and expecting exactly Microsoft's ULA
+/// `fd3e:4f5a:5b81::1`; blocking it makes Windows report IPv6 as having no
+/// internet access. Only the exact pair passes: any other local address in
+/// the answer is still blocked.
+const EXPECTED_LOCAL_ANSWERS: &[(&str, &str)] = &[("dns.msftncsi.com", "fd3e:4f5a:5b81::1")];
+
+fn expected_local_answer(qname: &str, ip: &IpAddr) -> bool {
+    EXPECTED_LOCAL_ANSWERS
+        .iter()
+        .any(|(name, addr)| *name == qname && addr.parse::<IpAddr>().is_ok_and(|a| a == *ip))
+}
+
+/// The first local network address among `answers` for `qname` (lowercase,
+/// no trailing dot) that its owner does not answer with on purpose (see
+/// [`EXPECTED_LOCAL_ANSWERS`]).
+pub fn unexpected_local_address(qname: &str, answers: &[Record]) -> Option<IpAddr> {
+    local_addresses(answers).find(|ip| !expected_local_answer(qname, ip))
+}
+
 /// The first local network address among `answers`: in A and AAAA records,
 /// and in the address hints of SVCB and HTTPS records, which browsers
 /// connect to without asking for the address itself (RFC 9460 section 7.3).
-pub fn local_address(answers: &[Record]) -> Option<IpAddr> {
+#[cfg(test)]
+fn local_address(answers: &[Record]) -> Option<IpAddr> {
+    local_addresses(answers).next()
+}
+
+/// Every local network address among `answers`, in order.
+fn local_addresses(answers: &[Record]) -> impl Iterator<Item = IpAddr> + '_ {
     let local = |ip: &IpAddr| deny_networks().iter().any(|net| net.contains(ip));
-    answers.iter().find_map(|record| match &record.data {
-        RData::A(a) => Some(IpAddr::V4(a.0)).filter(local),
-        RData::AAAA(a) => Some(IpAddr::V6(a.0)).filter(local),
-        RData::SVCB(svcb) => hinted_addresses(svcb).find(local),
-        RData::HTTPS(https) => hinted_addresses(&https.0).find(local),
-        _ => None,
-    })
+    answers
+        .iter()
+        .flat_map(|record| -> Box<dyn Iterator<Item = IpAddr> + '_> {
+            match &record.data {
+                RData::A(a) => Box::new(std::iter::once(IpAddr::V4(a.0))),
+                RData::AAAA(a) => Box::new(std::iter::once(IpAddr::V6(a.0))),
+                RData::SVCB(svcb) => Box::new(hinted_addresses(svcb)),
+                RData::HTTPS(https) => Box::new(hinted_addresses(&https.0)),
+                _ => Box::new(std::iter::empty()),
+            }
+        })
+        .filter(local)
 }
 
 /// The addresses in an SVCB record's `ipv4hint` and `ipv6hint`.
@@ -131,6 +163,22 @@ mod tests {
         assert!(local_address(&[mapped]).is_some());
         let ula = record(RData::AAAA(AAAA("fd00::1".parse().unwrap())));
         assert!(local_address(&[ula]).is_some());
+    }
+
+    #[test]
+    fn windows_ipv6_probe_answer_is_not_a_rebinding() {
+        let probe = record(RData::AAAA(AAAA("fd3e:4f5a:5b81::1".parse().unwrap())));
+        assert_eq!(
+            unexpected_local_address("dns.msftncsi.com", std::slice::from_ref(&probe)),
+            None
+        );
+        // Only that exact answer for that exact name.
+        assert!(unexpected_local_address("evil.example", std::slice::from_ref(&probe)).is_some());
+        let other = record(RData::AAAA(AAAA("fd00::1".parse().unwrap())));
+        assert_eq!(
+            unexpected_local_address("dns.msftncsi.com", &[probe, other]),
+            Some("fd00::1".parse().unwrap())
+        );
     }
 
     /// Browsers connect to the address hints of an HTTPS record.

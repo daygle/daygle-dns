@@ -3087,7 +3087,7 @@ impl DnsDispatcher {
         if (global_rebinding || filters.local_addresses.is_some())
             && !crate::response_filter::is_local_name(qname)
         {
-            if let Some(ip) = crate::response_filter::local_address(answers) {
+            if let Some(ip) = crate::response_filter::unexpected_local_address(qname, answers) {
                 let group = filters.local_addresses.map(str::to_string);
                 let by = group.as_ref().map_or_else(
                     || "rebinding protection".to_string(),
